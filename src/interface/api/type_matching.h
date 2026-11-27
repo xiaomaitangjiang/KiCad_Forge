@@ -15,9 +15,10 @@
 #include <nlohmann/json.hpp>
 
 #include "classifier/type_matching.h"
+#include "core/db/database.h"
 #include "interface/service/classification/service.h"
+#include "util/error.h"
 #include "util/logger.h"
-#include "util/service_runtime.hpp"
 
 namespace kforge::api
 {
@@ -32,17 +33,16 @@ struct TypeMatchingStartup
     TypeMatchingStartup(classifier::TypeMatchingStore& matching_store, std::string path)
         : store(&matching_store), configured_path(std::move(path)) {}
 
-    static util::Result<void> build()
+    util::Result<void> build()
     {
-        auto& slot = launcher::util::instance_store<TypeMatchingStartup>();
-        if (!slot || !slot->store || slot->configured_path.empty())
+        if (!store || configured_path.empty())
             return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
                 "Type matching startup is not configured"));
-        slot->attempted = true;
-        auto loaded = slot->store->load(slot->configured_path);
+        attempted = true;
+        auto loaded = store->load(configured_path);
         if (!loaded)
             util::log_error{}("Type matching config load failed ({}): {}",
-                              slot->configured_path, loaded.error().format_message());
+                              configured_path, loaded.error().format_message());
         // 坏配置仍需开放状态展示和显式 reload；业务健康门由 store/service 维护。
         return {};
     }
@@ -59,14 +59,14 @@ struct TypeMatchingContext
         : db(database), store(matching_store), configured_path(std::move(path)) {}
 };
 
-// 只在路由注册时读取启动槽位；请求闭包持有路径副本，不再查询全局装配。
-inline util::Result<TypeMatchingContext> configured_type_matching_context(storage::Database& db)
+// 只在路由注册时读取启动上下文；请求闭包持有路径副本，不再查询全局装配。
+inline util::Result<TypeMatchingContext> configured_type_matching_context(
+    storage::Database& db, const TypeMatchingStartup* startup = nullptr)
 {
-    const auto& slot = launcher::util::instance_store<TypeMatchingStartup>();
-    if (!slot || !slot->attempted || !slot->store || slot->configured_path.empty())
+    if (!startup || !startup->attempted || !startup->store || startup->configured_path.empty())
         return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
             "Type matching API assembly error: startup has not attempted its configured load"));
-    return TypeMatchingContext(db, *slot->store, slot->configured_path);
+    return TypeMatchingContext(db, *startup->store, startup->configured_path);
 }
 
 inline nlohmann::json type_matching_error(std::string message)

@@ -3,7 +3,7 @@
 #include "interface/api/api_server.h"
 #include "interface/api/import_manager.h"
 #include "interface/api/type_matching.h"
-#include "interface/manager/setup/launcher.hpp"
+#include <launcher/launcher.hpp>
 #include "platform/app_window.h"
 #include "util/config_store.h"
 #include "util/lifecycle.h"
@@ -37,23 +37,24 @@ static int run_server(bool headless, bool auto_import)
     auto plugins = plugin::PluginManager::create_default();
 
     // ---- Launcher 编排：声明序 build（logger→db→…→apiserver，依赖注入）。
-    //      CTAD：左值→T&（引用槽）、右值→T（右值槽入静态 store）
-    kforge::launcher::Launcher l(util::Logger{},
-                                 storage::DbService{data_dir + "/meta.db"},
-                                 cfg,
-                                 *plugins,
-                                 core::TypeRegistry::instance(),
-                                 api::TypeMatchingStartup{
-                                     classifier::TypeMatchingStore::instance(),
-                                     (std::filesystem::path(data_dir) / "config" /
-                                      "component_type_matching.json").string()},
-                                 api::ImportManager{},
-                                 api::ApiServer{});
+    //      借用外部左值（cfg/*plugins/TypeRegistry）+ own/emplace 托管服务实例
+    auto l = launcher::make_launcher(
+        launcher::emplace<util::Logger>(),
+        launcher::own(storage::DbService{data_dir + "/meta.db"}),
+        cfg,
+        *plugins,
+        core::TypeRegistry::instance(),
+        launcher::emplace<api::TypeMatchingStartup>(
+            classifier::TypeMatchingStore::instance(),
+            (std::filesystem::path(data_dir) / "config" /
+             "component_type_matching.json").string()),
+        launcher::emplace<api::ImportManager>(),
+        launcher::emplace<api::ApiServer>());
 
     auto r = l.launch_all();  // 经 Launcher 触发各服务 build；失败带服务类型
     if (!r.ok())
     {
-        kforge::util::log_error{}("Launch failed: {}", r.result.error().format_message());
+        kforge::util::log_error{}("Launch failed: {}", r.error().format_message());
         return 1;
     }
 

@@ -1,0 +1,16 @@
+set_project("launcher")
+set_version("0.1.0")
+set_languages("cxx23")
+add_rules("mode.debug", "mode.release")
+
+target("launcher")
+    set_kind("headeronly")
+    add_includedirs("include", {public = true})
+target_end()
+
+target("launcher_standalone_tests")
+    set_kind("binary")
+    add_deps("launcher")
+    add_files("tests/launcher_tests.cpp")
+    add_tests("default", {run_timeout = 120000})
+target_end()

@@ -105,7 +105,7 @@ using log_warn = log_fn<spdlog::level::warn>;
 using log_error = log_fn<spdlog::level::err, with_location>;
 
 // ---- Launcher 服务：Logger ----
-// 空标记类型，实例入 launcher 静态槽；build 初始化默认 logger（data 目录），destroy 释放。
+// 空标记类型；static build 初始化默认 logger（data 目录），static destroy 释放。
 
 struct Logger
 {

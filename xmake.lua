@@ -3,7 +3,7 @@ set_project("KiCad_Forge")
 set_languages("cxx23")
 set_defaultmode("debug")
 add_rules("mode.debug", "mode.release")
-add_rules("plugin.compile_commands.autoupdate")
+add_rules("plugin.compile_commands.autoupdate", {lsp = "clangd"})
 set_targetdir("build/$(plat)/$(arch)/$(mode)")
 
 if is_host("windows") then
@@ -20,13 +20,13 @@ option_end()
 if is_plat("mingw") then
     set_toolchains("clang", {target = "x86_64-w64-windows-gnu"})
     add_cxflags("--target=x86_64-w64-windows-gnu")
-    add_ldflags("-fuse-ld=lld")
+    add_ldflags("-fuse-ld=lld", {force = true})
     add_defines("_WIN32_WINNT=0x0A00")
     add_syslinks("ws2_32", "ole32", "oleaut32", "shell32", "uuid", "imm32", "shlwapi", "version")
 end
 if is_plat("linux", "mingw") then add_syslinks("pthread") end
 if is_plat("linux") then add_syslinks("dl") end
-add_includedirs("src", "src/third_party")
+add_includedirs("src", "src/third_party", "libs/launcher/include")
 
 if has_config("portable_deps") then
     -- Official recipe install logic and selected archive checksums are committed
@@ -254,6 +254,13 @@ for _, name in ipairs({"test_logger", "test_plugin_manager", "test_launcher", "t
         elseif name == "test_symbol_hash" then add_files("src/core/model/**.cpp") end
     target_end()
 end
+
+target("test_launcher_standalone")
+    set_kind("binary")
+    add_files("libs/launcher/tests/launcher_tests.cpp")
+    set_rundir("$(projectdir)")
+    add_tests("default", {run_timeout = 120000})
+target_end()
 
 target("test_task_service")
     set_kind("binary")

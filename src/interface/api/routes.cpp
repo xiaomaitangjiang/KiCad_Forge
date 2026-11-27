@@ -3202,10 +3202,10 @@ inline bool read_patch_field(const json& body, const char* key, std::optional<st
     return true;
 }
 
-void register_type_routes(httplib::Server& srv, storage::Database& db)
+void register_type_routes(httplib::Server& srv, storage::Database& db, const TypeMatchingStartup* type_matching)
 {
     // 娉ㄥ唽鏃舵嫹璐濇寮忚矾寰勶紱鍧忛厤缃緷鐒舵敞鍐岋紝缂哄惎鍔ㄨ閰嶅垯璇锋眰杩斿洖鏄庣‘閿欒銆?
-    const auto matching_context = configured_type_matching_context(db);
+    const auto matching_context = configured_type_matching_context(db, type_matching);
     srv.Get("/api/component-type-matching",
             [matching_context](const httplib::Request&, httplib::Response& response)
             {

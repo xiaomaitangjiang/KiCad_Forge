@@ -3,7 +3,6 @@
 #include "interface/api/api_server.h"
 #include "interface/api/routes.h"
 #include "interface/api/type_matching.h"
-#include "interface/manager/setup/launcher.hpp"
 #include "interface/service/classification/service.h"
 #include "interface/service/correspondence/service.h"
 #include "interface/service/editing/history.h"
@@ -94,24 +93,10 @@ ApiServer::ApiServer(int port) : port_(port), srv_(std::make_unique<httplib::Ser
 {
 }
 
-ApiServer::ApiServer(ApiServer&& other) noexcept
-    : port_(other.port_),
-      srv_(std::move(other.srv_)),
-      thread_(std::move(other.thread_)),
-      db_(other.db_),
-      plugins_(other.plugins_),
-      tasks_(std::move(other.tasks_)),
-      config_(other.config_),
-      import_manager_(other.import_manager_),
-      shutting_down_(false),   // atomic 不可移动 —— 标量重置
-      last_heartbeat_(0),
-      closed_(other.closed_.exchange(true, std::memory_order_acq_rel))
-{
-}
 ApiServer::~ApiServer()
 {
-    // launcher destroy()/move 已完成 — dependencies may already be gone,
-    // do NOT touch anything (static store destruction order is unspecified)
+    // launcher destroy() 已完成 — dependencies may already be gone,
+    // do NOT touch anything in a still-open fallback only if caller skipped launcher.
     if (closed_.load(std::memory_order_acquire))
     {
         return;
@@ -130,29 +115,30 @@ ApiServer::~ApiServer()
     }
 }
 
-// ---- Launcher 服务接口：实例入右值槽（构造时已存在），build/destroy 只做启动/停止 ----
+// ---- Launcher 服务接口 ----
 util::Result<void> ApiServer::build(storage::DbService& db, util::ConfigStore& cfg,
-                                    plugin::PluginManager& plugins, ImportManager& imports)
+                                    plugin::PluginManager& plugins, ImportManager& imports,
+                                    TypeMatchingStartup& type_matching)
 {
-    auto& self = kforge::launcher::util::instance_store<ApiServer>().value();
-    return self.init(db, &cfg, &plugins, &imports);
+    return init(db, &cfg, &plugins, &imports, &type_matching);
 }
 
 util::Result<void> ApiServer::destroy()
 {
-    auto& self = kforge::launcher::util::instance_store<ApiServer>().value();
-    self.shutdown();
+    shutdown();
     return {};
 }
 
 util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cfg,
-                                   plugin::PluginManager* plugins, ImportManager* imports)
+                                   plugin::PluginManager* plugins, ImportManager* imports,
+                                   const TypeMatchingStartup* type_matching)
 {
     closed_.store(false, std::memory_order_release);
     db_ = db.db.get();
     config_ = cfg;
     plugins_ = plugins;
     import_manager_ = imports;
+    type_matching_ = type_matching;
 
     // TaskService owns async plugin actions and admission; it is created before
     // route registration so handlers can be wired to the same instance.
@@ -385,7 +371,7 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
     register_plugin_routes(*srv_, plugins_, *db_);
     register_plugin_task_routes(*srv_, tasks_.get(), plugins_, *db_, config_);
     register_settings_routes(*srv_, *db_, import_manager_, config_);
-    register_type_routes(*srv_, *db_);
+    register_type_routes(*srv_, *db_, type_matching_);
     register_status_routes(*srv_, *db_);
     register_classify_routes(*srv_, *db_, import_manager_);
 
@@ -440,7 +426,7 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
               });
 
     // ---- Classify / Check / Automatch (need Database*) ----
-    const auto matching_context = configured_type_matching_context(*db_);
+    const auto matching_context = configured_type_matching_context(*db_, type_matching_);
     srv_->Post("/api/classify",
               [matching_context](const httplib::Request&, httplib::Response& r)
               {
