@@ -36,12 +36,14 @@ export function useStatus() {
   const [model] = useState(createStatusModel)
   const snapshot = useSyncExternalStore(model.subscribe, model.getSnapshot, model.getSnapshot)
 
-  const loadStatusTracked = useCallback(async () => {
+  const loadStatusTracked = useCallback(async (signal) => {
     const token = model.beginRead()
     try {
-      const payload = await api.status()
+      const payload = await api.status(signal)
+      if (signal?.aborted) return model.abortRead(token)
       return model.publish(token, payload)
     } catch (error) {
+      if (signal?.aborted) return model.abortRead(token)
       return model.fail(token, error)
     }
   }, [model])

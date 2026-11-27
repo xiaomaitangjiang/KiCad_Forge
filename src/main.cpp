@@ -10,6 +10,7 @@
 #include "util/logger.h"
 #include "util/platform.h"
 
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -23,7 +24,21 @@
 
 // --------------- main entry point ---------------
 
-static int run_server(bool headless, bool auto_import)
+static bool parse_heartbeat_timeout(std::string_view text, int64_t& out)
+{
+    if (text.empty())
+        return false;
+    int64_t value = 0;
+    const auto* begin = text.data();
+    const auto* end = begin + text.size();
+    auto [ptr, ec] = std::from_chars(begin, end, value);
+    if (ec != std::errc{} || ptr != end || value < 1000 || value > 3600000)
+        return false;
+    out = value;
+    return true;
+}
+
+static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout_ms)
 {
     (void) setvbuf(stdout, nullptr, _IONBF, 0);
 
@@ -90,10 +105,14 @@ static int run_server(bool headless, bool auto_import)
     // CI 和无界面运行共用正常服务、心跳及 /api/bye 退出流程。
     if (headless)
     {
-        if (auto_import) l.get<api::ImportManager>().start_async();
+        if (auto_import)
+            l.get<api::ImportManager>().start_async();
         while (!l.get<api::ApiServer>().should_stop() &&
-               util::frontend_alive(l.get<api::ApiServer>().ms_since_heartbeat(), false))
+               util::frontend_alive(l.get<api::ApiServer>().ms_since_heartbeat(), false,
+                                    heartbeat_timeout_ms))
+        {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         return 0;
     }
 
@@ -109,16 +128,15 @@ static int run_server(bool headless, bool auto_import)
     }
     kforge::util::log_info{}("Browser window opened");
     if (auto_import)
+    {
         l.get<api::ImportManager>().start_async();  // 导入归 ImportManager（窗口后启动）
-    // 正常退出由原生窗口关闭驱动（webview_run 返回）；这里只兜底前端崩溃，
-    // 因此超时放得很宽 —— 导入/分类这类长操作、窗口最小化时的定时器节流
-    // 都不该被当成死亡。
+    }
     win.monitor(
         [&]
         {
             return !l.get<api::ApiServer>().should_stop() &&
                    util::frontend_alive(l.get<api::ApiServer>().ms_since_heartbeat(),
-                                        win.is_minimized());
+                                        win.is_minimized(), heartbeat_timeout_ms);
         });
     kforge::util::log_info{}("Shutting down (heartbeat stopped or bye signal received)");
     // 栈析构：~Launcher → 自动调用destroy_all（忽略报错）
@@ -129,18 +147,44 @@ static int run_application(int argc, char* argv[])
 {
     bool headless = false;
     bool auto_import = true;
+    int64_t heartbeat_timeout_ms = kforge::util::kHeartbeatTimeoutMs;
     for (int i = 1; i < argc; ++i)
     {
-        if (std::string_view(argv[i]) == "--headless") headless = true;
-        else if (std::string_view(argv[i]) == "--no-auto-import") auto_import = false;
+        const std::string_view arg(argv[i]);
+        if (arg == "--headless")
+        {
+            headless = true;
+        }
+        else if (arg == "--no-auto-import")
+        {
+            auto_import = false;
+        }
+        else if (arg == "--heartbeat-timeout-ms")
+        {
+            if (i + 1 >= argc || !parse_heartbeat_timeout(argv[++i], heartbeat_timeout_ms))
+            {
+                std::fprintf(stderr, "Invalid --heartbeat-timeout-ms (expected 1000..3600000)\n");
+                return 1;
+            }
+        }
+        else if (arg.starts_with("--heartbeat-timeout-ms="))
+        {
+            if (!parse_heartbeat_timeout(
+                    arg.substr(std::string_view("--heartbeat-timeout-ms=").size()),
+                    heartbeat_timeout_ms))
+            {
+                std::fprintf(stderr, "Invalid --heartbeat-timeout-ms (expected 1000..3600000)\n");
+                return 1;
+            }
+        }
     }
 #ifdef _WIN32
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    int ret = run_server(headless, auto_import);
+    int ret = run_server(headless, auto_import, heartbeat_timeout_ms);
     CoUninitialize();
     return ret;
 #else
-    return run_server(headless, auto_import);
+    return run_server(headless, auto_import, heartbeat_timeout_ms);
 #endif
 }
 

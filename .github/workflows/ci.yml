@@ -338,6 +338,7 @@ jobs:
           node webui/tests/e2e/run-plugin-state-e2e.mjs 2>&1 | tee test-results/webview2/restart.log
           node webui/tests/e2e/run-git-write-e2e.mjs 2>&1 | tee test-results/webview2/git-actions.log
           node webui/tests/e2e/run-import-contract-e2e.mjs 2>&1 | tee test-results/webview2/import-contract.log
+          node webui/tests/e2e/run-sse-session-e2e.mjs 2>&1 | tee test-results/webview2/sse-session.log
 
       - name: Upload test diagnostics
         if: always()

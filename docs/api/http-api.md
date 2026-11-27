@@ -4,7 +4,7 @@ Base URL: `http://127.0.0.1:{port}/api`
 
 导入的状态、提交/取消、幂等和界面验收规则见 [功能规格索引](../specs/README.md)。其中现状与拟定功能分开记录；规格不代表新增 HTTP 路由。
 
-所有请求体和响应均为 `application/json`。GET 参数放 query string，POST 参数放 body。
+JSON 接口使用 `application/json`，事件流使用 `text/event-stream`。GET 参数放 query string，POST 参数放 body。
 
 ---
 
@@ -12,17 +12,38 @@ Base URL: `http://127.0.0.1:{port}/api`
 
 ### GET /api/status
 
-后端心跳 + 库统计。前端每 1 秒递归 `fetch` 保持心跳。
+后端心跳与库统计。成功统计带上 `(instance_id, data_revision)`。后端繁忙时返回
+`{"ok":true,"busy":true}`，客户端保留上次有效的统计。前端每秒发送一次 `/api/status` 心跳，
+macOS 和 Linux 的外部浏览器会话验收通过后再切换续期方式。事件流连接或数据变更也会触发统计对账，
+遇到忙态或瞬时失败时执行有界退避重试。
 
 ```
 发送: GET /api/status
-返回: { "ok": true, "symbols": 22776, "footprints": 1952 }
+返回: { "ok": true, "symbols": 22776, "footprints": 1952, "instance_id": "…", "data_revision": 17 }
 ```
+
+### GET /api/events
+
+本机 SSE 事件流。事件 ID 格式为 `<instance_id>:<seq>`，序号在宿主进程内递增。
+首次连接和重连后均应调用现有 GET 接口对账。服务器只发送订阅之后的更新，客户端可通过
+`instance_id` 识别宿主重启。
+
+| 事件 | JSON 载荷 | 对账方式 |
+| --- | --- | --- |
+| `task.updated` | `task_id`、`state`、`phase`、`cancelable`、`revision` | 终态须从 `GET /api/tasks/{id}` 拉取完整 `result` |
+| `import.progress` | `importing`、`phase`、`completed`、`total` | `GET /api/import-status` |
+| `data.changed` | `instance_id`、`data_revision` | 刷新统计、库列表以及落后的分页快照 |
+
+同源标签通过 `SharedWorker` 共用连接。服务端最多接受 4 条事件流，超额请求返回 HTTP 503。
+流空闲时每 10 秒发送注释保活。服务端合并未发送的进度和数据版本通知，队列满时关闭慢订阅，
+客户端重连后用 GET 对账。活跃 SSE 连接存在期间宿主保持运行；最后一条连接关闭后，若未在宽限
+超时期（默认 120 秒，可通过 `--heartbeat-timeout-ms` 调整）内收到新的 SSE 订阅或
+`/api/status` 心跳，宿主将自动安全退出。推送断开期间，活跃任务和导入进度回退至轮询，重连后停止。
 
 ### GET /api/import-status
 
-导入进度。前端在上一次请求结束后等待 2 秒再请求；只有有效响应中的
-`importing` 明确为 `false` 时触发数据刷新。关闭弹窗不取消后台导入。
+导入进度快照。前端连接事件流后读取快照，断线时在上一次请求结束 2 秒后轮询。
+有效快照或事件中的 `importing` 明确为 `false` 时触发数据刷新。关闭弹窗不取消后台导入。
 
 ```
 发送: GET /api/import-status

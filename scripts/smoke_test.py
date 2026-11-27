@@ -1,7 +1,7 @@
 """Test a relocated application bundle: startup, assets, API, DB and shutdown."""
 
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 import math
 import os
@@ -54,6 +54,84 @@ def request_json(opener, origin, path, payload=None):
         result = json.load(response)
     require(isinstance(result, dict), "Expected a JSON object from " + path)
     return result
+
+
+def check_event_streams_and_shutdown(opener, origin, process):
+    with ExitStack() as connections:
+        streams = [connections.enter_context(opener.open(origin + "/api/events", timeout=15))
+                   for _ in range(4)]
+        for stream in streams:
+            require(stream.headers.get_content_type() == "text/event-stream", "Invalid SSE content type")
+            require(stream.readline() == b"retry: 1500\n" and stream.readline() == b": connected\n"
+                    and stream.readline() == b"\n", "Invalid SSE handshake")
+        try:
+            with opener.open(origin + "/api/events", timeout=3):
+                raise RuntimeError("SSE admitted a fifth connection")
+        except urllib.error.HTTPError as error:
+            with closing(error):
+                require(error.code == 503, "SSE capacity must return 503")
+
+        before = request_json(opener, origin, "/api/status")
+        require("data_revision" in before, "Status blocked or unversioned with full SSE capacity")
+        try:
+            request_json(opener, origin, "/api/tasks/not-a-task/cancel", {})
+            raise RuntimeError("Cancel accepted an absent task")
+        except urllib.error.HTTPError as error:
+            with closing(error):
+                require(error.code == 404, "Cancel worker was unavailable")
+
+        page = request_json(opener, origin, "/api/symbols?format=page&limit=10")
+        require(page.get("total") == 0 and isinstance(page.get("items"), list) and "data_revision" in page,
+                "Symbol page query failed with full SSE capacity: " + str(page))
+
+        streams.pop().close()
+        deadline = time.monotonic() + 2.5
+        replacement = None
+        while replacement is None:
+            try:
+                candidate = opener.open(origin + "/api/events", timeout=3)
+                try:
+                    require(candidate.headers.get_content_type() == "text/event-stream",
+                            "Invalid replacement SSE content type")
+                    require(candidate.readline() == b"retry: 1500\n" and candidate.readline() == b": connected\n"
+                            and candidate.readline() == b"\n", "Invalid replacement SSE handshake")
+                    replacement = connections.enter_context(candidate)
+                except Exception:
+                    candidate.close()
+                    raise
+            except urllib.error.HTTPError as error:
+                with closing(error):
+                    if error.code != 503 or time.monotonic() >= deadline:
+                        raise RuntimeError(f"Replacement SSE slot did not reopen before deadline (HTTP {error.code})")
+                time.sleep(0.05)
+        streams.append(replacement)
+
+        created = request_json(opener, origin, "/api/libraries", {"action": "create", "name": "Smoke_Events"})
+        require(created.get("ok") is True, "Cannot mutate the disposable SSE test database: " + str(created))
+        for stream in streams:
+            event = {}
+            while True:
+                raw = stream.readline()
+                require(raw, "SSE disconnected before the committed data event")
+                line = raw.decode("utf-8").rstrip("\n")
+                if not line:
+                    if event.get("event") == "data.changed":
+                        break
+                    event.clear()
+                elif ": " in line:
+                    key, value = line.split(": ", 1)
+                    event[key] = value
+            version = json.loads(event["data"])
+            require(version["instance_id"] == before["instance_id"]
+                    and version["data_revision"] > before["data_revision"]
+                    and event["id"].startswith(before["instance_id"] + ":"),
+                    "SSE data event did not identify the commit: " + str(event))
+            after = request_json(opener, origin, "/api/status")
+            require(after["data_revision"] == version["data_revision"], "SSE event and GET disagree")
+
+        require(request_json(opener, origin, "/api/bye", {}).get("ok") is True, "Shutdown request failed")
+        require(process.wait(timeout=15) == 0, f"Application exit code: {process.returncode}")
+    print("SSE HTTP smoke passed: 4 streams, 503 cap, query, cancellation, data version and clean exit")
 
 
 def check_symbol_paging_http(opener, origin, get_json):
@@ -368,6 +446,97 @@ def check_matching_http(request, bundle):
     require(config_path.read_bytes() == valid_bytes, "Recovery changed the restored configuration bytes")
 
 
+def wait_for_application(process, log_path, opener, data_dir, previous_log_sizes=None):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        require(process.poll() is None, f"Application exited early: {process.returncode}")
+        logs = log_path.read_text(encoding="utf-8", errors="replace")
+        for log in data_dir.glob("*.log"):
+            offset = (previous_log_sizes or {}).get(log, 0)
+            logs += log.read_bytes()[offset:].decode("utf-8", errors="replace")
+        match = re.search(r"Server bound to (127\.0\.0\.1:\d+)", logs)
+        if match:
+            url = "http://" + match.group(1)
+            try:
+                with opener.open(url + "/api/status", timeout=1) as response:
+                    if json.load(response).get("ok") is True:
+                        return url
+            except (OSError, urllib.error.URLError):
+                pass
+        time.sleep(.1)
+    raise RuntimeError("Application did not become ready within 30 seconds")
+
+
+def check_instance_restart(binary, env, opener, log_dir, previous_instance_id):
+    log_path = log_dir / "restart-stdout.log"
+    data_dir = binary.parent / "data"
+    previous_log_sizes = {log: log.stat().st_size for log in data_dir.glob("*.log")}
+    with log_path.open("w", encoding="utf-8") as stdout:
+        process = subprocess.Popen([str(binary), "--headless", "--no-auto-import"],
+                                   cwd=binary.parent, env=env, stdout=stdout, stderr=subprocess.STDOUT)
+        try:
+            url = wait_for_application(process, log_path, opener, data_dir, previous_log_sizes)
+            page = request_json(opener, url, "/api/symbols?format=page&fields=ids")
+            require(page.get("instance_id") and page["instance_id"] != previous_instance_id
+                    and page.get("data_revision") == 0, "Stale data version after restart: " + str(page))
+            require(request_json(opener, url, "/api/bye", {}).get("ok") is True, "Restart shutdown failed")
+            require(process.wait(timeout=15) == 0, f"Application exit code: {process.returncode}")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+
+def check_headless_timeout_exit(binary, env, opener, log_dir):
+    data_dir = binary.parent / "data"
+
+    # Case 1: Active SSE stream keeps host alive beyond --heartbeat-timeout-ms without /api/status.
+    sse_log_path = log_dir / "timeout-sse-stdout.log"
+    previous_log_sizes = {log: log.stat().st_size for log in data_dir.glob("*.log")}
+    with sse_log_path.open("w", encoding="utf-8") as stdout:
+        process = subprocess.Popen(
+            [str(binary), "--headless", "--no-auto-import", "--heartbeat-timeout-ms", "2500"],
+            cwd=binary.parent, env=env, stdout=stdout, stderr=subprocess.STDOUT,
+        )
+        try:
+            url = wait_for_application(process, sse_log_path, opener, data_dir, previous_log_sizes)
+            stream = opener.open(url + "/api/events", timeout=15)
+            try:
+                require(stream.headers.get_content_type() == "text/event-stream", "Invalid SSE content type")
+                require(stream.readline() == b"retry: 1500\n" and stream.readline() == b": connected\n"
+                        and stream.readline() == b"\n", "Invalid SSE handshake")
+                time.sleep(3.2)
+                page = request_json(opener, url, "/api/symbols?format=page&limit=1")
+                require(isinstance(page.get("items"), list) and "data_revision" in page,
+                        "Server did not stay alive via SSE stream past timeout: " + str(page))
+            finally:
+                stream.close()
+            require(process.wait(timeout=15) == 0,
+                    f"Headless server did not exit cleanly after closing SSE (code={process.returncode})")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+    # Case 2: With zero SSE streams and no /api/status heartbeat, host exits cleanly after timeout.
+    idle_log_path = log_dir / "timeout-idle-stdout.log"
+    previous_log_sizes = {log: log.stat().st_size for log in data_dir.glob("*.log")}
+    with idle_log_path.open("w", encoding="utf-8") as stdout:
+        process = subprocess.Popen(
+            [str(binary), "--headless", "--no-auto-import", "--heartbeat-timeout-ms", "2000"],
+            cwd=binary.parent, env=env, stdout=stdout, stderr=subprocess.STDOUT,
+        )
+        try:
+            wait_for_application(process, idle_log_path, opener, data_dir, previous_log_sizes)
+            require(process.wait(timeout=15) == 0,
+                    f"Idle headless server did not exit on heartbeat timeout (code={process.returncode})")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+    print("Headless SSE/heartbeat timeout exit smoke passed")
+
+
 def smoke_test(binary, log_dir, symbol_page_benchmark=False):
     binary = binary.resolve(strict=True)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -393,25 +562,7 @@ def smoke_test(binary, log_dir, symbol_page_benchmark=False):
                                        env=env, stdout=stdout, stderr=subprocess.STDOUT)
             try:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                deadline = time.monotonic() + 30
-                url = None
-                while time.monotonic() < deadline:
-                    require(process.poll() is None, f"Application exited early: {process.returncode}")
-                    logs = stdout_path.read_text(encoding="utf-8", errors="replace")
-                    for log in (bundle / "data").glob("*.log"):
-                        logs += log.read_text(encoding="utf-8", errors="replace")
-                    match = re.search(r"Server bound to (127\.0\.0\.1:\d+)", logs)
-                    if match:
-                        url = "http://" + match.group(1)
-                        try:
-                            with opener.open(url + "/api/status", timeout=1) as response:
-                                if json.load(response).get("ok") is True:
-                                    break
-                        except (OSError, urllib.error.URLError):
-                            pass
-                    time.sleep(0.1)
-                else:
-                    raise RuntimeError("Application did not become ready within 30 seconds")
+                url = wait_for_application(process, stdout_path, opener, bundle / "data")
 
                 def get_json(path):
                     with opener.open(url + path, timeout=3) as response:
@@ -425,7 +576,7 @@ def smoke_test(binary, log_dir, symbol_page_benchmark=False):
                 require(not {"symbols", "footprints", "models", "busy", "counts_available", "counts_stale"}
                         .intersection(import_status), "Import progress still exposes database statistics")
                 require(isinstance(get_json("/api/libraries"), list), "Library query failed")
-                check_symbol_paging_http(opener, url, get_json)
+                instance_id = check_symbol_paging_http(opener, url, get_json)
                 empty_name = "Smoke_EmptySymbols"
                 empty_created = request_json(opener, url, "/api/libraries",
                                              {"action": "create", "name": empty_name})
@@ -475,10 +626,9 @@ def smoke_test(binary, log_dir, symbol_page_benchmark=False):
                 if symbol_page_benchmark:
                     benchmark_symbol_pages(opener, url, bundle, stdout_path, log_dir)
 
-                request = urllib.request.Request(url + "/api/bye", data=b"", method="POST")
-                with opener.open(request, timeout=3) as response:
-                    require(json.load(response).get("ok") is True, "Shutdown request failed")
-                require(process.wait(timeout=15) == 0, f"Application exit code: {process.returncode}")
+                check_event_streams_and_shutdown(opener, url, process)
+                check_instance_restart(application, env, opener, log_dir, instance_id)
+                check_headless_timeout_exit(application, env, opener, log_dir)
                 database = bundle / "data/meta.db"
                 require(database.is_file(), "Portable database was not created")
                 with closing(sqlite3.connect(database)) as db:

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -34,15 +35,16 @@ public:
     // Signal stop and wait for threads to finish
     void stop();
 
-    [[nodiscard]] bool is_running() const { return running_.load(std::memory_order_relaxed); }
+    [[nodiscard]] bool is_running() const { return running_.load(std::memory_order_acquire); }
     [[nodiscard]] int sym_count() const { return sym_count_.load(std::memory_order_relaxed); }
     [[nodiscard]] int fp_count() const { return fp_count_.load(std::memory_order_relaxed); }
     [[nodiscard]] bool cancel_requested() const { return cancel_.load(std::memory_order_relaxed); }
     // 独立于数据库会话：导入事务持有 SQLite 连接时仍可读取当前文件进度。
     [[nodiscard]] ProgressSnapshot progress_snapshot() const;
+    using ProgressObserver = std::function<void(const ProgressSnapshot&, bool importing)>;
+    void set_progress_observer(ProgressObserver observer);
 
-    // In-process import-completion counter — MgrHolder uses this to detect
-    // when the SymbolBindingManager in-memory index is stale.
+    // Import completion is independent of committed workspace revisions.
     [[nodiscard]] int64_t import_seq() const { return import_seq_.load(std::memory_order_relaxed); }
 
     // Synchronous import, including relationship reconciliation (manual "Reimport" button)。
@@ -64,6 +66,7 @@ private:
     std::atomic<int64_t> import_seq_{0};
     mutable std::mutex progress_mutex_;
     ProgressSnapshot progress_;
+    ProgressObserver progress_observer_;
     void update_progress(const std::string& phase, int completed, int total);
     void finish_progress(const services::ImportPipeline::Result& result);
     void stop_locked();

@@ -20,6 +20,7 @@ namespace kforge::services { class LibraryService; }
 namespace kforge::plugin { class TaskService; }
 
 namespace kforge::api {
+class EventHub;
 struct TypeMatchingStartup;
 
 class ApiServer {
@@ -55,6 +56,7 @@ public:
 
 private:
     void setup_routes();
+    void touch_heartbeat();
 
     void serve_plugin_icon(const std::filesystem::path& plugin_dir,
                            const std::string& filename,
@@ -66,6 +68,7 @@ private:
     storage::Database* db_{nullptr};
     plugin::PluginManager* plugins_{nullptr};
     std::unique_ptr<plugin::TaskService> tasks_;  // owns async plugin/import tasks
+    std::shared_ptr<EventHub> events_;
     util::ConfigStore* config_{nullptr};
     ImportManager* import_manager_{nullptr};
     const TypeMatchingStartup* type_matching_{nullptr};

@@ -1,6 +1,7 @@
 #include "core/model/type_registry.h"
 #include "core/repo/repositories.h"
 #include "interface/api/api_server.h"
+#include "interface/api/event_hub.h"
 #include "interface/api/routes.h"
 #include "interface/api/type_matching.h"
 #include "interface/service/classification/service.h"
@@ -142,7 +143,34 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
 
     // TaskService owns async plugin actions and admission; it is created before
     // route registration so handlers can be wired to the same instance.
-    tasks_ = std::make_unique<plugin::TaskService>(config_);
+    events_ = std::make_shared<EventHub>(storage::Database::instance_id());
+    const std::weak_ptr hub = events_;
+    tasks_ = std::make_unique<plugin::TaskService>(config_, plugin::TaskLimits{}, [hub](const plugin::TaskUpdate& task)
+    {
+        if (auto events = hub.lock())
+        {
+            json payload = {{"task_id", task.id}, {"state", plugin::task_state_name(task.state)},
+                            {"cancelable", task.cancelable}, {"cancel_requested", task.cancel_requested},
+                            {"revision", task.revision}};
+            if (task.phase != plugin::TaskPhase::None)
+                payload["phase"] = plugin::task_phase_name(task.phase);
+            events->publish("task.updated", payload);
+        }
+    });
+    db_->set_data_observer([hub](int64_t revision)
+    {
+        if (auto events = hub.lock())
+            events->publish("data.changed", {{"instance_id", storage::Database::instance_id()},
+                                             {"data_revision", revision}}, "data.changed");
+    });
+    if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
+        orchestrator->set_progress_observer([hub](const auto& progress, bool importing)
+        {
+            if (auto events = hub.lock())
+                events->publish("import.progress", {{"importing", importing}, {"phase", progress.phase},
+                                 {"completed", progress.completed}, {"total", progress.total}},
+                                "import.progress");
+        });
 
     setup_routes();
     srv_->set_mount_point("/", find_webui_dir());
@@ -239,6 +267,12 @@ void ApiServer::shutdown()
     // An unopened instance (including skipped startup) has nothing to stop.
     if (closed_.exchange(true, std::memory_order_acq_rel))
         return;
+    if (events_)
+        events_->close();
+    if (db_)
+        db_->set_data_observer(nullptr);
+    if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
+        orchestrator->set_progress_observer(nullptr);
 
     // Close admission and converge all tasks while the service is still alive;
     // HTTP handlers may still be reading task snapshots here.
@@ -306,8 +340,18 @@ void ApiServer::shutdown()
     }
 }
 
+void ApiServer::touch_heartbeat()
+{
+    last_heartbeat_.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                          std::memory_order_relaxed);
+}
+
 int64_t ApiServer::ms_since_heartbeat() const
 {
+    if (events_ && events_->active_subscribers() > 0)
+    {
+        return 0;
+    }
     auto last = last_heartbeat_.load(std::memory_order_relaxed);
     if (last == 0)
     {
@@ -364,8 +408,7 @@ void ApiServer::serve_plugin_icon(const std::filesystem::path& plugin_dir,
 void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complexity)
 {
     // ---- Route groups (extracted to src/api/routes.cpp) ----
-    register_library_routes(*srv_, *db_,
-                            import_manager_ ? import_manager_->orchestrator() : nullptr);
+    register_library_routes(*srv_, *db_);
     register_symbol_routes(*srv_, *db_);
     register_library_manifest_routes(*srv_, *db_);
     register_plugin_routes(*srv_, plugins_, *db_);
@@ -374,13 +417,13 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
     register_type_routes(*srv_, *db_, type_matching_);
     register_status_routes(*srv_, *db_);
     register_classify_routes(*srv_, *db_, import_manager_);
+    register_event_route(*srv_, events_, [this] { touch_heartbeat(); });
 
     // ---- Heartbeat + import status (need ApiServer internals) ----
     srv_->Get("/api/status",
              [this](const httplib::Request&, httplib::Response& r)
              {
-                 last_heartbeat_.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                                       std::memory_order_relaxed);
+                 touch_heartbeat();
                  json j;
                  j["ok"] = true;
                  // 心跳不能被长事务拖住：限时取会话，拿不到就只回存活
@@ -390,6 +433,8 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
                      j["symbols"] = sr.count();
                      storage::FootprintRepository fr(*session);
                      j["footprints"] = fr.count();
+                     j["instance_id"] = storage::Database::instance_id();
+                     j["data_revision"] = db_->data_version();
                  }
                  else
                  {

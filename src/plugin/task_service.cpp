@@ -180,8 +180,17 @@ const std::string& TaskService::Context::action() const noexcept
 // TaskService
 // ------------------------------------------------------------
 
-TaskService::TaskService(util::ConfigStore* config, TaskLimits limits)
-    : config_(config), limits_(limits)
+namespace
+{
+TaskUpdate capture_update(TaskRecord& record)
+{
+    return {record.task_id, record.state, record.phase, record.cancelable,
+            record.cancel_requested, ++record.event_revision};
+}
+}  // namespace
+
+TaskService::TaskService(util::ConfigStore* config, TaskLimits limits, Observer observer)
+    : config_(config), limits_(limits), observer_(std::move(observer))
 {
     if (limits_.max_retained == 0)
         limits_.max_retained = 1;  // keep at least the just-finished record
@@ -194,6 +203,20 @@ TaskService::TaskService(util::ConfigStore* config, TaskLimits limits)
 TaskService::~TaskService()
 {
     shutdown_all();
+}
+
+void TaskService::notify_update(const TaskUpdate& update) const noexcept
+{
+    if (!observer_)
+        return;
+    try
+    {
+        observer_(update);
+    }
+    catch (...)
+    {
+        // Subscribers reconcile from retained task records after transport failures.
+    }
 }
 
 TaskService::PluginStateEntry& TaskService::plugin_state_locked(const std::string& plugin_id) const
@@ -251,10 +274,11 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
         return reply;
     }
 
-    std::lock_guard workers_lock(workers_mutex_);
+    std::unique_lock workers_lock(workers_mutex_);
     reap_completed_workers();
 
     std::shared_ptr<Task> task;
+    TaskUpdate update;
     {
         std::lock_guard lock(mutex_);
         if (stopped_.load(std::memory_order_acquire))
@@ -355,7 +379,10 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
         reply.ok = true;
         reply.task_id = task->record.task_id;
         reply.state = TaskState::Queued;
+        update = capture_update(task->record);
     }
+    workers_lock.unlock();
+    notify_update(update);
 
     return reply;
 }
@@ -383,6 +410,7 @@ void TaskService::reap_completed_workers()
 
 void TaskService::run_task(std::shared_ptr<Task> task, Runner runner)
 {
+    std::optional<TaskUpdate> update;
     {
         std::lock_guard lock(mutex_);
         if (!task_state_is_terminal(task->record.state))
@@ -390,8 +418,11 @@ void TaskService::run_task(std::shared_ptr<Task> task, Runner runner)
             task->record.state = TaskState::Running;
             task->record.started_at_ms = now_ms();
             task->record.phase = TaskPhase::None;
+            update = capture_update(task->record);
         }
     }
+    if (update)
+        notify_update(*update);
 
     Context context(this, task);
     util::Result<nlohmann::json> result =
@@ -439,6 +470,7 @@ void TaskService::run_task(std::shared_ptr<Task> task, Runner runner)
 void TaskService::finish(const std::shared_ptr<Task>& task, TaskState outcome,
                          std::optional<nlohmann::json> result, std::string error, bool uncertain)
 {
+    TaskUpdate update;
     {
         std::lock_guard lock(mutex_);
         if (task_state_is_terminal(task->record.state))
@@ -451,6 +483,7 @@ void TaskService::finish(const std::shared_ptr<Task>& task, TaskState outcome,
         task->record.error = std::move(error);
         task->record.uncertain = task->record.state == TaskState::Failed && uncertain;
         task->record.finished_at_ms = now_ms();
+        update = capture_update(task->record);
 
         if (active_global_ > 0)
             --active_global_;
@@ -466,6 +499,7 @@ void TaskService::finish(const std::shared_ptr<Task>& task, TaskState outcome,
         evict_terminal_locked();
     }
     finished_cv_.notify_all();
+    notify_update(update);
 }
 
 void TaskService::evict_terminal_locked()
@@ -494,7 +528,7 @@ void TaskService::evict_terminal_locked()
 
 bool TaskService::enter_commit(const std::shared_ptr<Task>& task)
 {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (task_state_is_terminal(task->record.state))
         return false;
     // Same lock as requestCancel(): a cancel accepted before this point always
@@ -503,17 +537,25 @@ bool TaskService::enter_commit(const std::shared_ptr<Task>& task)
         return false;
     task->record.cancelable = false;
     task->record.phase = TaskPhase::Committing;
+    const auto update = capture_update(task->record);
+    lock.unlock();
+    notify_update(update);
     return true;
 }
 
 void TaskService::set_task_phase(const std::shared_ptr<Task>& task, TaskPhase phase)
 {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (task_state_is_terminal(task->record.state))
         return;
     if (task->record.phase == TaskPhase::Committing && phase != TaskPhase::Committing)
         return;  // never regress out of the commit phase
+    if (task->record.phase == phase)
+        return;
     task->record.phase = phase;
+    const auto update = capture_update(task->record);
+    lock.unlock();
+    notify_update(update);
 }
 
 void TaskService::set_task_uncertain(const std::shared_ptr<Task>& task, bool uncertain)
@@ -558,7 +600,7 @@ std::vector<TaskRecord> TaskService::list_for_plugin(const std::string& plugin_i
 
 CancelReply TaskService::cancel(const std::string& task_id)
 {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     CancelReply reply;
     const auto it = tasks_.find(task_id);
     if (it == tasks_.end())
@@ -585,8 +627,11 @@ CancelReply TaskService::cancel(const std::string& task_id)
     }
     task.record.cancel_requested = true;
     task.cancel_flag.store(true, std::memory_order_release);
+    const auto update = capture_update(task.record);
     reply.status = CancelStatus::CancelRequested;
     reply.task = snapshot_locked(task);
+    lock.unlock();
+    notify_update(update);
     return reply;
 }
 
@@ -634,7 +679,8 @@ PluginStateReply TaskService::set_plugin_enabled(const std::string& plugin_id, b
                                                  std::optional<int> if_revision)
 {
     PluginStateReply reply;
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
+    std::vector<TaskUpdate> updates;
     if (stopped_.load(std::memory_order_acquire))
     {
         reply.code = "stopped";
@@ -683,6 +729,7 @@ PluginStateReply TaskService::set_plugin_enabled(const std::string& plugin_id, b
                     continue;
                 task->record.cancel_requested = true;
                 task->cancel_flag.store(true, std::memory_order_release);
+                updates.push_back(capture_update(task->record));
                 reply.cancel_requested.push_back(task_id);
             }
         }
@@ -691,6 +738,9 @@ PluginStateReply TaskService::set_plugin_enabled(const std::string& plugin_id, b
     reply.ok = true;
     reply.enabled = state.enabled;
     reply.revision = state.revision;
+    lock.unlock();
+    for (const auto& update : updates)
+        notify_update(update);
     return reply;
 }
 

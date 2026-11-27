@@ -24,6 +24,7 @@ import { nextEditRefreshAttempt, planEditRefreshRetry, runEditRefreshFlow } from
 import { createSymbolRefresher, switchWorkspaceQuery, selectAllQuery } from './lib/symbolRefresh'
 import { createSymbolPageModel, symbolQuery } from './models/symbol-pages'
 import { startDesktopSession } from './lib/desktopSession'
+import { desktopEvents, watchDesktopData } from './lib/desktopEvents'
 import { formatNumber, formatStatusCount } from './lib/format'
 import { typeLabelOf } from './lib/typeMetadata'
 import { appPluginRuntime } from './plugin-host/app-host'
@@ -943,9 +944,32 @@ export default function App() {
     loadSymbols(queryRef.current.search, libId)
   }
 
-  // Heartbeat: keeps the local backend alive while the UI is open.
-  // 递归 setTimeout（后台标签页的 setInterval 会被节流）；卸载时 clearTimeout +
-  // abort 在途请求，StrictMode 的挂载-清理-重挂不会留下旧 timer 或旧请求。
+  const dataReadyRef = useRef({ configReady: false, compLibrariesReady: false })
+  dataReadyRef.current = { configReady, compLibrariesReady }
+
+  useEffect(() => desktopEvents.start(), [])
+
+  useEffect(() => {
+    return watchDesktopData({
+      canRead: () => true,
+      readStatus: loadStatusTracked,
+      refreshLibraries: loadLibraries,
+      syncData(version) {
+        const current = symbolPages.getSnapshot()
+        const { configReady: cfgReady, compLibrariesReady: compReady } = dataReadyRef.current
+        if (!cfgReady || !compReady || current.loading
+            || editRefreshRef.current?.status === 'refreshing') return false
+        const visible = current.version
+        if (!visible || visible.instance_id !== version.instance_id || visible.data_revision < version.data_revision) {
+          void refreshSymbols()
+        }
+        return true
+      },
+    })
+  }, [loadLibraries, loadStatusTracked, refreshSymbols, symbolPages])
+
+  // Keep the 1s heartbeat until the Linux and macOS external-browser sessions
+  // pass the same lifecycle acceptance as WebView2 and headless mode.
   useEffect(() => {
     const session = startDesktopSession({
       fetchFn: fetch,

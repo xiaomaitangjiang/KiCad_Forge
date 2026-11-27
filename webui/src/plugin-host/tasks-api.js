@@ -2,6 +2,7 @@
 // separate client; they never change the calling plugin's tasks identity.
 import { createSnapshotStore } from './model.js'
 import { taskOverview } from './task-overview.js'
+import { desktopEvents } from '../lib/desktopEvents.js'
 
 function encode(value) {
   return encodeURIComponent(String(value))
@@ -24,48 +25,112 @@ function normalizeTask(dto, mapResult = (value) => value) {
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
 
-function createTaskHandle(initial, fetchTask, cancelTask, { mapResult, onRelease } = {}) {
+function createTaskHandle(initial, fetchTask, cancelTask, { mapResult, onRelease, events = desktopEvents } = {}) {
   const store = createSnapshotStore(normalizeTask(initial, mapResult), { freeze: true })
   const id = store.getSnapshot().id
   const controller = new AbortController()
   let stopped = TERMINAL.has(store.getSnapshot().state)
   let timer = null
+  let unsubscribe = null
+  let reading = false
+  let reread = false
+  let terminalRead = false
+  let eventRevision = initial.event_revision ?? 0
   let resolveDone
   const done = new Promise((resolve) => {
     resolveDone = resolve
   })
   if (stopped) resolveDone(store.getSnapshot())
 
+  function stopReading() {
+    clearTimeout(timer)
+    timer = null
+    unsubscribe?.()
+    unsubscribe = null
+    controller.abort()
+  }
+
   function publish(dto) {
     if (stopped) return
+    if (Number.isSafeInteger(dto.event_revision)) {
+      if (dto.event_revision < eventRevision) return
+      eventRevision = dto.event_revision
+    }
     const next = normalizeTask(dto, mapResult)
     const current = store.getSnapshot()
     if (JSON.stringify(current) !== JSON.stringify(next)) store.set(next)
     if (TERMINAL.has(next.state)) {
       stopped = true
-      if (timer) clearTimeout(timer)
-      timer = null
+      stopReading()
       resolveDone(next)
       onRelease?.()
     }
   }
 
   async function poll() {
-    if (stopped) return
+    timer = null
+    if (stopped || reading) return
+    reading = true
+    let failed = false
     try {
       const next = await fetchTask(id, controller.signal)
       if (next) publish({ ...next, task_id: next.task_id ?? id })
+      else failed = true
     } catch {
       // transient read errors keep the last snapshot; the host remains owner
+      failed = true
+    } finally {
+      reading = false
     }
-    if (!stopped) {
-      timer = setTimeout(poll, 250)
-      timer.unref?.()
+    if (reread) {
+      reread = false
+      schedule(0)
+    } else if (!events.isConnected()) {
+      schedule(250)
+    } else if (terminalRead || failed) {
+      schedule(1000)
     }
   }
-  if (!stopped) {
-    timer = setTimeout(poll, 0)
+
+  function schedule(delay) {
+    if (stopped) return
+    if (reading) { reread = true; return }
+    clearTimeout(timer)
+    timer = setTimeout(poll, delay)
     timer.unref?.()
+  }
+
+  function onEvent(event) {
+    if (stopped) return
+    if (event.type === 'connected' || event.type === 'disconnected') {
+      schedule(0)
+      return
+    }
+    const update = event.data
+    if (event.type !== 'task.updated' || update?.task_id !== id ||
+        !Number.isSafeInteger(update.revision) || update.revision <= eventRevision) return
+    eventRevision = update.revision
+    if (TERMINAL.has(update.state)) {
+      terminalRead = true
+      schedule(0)
+    } else {
+      const current = store.getSnapshot()
+      const next = {
+        ...current,
+        state: update.state,
+        phase: update.phase || undefined,
+        cancelable: update.cancelable === true,
+        cancelRequested: update.cancel_requested === true,
+      }
+      if (JSON.stringify(current) !== JSON.stringify(next)) store.set(next)
+      if (reading) reread = true
+    }
+  }
+
+  if (!stopped) {
+    unsubscribe = events.subscribe(onEvent)
+    // A fast task may have emitted updates before POST /api/tasks returned.
+    schedule(0)
   }
 
   return {
@@ -83,9 +148,7 @@ function createTaskHandle(initial, fetchTask, cancelTask, { mapResult, onRelease
     done,
     dispose() {
       stopped = true
-      if (timer) clearTimeout(timer)
-      timer = null
-      controller.abort()
+      stopReading()
       store.dispose()
       resolveDone(store.getSnapshot())
       onRelease?.()
@@ -120,7 +183,7 @@ function createRequest(fetchImpl) {
   }
 }
 
-export function createTasksApi(pluginId, fetchImpl = globalThis.fetch) {
+export function createTasksApi(pluginId, fetchImpl = globalThis.fetch, { events = desktopEvents } = {}) {
   const request = createRequest(fetchImpl)
   const handles = new Set()
   let disposed = false
@@ -141,7 +204,7 @@ export function createTasksApi(pluginId, fetchImpl = globalThis.fetch) {
         { ...created, action },
         (taskId, signal) => request(`/api/tasks/${encode(taskId)}`, { signal }),
         (taskId) => request(`/api/tasks/${encode(taskId)}/cancel`, { method: 'POST' }),
-        { mapResult: options.mapResult, onRelease: () => handles.delete(handle) },
+        { mapResult: options.mapResult, onRelease: () => handles.delete(handle), events },
       )
       // The overview observes this handle; it does not own polling or cancellation.
       taskOverview.track(pluginId, handle)
@@ -182,13 +245,16 @@ export function createTasksApi(pluginId, fetchImpl = globalThis.fetch) {
  * a frontend reload. It reuses the same poll/cancel adapter as a normal task
  * handle; callers must check overview.hasTask() first to avoid a second poller.
  */
-export function createRecoveredTask(pluginId, dto, { fetchImpl = globalThis.fetch, overview = taskOverview } = {}) {
+export function createRecoveredTask(pluginId, dto, {
+  fetchImpl = globalThis.fetch, overview = taskOverview, events = desktopEvents,
+} = {}) {
   if (!dto || (!dto.task_id && !dto.id)) return null
   const request = createRequest(fetchImpl)
   const handle = createTaskHandle(
     dto,
     (taskId, signal) => request(`/api/tasks/${encode(taskId)}`, { signal }),
     (taskId) => request(`/api/tasks/${encode(taskId)}/cancel`, { method: 'POST' }),
+    { events },
   )
   overview.track(pluginId, handle)
   return handle
@@ -229,7 +295,7 @@ function normalizeAnalysis(dto) {
   return analysis
 }
 
-export function createImportsApi(tasks, fetchImpl = globalThis.fetch, { resolveProvider } = {}) {
+export function createImportsApi(tasks, fetchImpl = globalThis.fetch, { resolveProvider, events = desktopEvents } = {}) {
   const request = createRequest(fetchImpl)
   const clients = new Map()
   let disposed = false
@@ -245,7 +311,7 @@ export function createImportsApi(tasks, fetchImpl = globalThis.fetch, { resolveP
       pluginId: id, analyzeAction: 'analyze', importAction: 'import',
     }
     if (!clients.has(descriptor.pluginId)) {
-      clients.set(descriptor.pluginId, createTasksApi(descriptor.pluginId, fetchImpl))
+      clients.set(descriptor.pluginId, createTasksApi(descriptor.pluginId, fetchImpl, { events }))
     }
     return { ...descriptor, tasks: clients.get(descriptor.pluginId) }
   }

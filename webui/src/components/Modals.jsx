@@ -5,6 +5,7 @@ import { PluginSlot } from './PluginSlot'
 import CenterPage from '../workbench/CenterPage'
 import { useOverlayLayer } from '../workbench/overlay'
 import { translateMatchingMessage } from '../lib/typeMatching'
+import { desktopEvents } from '../lib/desktopEvents'
 import Icon from '../ui/Icon'
 import {
   TYPE_ICON_PLACEHOLDER, TYPE_ICON_MAX_BYTES, iconByteLength, normalizeColor,
@@ -891,7 +892,7 @@ function validImportStatus(value) {
   return true
 }
 
-export function ImportingModal({ onDone }) {
+export function ImportingModal({ onDone, events = desktopEvents }) {
   const { t } = useTranslation()
   const [progress, setProgress] = useState(null)
   const [error, setError] = useState(null)
@@ -902,46 +903,70 @@ export function ImportingModal({ onDone }) {
   useEffect(() => {
     let active = true
     let timer = null
+    let reading = false
+    let reread = false
+    let generation = 0
     const controller = new AbortController()
-    async function poll() {
+    function adopt(status) {
+      if (status.progress) setProgress(status.progress)
+      setError(null)
+      if (status.importing) return
+      stop()
+      setHidden(true)
+      latestOnDone.current?.()
+    }
+    async function read() {
+      if (!active) return
+      clearTimeout(timer)
+      if (reading) { reread = true; return }
+      reading = true
+      const current = generation
       let problem = null
-      let completed = false
+      let status = null
       try {
         const response = await fetch('/api/import-status', { signal: controller.signal, cache: 'no-store' })
         if (!response.ok) {
           problem = { key: 'importProgress.httpFailed', params: { status: response.status } }
         } else {
-          const status = await response.json()
+          status = await response.json()
           if (!validImportStatus(status)) {
             problem = { key: 'importProgress.invalidResponse' }
-          } else if (active) {
-            // Only task progress belongs here. Legacy global database counts
-            // are ignored; an omitted progress snapshot keeps the last value.
-            if (status.progress) setProgress(status.progress)
-            completed = !status.importing
           }
         }
       } catch {
         problem = { key: 'importProgress.readFailed' }
       }
-      if (!active) return
-      setError(problem)
-      if (completed) {
-        setHidden(true)
-        latestOnDone.current?.()
-        return
+      reading = false
+      if (active && current === generation) {
+        if (problem) setError(problem)
+        else adopt(status)
       }
-      // Schedule after the response is handled: a slow request must never
-      // overlap another request or let an older response overwrite a newer one.
-      timer = setTimeout(poll, 2000)
+      if (!active) return
+      if (reread) { reread = false; void read() }
+      else if (!events.isConnected()) timer = setTimeout(read, 2000)
     }
-    void poll()
-    return () => {
+    const unsubscribe = events.subscribe(event => {
+      if (event.type === 'connected' || event.type === 'disconnected') {
+        generation += 1
+        void read()
+      } else if (event.type === 'import.progress' && event.data) {
+        const { importing, phase, completed, total } = event.data
+        const status = { importing, progress: { phase, completed, total } }
+        if (!validImportStatus(status)) return
+        generation += 1
+        if (reading) reread = true
+        adopt(status)
+      }
+    })
+    function stop() {
       active = false
       clearTimeout(timer)
       controller.abort()
+      unsubscribe()
     }
-  }, [])
+    void read()
+    return stop
+  }, [events])
 
   if (hidden) return null
 

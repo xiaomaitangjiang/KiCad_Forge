@@ -23,6 +23,25 @@ export function readStatusCounts(payload) {
 
 /// 展示口径：已知统计才显示数字（真实 0 显示 0）；未知或格式错误显示占位符，
 /// 不把「还没读到」伪装成 0 或空白。
+export function readDataVersion(value) {
+  return typeof value?.instance_id === 'string' && value.instance_id
+    && Number.isSafeInteger(value.data_revision) && value.data_revision >= 0
+    ? { instance_id: value.instance_id, data_revision: value.data_revision } : null
+}
+
+export function statusConfirmsReceipt(status, receipt) {
+  const target = readDataVersion(receipt)
+  const visible = status?.version
+  return !!target && status?.known === true && !status.stale && visible?.instance_id === target.instance_id
+    && visible.data_revision >= target.data_revision
+}
+
+export function receiptHostChanged(status, receipt) {
+  const target = readDataVersion(receipt)
+  return !!target && status?.known === true && !status.stale && !!status.version?.instance_id
+    && status.version.instance_id !== target.instance_id
+}
+
 export function statusCountText(snapshot, key) {
   const value = snapshot ? snapshot[key] : null
   return snapshot?.known === true && Number.isInteger(value) && value >= 0 ? String(value) : '…'
@@ -51,6 +70,8 @@ export function createStatusModel() {
   let alive = null
   let known = false
   let counts = null
+  let version = null
+  const retiredInstances = new Set()
   let stale = false
   let updating = false
   let lastError = null
@@ -73,6 +94,7 @@ export function createStatusModel() {
       error: lastError,
       reason,
       revision,
+      version,
     })
   }
   let snapshot = createSnapshot()
@@ -85,13 +107,19 @@ export function createStatusModel() {
   }
 
   function currentOutcome() {
-    return { status: 'published', data: counts ? { ...counts } : null }
+    return { status: 'published', data: counts ? { ...counts } : null, ...(version ? { version } : {}) }
   }
 
   function settle(token, payload, heartbeat) {
     if (!active) return { status: 'aborted' }
     if (token === null || token === undefined) return { status: 'aborted' }
-    if (token < applied) {
+    const next = readStatusCounts(payload)
+    const nextVersion = next ? readDataVersion(payload) : null
+    const sameInstance = nextVersion && version?.instance_id === nextVersion.instance_id
+    const olderVersion = sameInstance && nextVersion.data_revision < version.data_revision
+    const newerVersion = sameInstance && nextVersion.data_revision > version.data_revision
+    if (olderVersion || (nextVersion && retiredInstances.has(nextVersion.instance_id))
+        || (token < applied && !newerVersion)) {
       // 旧请求迟到：仍要把「刷新结束」落下来，但不改统计值。
       if (!heartbeat && token === latestRead) {
         updating = false
@@ -99,19 +127,22 @@ export function createStatusModel() {
       }
       return { status: 'superseded' }
     }
-    applied = token
+    applied = Math.max(token, applied)
     if (!heartbeat && token === latestRead) updating = false
     alive = true
 
-    const next = readStatusCounts(payload)
     if (next) {
+      if (nextVersion) {
+        if (version && !sameInstance) retiredInstances.add(version.instance_id)
+        version = nextVersion
+      }
       counts = next
       known = true
       stale = false
       reason = null
       lastError = null
       emit()
-      return { status: 'published', data: next }
+      return currentOutcome()
     }
 
     // 存活但统计未知：保留最后有效值，只标记过期；不是一次成功刷新。
@@ -126,7 +157,7 @@ export function createStatusModel() {
   function observeHeartbeat(event) {
     if (!active) return { status: 'aborted' }
     const token = event && event.token !== null && event.token !== undefined ? event.token : ++issued
-    if (token < applied) return { status: 'superseded' }
+    if (token < applied && !event?.payload) return { status: 'superseded' }
 
     if (event && event.error) {
       if (event.error.name === 'AbortError') return { status: 'aborted' }
@@ -187,6 +218,13 @@ export function createStatusModel() {
     publish(token, payload) {
       return settle(token, payload, false)
     },
+    abortRead(token) {
+      if (active && token === latestRead) {
+        updating = false
+        emit()
+      }
+      return { status: 'aborted' }
+    },
     fail(token, cause) {
       if (!active) return { status: 'aborted' }
       if (token === null || token === undefined) return { status: 'aborted' }
@@ -216,6 +254,8 @@ export function startDesktopSession({
   setTimer = globalThis.setTimeout,
   clearTimer = globalThis.clearTimeout,
   intervalMs = 1000,
+  fallbackIntervalMs = 10000,
+  events = null,
   statusUrl = '/api/status',
   byeUrl = null,
   windowLike = typeof window !== 'undefined' ? window : null,
@@ -226,9 +266,11 @@ export function startDesktopSession({
   let active = true
   let timer = null
   let controller = null
+  let fallbackRunning = false
+  let unsubscribe = null
 
-  function halt() {
-    active = false
+  function stopFallback() {
+    fallbackRunning = false
     if (timer !== null) {
       clearTimer(timer)
       timer = null
@@ -237,6 +279,11 @@ export function startDesktopSession({
       controller.abort() // 在途请求不再悬挂
       controller = null
     }
+  }
+
+  function halt() {
+    active = false
+    stopFallback()
   }
 
   function publishStatus(event) {
@@ -307,7 +354,14 @@ export function startDesktopSession({
     } catch {
       // 心跳失败无所谓：下一拍继续，调度不依赖请求结果
     }
-    if (active) timer = setTimer(beat, intervalMs)
+    const delay = events ? fallbackIntervalMs : intervalMs
+    if (active && (!events || fallbackRunning)) timer = setTimer(beat, delay)
+  }
+
+  function startFallback() {
+    if (!active || fallbackRunning) return
+    fallbackRunning = true
+    timer = setTimer(beat, fallbackIntervalMs)
   }
 
   const onUnload = () => {
@@ -315,16 +369,31 @@ export function startDesktopSession({
   }
   windowLike?.addEventListener?.('beforeunload', onUnload)
 
+  if (events) {
+    unsubscribe = events.subscribe(event => {
+      if (!active) return
+      if (event?.type === 'connected') stopFallback()
+      else if (event?.type === 'disconnected') startFallback()
+    })
+    if (!events.isConnected()) startFallback()
+  } else {
+    beat()
+  }
+
   const session = {
     stop() {
+      unsubscribe?.()
+      unsubscribe = null
       windowLike?.removeEventListener?.('beforeunload', onUnload)
       halt()
     },
     get active() {
       return active
     },
+    get fallbackActive() {
+      return fallbackRunning
+    },
   }
 
-  beat()
   return session
 }

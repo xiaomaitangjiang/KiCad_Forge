@@ -42,7 +42,7 @@ async function request(url, opts = {}) {
 }
 
 export const api = {
-  status:       ()              => request('/status'),
+  status:       (signal)        => request('/status', { signal }),
   symbols:      (q, lib)        => request(`/symbols?${q ? 'q=' + encodeURIComponent(q) : ''}${lib ? '&library=' + encodeURIComponent(lib) : ''}`),
   symbolPage:   (query, signal) => {
     const params = new URLSearchParams({ format: 'page' })

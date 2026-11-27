@@ -6,7 +6,6 @@
 #include "interface/api/app_info_route.h"
 #include "interface/api/footprint_status_json.h"
 #include "interface/api/library_manifest.h"
-#include "interface/api/import_orchestrator.h"
 #include "interface/api/log_directory_route.h"
 #include "interface/api/symbol_page.h"
 #include "interface/api/symbol_summary_json.h"
@@ -233,6 +232,7 @@ json task_record_json(const plugin::TaskRecord& record)
     if (!record.error.empty())
         out["error"] = record.error;
     out["uncertain"] = record.uncertain;
+    out["event_revision"] = record.event_revision;
     if (record.client_request_id)
         out["client_request_id"] = *record.client_request_id;
     return out;
@@ -489,16 +489,13 @@ inline int param_limit(const httplib::Request& req, int default_limit)
 struct BindingMgrHolder
 {
     storage::Database* db{nullptr};
-    ImportOrchestrator* orch_ptr{nullptr};
     std::mutex mtx;
     int64_t last_seq{0};
-    int64_t last_import_seq{0};
     std::shared_ptr<services::SymbolBindingManager> mgr;
 
-    void init(storage::Database& d, ImportOrchestrator* o)
+    void init(storage::Database& d)
     {
         db = &d;
-        orch_ptr = o;
     }
 
     std::shared_ptr<services::SymbolBindingManager> get()
@@ -507,12 +504,10 @@ struct BindingMgrHolder
         // 缁熶竴鏁版嵁鐗堟湰锛氬鍏ャ€佹簮鏂囦欢鍙樻洿銆佸垹闄ら兘浼氳嚜澧?鈥斺€?
         // 鍙洴瀵煎叆搴忓彿浼氳缁戝畾绱㈠紩鍦ㄥ埆鐨勫啓鍏ヤ箣鍚庣户缁敤鏃у揩鐓?
         auto cur = db ? db->data_version() : 0;
-        auto imported = orch_ptr ? orch_ptr->import_seq() : 0;
-        if (!mgr || cur != last_seq || imported != last_import_seq)
+        if (!mgr || cur != last_seq)
         {
             mgr = std::make_shared<services::SymbolBindingManager>(*db);
             last_seq = cur;
-            last_import_seq = imported;
         }
         return mgr;
     }
@@ -600,7 +595,7 @@ static std::string short_uuid()
 // Library routes
 // ============================================================
 
-void register_library_routes(httplib::Server& srv, storage::Database& db, ImportOrchestrator* import_orch)
+void register_library_routes(httplib::Server& srv, storage::Database& db)
 {
     srv.Get("/api/libraries",
             [&db](const httplib::Request&, httplib::Response& r)
@@ -662,12 +657,7 @@ void register_library_routes(httplib::Server& srv, storage::Database& db, Import
                 r.set_content(arr.dump(), "application/json");
             });
 
-    // Init the binding manager holder once with the orchestrator pointer
-    // before any /api/symbols/{id}/binding route runs.
-    {
-        auto* the_orch = import_orch;
-        g_binding_mgr.init(db, the_orch);
-    }
+    g_binding_mgr.init(db);
 
     srv.Post("/api/libraries",
              [&db](const httplib::Request& req, httplib::Response& r)

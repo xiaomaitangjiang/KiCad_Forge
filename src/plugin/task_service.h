@@ -67,6 +67,17 @@ struct TaskRecord
     std::string error;
     bool uncertain{false};
     std::optional<std::string> client_request_id;
+    std::uint64_t event_revision{};
+};
+
+struct TaskUpdate
+{
+    std::string id;
+    TaskState state{};
+    TaskPhase phase{};
+    bool cancelable{};
+    bool cancel_requested{};
+    std::uint64_t revision{};
 };
 
 enum class CancelStatus
@@ -160,7 +171,8 @@ public:
     using Runner = std::function<util::Result<nlohmann::json>(Context&)>;
 
     /// config may be nullptr (tests): enable state is then memory-only.
-    explicit TaskService(util::ConfigStore* config = nullptr, TaskLimits limits = {});
+    using Observer = std::function<void(const TaskUpdate&)>;
+    explicit TaskService(util::ConfigStore* config = nullptr, TaskLimits limits = {}, Observer observer = {});
     ~TaskService();
 
     TaskService(const TaskService&) = delete;
@@ -217,6 +229,7 @@ private:
     std::atomic<bool> stopped_{false};
     util::ConfigStore* config_{nullptr};
     TaskLimits limits_;
+    Observer observer_;
 
     std::unordered_map<std::string, std::shared_ptr<Task>> tasks_;
     mutable std::unordered_map<std::string, PluginStateEntry> plugin_states_;
@@ -248,6 +261,7 @@ private:
     void evict_terminal_locked();
     bool persist_enabled(const std::string& plugin_id, bool enabled);
     TaskRecord snapshot_locked(const Task& task) const;
+    void notify_update(const TaskUpdate& update) const noexcept;
 };
 
 }  // namespace kforge::plugin

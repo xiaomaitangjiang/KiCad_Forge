@@ -2,6 +2,7 @@
 // commit arbitration, retention, phases, revisions, real-process integration.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+#include "interface/api/event_hub.h"
 
 #include "../src/plugin/plugin_manager.h"
 #include "../src/plugin/task_service.h"
@@ -30,6 +31,75 @@ using kforge::plugin::TaskLimits;
 using kforge::plugin::TaskPhase;
 using kforge::plugin::TaskService;
 using kforge::plugin::TaskState;
+
+TEST_CASE("SSE subscriptions are bounded and close without waiting for the heartbeat")
+{
+    kforge::api::EventHub hub("test-instance", 2, 2);
+    CHECK(hub.active_subscribers() == 0u);
+    auto slow = hub.subscribe();
+    auto fast = hub.subscribe();
+    REQUIRE(slow);
+    REQUIRE(fast);
+    CHECK(hub.active_subscribers() == 2u);
+    CHECK_FALSE(hub.subscribe());
+    hub.publish("task.updated", {{"task_id", "task"}, {"revision", 1}});
+    auto first = hub.next(fast, 0ms);
+    REQUIRE(first);
+    CHECK(first->find("id: test-instance:1\nevent: task.updated\n") == 0);
+    for (int revision : {2, 3})
+    {
+        hub.publish("task.updated", {{"task_id", "task"}, {"revision", revision}});
+        REQUIRE(hub.next(fast, 0ms));
+    }
+    CHECK_FALSE(hub.next(slow, 0ms));
+    CHECK(hub.active_subscribers() == 1u);
+    slow.reset();
+    auto third = hub.subscribe();
+    REQUIRE(third);
+    CHECK(hub.active_subscribers() == 2u);
+    // Explicit unsubscribe frees capacity immediately even if the caller still holds its shared_ptr.
+    hub.unsubscribe(third);
+    CHECK(hub.active_subscribers() == 1u);
+    auto fourth = hub.subscribe();
+    REQUIRE(fourth);
+    CHECK(hub.wait_event(fourth, 0ms).first == kforge::api::EventHub::WaitResult::Timeout);
+    hub.publish("data.changed", {{"instance_id", "test-instance"}, {"data_revision", 5}}, "data.changed");
+    hub.publish("data.changed", {{"instance_id", "test-instance"}, {"data_revision", 4}}, "data.changed");
+    hub.publish("data.changed", {{"instance_id", "test-instance"}, {"data_revision", 5}}, "data.changed");
+    hub.publish("data.changed", {{"instance_id", "test-instance"}, {"data_revision", 7}}, "data.changed");
+    auto coalesced = hub.wait_event(fourth, 0ms);
+    CHECK(coalesced.first == kforge::api::EventHub::WaitResult::Event);
+    CHECK(coalesced.second.find("\"data_revision\":7") != std::string::npos);
+    CHECK(hub.wait_event(fourth, 0ms).first == kforge::api::EventHub::WaitResult::Timeout);
+    auto fast_coalesced = hub.next(fast, 0ms);
+    REQUIRE(fast_coalesced);
+    CHECK(fast_coalesced->find("\"data_revision\":7") != std::string::npos);
+    CHECK(hub.next(fast, 1ms) == ": keepalive\n\n");
+    hub.close();
+    CHECK(hub.wait_event(fast, 10s).first == kforge::api::EventHub::WaitResult::Closed);
+    CHECK_FALSE(hub.next(fast, 10s));
+    CHECK_FALSE(hub.subscribe());
+}
+
+TEST_CASE("SSE task observer can read the service from a terminal callback")
+{
+    std::atomic<bool> resolved{false};
+    TaskService* service_address = nullptr;
+    TaskService service(nullptr, {}, [&](const kforge::plugin::TaskUpdate& update) {
+        if (update.state == TaskState::Succeeded)
+        {
+            const auto result = service_address->get(update.id);
+            resolved.store(result && result->result && result->result->value("ok", false));
+        }
+    });
+    service_address = &service;
+    auto submitted = service.submit("fixture", "read", false, [](auto&) {
+        return nlohmann::json{{"ok", true}};
+    });
+    REQUIRE(submitted.ok);
+    service.shutdown_all();
+    CHECK(resolved.load());
+}
 
 namespace kforge::plugin
 {

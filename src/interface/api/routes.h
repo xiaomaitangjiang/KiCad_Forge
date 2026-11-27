@@ -10,7 +10,7 @@ namespace kforge::util { class ConfigStore; }
 namespace kforge::api {
 
 // 路由只拿连接持有者；每次数据库操作在处理器内自取 session
-void register_library_routes(httplib::Server&, storage::Database& db, class ImportOrchestrator* import_orch = nullptr);
+void register_library_routes(httplib::Server&, storage::Database& db);
 void register_symbol_routes(httplib::Server&, storage::Database& db);
 void register_library_manifest_routes(httplib::Server&, storage::Database& db);
 void register_plugin_routes(httplib::Server&, plugin::PluginManager*, storage::Database& db);
