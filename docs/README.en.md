@@ -42,7 +42,7 @@ Preview matching rules against a sample or the database before applying them. Sa
 
 ### Download
 
-Choose a version and CPU architecture from [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases). The current source and CI configure the formats below; available downloads depend on the **Assets** attached to each release. Build from source if a package has not been uploaded.
+Download the package for your operating system and CPU architecture from the [latest release](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest). The current version, [1.1.2](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/tag/v1.1.2), provides the formats below. Older versions are available under [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases).
 
 | Platform | Recommended format | Other downloads |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ Distribution packages on all three operating systems include Python 3.12.15 and 
 ### How to Use
 
 - **Windows**: Run the EXE installer, or extract the ZIP and launch `KiCad_Forge.exe`. The installer uses a directory under the current user's profile and adds Start menu shortcuts; a desktop shortcut is optional. The embedded UI requires an available WebView2 Runtime.
-- **macOS**: Open the DMG and copy `KiCad Forge.app` into Applications before opening it. Extracting the ZIP produces the same `.app` bundle. Neither format needs an installation wizard. Developer ID signing and notarization are not configured yet, so macOS may restrict the first launch.
+- **macOS**: Open the DMG and drag `KiCad Forge.app` on the left onto the `Applications` folder on the right. For ZIP downloads, extract the archive on macOS and move the `.app` into Applications. Replace the old app when upgrading. See [macOS First Launch](#macos-first-launch) for security prompts.
 - **Linux**: Open the DEB in the system software installer, or use `sudo apt install ./filename.deb`. For the versions without an installer, extract the files and run `KiCad_Forge`; system library requirements still apply.
 
 macOS and Linux display the UI in the system browser and need a graphical desktop session. Linux also needs `xdg-open`, usually provided by `xdg-utils`.
@@ -88,6 +88,27 @@ EXT_Internal_kicad_Lib
 On Windows and Linux, an existing `data/` directory next to the executable takes precedence. To keep data with the app, create that directory before the first launch and ensure it is writable. Downloading a version without an installer does not enable portable data storage automatically. macOS `.app` bundles always use the user data directory.
 
 Back up the database, configuration, and library files before upgrading. Windows now uses a per-user NSIS installer. An older system-wide Inno Setup installation has a separate uninstall entry; uninstall that version separately if you want to remove it.
+
+### macOS First Launch
+
+Version `1.1.2` fixes the app signature integrity issue in `1.1.1`. If the old version reports that the app is damaged, download the new version for your CPU architecture and replace `/Applications/KiCad Forge.app`.
+
+macOS packages currently use ad-hoc signing without a Developer ID certificate or Apple notarization. A valid integrity check does not establish Gatekeeper trust, so the first launch after downloading may still be blocked. Try **System Settings → Privacy & Security → Open Anyway**, as described in [Apple's instructions](https://support.apple.com/en-us/102445).
+
+If macOS still reports that the app is damaged, or Open Anyway is unavailable, confirm that the app came from this project's Release and is installed in Applications, then run:
+
+```sh
+codesign --verify --deep --strict --verbose=2 "/Applications/KiCad Forge.app" &&
+xattr -dr com.apple.quarantine "/Applications/KiCad Forge.app"
+```
+
+This command removes the download quarantine attribute for this app only after signature verification succeeds. It is a manual trust decision for this app and cannot repair an invalid signature. If verification fails, download the package again. When reporting a problem, include the full error, app version, CPU architecture, and macOS version.
+
+### Windows Uninstall
+
+Exit the app, then uninstall it from **Settings → Apps** or its Start menu uninstall shortcut. The uninstaller removes program files, shortcuts, and the current user's registry entries, then deletes the installation directory if it is empty. User data, a portable `data/` directory, and other files you added are preserved.
+
+If files in use prevent removal, the uninstall entry remains available. Close the programs using those files and retry. See [Data Directory](#data-directory) above for user data locations.
 
 ## Build from Source
 
@@ -174,7 +195,9 @@ xmake pack --autobuild=n -j 1 -o dist/installers
 
 The [XPack configuration](../packaging/xpack.lua) generates every format listed for the target platform: NSIS on Windows, system DMG tools on macOS, and native dpkg tools for Linux DEB files. Final downloads go to `dist/installers/`; `build/` contains compiled output and dependencies. Both directories are excluded from Git.
 
-The [CI workflow](../.github/workflows/ci.yml) checks the frontend and SDK, then runs Debug and Release builds and tests across four platform/architecture combinations, for eight native jobs. Release jobs generate and upload distribution packages automatically. Ordinary pushes and pull requests do not publish releases. Only a manual run with `publish_release` enabled publishes after all checks pass, using a new stable tag in `vMAJOR.MINOR.PATCH` format.
+Building a macOS DMG requires Finder to save the drag-to-Applications layout. App bundles are signed ad hoc. ZIP packaging uses the system `ditto` tool to preserve relative links and verifies the extracted app's signature. CI also checks that an app installed from the DMG retains its signature after startup, plugin execution, and shutdown. These checks do not constitute Apple notarization.
+
+The [CI workflow](../.github/workflows/ci.yml) checks the frontend and SDK, then runs Debug and Release builds and tests across four platform/architecture combinations, for eight native jobs. Release jobs generate and upload distribution packages automatically. Ordinary pushes and pull requests do not publish releases automatically. To publish through this workflow, start a manual run with `publish_release` enabled; publishing runs only after all checks pass, using a new stable tag in `vMAJOR.MINOR.PATCH` format.
 
 ## Project Structure
 
@@ -257,7 +280,7 @@ Import, LCSC, editing, and workbench contracts and acceptance scenarios are in t
 | `/api/tasks` | POST | Submit a plugin action and create a task |
 | `/api/tasks/{task_id}` | GET | Read task status and results |
 | `/api/tasks/{task_id}/cancel` | POST | Request cancellation of a cancelable task |
-| `/api/classify` | POST | Run classification rules |
+| `/api/classify` | POST | Fill in unclassified symbol types from the component-type matching config |
 | `/api/check` | POST | Check Symbol↔Footprint↔3D links |
 | `/api/config` | GET/POST | Read/write configuration |
 | `/api/component-type-matching` | GET/POST | Read or save type matching rules; saving does not classify parts |

@@ -4,7 +4,7 @@
 
 `.github/workflows/ci.yml` 在推送到 `master`、提交或更新 PR 时运行，也可在 Actions 页面手动运行。
 
-当前配置为 **4 平台 × Debug/Release，共 8 组原生构建**；工作流配置存在不代表远程作业已执行。2026-10-18 续作尚无远程执行记录。历史本地证据与缺口保存在 `docs/AgentDocs/PLUGIN_SYSTEM_CONTINUATION_2026-10-18.md`，该目录不随仓库提交；远程作业结果需以实际 Actions 记录为准。
+当前配置为 **4 平台 × Debug/Release，共 8 组原生构建**；历史证据与缺口保存在 `docs/AgentDocs/PLUGIN_SYSTEM_CONTINUATION_2026-10-18.md`，该目录不随仓库提交；远程作业结果需以实际 Actions 记录为准。
 
 | 平台 | Runner | 编译器 | 模式 |
 | --- | --- | --- | --- |
