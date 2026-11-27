@@ -3,9 +3,11 @@
 #include "core/model/type_registry.h"
 #include "core/repo/repositories.h"
 #include "interface/api/api_server.h"
+#include "interface/api/app_info_route.h"
 #include "interface/api/footprint_status_json.h"
 #include "interface/api/library_manifest.h"
 #include "interface/api/import_orchestrator.h"
+#include "interface/api/log_directory_route.h"
 #include "interface/api/symbol_summary_json.h"
 #include "interface/api/routes.h"
 #include "interface/api/staged_import.h"
@@ -3396,6 +3398,10 @@ void register_type_routes(httplib::Server& srv, storage::Database& db)
 
 void register_status_routes(httplib::Server& srv, storage::Database& /*db*/)
 {
+    register_log_directory_route(srv);
+    register_app_info_route(srv);
+    register_open_url_route(srv);
+
     srv.Post("/api/pick-folder",
              [](const httplib::Request&, httplib::Response& r)
              {

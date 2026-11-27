@@ -109,6 +109,7 @@
     "upToDate": "You are up to date",
     "updateAvailable": "New version available: {{version}}",
     "updateFailed": "Update check failed: {{error}}",
+    "updateNetworkFailed": "Could not reach the update service. Check your network and try again.",
     "invalidRelease": "Invalid release information",
     "versionUnknown": "Could not read the current version",
     "openLogsFailed": "Could not open the log directory: {{error}}",

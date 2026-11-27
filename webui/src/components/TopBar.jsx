@@ -164,7 +164,15 @@ export default function TopBar({ toastMsg, controller = null, editScopeKey = '' 
       else
         toastMsg(t('topbar.upToDate'))
     } catch (error) {
-      toastMsg(t('topbar.updateFailed', { error: error.message }))
+      // 网络层失败（断网/超时/代理拦截）给一句用户能读懂的提示，不再抛
+      // "Failed to fetch" 这类裸错误；HTTP 状态与版本解析问题保留原始信息。
+      const name = error?.name || ''
+      const message = String(error?.message || error || '')
+      const networkFailure = error?.kind === 'network' || name === 'TimeoutError'
+        || /Failed to fetch|NetworkError|Load failed|timed out|timeout/i.test(message)
+      toastMsg(t('topbar.updateFailed', {
+        error: networkFailure ? t('topbar.updateNetworkFailed') : message,
+      }))
     }
   }
 
