@@ -115,8 +115,6 @@ public:
     /// 引用某个元件类型 ID 的符号数（删除类型前的引用检查）。
     /// 查询失败返回错误 —— 绝不能当成 0 引用放行删除。
     util::Result<int> count_by_component_type(const std::string& type_id) const;
-    /// 引用某个封装类型 ID 的符号数（symbols.package_type 也是包类型的引用）
-    util::Result<int> count_by_package_type(const std::string& type_id) const;
     int count() const;
 
 private:
@@ -151,9 +149,7 @@ public:
     /// limit == 0 表示不截断；排序与 find_all 一致（name）。
     util::Result<std::vector<core::Footprint>> find_for_matching(size_t limit);
     util::Result<std::vector<core::Footprint>> search(const std::string& keyword);
-    /// 引用某个封装类型 ID 的封装数（删除类型前的引用检查）。
     /// 查询失败返回错误 —— 绝不能当成 0 引用放行删除。
-    util::Result<int> count_by_package_type(const std::string& type_id) const;
     int count() const;
 
 private:

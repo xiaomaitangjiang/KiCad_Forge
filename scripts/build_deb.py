@@ -12,10 +12,10 @@ import sys
 import tempfile
 
 if __package__:
-    from .stage_distribution import ASSETS, validated_source, validate_output, validate_runtime
+    from .stage_distribution import ASSETS, CONFIG_FILES, validated_source, validate_output, validate_runtime
     from .sync_runtime_assets import CACHE_IGNORE
 else:
-    from stage_distribution import ASSETS, validated_source, validate_output, validate_runtime
+    from stage_distribution import ASSETS, CONFIG_FILES, validated_source, validate_output, validate_runtime
     from sync_runtime_assets import CACHE_IGNORE
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -111,6 +111,9 @@ def build_deb(source, output, name, version, arch):
                 shutil.copytree(src, dst, symlinks=True, ignore=CACHE_IGNORE)
             else:
                 shutil.copy2(src, dst)
+        (app / "config").mkdir()
+        for config_name in CONFIG_FILES:
+            shutil.copy2(source / "config" / config_name, app / "config" / config_name)
         for src, relative, mode in (
             (TEMPLATES / "kicad-forge", "usr/bin/kicad-forge", 0o755),
             (TEMPLATES / "kicad-forge.desktop", "usr/share/applications/kicad-forge.desktop", 0o644),

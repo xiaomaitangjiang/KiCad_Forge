@@ -773,15 +773,6 @@ UUID 是否非空或来源键是否非空。
 
 ## 8. 规则 / 类型管理
 
-### GET /api/rules
-
-```
-发送: GET /api/rules
-返回: [{ "name": "Resistors", "target": "Resistor", "confidence": 100 }]
-```
-
-该接口保留既有推荐库规则展示。下面的元件类型匹配接口管理实际类型判定配置。
-
 ### GET /api/component-type-matching
 
 配置作用域固定为 `global`，所有库共用；读取不会重新加载文件或触发分类。正式启动顺序是
@@ -1041,30 +1032,6 @@ source_changed/cas_skipped/deleted/rolled_back`；不要从 `reason` 文本反�
 同时存在数据库引用时 `references` 如实返回实际行数。成功删除时返回
 `"references":0,"matching_referenced":false,"reason":""`，以及被删除的 `id`。
 
-### GET /api/package-types
-
-```
-发送: GET /api/package-types
-返回: [{ "name": "QFN-32", "category": "SMD IC" }]
-```
-
-### POST /api/package-types
-
-```
-发送: { "action": "add", "name": "QFN-32", "category": "SMD IC" }
-发送: { "action": "update", "id": "custom:3c4d...", "name": "QFN-32-EP" }
-发送: { "action": "remove", "id": "custom:3c4d..." }
-返回: { "ok": true, "id": "custom:3c4d..." }
-      { "ok": false, "error": "Built-in types cannot be deleted" }
-      { "ok": false, "error": "Type is still referenced; reclassify first", "references": 2 }
-```
-
-- 与 `/api/component-types` 同一套语义（`action` / `id` / `name` / 省略与空值的区分 / `name` 不得为空 / 保存失败不报 ok），
-  差别在字段集合：`category` 仅封装类型会返回与落盘 —— `add` 省略时默认 `Other`；
-  `update` 省略或 `null` = 不改，显式空串 = 清空；序列化时 `category` 为空则省略该字段，
-  加载时缺失按空串读回（不回填 `Other`），GET 原样返回（可能是空串）
-- 封装类型删除检查 DB 封装引用，不依赖元件类型匹配配置健康状态。
-
 ---
 
 ## 9. 其他
@@ -1140,9 +1107,7 @@ source_changed/cas_skipped/deleted/rolled_back`；不要从 `reason` 文本反�
 | `api.autoMatch()` | `POST /api/automatch` |
 | `api.settings()` | `GET /api/config` |
 | `api.saveSettings(s)` | `POST /api/config {key:val, ...}` |
-| `api.rules()` | `GET /api/rules` |
 | `api.compTypes()` | `GET /api/component-types` |
-| `api.pkgTypes()` | `GET /api/package-types` |
 | `api.manageType(url, action, name, extra)` | `POST url {action, name, ...}` |
 | `api.resetDb()` | `POST /api/db/reset` |
 | `api.pickFolder()` | `POST /api/pick-folder` |

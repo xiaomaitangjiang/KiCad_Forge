@@ -635,11 +635,6 @@ util::Result<int> SymbolRepository::count_by_component_type(const std::string& t
                               type_id, "Count symbols by component type");
 }
 
-util::Result<int> SymbolRepository::count_by_package_type(const std::string& type_id) const {
-    return count_rows_by_type(db_, "SELECT COUNT(*) FROM symbols WHERE package_type = ?1",
-                              type_id, "Count symbols by package type");
-}
-
 util::Result<std::vector<core::Symbol>> SymbolRepository::find_all() {
     const char* sql =
         "SELECT id, library_id, name, lib_id, default_value, footprint_ref, "
@@ -1282,11 +1277,6 @@ util::Result<core::Footprint> FootprintRepository::find_by_name(
     }
     return std::unexpected(util::Error::make<Kind::DbError>(
         "Find footprint by name step: " + std::string(sqlite3_errmsg(db_))));
-}
-
-util::Result<int> FootprintRepository::count_by_package_type(const std::string& type_id) const {
-    return count_rows_by_type(db_, "SELECT COUNT(*) FROM footprints WHERE package_type = ?1",
-                              type_id, "Count footprints by package type");
 }
 
 util::Result<std::vector<core::Footprint>> FootprintRepository::find_all() {

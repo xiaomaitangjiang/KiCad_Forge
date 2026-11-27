@@ -41,62 +41,42 @@ inline util::Error reference_check_failed(const std::string& what, const util::E
 /// matching_referenced：调用方（remove_component_type）在同一 ReferenceGuard 生命期内
 /// 查得的匹配配置/旧快照引用 —— 与 DB 计数并行生效，任一为真都拒删。
 inline util::Result<RemovalOutcome> remove_type(storage::Database& db, const std::string& id,
-                                                bool package,
                                                 bool matching_referenced = false)
 {
     if (id.empty())
         return std::unexpected(util::Error::make<util::Error::Kind::NotFound>("Type not found"));
-    bool builtin = package ? core::is_builtin_package_id(id) : core::is_builtin_component_id(id);
-    if (builtin)
+    if (core::is_builtin_component_id(id))
         return RemovalOutcome{false, 0, "Built-in types cannot be deleted"};
 
     auto session = db.session();
-    if (!package)
+    auto symbols = storage::SymbolRepository(session).count_by_component_type(id);
+    if (!symbols)
+        return std::unexpected(reference_check_failed("component type", symbols.error()));
+    if (matching_referenced || *symbols > 0)
     {
-        auto symbols = storage::SymbolRepository(session).count_by_component_type(id);
-        if (!symbols)
-            return std::unexpected(reference_check_failed("component type", symbols.error()));
-        if (matching_referenced || *symbols > 0)
+        // references 只反映真实 DB 计数；配置/旧快照引用如实走 matching_referenced，
+        // 不把规则引用伪装成 DB 引用数。
+        std::string reason = "Type is still referenced; reclassify first";
+        if (matching_referenced)
         {
-            // references 只反映真实 DB 计数；配置/旧快照引用如实走 matching_referenced，
-            // 不把规则引用伪装成 DB 引用数。
-            std::string reason = "Type is still referenced; reclassify first";
-            if (matching_referenced)
-            {
-                if (*symbols == 0)
-                    reason = "Type is referenced by matching rules or exceptions, or by "
-                             "operations holding old snapshots; remove the matching rule and "
-                             "exception references, and wait for the operations holding old "
-                             "snapshots to finish";
-                else
-                    reason = "Type is referenced by symbols and by matching rules or "
-                             "exceptions, or by operations holding old snapshots; reclassify "
-                             "the symbols first to drop the database references, then remove "
-                             "the matching rule and exception references, and wait for the "
-                             "operations holding old snapshots to finish";
-            }
-            return RemovalOutcome{false, *symbols, std::move(reason), matching_referenced};
+            if (*symbols == 0)
+                reason = "Type is referenced by matching rules or exceptions, or by "
+                         "operations holding old snapshots; remove the matching rule and "
+                         "exception references, and wait for the operations holding old "
+                         "snapshots to finish";
+            else
+                reason = "Type is referenced by symbols and by matching rules or "
+                         "exceptions, or by operations holding old snapshots; reclassify "
+                         "the symbols first to drop the database references, then remove "
+                         "the matching rule and exception references, and wait for the "
+                         "operations holding old snapshots to finish";
         }
-
-        auto removed = core::TypeRegistry::instance().remove_component_type_persistent(id);
-        if (!removed) return std::unexpected(removed.error());
-        return RemovalOutcome{true, 0, {}, false};
+        return RemovalOutcome{false, *symbols, std::move(reason), matching_referenced};
     }
 
-    // 包类型有两处引用：符号的 package_type 与封装自身的 package_type
-    auto symbols = storage::SymbolRepository(session).count_by_package_type(id);
-    if (!symbols)
-        return std::unexpected(reference_check_failed("package type", symbols.error()));
-    auto footprints = storage::FootprintRepository(session).count_by_package_type(id);
-    if (!footprints)
-        return std::unexpected(reference_check_failed("package type", footprints.error()));
-    int references = *symbols + *footprints;
-    if (references > 0)
-        return RemovalOutcome{false, references, "Type is still referenced; reclassify first"};
-
-    auto removed = core::TypeRegistry::instance().remove_package_type_persistent(id);
+    auto removed = core::TypeRegistry::instance().remove_component_type_persistent(id);
     if (!removed) return std::unexpected(removed.error());
-    return RemovalOutcome{true, 0, {}};
+    return RemovalOutcome{true, 0, {}, false};
 }
 }  // namespace detail
 
@@ -118,13 +98,7 @@ inline util::Result<RemovalOutcome> remove_component_type(storage::Database& db,
             "Cannot delete type: matching reference guard unavailable: "
             + guard.error().format_message()));
     const bool matching_referenced = guard->references(id);
-    return detail::remove_type(db, std::string(id), false, matching_referenced);
-}
-
-inline util::Result<RemovalOutcome> remove_package_type(storage::Database& db,
-                                                        std::string_view id)
-{
-    return detail::remove_type(db, std::string(id), true);
+    return detail::remove_type(db, std::string(id), matching_referenced);
 }
 
 }  // namespace kforge::api

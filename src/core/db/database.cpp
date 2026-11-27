@@ -316,19 +316,11 @@ util::Result<void> Database::run_migrations()
             enabled INTEGER DEFAULT 1, installed_at TEXT DEFAULT (datetime('now'))
         ))SQL",
 
-        // Classification
-        R"SQL(CREATE TABLE IF NOT EXISTS classification_rules (
-            id TEXT PRIMARY KEY, name TEXT NOT NULL, priority INTEGER DEFAULT 100,
-            target_library TEXT NOT NULL, condition_json TEXT NOT NULL,
-            confidence INTEGER DEFAULT 80, enabled INTEGER DEFAULT 1,
-            is_builtin INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now'))
-        ))SQL",
-        R"SQL(CREATE TABLE IF NOT EXISTS classification_history (
-            id TEXT PRIMARY KEY, component_id TEXT NOT NULL, rule_id TEXT NOT NULL,
-            from_library TEXT DEFAULT '', to_library TEXT NOT NULL,
-            confidence INTEGER DEFAULT 0, auto_applied INTEGER DEFAULT 0,
-            applied_at TEXT DEFAULT (datetime('now'))
-        ))SQL",
+        // Classification：旧「分类规则」体系已删除（类型判定唯一来源是
+        // component_type_matching 配置）。两张历史死表从建库脚本移除，
+        // 并对旧库做幂等清理；sql/002 是历史迁移记录，保持原样。
+        R"SQL(DROP TABLE IF EXISTS classification_rules)SQL",
+        R"SQL(DROP TABLE IF EXISTS classification_history)SQL",
 
         // Issues
         R"SQL(CREATE TABLE IF NOT EXISTS correspondence_issues (

@@ -3,8 +3,6 @@
 #include "core/db/database.h"
 #include "core/model/type_registry.h"
 #include "core/repo/repositories.h"
-#include "classifier/rule_engine.h"
-#include "classifier/rule_loader.h"
 #include "util/logger.h"
 
 #include <algorithm>
@@ -76,27 +74,6 @@ std::string displayed_type_id(const std::string& raw_type_id,
 /// 推荐库兼容输入：已知 raw ID 原样带入；未分类且配置 Matched 时带入候选；
 /// 其余未分类保留原值（空串/Unknown）。调用方必须关闭隐藏的位号推断 ——
 /// 推荐结果只是展示，绝不用它的 inferred_type_id 决定 DB 类型。
-core::Symbol recommendation_input(const core::Symbol& symbol, const std::string& raw_type_id,
-                                  const std::string& decided_type_id)
-{
-    core::Symbol input = symbol;
-    if (!is_known_type(raw_type_id) && !decided_type_id.empty())
-        input.component_type_id = decided_type_id;
-    return input;
-}
-
-/// 旧推荐库字段（target/confidence）只作兼容展示，条件与排序不变。
-void fill_recommendation(const classifier::RuleEngine& engine, const core::Symbol& symbol,
-                         const std::string& raw_type_id, const std::string& decided_type_id,
-                         ClassificationService::Result& result)
-{
-    const auto recommendations = engine.evaluate_symbol(
-        recommendation_input(symbol, raw_type_id, decided_type_id), /*infer_reference=*/false);
-    if (recommendations.empty()) return;
-    result.target_library = recommendations.front().target_library;
-    result.confidence = recommendations.front().confidence;
-}
-
 /// 命中依据摘要（字段:条目 id -> 类型 + 规则优先级）；不带可能超长的字段原文。
 std::string evidence_text(const classifier::MatchEvidence& evidence)
 {
@@ -249,8 +226,6 @@ util::Result<ClassificationPlan> build_plan(storage::Database& db,
         syms = std::move(*loaded);
     }
 
-    classifier::RuleEngine engine(classifier::RuleLoader::default_rules());
-
     ClassificationPlan plan;
     plan.summary.total = static_cast<int>(syms.size());
     plan.summary.revision = snapshot.revision();
@@ -293,7 +268,6 @@ util::Result<ClassificationPlan> build_plan(storage::Database& db,
                 result.write_status = planned_write_status(facts);
                 result.write_reason = planned_write_reason(facts);
             }
-            fill_recommendation(engine, sym, facts.raw_type_id, facts.candidate_type_id, result);
             counts.results.push_back(std::move(result));
         }
         if (writable && facts.would_update)
@@ -531,28 +505,10 @@ ClassificationService::classify_symbol(const std::string& symbol_id)
     // 与批量同一条判定内核：known 先保护、不跑 regex；会话已释放才求值
     const RowFacts facts = evaluate_row(*lease, symbol);
 
-    classifier::RuleEngine engine(classifier::RuleLoader::default_rules());
-    const auto recommendations = engine.evaluate_symbol(
-        recommendation_input(symbol, facts.raw_type_id, facts.candidate_type_id),
-        /*infer_reference=*/false);
-
     std::vector<Result> results;
-    results.reserve(std::max<std::size_t>(recommendations.size(), 1));
-    for (const auto& recommendation : recommendations)
-    {
-        Result result;
-        fill_result(facts, symbol, symbol_id, result);
-        result.target_library = recommendation.target_library;
-        result.confidence = recommendation.confidence;
-        results.push_back(std::move(result));
-    }
-    if (results.empty())
-    {
-        // 没有推荐库结果也不能丢匹配核心的结论与状态
-        Result result;
-        fill_result(facts, symbol, symbol_id, result);
-        results.push_back(std::move(result));
-    }
+    Result result;
+    fill_result(facts, symbol, symbol_id, result);
+    results.push_back(std::move(result));
     return results;
 }
 

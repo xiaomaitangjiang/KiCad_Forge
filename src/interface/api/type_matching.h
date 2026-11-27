@@ -175,9 +175,9 @@ inline nlohmann::json type_matching_evidence_json(
 
 inline nlohmann::json type_matching_result_json(const services::ClassificationService::Result& result)
 {
-    return {{"name", result.symbol_name}, {"library", result.target_library},
+    return {{"name", result.symbol_name},
             {"type_id", result.type_id}, {"type", result.type_name},
-            {"confidence", result.confidence}, {"symbol_id", result.symbol_id},
+            {"symbol_id", result.symbol_id},
             {"status", result.status}, {"reason", result.reason}, {"evidence", result.evidence},
             {"raw_type_id", result.raw_type_id}, {"sample", type_matching_sample_json(result.sample)},
             {"candidate_type_id", result.candidate_type_id},

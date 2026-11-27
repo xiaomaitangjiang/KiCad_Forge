@@ -178,10 +178,8 @@
     "noLibraries": "No symbol libraries in this workspace — import one in Settings",
     "newLibrary": "+ New Library",
     "tools": "Tools",
-    "rules": "Rules",
     "plugins": "Plugins",
     "componentTypesMenu": "Component Types",
-    "packageTypes": "Package Types",
     "settings": "Settings",
     "lightMode": "Light Mode",
     "darkMode": "Dark Mode",
@@ -230,7 +228,6 @@
     "classifyResult": "Classification Results",
     "matchSuggestions": "Match Suggestions",
     "typeUpdated": "Types updated: {{count}}",
-    "confidence": "Confidence",
     "score": "Score",
     "matchFor": "Matches for {{name}}",
     "noMatches": "No matching footprints",
@@ -444,16 +441,9 @@
     "defaultBadge": "Default",
     "protectedBadge": "Protected"
   },
-  "rules": {
-    "title": "Classification Rules",
-    "noRules": "No rules configured",
-    "editHint": "Edit config/classification_rules/*.toml to add custom rules"
-  },
   "types": {
     "add": "Add",
     "componentTypes": "Component Types",
-    "packageTypes": "Package Types",
-    "newTypePlaceholder": "New type name...",
     "saveHint": "Types are saved to the type config in the user data directory. Changes take effect immediately; type IDs never change.",
     "edit": "Edit",
     "remove": "Delete",

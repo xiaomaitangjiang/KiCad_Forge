@@ -1,5 +1,4 @@
 // Route handlers extracted from setup_routes()
-#include "classifier/rule_loader.h"
 #include "core/model/type_registry.h"
 #include "core/repo/repositories.h"
 #include "interface/api/api_server.h"
@@ -3311,157 +3310,142 @@ void register_type_routes(httplib::Server& srv, storage::Database& db, const Typ
     // 鍒犻櫎鐨勫疄闄呭叆鍙ｅ湪 api/type_mutation.h锛氬紩鐢ㄦ鏌?+ 鎸佷箙鍖栧垹闄ゅ悓 session锛?
     // 娴嬭瘯鐩存帴璋冨畠锛屽洜姝?琚紩鐢ㄦ椂鎷掑垹"鏄湪鐪熷疄鐢熶骇璺緞涓婇獙璇佺殑銆?
 
-    auto register_kind = [&](const char* base, bool package)
-    {
-        auto& reg = core::TypeRegistry::instance();
-        srv.Get(base,
-                [&reg, package](const httplib::Request&, httplib::Response& r)
+    auto& reg = core::TypeRegistry::instance();
+    srv.Get("/api/component-types",
+            [&reg](const httplib::Request&, httplib::Response& r)
+            {
+                json arr = json::array();
+                for (auto& entry : reg.component_types())
                 {
-                    json arr = json::array();
-                    for (auto& entry : package ? reg.package_types() : reg.component_types())
-                    {
-                        json o;
-                        o["id"] = entry.id;
-                        o["name"] = entry.name;
-                        o["icon"] = entry.icon;
-                        o["color"] = entry.color;
-                        if (package) o["category"] = entry.category;
-                        // 鍐呯疆鍒ゅ畾鐢辨湇鍔＄缁欏嚭锛氱晫闈笉蹇呰嚜宸辩淮鎶や竴浠?ID 娓呭崟锛?
-                        // 涔熷氨涓嶄細鎶婂唴缃」閿欐斁鎴愬彲鍒狅紙鐪熸鐨勬嫆缁濅粛鍦ㄦ湇鍔＄锛?
-                        o["builtin"] = package ? core::is_builtin_package_id(entry.id)
-                                               : core::is_builtin_component_id(entry.id);
-                        arr.push_back(o);
-                    }
-                    r.set_content(arr.dump(), "application/json");
-                });
+                    json o;
+                    o["id"] = entry.id;
+                    o["name"] = entry.name;
+                    o["icon"] = entry.icon;
+                    o["color"] = entry.color;
+                    // 鍐呯疆鍒ゅ畾鐢辨湇鍔＄缁欏嚭锛氱晫闈笉蹇呰嚜宸辩淮鎶や竴浠?ID 娓呭崟锛?
+                    // 涔熷氨涓嶄細鎶婂唴缃」閿欐斁鎴愬彲鍒狅紙鐪熸鐨勬嫆缁濅粛鍦ㄦ湇鍔＄锛?
+                    o["builtin"] = core::is_builtin_component_id(entry.id);
+                    arr.push_back(o);
+                }
+                r.set_content(arr.dump(), "application/json");
+            });
 
-        srv.Post(base,
-                 [&reg, &db, package](const httplib::Request& req, httplib::Response& r)
+    srv.Post("/api/component-types",
+             [&reg, &db](const httplib::Request& req, httplib::Response& r)
+             {
+                 json j;
+                 try
                  {
-                     json j;
-                     try
+                     auto body = json::parse(req.body.empty() ? "{}" : req.body);
+                     std::string error;
+                     std::string action;
+                     std::string id;
+                     std::string name;
+                     if (!read_text_field(body, "action", action, error) ||
+                         !read_text_field(body, "id", id, error) ||
+                         !read_text_field(body, "name", name, error))
                      {
-                         auto body = json::parse(req.body.empty() ? "{}" : req.body);
-                         std::string error;
-                         std::string action;
-                         std::string id;
-                         std::string name;
-                         if (!read_text_field(body, "action", action, error) ||
-                             !read_text_field(body, "id", id, error) ||
-                             !read_text_field(body, "name", name, error))
-                         {
-                             j["ok"] = false;
-                             j["error"] = error;
-                             r.set_content(j.dump(), "application/json");
-                             return;
-                         }
-                         // 鐪佺暐瀛楁 = 涓嶆敼锛涙樉寮忕┖涓?= 娓呯┖ 鈥斺€?鍙敼鍚嶄笉浼氬啀鎶规帀鍥炬爣/棰滆壊
-                         core::TypePatch patch;
-                         if (!read_patch_field(body, "name", patch.name, error) ||
-                             !read_patch_field(body, "icon", patch.icon, error) ||
-                             !read_patch_field(body, "color", patch.color, error) ||
-                             !read_patch_field(body, "category", patch.category, error))
-                         {
-                             j["ok"] = false;
-                             j["error"] = error;
-                             r.set_content(j.dump(), "application/json");
-                             return;
-                         }
+                         j["ok"] = false;
+                         j["error"] = error;
+                         r.set_content(j.dump(), "application/json");
+                         return;
+                     }
+                     // 鐪佺暐瀛楁 = 涓嶆敼锛涙樉寮忕┖涓?= 娓呯┖ 鈥斺€?鍙敼鍚嶄笉浼氬啀鎶规帀鍥炬爣/棰滆壊
+                     core::TypePatch patch;
+                     if (!read_patch_field(body, "name", patch.name, error) ||
+                         !read_patch_field(body, "icon", patch.icon, error) ||
+                         !read_patch_field(body, "color", patch.color, error))
+                     {
+                         j["ok"] = false;
+                         j["error"] = error;
+                         r.set_content(j.dump(), "application/json");
+                         return;
+                     }
 
-                         // 鏃ц皟鐢ㄥ彧缁?name锛氫粎鍦ㄥ悕瀛楀敮涓€鍖归厤鏃舵墠璁?
-                         if (id.empty() && !name.empty())
-                         {
-                             auto found = package ? reg.package_by_name(name)
-                                                  : reg.component_by_name(name);
-                             if (found) id = found->id;
-                         }
+                     // 鏃ц皟鐢ㄥ彧缁?name锛氫粎鍦ㄥ悕瀛楀敮涓€鍖归厤鏃舵墠璁?
+                     if (id.empty() && !name.empty())
+                     {
+                         auto found = reg.component_by_name(name);
+                         if (found) id = found->id;
+                     }
 
-                         if (action == "add")
+                     if (action == "add")
+                     {
+                         core::TypeEntry entry;
+                         entry.name = name;
+                         entry.icon = patch.icon.value_or("");
+                         entry.color = patch.color.value_or("");
+                         // 鍐呭瓨涓庢枃浠朵竴璧锋彁浜わ細鍐欑洏澶辫触灏变笉鍐嶆姤 ok
+                         auto added = reg.add_component_type_persistent(entry);
+                         if (added)
                          {
-                             core::TypeEntry entry;
-                             entry.name = name;
-                             entry.icon = patch.icon.value_or("");
-                             entry.color = patch.color.value_or("");
-                             entry.category = patch.category.value_or("Other");
-                             // 鍐呭瓨涓庢枃浠朵竴璧锋彁浜わ細鍐欑洏澶辫触灏变笉鍐嶆姤 ok
-                             auto added = package ? reg.add_package_type_persistent(entry)
-                                                  : reg.add_component_type_persistent(entry);
-                             if (added)
-                             {
-                                 j["ok"] = true;
-                                 j["id"] = *added;
-                             }
-                             else
-                             {
-                                 j["ok"] = false;
-                                 j["error"] = added.error().format_message();
-                             }
-                         }
-                         else if (action == "rename" || action == "update")
-                         {
-                             auto updated = package
-                                                ? reg.update_package_type_persistent(id, patch)
-                                                : reg.update_component_type_persistent(id, patch);
-                             if (updated)
-                             {
-                                 j["ok"] = true;
-                                 j["id"] = id;
-                             }
-                             else
-                             {
-                                 j["ok"] = false;
-                                 j["error"] = updated.error().format_message();
-                             }
-                         }
-                         else if (action == "remove")
-                         {
-                             // 鍐呯疆鍒ゅ畾銆佸紩鐢ㄦ鏌ヤ笌鎸佷箙鍖栧垹闄ら兘鍦ㄧ敓浜?helper 閲岋紝
-                             // 璁℃暟澶辫触鏄敊璇紙涓嶆斁琛岋級锛岃寮曠敤鍒欏瀹炲洖鎶ュ紩鐢ㄦ暟
-                             auto outcome = package ? api::remove_package_type(db, id)
-                                                    : api::remove_component_type(db, id);
-                             if (!outcome)
-                             {
-                                 j["ok"] = false;
-                                 j["error"] = outcome.error().format_message();
-                             }
-                             else
-                             {
-                                 j["ok"] = outcome->removed;
-                                 j["references"] = outcome->references;
-                                 j["matching_referenced"] = outcome->matching_referenced;
-                                 j["reason"] = outcome->reason;
-                                 if (outcome->removed)
-                                 {
-                                     j["id"] = id;
-                                 }
-                                 else
-                                 {
-                                     j["error"] = outcome->reason;
-                                 }
-                             }
+                             j["ok"] = true;
+                             j["id"] = *added;
                          }
                          else
                          {
                              j["ok"] = false;
-                             j["error"] = "Invalid";
+                             j["error"] = added.error().format_message();
                          }
                      }
-                     catch (const std::exception& e)
+                     else if (action == "rename" || action == "update")
+                     {
+                         auto updated = reg.update_component_type_persistent(id, patch);
+                         if (updated)
+                         {
+                             j["ok"] = true;
+                             j["id"] = id;
+                         }
+                         else
+                         {
+                             j["ok"] = false;
+                             j["error"] = updated.error().format_message();
+                         }
+                     }
+                     else if (action == "remove")
+                     {
+                         // 鍐呯疆鍒ゅ畾銆佸紩鐢ㄦ鏌ヤ笌鎸佷箙鍖栧垹闄ら兘鍦ㄧ敓浜?helper 閲岋紝
+                         // 璁℃暟澶辫触鏄敊璇紙涓嶆斁琛岋級锛岃寮曠敤鍒欏瀹炲洖鎶ュ紩鐢ㄦ暟
+                         auto outcome = api::remove_component_type(db, id);
+                         if (!outcome)
+                         {
+                             j["ok"] = false;
+                             j["error"] = outcome.error().format_message();
+                         }
+                         else
+                         {
+                             j["ok"] = outcome->removed;
+                             j["references"] = outcome->references;
+                             j["matching_referenced"] = outcome->matching_referenced;
+                             j["reason"] = outcome->reason;
+                             if (outcome->removed)
+                             {
+                                 j["id"] = id;
+                             }
+                             else
+                             {
+                                 j["error"] = outcome->reason;
+                             }
+                         }
+                     }
+                     else
                      {
                          j["ok"] = false;
-                         j["error"] = std::string("Invalid request: ") + e.what();
+                         j["error"] = "Invalid";
                      }
-                     catch (...)
-                     {
-                         j["ok"] = false;
-                         j["error"] = "Invalid request";
-                     }
-                     r.set_content(j.dump(), "application/json");
-                 });
-    };
-
-    register_kind("/api/component-types", false);
-    register_kind("/api/package-types", true);
+                 }
+                 catch (const std::exception& e)
+                 {
+                     j["ok"] = false;
+                     j["error"] = std::string("Invalid request: ") + e.what();
+                 }
+                 catch (...)
+                 {
+                     j["ok"] = false;
+                     j["error"] = "Invalid request";
+                 }
+                 r.set_content(j.dump(), "application/json");
+             });
 }
 
 // ============================================================
@@ -3492,21 +3476,7 @@ void register_status_routes(httplib::Server& srv, storage::Database& /*db*/)
                  r.set_content(j.dump(), "application/json");
              });
 
-    srv.Get("/api/rules",
-            [](const httplib::Request&, httplib::Response& r)
-            {
-                auto rules = classifier::RuleLoader::default_rules();
-                json arr = json::array();
-                for (auto& rule : rules)
-                {
-                    json o;
-                    o["name"] = rule.name;
-                    o["target"] = rule.target_library;
-                    o["confidence"] = rule.confidence;
-                    arr.push_back(o);
-                }
-                r.set_content(arr.dump(), "application/json");
-            });
+
 }
 
 // ============================================================

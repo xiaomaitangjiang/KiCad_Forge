@@ -459,10 +459,8 @@ export function SettingsModal({ settings, setSettings, compLibraries, loadCompLi
                 <UtilBox title={t('settings.tools')} desc="">
                   <div className="settings-util-tools">
                     {[
-                      ['rules', t('sidebar.rules')],
                       ['plugins', t('sidebar.plugins')],
                       ['compTypes', t('sidebar.componentTypesMenu')],
-                      ['pkgTypes', t('sidebar.packageTypes')],
                     ].map(([key, label]) => (
                       <button key={key} type="button" className="btn btn-sm"
                         onClick={() => { if (!inline) onClose(); onOpenTool(key) }}>{label}</button>
@@ -528,19 +526,6 @@ function UtilBox({ title, desc, children }) {
   </div>
 }
 
-// ---- Rules Modal ----
-export function RulesModal({ rules, onClose }) {
-  const { t } = useTranslation()
-  return (
-    <Modal title={t('rules.title')} onClose={onClose}>
-      <div className="rules-list">
-        {rules.map((r,i)=>(<div key={i} className="rule-item"><div className="rule-name">{r.name}</div><div className="rule-arrow">→</div><div className="rule-target">{r.target}</div><div className="rule-confidence">{r.confidence}%</div></div>))}
-        {rules.length===0 && <p style={{color:'var(--text3)',textAlign:'center',padding:20}}>{t('rules.noRules')}</p>}
-      </div>
-      <p style={{fontSize:11,color:'var(--text2)',marginTop:12}}>{t('rules.editHint')}</p>
-    </Modal>
-  )
-}
 
 // ---- Plugins Modal ----
 // The legacy Python action interface is gone; this only manages plugin state.
@@ -711,16 +696,11 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
 }
 
 // ---- Type Modal ----
-// showCategory（封装类型）：名称/分类的原有行为不变，不加元件类型字段；
-// showIcon（元件类型）：条目用同一份类型配置的图标/颜色 + 编辑入口，
-// 新增走同一张编辑器（name/icon/color），删除在内置条目上禁用。
 export function TypeModal({
-  title, items, onClose, onAdd, onRemove, onSave, showIcon, showCategory,
+  title, items, onClose, onRemove, onSave,
   loading, loadError, stale, onRetryLoad, canWrite = true,
   onOpenMatching, inline = false,
 }) {
-  const [newName, setNewName] = useState('')
-  const [newCat, setNewCat] = useState('Other')
   const [query, setQuery] = useState('')
   const [editor, setEditor] = useState(null)   // null | { mode, entry }
   const [pendingRemove, setPendingRemove] = useState('')
@@ -759,12 +739,6 @@ export function TypeModal({
     if (editor) { closeEditor(); return }
     onClose()
   }, [editor, closeEditor, onClose])
-
-  function handleAdd() {
-    if (writeBlocked || !newName.trim()) return
-    onAdd(showCategory ? [newName.trim(), newCat] : [newName.trim()])
-    setNewName('')
-  }
 
   async function handleRemove(item) {
     if (writeBlocked || removeLock.current) return   // 删除期间冻结重复操作
@@ -825,18 +799,15 @@ export function TypeModal({
       <div className="rules-list">
         {filter && list.length === 0 && <p className="matching-hint">{t('types.noSearchResults')}</p>}
         {list.map((item,i)=>(<div key={item.id || i} className="rule-item" data-testid={item.id ? `type-row-${item.id}` : undefined}>
-          {showIcon&&<span className="type-icon" aria-hidden="true"
-            style={item.color?{color:item.color,fontSize:16,width:24}:{fontSize:16,width:24}}>{item.icon||'○'}</span>}
+          <span className="type-icon" aria-hidden="true"
+            style={item.color?{color:item.color,fontSize:16,width:24}:{fontSize:16,width:24}}>{item.icon||'○'}</span>
           <span className="rule-name">{item.name}</span>
-          {showCategory&&<span style={{fontSize:11,color:'var(--text2)'}}>{item.category}</span>}
-          {showIcon&&(
-            <button type="button" className="icon-btn type-edit"
+          <button type="button" className="icon-btn type-edit"
               aria-label={`${t('types.edit')} ${item.name||''}`} title={t('types.edit')}
               disabled={!!pendingRemove || writeBlocked || editorBusy}
               onClick={()=>setEditor({ mode:'edit', entry:item })}>
               <Icon name="edit" size={13} />
           </button>
-          )}
           <button type="button" className="icon-btn icon-btn-danger type-remove"
             aria-label={`${t('types.remove')} ${item.name||''}`}
             title={item.builtin ? t('types.builtinUndeletable') : t('types.remove')}
@@ -847,22 +818,11 @@ export function TypeModal({
         </div>))}
       </div>
       <div style={{display:'flex',gap:8,marginTop:16}}>
-        {showIcon && onOpenMatching && <button className="btn-ghost" disabled={!!pendingRemove || editorBusy}
+        {onOpenMatching && <button className="btn-ghost" disabled={!!pendingRemove || editorBusy}
           onClick={onOpenMatching}>{t('classifying.matchingRules')}</button>}
-        {showIcon ? (
-          <button className="btn-primary" data-testid="type-add-open"
-            style={{padding:'6px 14px',fontSize:12}} disabled={!!pendingRemove || writeBlocked || editorBusy}
-            onClick={()=>setEditor({ mode:'add' })}>{t('types.add')}</button>
-        ) : (
-          <>
-            <input placeholder={t('types.newTypePlaceholder')} value={newName}
-              onChange={e=>setNewName(e.target.value)} onKeyDown={e=>e.key==='Enter'&&handleAdd()}
-              style={{flex:1,padding:'6px 10px',border:'1px solid var(--sep)',borderRadius:6,fontSize:12,background:'var(--bg)',color:'var(--text)'}}/>
-            {showCategory&&<select className="kf-select" value={newCat} onChange={e=>setNewCat(e.target.value)}>
-              <option>Other</option><option>SMD Chip</option><option>SMD IC</option><option>Through-hole</option><option>Connector</option></select>}
-            <button className="btn-primary" style={{padding:'6px 14px',fontSize:12}} onClick={handleAdd}>{t('types.add')}</button>
-          </>
-        )}
+        <button className="btn-primary" data-testid="type-add-open"
+          style={{padding:'6px 14px',fontSize:12}} disabled={!!pendingRemove || writeBlocked || editorBusy}
+          onClick={()=>setEditor({ mode:'add' })}>{t('types.add')}</button>
       </div>
       <p style={{fontSize:11,color:'var(--text2)',marginTop:8}}>{t('types.saveHint')}</p>
       {editor && (
@@ -1095,16 +1055,10 @@ export function ClassifyResultModal({ result, refresh, onRetryRefresh, onClose }
         {rows.map((r, i) => (
           <div key={i} className="search-popover-item">
             <span className="search-popover-name">{r.name}</span>
-            {r.library && <span className="search-popover-extra">{r.library}</span>}
             {r.type && <span className="search-popover-extra">{r.type}</span>}
             {r.write_status && <span className="search-popover-extra" data-write-status={r.write_status}>
               {writeStatuses.includes(r.write_status) ? t(`classifying.writeStatus.${r.write_status}`) : r.write_status}</span>}
             {(r.write_reason || r.reason) && <span className="search-popover-extra">{r.write_reason || r.reason}</span>}
-            {r.confidence != null && (
-              <span className="search-popover-extra">
-                {t('inspector.confidence')}: {fmtConfidence(r.confidence)}
-              </span>
-            )}
           </div>
         ))}
       </div>
@@ -1164,12 +1118,6 @@ export function SymbolMatchModal({ symbol, matches, onClose, onPick }) {
   )
 }
 
-// 0-1 scale doubles → percent, otherwise assume already 0-100
-function fmtConfidence(c) {
-  const n = Number(c)
-  if (!Number.isFinite(n)) return '—'
-  return n > 1 ? `${Math.round(n)}%` : `${Math.round(n * 100)}%`
-}
 
 // ---- Two-step Delete Library Confirmation ----
 // request.kind: 'symbol'    → symbol library (.kicad_sym); unregister by

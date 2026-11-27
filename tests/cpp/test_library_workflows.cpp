@@ -1,7 +1,5 @@
 #include <doctest/doctest.h>
 #include "../support/test_environment.h"
-#include "classifier/rule_engine.h"
-#include "classifier/rule_loader.h"
 #include "classifier/type_matching.h"
 #include "core/db/database.h"
 #include "core/db/source_key.h"
@@ -86,9 +84,7 @@ int audit_scalar_int(storage::Database& db, const std::string& sql);
 struct RegistrySnapshot
 {
     std::vector<core::TypeEntry> components = core::TypeRegistry::instance().component_types();
-    std::vector<core::TypeEntry> packages = core::TypeRegistry::instance().package_types();
     std::string component_path = core::TypeRegistry::instance().component_types_path();
-    std::string package_path = core::TypeRegistry::instance().package_types_path();
     ~RegistrySnapshot()
     {
         auto dump = [](const std::vector<core::TypeEntry>& entries)
@@ -101,7 +97,6 @@ struct RegistrySnapshot
                 item["name"] = entry.name;
                 item["icon"] = entry.icon;
                 item["color"] = entry.color;
-                item["category"] = entry.category;
                 array.push_back(std::move(item));
             }
             nlohmann::json root;
@@ -110,9 +105,7 @@ struct RegistrySnapshot
         };
         auto& registry = core::TypeRegistry::instance();
         registry.load_component_types_json(dump(components));
-        registry.load_package_types_json(dump(packages));
         registry.bind_component_types_path(component_path);
-        registry.bind_package_types_path(package_path);
     }
 };
 
@@ -3167,7 +3160,7 @@ std::string fix02_insert_symbol(storage::Database& db, const std::string& librar
     return inserted->id();
 }
 
-/// 给符号补 n 个引脚（分类规则会看引脚数）
+/// 给符号补 n 个引脚（构造真实符号形态；类型匹配不看引脚数）
 void fix02_add_pins(core::Symbol& part, int count)
 {
     for (int i = 1; i <= count; ++i)
@@ -5573,7 +5566,6 @@ std::string fix04_types_json(const std::vector<core::TypeEntry>& entries)
         item["name"] = entry.name;
         item["icon"] = entry.icon;
         item["color"] = entry.color;
-        item["category"] = entry.category;
         array.push_back(std::move(item));
     }
     return array.dump();
@@ -5600,109 +5592,102 @@ void fix04_run_together(First first, Second second)
 }
 }  // namespace
 
+TEST_CASE_FIXTURE(LibraryFixture, "Legacy package types survive ordinary symbol and footprint edits")
+{
+    const auto sym = symbol();
+    auto session = db->session();
+    storage::SymbolRepository symbols(session);
+    auto row = symbols.find_by_id(sym.id());
+    REQUIRE(row.has_value());
+    row->package_type_id = "legacy:through-hole";
+    REQUIRE(symbols.update(*row).has_value());
+    row = symbols.find_by_id(sym.id());
+    REQUIRE(row.has_value());
+    CHECK(row->package_type_id == "legacy:through-hole");
+    row->set_description("Edited symbol");
+    REQUIRE(symbols.update(*row).has_value());
+    CHECK(symbols.find_by_id(sym.id())->package_type_id == "legacy:through-hole");
+
+    storage::FootprintRepository footprints(session);
+    core::Footprint footprint;
+    footprint.set_name("ExistingPackage");
+    footprint.package_type_id = "legacy:smd";
+    auto inserted = footprints.insert(footprint);
+    REQUIRE(inserted.has_value());
+    auto saved = footprints.find_by_id(inserted->id());
+    REQUIRE(saved.has_value());
+    CHECK(saved->package_type_id == "legacy:smd");
+    saved->set_description("Edited footprint");
+    REQUIRE(footprints.update(*saved).has_value());
+    CHECK(footprints.find_by_id(saved->id())->package_type_id == "legacy:smd");
+}
+
 TEST_CASE_FIXTURE(LibraryFixture, "FIX04 a blocked type file write fails without touching memory or the file")
 {
     RegistrySnapshot restore;
     auto& reg = core::TypeRegistry::instance();
     auto comp = temp.path() / "fix04_fault_comp.json";
-    auto pkg = temp.path() / "fix04_fault_pkg.json";
     write(comp, R"({"types":[{"id":"CompKeep","name":"CompKeep","icon":"c","color":"#111"}]})");
-    write(pkg, R"({"types":[{"id":"PkgKeep","name":"PkgKeep","category":"Other"}]})");
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
 
     std::string comp_bytes = read(comp);
-    std::string pkg_bytes = read(pkg);
     std::string comp_json = fix04_types_json(reg.component_types());
-    std::string pkg_json = fix04_types_json(reg.package_types());
 
     SUBCASE("the temp file path is occupied")
     {
         fs::create_directories(comp.string() + ".tmp");
-        fs::create_directories(pkg.string() + ".tmp");
     }
     SUBCASE("the target path is a directory")
     {
         auto blocked = temp.path() / "fix04_blocked_dir";
         fs::create_directories(blocked);
         reg.bind_component_types_path(blocked.string());
-        reg.bind_package_types_path(blocked.string());
     }
 
-    // 故障态：六种持久化变更都要报错，且内存与磁盘一个字节都不动
+    // 故障态：三种持久化变更都要报错，且内存与磁盘一个字节都不动
     core::TypeEntry new_comp;
     new_comp.name = "FaultComp";
-    core::TypeEntry new_pkg;
-    new_pkg.name = "FaultPkg";
-    new_pkg.category = "Other";
     core::TypePatch rename_comp;
     rename_comp.name = "CompRenamed";
-    core::TypePatch rename_pkg;
-    rename_pkg.name = "PkgRenamed";
 
     CHECK_FALSE(reg.add_component_type_persistent(new_comp).has_value());
     CHECK_FALSE(reg.update_component_type_persistent("CompKeep", rename_comp).has_value());
     CHECK_FALSE(reg.remove_component_type_persistent("CompKeep").has_value());
-    CHECK_FALSE(reg.add_package_type_persistent(new_pkg).has_value());
-    CHECK_FALSE(reg.update_package_type_persistent("PkgKeep", rename_pkg).has_value());
-    CHECK_FALSE(reg.remove_package_type_persistent("PkgKeep").has_value());
 
     CHECK(fix04_types_json(reg.component_types()) == comp_json);
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
     CHECK(read(comp) == comp_bytes);
-    CHECK(read(pkg) == pkg_bytes);
     // 索引与定义一致：失败后没有半新半旧的 map
     CHECK(reg.find_component("CompKeep").has_value());
-    CHECK(reg.find_package("PkgKeep").has_value());
     CHECK_FALSE(reg.find_component("FaultComp").has_value());
     CHECK_FALSE(reg.find_component("CompRenamed").has_value());
     CHECK_FALSE(reg.component_by_name("CompRenamed").has_value());
     CHECK(reg.component_by_name("CompKeep").has_value());
-    CHECK_FALSE(reg.find_package("PkgRenamed").has_value());
 
     // 解除故障：同样的操作必须成功并真的落盘
     if (fs::exists(comp.string() + ".tmp"))
     {
         fs::remove_all(comp.string() + ".tmp");
-        fs::remove_all(pkg.string() + ".tmp");
     }
     reg.bind_component_types_path(comp.string());
-    reg.bind_package_types_path(pkg.string());
 
     auto added_comp = reg.add_component_type_persistent(new_comp);
     REQUIRE(added_comp.has_value());
-    auto added_pkg = reg.add_package_type_persistent(new_pkg);
-    REQUIRE(added_pkg.has_value());
     REQUIRE(reg.update_component_type_persistent("CompKeep", rename_comp).has_value());
-    REQUIRE(reg.update_package_type_persistent("PkgKeep", rename_pkg).has_value());
     REQUIRE(reg.remove_component_type_persistent(*added_comp).has_value());
-    REQUIRE(reg.remove_package_type_persistent(*added_pkg).has_value());
 
     CHECK(read(comp) != comp_bytes);
-    CHECK(read(pkg) != pkg_bytes);
     std::string expected_comp = fix04_types_json(reg.component_types());
-    std::string expected_pkg = fix04_types_json(reg.package_types());
 
     // 重启等价：换掉内存再从文件读回来，必须一致
     reg.load_component_types_json(R"({"types":[{"name":"Reset"}]})");
-    reg.load_package_types_json(R"({"types":[{"name":"ResetPkg"}]})");
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
     CHECK(fix04_types_json(reg.component_types()) == expected_comp);
-    CHECK(fix04_types_json(reg.package_types()) == expected_pkg);
-    // CompRenamed/PkgRenamed 是 name：改名只动名字，ID 仍是原来的 CompKeep/PkgKeep
     auto renamed_comp = reg.find_component("CompKeep");
     REQUIRE(renamed_comp.has_value());
     CHECK(renamed_comp->name == "CompRenamed");
     CHECK(reg.component_by_name("CompRenamed").has_value());
     CHECK_FALSE(reg.component_by_name("CompKeep").has_value());
-    auto renamed_pkg = reg.find_package("PkgKeep");
-    REQUIRE(renamed_pkg.has_value());
-    CHECK(renamed_pkg->name == "PkgRenamed");
-    CHECK(reg.package_by_name("PkgRenamed").has_value());
-    CHECK_FALSE(reg.package_by_name("PkgKeep").has_value());
     CHECK_FALSE(reg.find_component("FaultComp").has_value());
-    CHECK_FALSE(reg.find_package("FaultPkg").has_value());
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "FIX04 a type update distinguishes omitted fields from explicit empty")
@@ -5765,12 +5750,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 concurrent persistent type mutations ke
 {
     RegistrySnapshot restore;
     auto& reg = core::TypeRegistry::instance();
-    auto comp = temp.path() / "fix04_thread_comp.json";
-    auto pkg = temp.path() / "fix04_thread_pkg.json";
+    const auto comp = temp.path() / "fix04_thread_comp.json";
     write(comp, R"({"types":[{"name":"CompBase"}]})");
-    write(pkg, R"({"types":[{"name":"PkgBase","category":"Other"}]})");
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
 
     // RaceOne/RaceTwo 是 name；真实的 ID 由持久化入口生成（make_custom_id），
     // 断言必须用返回的 ID，不能拿名字当 ID 查
@@ -5811,52 +5793,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 concurrent persistent type mutations ke
     CHECK(race_two->name == "RaceTwo");
     CHECK(reg.component_by_name("RaceOne").has_value());
     CHECK(reg.component_by_name("RaceTwo").has_value());
-
-    // 两种 kind 各自并发：两份文件都要留下各自的条目（同样按返回的 ID 查）
-    std::string thread_comp_id;
-    std::string thread_pkg_id;
-    fix04_run_together(
-        [&]
-        {
-            core::TypeEntry entry;
-            entry.name = "ThreadComp";
-            auto added = reg.add_component_type_persistent(entry);
-            first_ok = added.has_value();
-            if (added) thread_comp_id = *added;
-        },
-        [&]
-        {
-            core::TypeEntry entry;
-            entry.name = "ThreadPkg";
-            entry.category = "Other";
-            auto added = reg.add_package_type_persistent(entry);
-            second_ok = added.has_value();
-            if (added) thread_pkg_id = *added;
-        });
-    CHECK(first_ok);
-    CHECK(second_ok);
-    CHECK_FALSE(thread_comp_id.empty());
-    CHECK_FALSE(thread_pkg_id.empty());
-
-    reg.load_component_types_json(R"({"types":[{"name":"Reset"}]})");
-    reg.load_package_types_json(R"({"types":[{"name":"ResetPkg"}]})");
-    REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
-    for (const auto& id : {race_one_id, race_two_id, thread_comp_id})
-    {
-        auto found = reg.find_component(id);
-        REQUIRE(found.has_value());
-    }
-    auto thread_comp = reg.find_component(thread_comp_id);
-    REQUIRE(thread_comp.has_value());
-    CHECK(thread_comp->name == "ThreadComp");
-    CHECK(reg.component_by_name("RaceOne").has_value());
-    CHECK(reg.component_by_name("RaceTwo").has_value());
-    CHECK(reg.component_by_name("ThreadComp").has_value());
-    auto thread_pkg = reg.find_package(thread_pkg_id);
-    REQUIRE(thread_pkg.has_value());
-    CHECK(thread_pkg->name == "ThreadPkg");
-    CHECK(reg.package_by_name("ThreadPkg").has_value());
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "FIX04 malformed type files are rejected whole and never become the save target")
@@ -5868,7 +5804,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 malformed type files are rejected whole
     REQUIRE(reg.load_component_types(good.string()));
     std::string good_bytes = read(good);
     std::string comp_json = fix04_types_json(reg.component_types());
-    std::string pkg_json = fix04_types_json(reg.package_types());
 
     // 字段类型不对：整份文件拒绝，不能只丢这一条（旧实现直接抛出/悄悄丢条目）
     auto broken = temp.path() / "fix04_broken.json";
@@ -5881,11 +5816,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 malformed type files are rejected whole
     CHECK(reg.component_types_path() == good.string());
     CHECK(read(broken) == broken_bytes);
 
-    auto bad_pkg = temp.path() / "fix04_bad_pkg.json";
-    write(bad_pkg, R"({"types":[{"name":"P1","category":"Other"},{"id":"P2","name":"P2","category":9}]})");
-    CHECK_FALSE(reg.load_package_types(bad_pkg.string()));
-    CHECK_FALSE(reg.find_package("P1").has_value());
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
 
     // 文件缺失：记住路径（首次保存要能落在那里），内存保持不动
     auto fresh = temp.path() / "fix04_missing.json";
@@ -5913,57 +5843,34 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 a directory instead of a type file keep
     RegistrySnapshot restore;
     auto& reg = core::TypeRegistry::instance();
     auto good_comp = temp.path() / "fix04_dir_good_comp.json";
-    auto good_pkg = temp.path() / "fix04_dir_good_pkg.json";
     write(good_comp, R"({"types":[{"id":"CompKeep","name":"CompKeep","icon":"c","color":"#111"}]})");
-    write(good_pkg, R"({"types":[{"id":"PkgKeep","name":"PkgKeep","category":"Other"}]})");
     REQUIRE(reg.load_component_types(good_comp.string()));
-    REQUIRE(reg.load_package_types(good_pkg.string()));
     std::string comp_bytes = read(good_comp);
-    std::string pkg_bytes = read(good_pkg);
     std::string comp_json = fix04_types_json(reg.component_types());
-    std::string pkg_json = fix04_types_json(reg.package_types());
 
     // 目录冒充类型文件：读取失败不是「文件缺失」，保存目标必须留在原来的好文件上
     auto bad_comp = temp.path() / "fix04_dir_bad_comp.json";
-    auto bad_pkg = temp.path() / "fix04_dir_bad_pkg.json";
     fs::create_directories(bad_comp);
-    fs::create_directories(bad_pkg);
     CHECK_FALSE(reg.load_component_types(bad_comp.string()));
-    CHECK_FALSE(reg.load_package_types(bad_pkg.string()));
     CHECK(reg.component_types_path() == good_comp.string());
-    CHECK(reg.package_types_path() == good_pkg.string());
     CHECK(fix04_types_json(reg.component_types()) == comp_json);
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
 
     // 保存仍落旧 good 文件，两个坏目录一个字节都不动
     core::TypeEntry comp_entry;
     comp_entry.name = "AfterDirComp";
     auto comp_id = reg.add_component_type_persistent(comp_entry);
     REQUIRE(comp_id.has_value());
-    core::TypeEntry pkg_entry;
-    pkg_entry.name = "AfterDirPkg";
-    pkg_entry.category = "Other";
-    auto pkg_id = reg.add_package_type_persistent(pkg_entry);
-    REQUIRE(pkg_id.has_value());
 
     CHECK(read(good_comp) != comp_bytes);
-    CHECK(read(good_pkg) != pkg_bytes);
     CHECK(fs::is_directory(bad_comp));
-    CHECK(fs::is_directory(bad_pkg));
     CHECK(fs::is_empty(bad_comp));
-    CHECK(fs::is_empty(bad_pkg));
 
     // 重载 old good 文件：新条目按生成 ID 与名字都能查到，旧条目仍在
     reg.load_component_types_json(R"({"types":[{"name":"Reset"}]})");
-    reg.load_package_types_json(R"({"types":[{"name":"ResetPkg"}]})");
     REQUIRE(reg.load_component_types(good_comp.string()));
-    REQUIRE(reg.load_package_types(good_pkg.string()));
     CHECK(reg.find_component(*comp_id).has_value());
     CHECK(reg.component_by_name("AfterDirComp").has_value());
-    CHECK(reg.find_package(*pkg_id).has_value());
-    CHECK(reg.package_by_name("AfterDirPkg").has_value());
     CHECK(reg.find_component("CompKeep").has_value());
-    CHECK(reg.find_package("PkgKeep").has_value());
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced types and a failed reference query")
@@ -5971,11 +5878,8 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced ty
     RegistrySnapshot restore;
     auto& reg = core::TypeRegistry::instance();
     auto comp = temp.path() / "fix04_del_comp.json";
-    auto pkg = temp.path() / "fix04_del_pkg.json";
     write(comp, R"({"types":[{"name":"CompBase"}]})");
-    write(pkg, R"({"types":[{"name":"PkgBase","category":"Other"}]})");
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
     // 小注册表重载后，局部匹配配置也换成合法的空表并重载：
     // 种子规则引用的内置类型已不在案，删除入口传入的 store 必须与当前注册表一致。
     // u04a_config 定义在文件后段，这里直接写符合 schema 的 JSON。
@@ -5986,25 +5890,10 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced ty
     comp_entry.name = "Deletable";
     auto comp_id = reg.add_component_type_persistent(comp_entry);
     REQUIRE(comp_id.has_value());
-    core::TypeEntry pkg_entry;
-    pkg_entry.name = "DeletablePkg";
-    pkg_entry.category = "Other";
-    auto pkg_id = reg.add_package_type_persistent(pkg_entry);
-    REQUIRE(pkg_id.has_value());
 
     auto sym = symbol();
-    {
-        auto session = db->session();
-        storage::SymbolRepository repo(session);
-        auto row = repo.find_by_id(sym.id());
-        REQUIRE(row.has_value());
-        row->package_type_id = *pkg_id;
-        REQUIRE(repo.update(*row).has_value());
-    }
     std::string comp_bytes = read(comp);
-    std::string pkg_bytes = read(pkg);
     std::string comp_json = fix04_types_json(reg.component_types());
-    std::string pkg_json = fix04_types_json(reg.package_types());
 
     // 引用查询被打断：这是错误，不是"0 引用"，必须拒绝删除
     static int progress_calls = 0;
@@ -6019,25 +5908,17 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced ty
                                  },
                                  &progress_calls);
     }
-    auto interrupted = api::remove_package_type(*db, *pkg_id);
+    auto interrupted = api::remove_component_type(*db, *comp_id, &matching_store);
     {
         auto session = db->session();
         sqlite3_progress_handler(session.handle(), 0, nullptr, nullptr);
     }
     CHECK(progress_calls > 0);
     CHECK_FALSE(interrupted.has_value());
-    CHECK(reg.find_package(*pkg_id).has_value());
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
-    CHECK(read(pkg) == pkg_bytes);
 
-    // symbols.package_type 引用（footprints 里没有）：照样拒删，并回报引用数
-    auto referenced = api::remove_package_type(*db, *pkg_id);
-    REQUIRE(referenced.has_value());
-    CHECK_FALSE(referenced->removed);
-    CHECK(referenced->references == 1);
-    CHECK(reg.find_package(*pkg_id).has_value());
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
-    CHECK(read(pkg) == pkg_bytes);
+    CHECK(reg.find_component(*comp_id).has_value());
+    CHECK(fix04_types_json(reg.component_types()) == comp_json);
+    CHECK(read(comp) == comp_bytes);
 
     // 元件类型看 symbols.component_type
     {
@@ -6068,25 +5949,17 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced ty
         auto row = repo.find_by_id(sym.id());
         REQUIRE(row.has_value());
         row->component_type_id.clear();
-        row->package_type_id.clear();
         REQUIRE(repo.update(*row).has_value());
     }
     auto comp_removed = api::remove_component_type(*db, *comp_id, &matching_store);
     REQUIRE(comp_removed.has_value());
     CHECK(comp_removed->removed);
     CHECK(comp_removed->references == 0);
-    auto pkg_removed = api::remove_package_type(*db, *pkg_id);
-    REQUIRE(pkg_removed.has_value());
-    CHECK(pkg_removed->removed);
     CHECK_FALSE(reg.find_component(*comp_id).has_value());
-    CHECK_FALSE(reg.find_package(*pkg_id).has_value());
 
     std::string comp_after = fix04_types_json(reg.component_types());
-    std::string pkg_after = fix04_types_json(reg.package_types());
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
     CHECK(fix04_types_json(reg.component_types()) == comp_after);
-    CHECK(fix04_types_json(reg.package_types()) == pkg_after);
 }
 
 // ============================================================
@@ -10355,7 +10228,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
     auto& registry = core::TypeRegistry::instance();
     registry.bind_component_types_path((temp.path() / "component_types.json").string());
     auto added = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Field", "", "", ""});
+        core::TypeEntry{"", "U04B2Field", "", ""});
     REQUIRE(added.has_value());
     const std::string custom = *added;
 
@@ -10536,7 +10409,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
     auto& registry = core::TypeRegistry::instance();
     registry.bind_component_types_path((temp.path() / "component_types.json").string());
     auto added = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Update", "", "", ""});
+        core::TypeEntry{"", "U04B2Update", "", ""});
     REQUIRE(added.has_value());
     const std::string custom = *added;
 
@@ -10747,10 +10620,10 @@ TEST_CASE_FIXTURE(LibraryFixture,
     registry.bind_component_types_path((temp.path() / "component_types.json").string());
     // 两个不同的 custom：一个作为受保护类型，一个作为规则命中的 matched_target
     auto kept = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Keep", "", "", ""});
+        core::TypeEntry{"", "U04B2Keep", "", ""});
     REQUIRE(kept.has_value());
     auto aim = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Aim", "", "", ""});
+        core::TypeEntry{"", "U04B2Aim", "", ""});
     REQUIRE(aim.has_value());
 
     std::string script = LCSC01_STUB_PLUGIN_PY;
@@ -11968,7 +11841,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a held snapshot keeps its type references 
 {
     // 注册一个自定义类型：没有推荐库规则的类型也能被引用
     auto added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04Selector", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04Selector", "", ""});
     REQUIRE(added.has_value());
     const std::string selector = *added;
     CHECK(selector.starts_with("custom:"));
@@ -12128,11 +12001,11 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A exception only type references are protect
 {
     // 两个自定义类型只被 exceptions 引用：规则里一个都不出现，所以保护只能来自特例
     auto enabled_added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04ExceptionOnly", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04ExceptionOnly", "", ""});
     REQUIRE(enabled_added.has_value());
     const std::string enabled_only = *enabled_added;
     auto disabled_added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04DisabledOnly", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04DisabledOnly", "", ""});
     REQUIRE(disabled_added.has_value());
     const std::string disabled_only = *disabled_added;
     CHECK(enabled_only != disabled_only);
@@ -12209,7 +12082,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A exception only type references are protect
 TEST_CASE_FIXTURE(U04AFixture, "U04-A repeated snapshot leases expire on their own when dropped")
 {
     auto added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04DroppedLease", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04DroppedLease", "", ""});
     REQUIRE(added.has_value());
     const std::string custom = *added;
 
@@ -12297,7 +12170,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A business snapshot acquisition is atomic wi
 
     // 正常临时 load：可以取得快照，并且这次领取登记了 lease
     auto added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04Business", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04Business", "", ""});
     REQUIRE(added.has_value());
     const std::string business = *added;
     const std::string first = u04a_config(
@@ -13543,12 +13416,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 classification uses the matching confi
                 decision.reason);
     REQUIRE(decision.status == classifier::MatchStatus::Matched);
     REQUIRE(decision.type_id == "custom:selector");
-
-    // 对照证据：旧的推荐库引擎对这个输入没有结论（0 pins 不会被偷偷当成 2 pins）
-    classifier::RuleEngine legacy(classifier::RuleLoader::default_rules());
-    const auto legacy_results = legacy.evaluate_symbol(before);
-    MESSAGE("legacy recommendations: ", legacy_results.size());
-    REQUIRE(legacy_results.empty());   // 前提：旧推荐库对这个输入没有结论
 
     services::ClassificationService service(db.get(), &matching_store);
 
@@ -15707,14 +15574,11 @@ std::vector<std::string> u04b2_registry_type_ids(const std::vector<core::TypeEnt
 }  // namespace
 
 TEST_CASE_FIXTURE(LibraryFixture,
-                  "U04-B2 deletion: unhealthy and unloaded config blocks component deletion but "
-                  "leaves package deletion independent")
+                  "U04-B2 deletion: unhealthy and unloaded config blocks component deletion")
 {
     auto& reg = core::TypeRegistry::instance();
     const fs::path comp_file = temp.path() / "u04b2_sick_comp_types.json";
-    const fs::path pkg_file = temp.path() / "u04b2_sick_pkg_types.json";
     reg.bind_component_types_path(comp_file.string());
-    reg.bind_package_types_path(pkg_file.string());
 
     core::TypeEntry comp_entry;
     comp_entry.name = "U04B2SickComp";
@@ -15724,17 +15588,9 @@ TEST_CASE_FIXTURE(LibraryFixture,
     REQUIRE(comp_added.has_value());
     const std::string comp_id = *comp_added;
 
-    core::TypeEntry pkg_entry;
-    pkg_entry.name = "U04B2SickPkg";
-    auto pkg_added = reg.add_package_type_persistent(pkg_entry);
-    if (!pkg_added)
-        MESSAGE("add package failed: ", pkg_added.error().format_message());
-    REQUIRE(pkg_added.has_value());
-    const std::string pkg_id = *pkg_added;
 
     // 前提：目标真实在案（不能用失效路径/不存在的 type 产生假绿）、DB 层零符号引用
     REQUIRE(reg.find_component(comp_id).has_value());
-    REQUIRE(reg.find_package(pkg_id).has_value());
     {
         auto session = db->session();
         auto symbols = storage::SymbolRepository(session).count_by_component_type(comp_id);
@@ -15770,9 +15626,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
     if (fs::exists(bad_config))
         bad_bytes = read(bad_config);
     const std::string comp_bytes_before = read(comp_file);
-    const std::string pkg_bytes_before = read(pkg_file);
     const std::string comp_json_before = fix04_types_json(reg.component_types());
-    const std::string pkg_json_before = fix04_types_json(reg.package_types());
 
     // 坏/未 load 配置不能被当成「0 引用」放行删除：真实入口必须 Result error 且理由指明匹配配置
     auto blocked = api::remove_component_type(*db, comp_id, &sick_store);
@@ -15796,40 +15650,13 @@ TEST_CASE_FIXTURE(LibraryFixture,
         CHECK(*symbols == 0);
     }
 
-    // 同一个坏状态下，封装类型删除不依赖匹配配置健康度：真实成功并持久移除
-    auto pkg_removed = api::remove_package_type(*db, pkg_id);
-    if (!pkg_removed)
-        MESSAGE("remove package failed: ", pkg_removed.error().format_message());
-    REQUIRE(pkg_removed.has_value());
-    CHECK(pkg_removed->removed);
-    CHECK(pkg_removed->references == 0);
-    CHECK_FALSE(pkg_removed->matching_referenced);
-
-    CHECK_FALSE(reg.find_package(pkg_id).has_value());
-    CHECK(read(pkg_file) != pkg_bytes_before);
-    auto pkg_file_ids = u04b2_file_type_ids(pkg_file);
-    CHECK(std::find(pkg_file_ids.begin(), pkg_file_ids.end(), pkg_id) == pkg_file_ids.end());
-    auto pkg_registry_ids = u04b2_registry_type_ids(reg.package_types());
-    std::sort(pkg_file_ids.begin(), pkg_file_ids.end());
-    std::sort(pkg_registry_ids.begin(), pkg_registry_ids.end());
-    CHECK(pkg_file_ids == pkg_registry_ids);
-
-    // 封装删除同样不碰元件侧与匹配配置
-    CHECK(reg.find_component(comp_id).has_value());
-    CHECK(read(comp_file) == comp_bytes_before);
-    if (!good_bytes.empty())
-        CHECK(read(good_config) == good_bytes);
-    if (!bad_bytes.empty())
-        CHECK(read(bad_config) == bad_bytes);
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 deletion: healthy unreferenced custom types remain deletable")
 {
     auto& reg = core::TypeRegistry::instance();
     const fs::path comp_file = temp.path() / "u04b2_free_comp_types.json";
-    const fs::path pkg_file = temp.path() / "u04b2_free_pkg_types.json";
     reg.bind_component_types_path(comp_file.string());
-    reg.bind_package_types_path(pkg_file.string());
 
     core::TypeEntry comp_entry;
     comp_entry.name = "U04B2FreeComp";
@@ -15839,13 +15666,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 deletion: healthy unreferenced custom 
     REQUIRE(comp_added.has_value());
     const std::string comp_id = *comp_added;
 
-    core::TypeEntry pkg_entry;
-    pkg_entry.name = "U04B2FreePkg";
-    auto pkg_added = reg.add_package_type_persistent(pkg_entry);
-    if (!pkg_added)
-        MESSAGE("add package failed: ", pkg_added.error().format_message());
-    REQUIRE(pkg_added.has_value());
-    const std::string pkg_id = *pkg_added;
 
     // 前提：当前配置健康且不含 custom 引用（guard 直接确认，无引用目标的旧租约）、DB 零符号引用
     {
@@ -15854,7 +15674,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 deletion: healthy unreferenced custom 
             MESSAGE("guard failed: ", guard.error().format_message());
         REQUIRE(guard.has_value());
         CHECK_FALSE(guard->references(comp_id));
-        CHECK_FALSE(guard->references(pkg_id));
     }
     {
         auto session = db->session();
@@ -15882,22 +15701,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 deletion: healthy unreferenced custom 
     std::sort(comp_file_ids.begin(), comp_file_ids.end());
     std::sort(comp_registry_ids.begin(), comp_registry_ids.end());
     CHECK(comp_file_ids == comp_registry_ids);
-
-    auto pkg_removed = api::remove_package_type(*db, pkg_id);
-    if (!pkg_removed)
-        MESSAGE("remove package failed: ", pkg_removed.error().format_message());
-    REQUIRE(pkg_removed.has_value());
-    CHECK(pkg_removed->removed);
-    CHECK(pkg_removed->references == 0);
-    CHECK_FALSE(pkg_removed->matching_referenced);
-
-    CHECK_FALSE(reg.find_package(pkg_id).has_value());
-    auto pkg_file_ids = u04b2_file_type_ids(pkg_file);
-    CHECK(std::find(pkg_file_ids.begin(), pkg_file_ids.end(), pkg_id) == pkg_file_ids.end());
-    auto pkg_registry_ids = u04b2_registry_type_ids(reg.package_types());
-    std::sort(pkg_file_ids.begin(), pkg_file_ids.end());
-    std::sort(pkg_registry_ids.begin(), pkg_registry_ids.end());
-    CHECK(pkg_file_ids == pkg_registry_ids);
 
     // 健康删除路径不能动匹配配置原文
     CHECK(read(matching_config) == config_bytes_before);
@@ -19006,7 +18809,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
     auto& registry = core::TypeRegistry::instance();
     registry.bind_component_types_path((temp.path() / "component_types.json").string());
     auto added = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Noop", "", "", ""});
+        core::TypeEntry{"", "U04B2Noop", "", ""});
     REQUIRE(added.has_value());
     const std::string custom = *added;
     REQUIRE(matching_store.save(u04a_config(nlohmann::json::array()), 0).has_value());
@@ -19621,7 +19424,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API apply uses saved revision and chan
         CHECK(report.at("type_updated") == 2);
         CHECK(report.at("results") == report.at("details"));
         for (const auto& result : report.at("results"))
-            for (const auto* key : {"name", "library", "type_id", "type", "confidence"})
+            for (const auto* key : {"name", "type_id", "type"})
                 CHECK(result.contains(key));
     }
     CHECK(read(matching_config) == config_before);
@@ -19686,7 +19489,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API apply and legacy classify retain a
         CHECK(report.at("type_updated") == 500);
         CHECK(report.at("results") == report.at("details"));
         for (const auto& result : report.at("results"))
-            for (const auto* key : {"name", "library", "type_id", "type", "confidence"})
+            for (const auto* key : {"name", "type_id", "type"})
                 CHECK(result.contains(key));
     }
     CHECK(u04b1_count_symbols(*db, "component_type = 'Resistor'") == 500);

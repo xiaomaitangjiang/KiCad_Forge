@@ -126,6 +126,13 @@ def check_app(app, home, log_dir, platform="macosx"):
                     return json.load(response)
 
             require(isinstance(request("/api/status"), dict), "Installed status API failed")
+            matching = request("/api/component-type-matching")
+            require(matching.get("ok") is True and matching.get("has_snapshot") is True
+                    and matching.get("load_error") == "",
+                    "Installed matching seed configuration failed: " + str(matching))
+            types = request("/api/component-types")
+            require(isinstance(types, list) and any(item.get("id") == "Resistor" for item in types),
+                    "Installed component types seed failed: " + str(types))
             with opener.open(origin + "/", timeout=5) as response:
                 require(b"<html" in response.read().lower(), "Installed frontend is missing")
             plugins = request("/api/plugins")

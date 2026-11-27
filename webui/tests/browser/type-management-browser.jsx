@@ -26,6 +26,7 @@ import '../../src/App.css'
 import App from '../../src/App'
 import { ImportingModal, SettingsModal, TypeModal } from '../../src/components/Modals'
 import { setLoadingCallback } from '../../src/api'
+import { symbolPageResponse } from './symbol-page-fixture.js'
 import { useComponentTypes } from '../../src/hooks/useComponentTypes'
 import Sidebar from '../../src/components/Sidebar'
 import ActivityBar from '../../src/workbench/ActivityBar'
@@ -70,7 +71,6 @@ const BINDING = {
   footprint_status: 'unassigned', footprint_reference: '', footprint_reason: '',
   model_status: 'unassigned', footprint_id: '', model_id: '',
 }
-const PKG_TYPES = [{ id: 'SMD_0603', name: 'SMD_0603', category: 'SMD Chip', builtin: true }]
 
 // ============================================================
 // 受控假后端 + 按 pathname 分发的 fetch
@@ -85,7 +85,6 @@ function makeResponse(payload, status = 200) {
 
 const backend = {
   types: [],        // GET /api/component-types 的真实来源（写请求会改它）
-  pkgTypes: [],
   addSeq: 0,
 }
 
@@ -130,23 +129,6 @@ function applyComponentWrite(call) {
   return { status: 200, payload: { ok: false, error: 'Invalid' } }
 }
 
-function applyPackageWrite(call) {
-  const body = call.body || {}
-  if (body.action === 'add') {
-    if (!body.name) return { status: 200, payload: { ok: false, error: 'Type name must not be empty' } }
-    const id = `custom:pkg-${backend.pkgTypes.length + 1}`
-    backend.pkgTypes.push({ id, name: body.name, category: body.category || 'Other', builtin: false })
-    return { status: 200, payload: { ok: true, id } }
-  }
-  const target = backend.pkgTypes.find((t) => t.id === body.id)
-  if (!target) return { status: 200, payload: { ok: false, error: `Type not found: ${body.id}` } }
-  if (body.action === 'remove') {
-    if (target.builtin) return { status: 200, payload: { ok: false, error: 'Built-in types cannot be deleted' } }
-    backend.pkgTypes.splice(backend.pkgTypes.indexOf(target), 1)
-    return { status: 200, payload: { ok: true, id: body.id } }
-  }
-  return { status: 200, payload: { ok: false, error: 'Invalid' } }
-}
 
 const net = {
   calls: [],        // {path, method, body, search}
@@ -190,6 +172,13 @@ function payloadFor(method, path, call) {
   if (method === 'POST' && path === '/api/component-types') return applyComponentWrite(call)
   if (method === 'POST' && path === '/api/package-types') return applyPackageWrite(call)
   if (path.endsWith('/binding')) return { status: 200, payload: BINDING }
+  if (method === 'POST' && path === '/api/symbols/verify-selection') {
+    const rows = net.overrides.get('/api/symbols')?.(call)?.payload ?? [SYMBOL, LEGACY_SYMBOL]
+    return { status: 200, payload: { matched_ids: rows.filter(row => call.body.ids.includes(row.id)).map(row => row.id),
+      anchor_index: rows.some(row => row.id === call.body.anchor_id)
+        ? rows.findIndex(row => row.id === call.body.anchor_id) : null, locked_ids: [],
+      instance_id: 'fixture', data_revision: call.symbolRevision } }
+  }
   const table = {
     '/api/status': { symbols: 2, footprints: 0, models_3d: 0 },
     '/api/symbols': [SYMBOL, LEGACY_SYMBOL],
@@ -198,13 +187,11 @@ function payloadFor(method, path, call) {
     '/api/config': { active_component_library: '' },
     '/api/editing/history': { ok: true, can_undo: false, can_redo: false, undo: null, redo: null, entries: [] },
     '/api/plugins': [],
-    '/api/rules': [],
     '/api/check': [],
     '/api/automatch': [],
     '/api/footprints/search': [],
     '/api/models/search': [],
     '/api/component-types': backend.types,
-    '/api/package-types': backend.pkgTypes,
     '/api/import-status': { importing: false, symbols: 1, footprints: 0 },
   }
   if (!(path in table)) return null
@@ -212,6 +199,7 @@ function payloadFor(method, path, call) {
 }
 
 function installFetch() {
+  let symbolRevision = 0
   window.fetch = (input, init = {}) => {
     const raw = typeof input === 'string' ? input : String(input?.url || input)
     const url = new URL(raw, location.origin)
@@ -221,6 +209,9 @@ function installFetch() {
     try { body = init.body ? JSON.parse(init.body) : null } catch { body = init.body }
     // search 一并记录：查询状态（关键词 / 目标库）只体现在 query string 上
     const call = { path, method, body, search: url.search }
+    if (path === '/api/symbols') symbolRevision += 1
+    call.symbolRevision = symbolRevision
+    const pageResponse = (payload, status) => makeResponse(symbolPageResponse(payload, url, call.symbolRevision), status)
     net.calls.push(call)
 
     const queue = net.handlers.get(path)
@@ -230,15 +221,18 @@ function installFetch() {
         const [handler] = queue.splice(index, 1)
         let out
         try { out = handler.respond(call) } catch (cause) { return Promise.reject(cause) }
-        if (isThenable(out)) return out          // 已经是 Response（含被挂起的迟到回包）
-        return new Promise((resolve) => setTimeout(() => resolve(makeResponse(out.payload, out.status)), 0))
+        if (isThenable(out)) {
+          return path === '/api/symbols'
+            ? out.then(async response => pageResponse(await response.json(), response.status)) : out
+        }
+        return new Promise((resolve) => setTimeout(() => resolve(pageResponse(out.payload, out.status)), 0))
       }
     }
 
     const stub = net.overrides.get(path)
     if (stub) {
       const out = stub(call)
-      return new Promise((resolve) => setTimeout(() => resolve(makeResponse(out.payload, out.status)), 0))
+      return new Promise((resolve) => setTimeout(() => resolve(pageResponse(out.payload, out.status)), 0))
     }
 
     const routed = payloadFor(method, path, call)
@@ -246,7 +240,7 @@ function installFetch() {
       net.unknown.push(`${method} ${path}`)
       return Promise.reject(new Error(`测试夹具缺少接口：${method} ${path}`))
     }
-    return new Promise((resolve) => setTimeout(() => resolve(makeResponse(routed.payload, routed.status)), 0))
+    return new Promise((resolve) => setTimeout(() => resolve(pageResponse(routed.payload, routed.status)), 0))
   }
 }
 
@@ -415,8 +409,7 @@ async function openToolsModal(label) {
   assert(settings, '夹具无效：活动栏里没有「设置」入口')
   click(settings)
   await waitUntil(() => $('.settings-page'), 4000, '设置页打开')
-  const utilsTab = $$('.settings-page div').find((el) =>
-    (el.textContent || '').trim().startsWith('🔧') && !el.querySelector('div'))
+  const utilsTab = $('.settings-page [data-settings-tab="utils"]')
   assert(utilsTab, '夹具无效：设置页里没有「工具」页签')
   click(utilsTab)
   await settle(1)
@@ -447,7 +440,7 @@ function rowEditButton(id) {
 }
 function rowDeleteButton(id) {
   const row = typeRow(id)
-  return row && [...row.querySelectorAll('button')].find((b) => (b.textContent || '').includes('×'))
+  return row && row.querySelector('.type-remove')
 }
 function openEditor(id) {
   const row = typeRow(id)
@@ -486,6 +479,34 @@ async function controlAppMounts() {
   await waitUntil(() => $('.inspector h4')?.textContent === 'K_TEST', 4000, 'Inspector 显示选中的 K_TEST')
   await waitUntil(() => countCalls(`/api/symbols/${SYMBOL.id}/binding`) > 0, 4000, 'Inspector 拉取符号绑定')
   assertEq($('.inspector h4').textContent, 'K_TEST', '绿控制：Inspector 标题是选中的符号名')
+}
+
+async function inspectorShowsCheckedPageStatus() {
+  const summary = {
+    ...SYMBOL,
+    footprint: 'Fixture:FP', footprint_reference: 'Fixture:FP',
+    footprint_status: 'available', footprint_name: 'Fixture Footprint',
+    model_status: 'available', model_name: 'Fixture Model',
+  }
+  stubPath('/api/symbols', () => ({ status: 200, payload: [summary, LEGACY_SYMBOL] }))
+  const binding = holdNext(`/api/symbols/${SYMBOL.id}/binding`, 'GET')
+  await mountApp()
+  click(symbolCard('K_TEST'))
+  await waitUntil(() => binding.call, 4000, '选中后自动核对绑定')
+
+  const inspector = $('.inspector')
+  const footprint = inspector.querySelector('[data-testid^="fp-state-"]')
+  const model = inspector.querySelector('[data-testid^="model-state-"]')
+  assertEq(footprint?.querySelector('.status-pill').textContent, '正常', '绑定请求在途时显示分页检查过的封装状态')
+  assertEq(model?.querySelector('.status-pill').textContent, '正常', '一次点击就显示分页检查过的模型状态')
+  assertEq(model?.querySelector('.inspector-relation-val').textContent, 'Fixture Model', '同时显示分页返回的模型名')
+
+  binding.resolve({
+    ...BINDING,
+    footprint_status: 'stale', footprint_reference: 'Fixture:FP',
+    footprint_reason: 'file_missing',
+  })
+  await waitUntil(() => $('[data-testid="fp-state-stale"]'), 4000, '绑定更新失效状态，无需再次点击')
 }
 
 // 搜索浮层走统一浮层栈：Escape 只关它，并把焦点还给打开它的字段。
@@ -539,7 +560,7 @@ function TypeModalHost({ items, onAdd, onRemove, onSave }) {
   const [show, setShow] = useState(true)
   if (!show) return <div id="type-modal-closed" />
   return (
-    <TypeModal title="元件类型" items={items} showIcon
+    <TypeModal title="元件类型" items={items}
       onClose={() => { modalClosed = true; setShow(false) }}
       onAdd={onAdd} onRemove={onRemove} onSave={onSave} />
   )
@@ -878,7 +899,7 @@ async function deleteProtection() {
 
   const builtinRow = typeRow(RESISTOR.id)
   assert(builtinRow, '夹具无效：内置类型 Resistor 应在列表里')
-  const builtinDelete = [...builtinRow.querySelectorAll('button')].find((b) => (b.textContent || '').includes('×'))
+  const builtinDelete = builtinRow.querySelector('.type-remove')
   assert(builtinDelete?.disabled === true, '内置类型的删除键必须禁用')
   assert(/不可删除/.test(builtinDelete.getAttribute('title') || ''),
     `内置类型的删除键要说明原因，实际 title=${JSON.stringify(builtinDelete.getAttribute('title'))}`)
@@ -886,7 +907,7 @@ async function deleteProtection() {
 
   backend.types.find((t) => t.id === RELAY_ID).references = 2
   const relayRow = typeRow(RELAY_ID)
-  const relayDelete = [...relayRow.querySelectorAll('button')].find((b) => (b.textContent || '').includes('×'))
+  const relayDelete = relayRow.querySelector('.type-remove')
   assert(relayDelete && !relayDelete.disabled, '自定义类型的删除键可用')
   click(relayDelete)
   await waitUntil(() => (($('#toast')?.textContent) || '').includes('2'), 4000, '被引用类型拒删要回报引用数')
@@ -894,7 +915,7 @@ async function deleteProtection() {
   assertEq(lastPost('/api/component-types').body.action, 'remove', '删除请求的 action')
   assertEq(lastPost('/api/component-types').body.id, RELAY_ID, '删除按 id 提交')
   // 拒删之后操作解冻：同一个删除键可以再试（失败可重试）
-  const retryDelete = [...typeRow(RELAY_ID).querySelectorAll('button')].find((b) => (b.textContent || '').includes('×'))
+  const retryDelete = typeRow(RELAY_ID)?.querySelector('.type-remove')
   assert(retryDelete && !retryDelete.disabled, '拒删后删除键要恢复可用')
   delete backend.types.find((t) => t.id === RELAY_ID).references
   await flushToast()
@@ -920,7 +941,8 @@ async function unknownHistoricalId() {
   click(legacyCard)
   await waitUntil(() => $('.inspector h4')?.textContent === 'K_LEGACY', 4000, 'Inspector 显示 K_LEGACY')
   assertEq($('.inspector-type').textContent, LEGACY_ID, 'Inspector 原样显示认不出的历史类型 ID')
-  assertEq($('.inspector-icon').textContent, '○', 'Inspector 没有配置图标时用通用占位')
+  assertEq($('.inspector-icon').dataset.placeholder, 'true', 'Inspector 没有配置图标时用通用矢量占位')
+  assert(Boolean($('.inspector-icon svg')), 'Inspector 通用占位应渲染矢量图标')
 
   click(legacyRow)
   await settle(2)
@@ -928,33 +950,12 @@ async function unknownHistoricalId() {
   assert(symbolCard('K_LEGACY'), '按历史 ID 筛选命中该符号')
 }
 
-// U03-13 封装类型：新增/删除 smoke，证明没有被塞进元件类型字段
-async function packageTypesSmoke() {
+async function noPackageTypesTool() {
   await mountApp()
-  await openToolsModal('封装类型')
-  const row = $$('.rule-item').find((el) => el.querySelector('.rule-name')?.textContent === 'SMD_0603')
-  assert(row, '夹具无效：封装类型列表没有 SMD_0603')
-  const nameInput = lastModal().querySelector('input[placeholder]')
-  setInput(nameInput, 'QFN-99')
-  setSelect(lastModal().querySelector('select'), 'SMD IC')
-  const add = $$('.modal button').find((b) => (b.textContent || '').trim() === '添加')
-  click(add)
-  await waitUntil(() => $$('.rule-item').some((el) => el.querySelector('.rule-name')?.textContent === 'QFN-99'),
-    4000, '封装类型新增后出现在列表里')
-  const post = lastPost('/api/package-types')
-  assertEq(post.body.action, 'add', '封装类型新增的 action')
-  assertEq(post.body.name, 'QFN-99', '封装类型新增带 name')
-  assertEq(post.body.category, 'SMD IC', '封装类型新增带 category')
-  assert(!('icon' in post.body) && !('color' in post.body),
-    `封装类型请求不得夹带元件类型字段：${JSON.stringify(post.body)}`)
-
-  const added = $$('.rule-item').find((el) => el.querySelector('.rule-name')?.textContent === 'QFN-99')
-  const removeBtn = [...added.querySelectorAll('button')].find((b) => (b.textContent || '').includes('×'))
-  click(removeBtn)
-  await waitUntil(() => !$$('.rule-item').some((el) => el.querySelector('.rule-name')?.textContent === 'QFN-99'),
-    4000, '封装类型删除后从列表消失')
-  assertEq(lastPost('/api/package-types').body.action, 'remove', '封装类型删除的 action')
-  await flushToast()
+  await openToolsModal('元件类型')
+  assert($('[data-testid="type-add-open"]'), '元件类型编辑入口仍可用')
+  assert(!$$('button').some(button => button.textContent.trim() === '封装类型'), '封装类型入口已移除')
+  assert(countCalls('/api/package-types') === 0, '工作台不再读取封装类型字典')
 }
 
 // U03-A 历史显示字段不合法（非 hex 颜色 / 超长图标）也不阻挡「只改名称」
@@ -1409,7 +1410,11 @@ function sidebarLibraryRows() {
   return $$('.sidebar .nav-item').filter((el) => el.querySelector('.dot.dot-ok'))
 }
 function sidebarLibraryNames() {
-  return sidebarLibraryRows().map((el) => (el.firstElementChild?.textContent || '').trim())
+  return sidebarLibraryRows().map((el) => {
+    const label = (el.querySelector('.sidebar-library-label')?.textContent || el.firstElementChild?.textContent || '').trim()
+    const locked = el.dataset.locked === 'true' && Boolean(el.querySelector('.sidebar-lock-icon'))
+    return locked ? `[locked] ${label}` : label
+  })
 }
 // S01 场景：真实 Sidebar 的既有行为（拆分前后必须一致）
 // ============================================================
@@ -1426,7 +1431,7 @@ async function sidebarScopesLibrariesByWorkspace() {
   assertEq(sel.value, '', '未限定工作库时选择器停在「全部工作库」')
   assertEq([...sel.options].map((o) => o.textContent).join('|'), '全部工作库|工作库A|🔒 工作库B',
     '工作库选项按原顺序、锁定标记原样')
-  assertEq(sidebarLibraryNames().join('|'), 'Alpha|🔒 Beta|Orphan', '不限工作库时列出全部符号库（锁定标记原样）')
+  assertEq(sidebarLibraryNames().join('|'), 'Alpha|[locked] Beta|Orphan', '不限工作库时列出全部符号库（锁定标记准确）')
 
   // 切换工作库只是一个意图：值怎么变由 App 决定
   setSelect(sel, 'ws-b')
@@ -1443,7 +1448,7 @@ async function sidebarScopesLibrariesByWorkspace() {
   rerenderSidebar({ libraries: libsGroup({ items: SIDEBAR_LIBS, workspaceId: 'ws-b' }),
     workspace: wsGroup({ items: [WS_A, WS_B], selectedId: 'ws-b' }) })
   await settle(1)
-  assertEq(sidebarLibraryNames().join('|'), '🔒 Beta', 'component_library_id 不匹配的库不出现')
+  assertEq(sidebarLibraryNames().join('|'), '[locked] Beta', 'component_library_id 不匹配的库不出现')
 
   // 空工作库：给空状态文案，而不是把别的库塞进来
   rerenderSidebar({ libraries: libsGroup({ items: SIDEBAR_LIBS, workspaceId: 'ws-none' }),
@@ -1456,7 +1461,7 @@ async function sidebarScopesLibrariesByWorkspace() {
   rerenderSidebar({ libraries: libsGroup({ items: SIDEBAR_LIBS }), workspace: wsGroup() })
   await settle(1)
   assertEq($('.sidebar select'), null, '没有工作库时不画工作库选择器')
-  assertEq(sidebarLibraryNames().join('|'), 'Alpha|🔒 Beta|Orphan', '没有工作库时仍列出全部符号库')
+  assertEq(sidebarLibraryNames().join('|'), 'Alpha|[locked] Beta|Orphan', '没有工作库时仍列出全部符号库')
 }
 
 // 类型筛选：按稳定 ID 提交，图标/名称/颜色来自共享 metadata，历史 ID 原样显示
@@ -1559,8 +1564,8 @@ async function sidebarLibraryRowSelectAndDelete() {
   assertEq(c.names().join('|'), 'onSelect', '点库行只发选中意图')
   assertEq(c.calls[0].args[0], 'lib-a', '选中回调带的是库 ID')
 
-  const del = rows[2].lastElementChild
-  assertEq((del.textContent || '').trim(), '×', '删除入口在行尾')
+  const del = rows[2].querySelector('.sidebar-library-delete')
+  assert(del && del.querySelector('svg'), '删除入口在行尾')
   click(del)
   await settle(1)
   assertEq(c.names().join('|'), 'onSelect|onDeleteRequest', '删除只额外发一次请求删除，不能触发选中')
@@ -1650,7 +1655,7 @@ async function settingsLanguageAndTheme() {
   try {
     mount(<SettingsModal settings={{}} setSettings={() => {}} compLibraries={[]}
       loadCompLibraries={() => {}} onClose={() => {}} refreshSymbols={() => {}}
-      loadStatus={() => {}} toastMsg={() => {}} showConfirm={async () => false}
+      loadLibraries={() => {}} loadStatus={() => {}} toastMsg={() => {}} showConfirm={async () => false}
       onRequestDelete={() => {}} dark={false} onToggleTheme={c.rec('onToggleTheme')} />)
     await settle(1)
     settingsTab(true)
@@ -1795,6 +1800,9 @@ async function appSettingsEntryLoadsConfigThenOpens() {
 // ============================================================
 // U04：固定同一份类型表，只改变 GETsymbols 里的实际 type_id；不重新选卡片。
 const retyped = symbol => ({ ...clone(symbol), type_id: 'Resistor', type: 'Resistor' })
+function refreshSelectedQuery() {
+  act(() => { void globalThis.__KF_APP_RUNTIME__.services.commands.run('refreshSymbols').catch(() => {}) })
+}
 async function selectedRefreshSetup() {
   await mountApp()
   click(symbolCard(SYMBOL.name))
@@ -1803,7 +1811,7 @@ async function selectedRefreshSetup() {
 async function selectedRefreshPublishesNewType() {
   await selectedRefreshSetup()
   respondOnce('/api/symbols', () => ({ status: 200, payload: [retyped(SYMBOL), clone(LEGACY_SYMBOL)] }), 'GET')
-  setInput($('.toolbar input'), 'refresh-A')
+  refreshSelectedQuery()
   await waitUntil(() => symbolCard(SYMBOL.name)?.querySelector('.type-tag')?.textContent === RESISTOR.name,
     4000, '卡片已使用新列表里的实际类型')
   expandTypeFilter()
@@ -1817,7 +1825,7 @@ async function selectedRefreshPublishesNewType() {
 async function selectedRefreshKeepsLatestSelection() {
   await selectedRefreshSetup()
   const pending = holdNext('/api/symbols', 'GET')
-  setInput($('.toolbar input'), 'refresh-B')
+  refreshSelectedQuery()
   await waitUntil(() => pending.call, 4000, '新 GET 已挂起')
   click(symbolCard(LEGACY_SYMBOL.name))
   await waitUntil(() => $('.inspector h4')?.textContent === LEGACY_SYMBOL.name, 4000, '等待期间真实选 B')
@@ -1831,7 +1839,7 @@ async function selectedRefreshKeepsLatestSelection() {
 async function selectedRefreshDoesNotRestoreCleared() {
   await selectedRefreshSetup()
   const pending = holdNext('/api/symbols', 'GET')
-  setInput($('.toolbar input'), 'refresh-clear')
+  refreshSelectedQuery()
   await waitUntil(() => pending.call, 4000, '清选前 GET 已挂起')
   click(sidebarNavItem('问题'))
   assert($('.inspector-empty'), '真实导航已经清选')
@@ -1842,7 +1850,7 @@ async function selectedRefreshDoesNotRestoreCleared() {
 async function selectedRefreshFailurePreservesSelection() {
   await selectedRefreshSetup()
   respondOnce('/api/symbols', () => ({ status: 503, payload: { error: 'selection-refresh-failed' } }), 'GET')
-  setInput($('.toolbar input'), 'refresh-failed')
+  refreshSelectedQuery()
   await waitUntil(() => $('.statusbar')?.textContent.includes('selection-refresh-failed'), 4000, 'GET 失败已显示')
   assertEq($('.inspector h4').textContent, SYMBOL.name, '失败保持选择')
   assertEq($('.inspector-type').textContent, RELAY.name, '失败保持有效旧对象')
@@ -1858,7 +1866,7 @@ async function selectedRefreshIgnoresOlderResult() {
   old.resolve([clone(SYMBOL), clone(LEGACY_SYMBOL)])
   await settle(3)
   assertEq(symbolCard(SYMBOL.name).querySelector('.type-tag').textContent, RESISTOR.name, '旧 GET 不回滚列表')
-  assertEq($('.inspector-type').textContent, RESISTOR.name, '旧 GET 不回滚详情')
+  assert(!$('.inspector h4'), '更换搜索词后保持无选择')
 }
 
 // ---- 设置中的手动导入：真实组件 + 延迟/失败响应，不读取用户库 ----
@@ -1867,18 +1875,18 @@ const importButtons = () => $$('.modal button').filter((button) =>
   /保存并导入|^重新导入$|^导入中…$|Save.*Import|Re-import|Importing…/.test(button.textContent.trim()))
 
 function mountImportSettings() {
-  const calls = { close: 0, refresh: 0, status: 0, libraries: 0, toasts: [] }
+  const calls = { close: 0, refresh: 0, status: 0, libraries: 0, symbolLibraries: 0, toasts: [] }
   mount(<SettingsModal settings={{}} setSettings={() => {}} compLibraries={[]}
     loadCompLibraries={() => { calls.libraries += 1 }}
     onClose={() => { calls.close += 1 }} refreshSymbols={() => { calls.refresh += 1 }}
+    loadLibraries={() => { calls.symbolLibraries += 1 }}
     loadStatus={() => { calls.status += 1 }} toastMsg={(message) => { calls.toasts.push(message) }}
     showConfirm={async () => false} onRequestDelete={() => {}} />)
   return calls
 }
 
 function settingsTab(utils) {
-  const tab = $$('.modal div').find((node) => !node.querySelector('div') &&
-    node.textContent.trim().startsWith(utils ? '🔧' : '📁'))
+  const tab = $(`.modal [data-settings-tab="${utils ? 'utils' : 'paths'}"]`)
   assert(tab, '设置页签必须存在')
   click(tab)
 }
@@ -1901,11 +1909,58 @@ async function settingsImportIsBusyAndShared() {
   click(other)
   assertEq(countPosts(componentLibraryPath), 1, '切换页签不能再发一次导入')
   assertEq(calls.refresh, 0, '响应之前不能按成功刷新列表')
+  assertEq(calls.symbolLibraries, 0, '导入响应之前不能刷新符号库')
   request.resolve({ ok: true, imported_symbols: 3, imported_footprints: 2 })
   await settle(4)
   assertEq(calls.close, 1, '成功只关闭一次')
   assertEq(calls.refresh, 1, '成功只调用一次既有列表刷新')
+  assertEq(calls.symbolLibraries, 1, '成功只刷新一次符号库列表')
   assertEq(calls.status, 1, '成功只刷新一次统计')
+}
+
+async function settingsImportShowsNewWorkspaceLibrary() {
+  const workspace = { id: 'pkg-import-test', name: '导入测试工作库', enabled: true, locked: false }
+  const library = { ...clone(LIBRARY), id: 'lib-new-import', name: 'FreshImport',
+    component_library_id: workspace.id, symbol_count: 1 }
+  const symbol = { ...clone(SYMBOL), id: 'sym-new-import', library_id: library.id,
+    name: 'FreshImportedSymbol', component_library_id: workspace.id }
+  const decoy = { ...symbol, id: 'sym-other-import', name: 'OtherWorkspaceSymbol', component_library_id: 'other' }
+  let registered = false
+  let imported = false
+  stubPath(componentLibraryPath, (call) => {
+    if (call.method === 'GET') return { status: 200, payload: registered ? [workspace] : [] }
+    if (call.body?.action === 'add') {
+      registered = true
+      return { status: 200, payload: { ok: true, library: workspace } }
+    }
+    assertEq(call.body?.action, 'import', '仅处理本场景的登记和导入请求')
+    imported = true
+    return { status: 200, payload: { ok: true, imported_symbols: 1, imported_footprints: 0 } }
+  })
+  stubPath('/api/config', (call) => ({ status: 200,
+    payload: call.method === 'POST' ? { ok: true } : { active_component_library: workspace.id } }))
+  stubPath('/api/symbols', () => ({ status: 200, payload: imported ? [symbol, decoy] : [] }))
+  stubPath('/api/libraries', () => ({ status: 200, payload: imported ? [library] : [] }))
+  stubPath('/api/status', () => ({ status: 200, payload: { symbols: imported ? 1 : 0, footprints: 0, models_3d: 0 } }))
+  await mountApp()
+  click($('.activitybar button[aria-label="设置"]'))
+  await waitUntil(() => $('.settings-page'), 4000, '打开实际 App 的设置页')
+  click($$('.settings-page button').find(node => node.textContent.includes('添加元件库')))
+  setInput($('.settings-page input'), workspace.name)
+  setInput($$('.settings-page input')[1], 'C:/test/fresh-symbols')
+  click($$('.settings-page .settings-lib-form button').find(node => node.textContent.trim() === '添加'))
+  await waitUntil(() => $('.sidebar-workspace select')?.value === workspace.id, 4000, '新登记库成为当前工作库')
+  assert(!symbolCard(symbol.name), '导入之前不存在测试元件')
+  const librariesRead = holdNext('/api/libraries', 'GET')
+  click($$('.settings-page button').find(node => node.textContent.includes('保存并导入')))
+  await waitUntil(() => imported && !$('.settings-page'), 4000, '成功导入并关闭设置页')
+  await waitUntil(() => librariesRead.call, 4000, '手动导入成功后重新读取符号库列表')
+  await waitUntil(() => symbolCard(symbol.name), 4000, '等待符号库响应时，服务端分页也能按工作库归属显示新元件')
+  assert(!symbolCard(decoy.name), '分页不能混入其它工作库的元件')
+  librariesRead.resolve([library])
+  await waitUntil(() => symbolCard(symbol.name), 4000, '符号库刷新后直接显示新元件，无需重载 App')
+  assertEq($('.sidebar-workspace select').value, workspace.id, '刷新保留当前工作库')
+  assertEq(countPosts(componentLibraryPath), 2, '只登记一次、导入一次，刷新不重复写入')
 }
 
 async function settingsImportFailureRecovers(kind) {
@@ -1925,6 +1980,7 @@ async function settingsImportFailureRecovers(kind) {
     assert($('[role="alert"]').textContent.includes(reason), '后端错误细节应保留')
   assertEq(calls.close, 0, '失败不能关闭设置窗口')
   assertEq(calls.refresh, 0, '失败不能刷新符号列表冒充成功')
+  assertEq(calls.symbolLibraries, 0, '失败不能刷新符号库冒充成功')
   assertEq(calls.status, 0, '失败不能刷新统计冒充成功')
   assert(!importButtons()[0].disabled, '失败后恢复导入入口')
   const retry = holdNext(componentLibraryPath, 'POST')
@@ -1934,6 +1990,7 @@ async function settingsImportFailureRecovers(kind) {
   retry.resolve({ ok: true, imported_symbols: 0, imported_footprints: 0 })
   await settle(4)
   assertEq(calls.refresh, 1, '成功重试只刷新一次列表')
+  assertEq(calls.symbolLibraries, 1, '成功重试只刷新一次符号库')
 }
 
 async function settingsImportCanCloseWhilePending() {
@@ -1949,6 +2006,7 @@ async function settingsImportCanCloseWhilePending() {
   await settle(3)
   assertEq(calls.close, 3, '卸载后的迟到响应不能再关闭之后打开的窗口')
   assertEq(calls.refresh, 0, '卸载后的失败响应不能按成功刷新')
+  assertEq(calls.symbolLibraries, 0, '卸载后的失败响应不能刷新符号库')
 }
 
 async function settingsImportSuccessAfterCloseRefreshes() {
@@ -1960,6 +2018,7 @@ async function settingsImportSuccessAfterCloseRefreshes() {
   request.resolve({ ok: true, imported_symbols: 1, imported_footprints: 0 })
   await settle(4)
   assertEq(old.refresh, 1, '关闭后完成的后台导入仍刷新当前列表')
+  assertEq(old.symbolLibraries, 1, '关闭后完成的后台导入仍刷新符号库')
   assertEq(old.status, 1, '关闭后完成的后台导入仍刷新统计')
   assertEq(old.close, 1, '迟到成功不能再关闭设置')
   assertEq(current.close, 0, '新打开的设置不能被旧回包关闭')
@@ -1977,7 +2036,7 @@ async function settingsSavePathErrorKeepsDraft() {
     ok: false, error: '封装库路径不能使用 .kicad_sym 符号库文件',
     error_code: 'invalid_library_path', field: 'footprint_path',
   } }), 'POST')
-  click($$('.modal button').find((node) => node.textContent.trim() === '+ 添加'))
+  click($$('.modal .settings-lib-form button').find((node) => node.textContent.trim() === '添加'))
   await settle(4)
   assert($('[role="alert"]')?.textContent.includes('.kicad_sym'), '配置路径错误必须持续可见')
   assert($('[role="alert"]').textContent.includes('.pretty'), '路径错误提示应说明要填写封装库目录')
@@ -1988,7 +2047,7 @@ async function settingsSavePathErrorKeepsDraft() {
   assertEq(calls.close, 0, '保存失败不能关闭设置窗口')
   setInput($$('.modal input')[2], 'C:/test/footprints')
   respondOnce(componentLibraryPath, () => ({ payload: { ok: true } }), 'POST')
-  click($$('.modal button').find((node) => node.textContent.trim() === '+ 添加'))
+  click($$('.modal .settings-lib-form button').find((node) => node.textContent.trim() === '添加'))
   await settle(4)
   assertEq(calls.libraries, 2, '修正路径后可保存并刷新')
   assertEq($$('.modal input').length, 0, '保存成功后才收起编辑表单')
@@ -2198,6 +2257,65 @@ async function importingUnknownTotalIsNotZeroTotal() {
   assert(!$('[role="alert"]'), '扫描已处理数大于未知总量0并非非法响应')
 }
 
+async function importingUsesSseAndFallsBack() {
+  let phase = 'scanning'
+  let completed = 2
+  let total = 0
+  stubPath(importStatusPath, () => ({ payload: {
+    importing: true,
+    progress: { phase, completed, total },
+  } }))
+  let connected = true
+  const listeners = new Set()
+  const events = {
+    isConnected: () => connected,
+    subscribe(fn) {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+    emit(ev) {
+      act(() => {
+        for (const fn of [...listeners]) fn(ev)
+      })
+    },
+  }
+  const waitMs = (ms) => act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  })
+  let done = 0
+  mount(<ImportingModal events={events} onDone={() => { done += 1 }} />)
+  await waitUntil(() => countCalls(importStatusPath) === 1 && progressText().includes('已处理 2 个文件'), 3000, '首次打开导入弹窗应拉取一次初始状态')
+
+  await waitMs(2200)
+  assertEq(countCalls(importStatusPath), 1, 'SSE连接期间不再每2秒轮询/api/import-status')
+
+  events.emit({ type: 'import.progress', data: { importing: true, phase: 'symbols_import', completed: 3, total: 10 } })
+  await waitUntil(() => progressText().includes('3') && progressText().includes('10'), 1500, 'SSE推送应实时更新符号导入进度')
+
+  events.emit({ type: 'import.progress', data: { importing: true, phase: 'footprints', completed: 4, total: 8 } })
+  await waitUntil(() => progressText().includes('4') && progressText().includes('8'), 1500, 'SSE推送应实时切换并更新封装导入进度')
+
+  phase = 'footprints'
+  completed = 6
+  total = 8
+  connected = false
+  events.emit({ type: 'disconnected' })
+  await waitUntil(() => countCalls(importStatusPath) >= 2 && progressText().includes('6') && progressText().includes('8'), 3500, 'SSE断开后应恢复/api/import-status轮询')
+
+  connected = true
+  events.emit({ type: 'connected' })
+  await waitUntil(() => countCalls(importStatusPath) >= 3, 2000, 'SSE重连后应触发一次对账请求')
+  const countAfterReconnect = countCalls(importStatusPath)
+  await waitMs(2200)
+  assertEq(countCalls(importStatusPath), countAfterReconnect, 'SSE重连后应停止轮询')
+
+  events.emit({ type: 'import.progress', data: { importing: false, phase: 'done', completed: 8, total: 8 } })
+  await waitUntil(() => done === 1, 2000, 'SSE收到importing=false后应触发完成回调')
+  await waitMs(150)
+  assertEq(done, 1, 'SSE完成事件只应触发一次onDone')
+  assert(!$('[role="dialog"]') && !$('.modal-overlay'), 'SSE通知导入完成后弹窗应关闭')
+}
+
 const results = []
 
 async function finish() {
@@ -2212,7 +2330,6 @@ async function finish() {
 
 function resetBackend() {
   backend.types = [clone(RELAY), clone(RESISTOR)]
-  backend.pkgTypes = clone(PKG_TYPES)
   backend.addSeq = 0
 }
 
@@ -2249,6 +2366,7 @@ const harness = {
     results.length = 0
     await i18n.changeLanguage('zh')   // 选择器按中文文案定位，不随系统语言漂移
     if (!onlyImportProgress) {
+      await scenario('设置导入：新增工作库手动导入后刷新子库并立即显示元件，无需重启', settingsImportShowsNewWorkspaceLibrary)
       await scenario('设置导入：同批双击与跨页入口共享单次导入和持续忙态', settingsImportIsBusyAndShared)
       for (const kind of ['network', 'http', 'json', 'shape', 'rejected'])
         await scenario(`设置导入：${kind} 失败持续显示原因并可重试`, () => settingsImportFailureRecovers(kind))
@@ -2268,8 +2386,10 @@ const harness = {
     await scenario('导入进度：切换中英文保留文件进度且不重启请求', importingLabelsFollowLanguage)
     await scenario('导入进度：兼容旧接口且忽略全库统计', importingLegacyResponseStillWorks)
     await scenario('导入进度：未知扫描总量不显示/0，只显示已处理文件数', importingUnknownTotalIsNotZeroTotal)
+    await scenario('导入进度：SSE连接停用轮询、推送更新并支持断线回退轮询', importingUsesSseAndFallsBack)
     if (onlyImportProgress) return { mode: 'types', results }
     await scenario('绿控制：真实 App 挂载并显示 K_TEST 卡片与 Inspector', controlAppMounts)
+    await scenario('Inspector：单击元件就显示分页已检查的状态，并自动更新绑定结果', inspectorShowsCheckedPageStatus)
     await scenario('Inspector：搜索浮层 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
     await scenario('红：Sidebar 类型行应使用类型配置图标', sidebarUsesConfiguredIcon)
     await scenario('红：Inspector 图标应使用类型配置图标', inspectorUsesConfiguredIcon)
@@ -2288,7 +2408,7 @@ const harness = {
     await scenario('类型管理：取消不发请求，草稿不串到别的条目/下一次打开', draftsDoNotLeak)
     await scenario('类型管理：内置可改展示名但不可删，被引用类型拒删并回报引用数', deleteProtection)
     await scenario('类型管理：未知历史 ID 原样显示且用通用占位', unknownHistoricalId)
-    await scenario('封装类型：新增/删除 smoke 未退化且不夹带元件类型字段', packageTypesSmoke)
+    await scenario('封装类型入口已移除，元件类型可用', noPackageTypesTool)
     await scenario('类型管理：历史非 hex 颜色/超长图标不阻挡「只改名称」', legacyNameOnlyEditKeepsFields)
     await scenario('类型管理：历史颜色可显式清空/换合法值，超长图标可显式清空', legacyValueExplicitFixes)
     await scenario('类型管理：旧色+超长图标同时存在时仍能只修一个字段', legacyMixedFieldsCanBeFixedOneAtATime)

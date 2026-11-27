@@ -19,7 +19,7 @@ class InstallerBuildTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.source = self.root / "完成的 Windows bundle"
         for name in ("KiCad_Forge.exe", "runtime.dll", "webui/index.html",
-                     "config/component_types.json", "config/package_types.json",
+                     "config/component_types.json",
                      "config/component_type_matching.json", "plugins/git_version/manifest.json",
                      "plugins/git_version/plugin.py", "plugins/lcsc_import/manifest.json",
                      "plugins/lcsc_import/plugin.py", "licenses/pcre2-LICENCE.md", "licenses/sljit-LICENSE.txt"):

@@ -19,7 +19,8 @@ else:
     from prepare_packaging import verify_prepared
 
 PROJECT = Path(__file__).resolve().parents[1]
-ASSETS = ("webui", "config", "plugins", "licenses")
+ASSETS = ("webui", "plugins", "licenses")
+CONFIG_FILES = ("component_types.json", "component_type_matching.json")
 APP_NAME = "KiCad Forge.app"
 
 
@@ -54,8 +55,7 @@ def validated_source(source, platform):
     source = Path(source).absolute()
     check_tree(source, source=True)
     executable = "KiCad_Forge.exe" if platform == "mingw" else "KiCad_Forge"
-    for name in (executable, "config/component_types.json", "config/package_types.json",
-                 "config/component_type_matching.json", "plugins/git_version/manifest.json",
+    for name in (executable, *(f"config/{name}" for name in CONFIG_FILES), "plugins/git_version/manifest.json",
                  "plugins/git_version/plugin.py", "plugins/lcsc_import/manifest.json",
                  "plugins/lcsc_import/plugin.py", "licenses/pcre2-LICENCE.md", "licenses/sljit-LICENSE.txt"):
         if not (source / name).is_file():
@@ -182,6 +182,9 @@ def stage_distribution(source, output, platform, arch, version, *, runtime=None)
         if platform == "mingw":
             for dll in source.glob("*.dll"):
                 shutil.copy2(dll, stage / dll.name)
+        (resources / "config").mkdir()
+        for name in CONFIG_FILES:
+            shutil.copy2(source / "config" / name, resources / "config" / name)
         for name in ("LICENSE", "README.md"):
             shutil.copy2(PROJECT / name, resources / name)
         # Preflight and copy failures leave any previous payload untouched.

@@ -37,8 +37,6 @@ public:
     ComponentType type() const { return type_; }
     void set_type(ComponentType t) { type_ = t; }
 
-    PackageType package() const { return package_; }
-    void set_package(PackageType p) { package_ = p; }
 
     // --- Value ---
     const std::string& value() const { return value_; }
@@ -99,7 +97,6 @@ private:
     Uuid id_;
     std::string name_;
     ComponentType type_{ComponentType::Unknown};
-    PackageType package_{PackageType::Unknown};
     std::string value_;
     std::optional<ValueRange> value_range_;
     int pin_count_{0};

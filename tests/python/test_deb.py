@@ -19,8 +19,9 @@ class DebianInstallerTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
         self.source = self.root / "bundle with spaces"
-        for name in ("webui/index.html", "config/component_types.json", "config/package_types.json",
-                     "config/component_type_matching.json", "plugins/git_version/manifest.json",
+        for name in ("webui/index.html", "config/component_types.json",
+                     "config/component_type_matching.json", "config/package_types.json",
+                     "plugins/git_version/manifest.json",
                      "plugins/git_version/plugin.py", "plugins/lcsc_import/manifest.json",
                      "plugins/lcsc_import/plugin.py", "licenses/pcre2-LICENCE.md", "licenses/sljit-LICENSE.txt",
                      "LICENSE", "README.md", "runtime/python/lib/python3.12/site-packages/certifi/cacert.pem",
@@ -60,6 +61,9 @@ class DebianInstallerTests(unittest.TestCase):
         app = root / "opt/kicad-forge"
         self.assertEqual((app / "KiCad_Forge").read_bytes(), (self.source / "KiCad_Forge").read_bytes())
         self.assertTrue((app / "runtime/python/bin/python3").is_file())
+        self.assertTrue((app / "config/component_types.json").is_file())
+        self.assertTrue((app / "config/component_type_matching.json").is_file())
+        self.assertFalse((app / "config/package_types.json").exists())
         self.assertFalse((app / "data").exists())
         self.assertFalse((app / "fetched").exists())
         control = (root / "DEBIAN/control").read_text()

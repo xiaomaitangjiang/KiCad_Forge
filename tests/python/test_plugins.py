@@ -102,6 +102,8 @@ class BundleTests(unittest.TestCase):
             (self.build / "licenses" / name).write_text(name, encoding="utf-8")
         (self.build / "webui/index.html").write_text("built frontend", encoding="utf-8")
         (self.build / "config/component_types.json").write_text("{}", encoding="utf-8")
+        (self.build / "config/component_type_matching.json").write_text("{}", encoding="utf-8")
+        (self.build / "config/package_types.json").write_text("{}", encoding="utf-8")
         (self.build / "data/private.db").write_bytes(b"user data")
         cache = self.build / "plugins/example/__pycache__"
         cache.mkdir(parents=True)
@@ -120,6 +122,8 @@ class BundleTests(unittest.TestCase):
         self.assertIn("portable/licenses/sljit-LICENSE.txt", names)
         self.assertIn("portable/webui/index.html", names)
         self.assertIn("portable/config/component_types.json", names)
+        self.assertIn("portable/config/component_type_matching.json", names)
+        self.assertNotIn("portable/config/package_types.json", names)
         self.assertIn("portable/data/", names)
         self.assertFalse(any("private" in name or "__pycache__" in name for name in names))
 

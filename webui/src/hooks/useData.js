@@ -105,11 +105,6 @@ export function useSettings() {
   return { settings, setSettings, loadSettings, configReady }
 }
 
-export function useRules() {
-  const { data: rules, load: loadRules } = useRequest(api.rules)
-  return { rules: Array.isArray(rules) ? rules : [], loadRules }
-}
-
 export function useComponentLibraries() {
   const { data: libs, error, load: loadCompLibraries, setData: setCompLibraries } = useRequest(api.compLibraries)
   return { compLibraries: Array.isArray(libs) ? libs : [], compLibrariesReady: libs !== null || Boolean(error),

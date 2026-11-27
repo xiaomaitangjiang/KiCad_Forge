@@ -1,4 +1,3 @@
-#include "classifier/rule_engine.h"
 #include "core/model/footprint.h"
 #include "core/model/symbol.h"
 #include "correspondence/checker.h"

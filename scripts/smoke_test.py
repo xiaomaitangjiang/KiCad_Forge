@@ -444,6 +444,7 @@ def check_matching_http(request, bundle):
     require(matching_config_payload(recovered) == current_config,
             "Reload did not recover the saved configuration")
     require(config_path.read_bytes() == valid_bytes, "Recovery changed the restored configuration bytes")
+    require(not (bundle / "config/package_types.json").exists(), "Old package type dictionary was distributed")
 
 
 def wait_for_application(process, log_path, opener, data_dir, previous_log_sizes=None):

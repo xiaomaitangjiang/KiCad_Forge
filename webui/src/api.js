@@ -79,17 +79,14 @@ export const api = {
   autoMatch:    ()              => request('/automatch', { method: 'POST' }),
   loadConfig:   ()              => request('/config'),
   saveConfig:   (s, opts = {})  => request('/config', { ...opts, method: 'POST', body: JSON.stringify(s) }),
-  rules:        ()              => request('/rules'),
   compTypes:    ()              => request('/component-types'),
   typeMatching: (signal)        => request('/component-type-matching', { signal }),
   saveTypeMatching: (body)      => request('/component-type-matching', { method: 'POST', body: JSON.stringify(body) }),
   reloadTypeMatching: (signal)  => request('/component-type-matching/reload', { method: 'POST', body: '{}', signal }),
   previewTypeMatching: (body, signal) => request('/component-type-matching/preview', { method: 'POST', body: JSON.stringify(body), signal }),
   applyTypeMatching: (body)     => request('/component-type-matching/apply', { method: 'POST', body: JSON.stringify(body) }),
-  pkgTypes:     ()              => request('/package-types'),
-  manageType:   (url, action, name, extra) => request(url, { method: 'POST', body: JSON.stringify({ action, name, ...extra }) }),
   // 类型保存：body 就是真实请求体（省略的字段 = 服务端保持原值）——
-  // 编辑只提交真正变化的字段，空 name 不会被 manageType 强行塞回请求里
+  // 编辑只提交真正变化的字段，空 name 仅在明确提交时发送
   saveComponentType: (body) => request('/component-types', { method: 'POST', body: JSON.stringify(body) }),
   resetDb:      ()              => request('/db/reset', { method: 'POST', body: JSON.stringify({ confirm: true }) }),
   pickFolder:   ()              => request('/pick-folder', { method: 'POST' }),

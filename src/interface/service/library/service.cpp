@@ -1,6 +1,5 @@
 #include "interface/service/library/service.h"
 
-#include "classifier/rule_engine.h"
 #include "correspondence/checker.h"
 #include "core/io/parser/footprint_parser.h"
 #include "core/io/parser/symbol_lib_parser.h"

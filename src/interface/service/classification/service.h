@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "util/error.h"
-#include "classifier/rule.h"
 #include "classifier/type_matching.h"
 #include "core/model/symbol.h"
 
@@ -51,10 +50,8 @@ public:
 
     struct Result {
         std::string symbol_name;
-        std::string target_library;   // 推荐库（兼容展示，不参与类型判定）
         std::string type_id;          // 类型身份
         std::string type_name;        // 展示名
-        int confidence = 0;
         // ---- U04-B1：来源与决策数据（旧字段全部保留） ----
         std::string symbol_id;
         /// 匹配状态名：matched/unmatched/conflict/input_too_long/

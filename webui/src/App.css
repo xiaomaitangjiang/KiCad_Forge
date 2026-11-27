@@ -1929,17 +1929,6 @@ button:disabled { cursor: default; }
 .type-notice.error { border-color: var(--red); color: var(--red); }
 .type-edit:disabled, .type-remove:disabled { opacity: 0.4; cursor: not-allowed; }
 
-.rule-arrow { color: var(--text3); }
-.rule-target { color: var(--accent); font-weight: 500; }
-.rule-confidence {
-  font-size: 11px;
-  background: var(--bg);
-  padding: 2px 8px;
-  border-radius: 4px;
-  font-weight: 500;
-  color: var(--text2);
-}
-
 /* Plugin cards */
 .plugin-card {
   display: flex;

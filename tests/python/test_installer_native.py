@@ -27,7 +27,8 @@ class NativeUninstallTests(unittest.TestCase):
         self.addCleanup(self.cleanup)
         source = self.root / "payload"
         for name in ("KiCad_Forge.exe", "runtime.dll", "kforge-distribution.json",
-                     "runtime/python/python.exe", "webui/index.html", "config/seed.json",
+                     "runtime/python/python.exe", "webui/index.html",
+                     "config/component_types.json", "config/component_type_matching.json",
                      "plugins/test/plugin.py", "licenses/test.txt"):
             file = source / name
             file.parent.mkdir(parents=True, exist_ok=True)

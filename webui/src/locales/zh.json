@@ -178,10 +178,8 @@
     "noLibraries": "该工作库下暂无符号库，请在设置中导入",
     "newLibrary": "+ 新建库",
     "tools": "工具",
-    "rules": "规则",
     "plugins": "插件",
     "componentTypesMenu": "元件类型",
-    "packageTypes": "封装类型",
     "settings": "设置",
     "lightMode": "浅色模式",
     "darkMode": "深色模式",
@@ -230,7 +228,6 @@
     "classifyResult": "分类结果",
     "matchSuggestions": "匹配建议",
     "typeUpdated": "类型更新：{{count}}",
-    "confidence": "置信度",
     "score": "匹配度",
     "matchFor": "{{name}} 的匹配建议",
     "noMatches": "无匹配封装",
@@ -444,16 +441,9 @@
     "defaultBadge": "默认",
     "protectedBadge": "受保护"
   },
-  "rules": {
-    "title": "分类规则",
-    "noRules": "未配置规则",
-    "editHint": "编辑 config/classification_rules/*.toml 添加自定义规则"
-  },
   "types": {
     "add": "添加",
     "componentTypes": "元件类型",
-    "packageTypes": "封装类型",
-    "newTypePlaceholder": "新类型名称...",
     "saveHint": "类型保存至用户数据目录的类型配置。修改即时生效，类型 ID 不变。",
     "edit": "编辑",
     "remove": "删除",

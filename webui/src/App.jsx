@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { setLoadingCallback, api } from './api'
 import { useToast } from './hooks/useToast'
 import { useDarkMode } from './hooks/useDarkMode'
-import { useStatus, useLibraries, usePlugins, useIssues, useMatches, useSettings, useRules, useComponentLibraries } from './hooks/useData'
+import { useStatus, useLibraries, usePlugins, useIssues, useMatches, useSettings, useComponentLibraries } from './hooks/useData'
 import { useComponentTypes } from './hooks/useComponentTypes'
 import TopBar from './components/TopBar'
 import Workbench from './workbench/Workbench'
@@ -17,7 +17,7 @@ import Toolbar from './components/Toolbar'
 import PasteTargetDialog from './components/PasteTargetDialog'
 import SymbolTable from './components/SymbolTable'
 import Inspector from './components/Inspector'
-import { SettingsModal, RulesModal, PluginsModal, TypeModal, CreateLibraryModal, ImportingModal, ClassifyResultModal, MatchSuggestModal, DeleteLibraryModal, ConfirmDialog } from './components/Modals'
+import { SettingsModal, PluginsModal, TypeModal, CreateLibraryModal, ImportingModal, ClassifyResultModal, MatchSuggestModal, DeleteLibraryModal, ConfirmDialog } from './components/Modals'
 import TypeMatchingModal from './components/TypeMatchingModal'
 import { committedRefreshOutcome, isMatchingReport } from './lib/typeMatching'
 import { nextEditRefreshAttempt, planEditRefreshRetry, runEditRefreshFlow } from './lib/editRefresh'
@@ -114,7 +114,6 @@ export default function App() {
   const { issues, loadIssues, loadIssuesTracked } = useIssues()
   const { matches, loadMatches } = useMatches()
   const { settings, setSettings, loadSettings, configReady } = useSettings()
-  const { rules, loadRules } = useRules()
   const { compLibraries, compLibrariesReady, loadCompLibraries } = useComponentLibraries()
   // 元件类型表：启动即加载，全应用共用一份快照（Sidebar / Inspector / SymbolTable / 类型管理）
   const { types: compTypes, typeMap, loading: compTypesLoading, error: compTypesError,
@@ -284,11 +283,8 @@ export default function App() {
     setCenterState(center)
   }, [center.hydrated, centerSnapshot, setCenterState, center])
 
-  // Modal visibility（设置/类型/匹配规则已迁到中心页，不再占独立弹窗）
-  const [showRules, setShowRules] = useState(false)
+  // Modal visibility（设置/类型已迁到中心页，不再占独立弹窗）
   const [showPlugins, setShowPlugins] = useState(false)
-  const [showPkgTypes, setShowPkgTypes] = useState(false)
-  const [pkgTypes, setPkgTypes] = useState([])
   const [pendingDeleteLib, setPendingDeleteLib] = useState(null)  // DeleteLibraryModal pending
 
   // 确认弹窗（替代 window.confirm）：复用统一 Modal，进入浮层栈并做焦点恢复。
@@ -1081,15 +1077,6 @@ export default function App() {
     } finally { endAppObjectWrite() }
   }
 
-  // Type management（封装类型仍是独立的一份，行为不变）
-  async function loadPkgTypes() { const d = await api.pkgTypes(); if (d) setPkgTypes(d) }
-  async function manageType(url, action, name, extra) {
-    const r = await api.manageType(url, action, name, extra)
-    if (r?.ok) { toastMsg(t(action === 'add' ? 'toast.added' : 'toast.removed', { name })); return true }
-    // 被引用的类型不能删：返回引用数量
-    toastMsg(r?.references ? t('toast.typeInUse', { count: r.references }) : (r?.error || 'Failed'))
-    return false
-  }
 
   // ---- Sidebar 六组意图：状态、加载与筛选都留在 App，区块只发意图 ----
   // “All” 保留关键词（那是用户输入）：清筛选与选中，只同步清 targetLib 并按最新
@@ -1254,10 +1241,8 @@ export default function App() {
           onClose: () => center.close(CENTER_SETTINGS), refreshSymbols, loadLibraries, loadStatus, toastMsg, showConfirm,
           onRequestDelete: setPendingDeleteLib, workspaceId: activeLib, dark, onToggleTheme: toggleDark,
           onOpenTool: (tool) => ({
-            rules:     () => { loadRules(); setShowRules(true) },
             plugins:   () => { loadPlugins(); setShowPlugins(true) },
             compTypes: () => { loadCompTypes(); center.select(CENTER_TYPES) },
-            pkgTypes:  () => { loadPkgTypes(); setShowPkgTypes(true) },
           }[tool]?.())}} />
       )
     }
@@ -1265,7 +1250,7 @@ export default function App() {
       return (
         <TypeModal inline title={t('types.componentTypes')} items={compTypes}
           onClose={() => center.close(CENTER_TYPES)}
-          showIcon loading={compTypesLoading} loadError={compTypesError} stale={compTypesStale}
+          loading={compTypesLoading} loadError={compTypesError} stale={compTypesStale}
           onRetryLoad={loadCompTypes} canWrite={compTypesWritable}
           onOpenMatching={() => center.select(CENTER_MATCHING)}
           onSave={saveComponentType} onRemove={removeComponentType} />
@@ -1475,11 +1460,7 @@ export default function App() {
         />
       )}
       {showCreateLib && <CreateLibraryModal onClose={() => setShowCreateLib(false)} loadLibraries={loadLibraries} toastMsg={toastMsg} />}
-      {showRules     && <RulesModal     {...{rules, onClose: () => setShowRules(false)}} />}
       {showPlugins   && <PluginsModal   {...{plugins, onClose: () => setShowPlugins(false), onTogglePlugin: togglePluginEnabled}} />}
-      {showPkgTypes  && <TypeModal title={t('types.packageTypes')} items={pkgTypes} onClose={()=>setShowPkgTypes(false)}
-        onAdd={([name,cat])=>manageType('/package-types','add',name,{category:cat}).then(ok=>ok&&loadPkgTypes())}
-        onRemove={item=>manageType('/package-types','remove',item.name,{id:item.id}).then(ok=>ok&&loadPkgTypes())} showCategory />}
 
       {/* Confirm Dialog */}
       {confirmState.open && (

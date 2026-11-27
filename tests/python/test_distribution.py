@@ -21,7 +21,7 @@ class DistributionTests(unittest.TestCase):
         self.output = self.root / "payload"
         for name in ("KiCad_Forge", "KiCad_Forge.exe", "runtime.dll",
                      "webui/dist/index.html", "config/component_types.json",
-                     "config/package_types.json", "config/component_type_matching.json",
+                     "config/component_type_matching.json",
                      "plugins/git_version/manifest.json", "plugins/git_version/plugin.py",
                      "plugins/lcsc_import/manifest.json", "plugins/lcsc_import/plugin.py",
                      "licenses/pcre2-LICENCE.md", "licenses/sljit-LICENSE.txt"):

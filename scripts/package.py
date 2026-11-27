@@ -4,6 +4,11 @@ import argparse
 from pathlib import Path
 import shutil
 
+if __package__:
+    from .stage_distribution import CONFIG_FILES
+else:
+    from stage_distribution import CONFIG_FILES
+
 
 def stage_bundle(binary, name, output):
     binary = binary.resolve(strict=True)
@@ -17,13 +22,16 @@ def stage_bundle(binary, name, output):
         raise ValueError("Bundle destination must be a direct directory inside --output")
     if binary == bundle or bundle in binary.parents:
         raise ValueError("The input binary cannot be inside the bundle destination")
-    required = ("webui", "plugins", "config", "licenses")
+    required = ("webui", "plugins", "licenses")
     for directory in required:
         if not (binary.parent / directory).is_dir():
             raise FileNotFoundError("Build output is incomplete: " + directory)
     for license_name in ("pcre2-LICENCE.md", "sljit-LICENSE.txt"):
         if not (binary.parent / "licenses" / license_name).is_file():
             raise FileNotFoundError("Required dependency license missing: " + license_name)
+    for config_name in CONFIG_FILES:
+        if not (binary.parent / "config" / config_name).is_file():
+            raise FileNotFoundError("Required distribution configuration missing: " + config_name)
     if bundle.exists():
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
@@ -31,6 +39,9 @@ def stage_bundle(binary, name, output):
     for directory in required:
         shutil.copytree(binary.parent / directory, bundle / directory,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", "fetched", "staging"))
+    (bundle / "config").mkdir()
+    for config_name in CONFIG_FILES:
+        shutil.copy2(binary.parent / "config" / config_name, bundle / "config" / config_name)
     for dll in binary.parent.glob("*.dll"):
         shutil.copy2(dll, bundle / dll.name)
     (bundle / "data").mkdir()
