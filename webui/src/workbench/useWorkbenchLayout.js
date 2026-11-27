@@ -136,6 +136,10 @@ export function useWorkbenchLayout(config, configReady) {
     commit(previous => serializeAndParse({ ...previous, bottomPanel: { ...previous.bottomPanel, visible: !previous.bottomPanel.visible } }))
   }, [commit])
 
+  const toggleCompactRows = useCallback(() => {
+    commit(previous => serializeAndParse({ ...previous, compactRows: !previous.compactRows }))
+  }, [commit])
+
   const setPrimaryActiveView = useCallback((viewId) => {
     const nextView = typeof viewId === 'string' && viewId.trim() ? viewId : WORKBENCH_WORKSPACE_VIEW
     commit(previous => {
@@ -199,6 +203,7 @@ export function useWorkbenchLayout(config, configReady) {
     togglePrimarySidebar,
     toggleAuxiliarySidebar,
     toggleBottomPanel,
+    toggleCompactRows,
     setPrimaryActiveView,
     setBottomActiveView,
     openBottomPanel,
@@ -207,7 +212,7 @@ export function useWorkbenchLayout(config, configReady) {
   }), [
     layout, recovered, hydrated, saveState, saveError, setCenterState,
     setPrimaryWidth, setAuxiliaryWidth, setBottomHeight,
-    togglePrimarySidebar, toggleAuxiliarySidebar, toggleBottomPanel,
+    togglePrimarySidebar, toggleAuxiliarySidebar, toggleBottomPanel, toggleCompactRows,
     setPrimaryActiveView, setBottomActiveView, openBottomPanel, resetLayout, retrySave,
   ])
 }

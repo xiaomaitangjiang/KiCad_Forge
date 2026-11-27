@@ -26,6 +26,7 @@ export default function Workbench({
   statusbar,
   bottomTasks = [],
   bottomProblems = [],
+  bottomProblemsTotal = null,
   onOpenSettings,
   host = null,
 }) {
@@ -233,6 +234,7 @@ export default function Workbench({
           onClose={controller.toggleBottomPanel}
           tasks={bottomTasks}
           problems={bottomProblems}
+          totalProblems={bottomProblemsTotal}
         />
       </Panel>
     </Group>

@@ -2,7 +2,8 @@ import { useTranslation } from 'react-i18next'
 
 // 中心区外壳：页签、面包屑和返回只处理页面身份，不持有页面业务状态。
 export default function CenterWorkspace({
-  tabs = [], activeId, onSelect, onClose, onBack, onOpenHome, canBack = false, breadcrumb = [], children,
+  tabs = [], activeId, onSelect, onClose, onBack, onOpenHome, canBack = false,
+  breadcrumb = [], breadcrumbTrailing = null, children,
   groupId, onSplit, onMoveNext, canSplit = false, canMoveNext = false,
 }) {
   const { t } = useTranslation()
@@ -61,21 +62,26 @@ export default function CenterWorkspace({
           </div>
         </details>
       </div>
-      {breadcrumb.length > 0 && (
+      {(breadcrumb.length > 0 || breadcrumbTrailing) && (
         <nav className="center-breadcrumb" aria-label={t('workbench.breadcrumb')}>
-          {breadcrumb.map((item, index) => {
-            const label = typeof item === 'string' ? item : item?.label
-            const page = typeof item === 'object' ? item?.page : undefined
-            const last = index === breadcrumb.length - 1
-            return (
-              <span key={`${page || label}:${index}`} className={last ? 'current' : ''}>
-                {index > 0 && <span className="center-breadcrumb-sep" aria-hidden="true">/</span>}
-                {!last && page ? (
-                  <button className="center-breadcrumb-link" onClick={() => onSelect?.(page)}>{label}</button>
-                ) : label}
-              </span>
-            )
-          })}
+          <div className="center-breadcrumb-trail">
+            {breadcrumb.map((item, index) => {
+              const label = typeof item === 'string' ? item : item?.label
+              const page = typeof item === 'object' ? item?.page : undefined
+              const last = index === breadcrumb.length - 1
+              return (
+                <span key={`${page || label}:${index}`} className={last ? 'current' : ''}>
+                  {index > 0 && <span className="center-breadcrumb-sep" aria-hidden="true">/</span>}
+                  {!last && page ? (
+                    <button type="button" className="center-breadcrumb-link" onClick={() => onSelect?.(page)}>{label}</button>
+                  ) : label}
+                </span>
+              )
+            })}
+          </div>
+          {breadcrumbTrailing ? (
+            <div className="center-breadcrumb-trailing">{breadcrumbTrailing}</div>
+          ) : null}
         </nav>
       )}
       <div className="center-page" role="tabpanel" aria-label={current?.label || ''}>

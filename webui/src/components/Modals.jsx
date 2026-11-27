@@ -5,6 +5,7 @@ import { PluginSlot } from './PluginSlot'
 import CenterPage from '../workbench/CenterPage'
 import { useOverlayLayer } from '../workbench/overlay'
 import { translateMatchingMessage } from '../lib/typeMatching'
+import Icon from '../ui/Icon'
 import {
   TYPE_ICON_PLACEHOLDER, TYPE_ICON_MAX_BYTES, iconByteLength, normalizeColor,
   validateColorInput, validateIconInput, buildTypePatch, buildAddPayload, patchHasChanges,
@@ -95,13 +96,14 @@ export function ConfirmDialog({
 }
 
 // ---- Settings Modal ----
-export function SettingsModal({ settings, setSettings, compLibraries, loadCompLibraries, onClose, refreshSymbols, loadStatus, toastMsg, showConfirm, onRequestDelete, onOpenTool, workspaceId, dark = false, onToggleTheme = () => {}, inline = false }) {
+export function SettingsModal({ settings, setSettings, compLibraries, loadCompLibraries, onClose, refreshSymbols, loadLibraries, loadStatus, toastMsg, showConfirm, onRequestDelete, onOpenTool, workspaceId, dark = false, onToggleTheme = () => {}, inline = false }) {
   const [tab, setTab] = useState('paths')
   const [editingId, setEditingId] = useState(null)  // which library is being edited
   const [draftName, setDraftName] = useState('')
   const [draftSym, setDraftSym] = useState('')
   const [draftFp, setDraftFp] = useState('')
   const [draftM3d, setDraftM3d] = useState('')
+  const [nameError, setNameError] = useState('')
   const [busy, setBusy] = useState('')
   const [actionError, setActionError] = useState('')
   const operationRef = useRef('')
@@ -144,17 +146,33 @@ export function SettingsModal({ settings, setSettings, compLibraries, loadCompLi
     if (operationRef.current) return
     if (lib.locked) { toastMsg(t('toast.locked')); return }
     setActionError('')
+    setNameError('')
     setEditingId(lib.id)
     setDraftName(lib.name)
     setDraftSym(lib.symbol_path || '')
     setDraftFp(lib.footprint_path || '')
     setDraftM3d(lib.model_3d_path || '')
   }
-  const cancelEdit = () => { setEditingId(null) }
+  const cancelEdit = () => { setEditingId(null); setNameError('') }
+
+  const browseFolder = async (setter) => {
+    try {
+      const r = await api.pickFolder()
+      if (r?.path) setter(r.path)
+    } catch (error) {
+      toastMsg(t('settings.browseFailed', { error: error?.message || t('toast.failedUnknown') }))
+    }
+  }
 
   const saveLib = () => {
     if (operationRef.current) return
-    if (!draftName.trim()) { setActionError(t('toast.required', { label: t('settings.libName') })); return }
+    if (!draftName.trim()) {
+      const msg = t('toast.required', { label: t('settings.libName') })
+      setNameError(msg)
+      setActionError(msg)
+      return
+    }
+    setNameError('')
     const body = editingId === 'new'
       ? { action: 'add', name: draftName.trim(), symbol_path: draftSym, footprint_path: draftFp, model_3d_path: draftM3d }
       : { action: 'update', id: editingId, name: draftName.trim(), symbol_path: draftSym, footprint_path: draftFp, model_3d_path: draftM3d }
@@ -188,8 +206,9 @@ export function SettingsModal({ settings, setSettings, compLibraries, loadCompLi
   const importAll = () => runOperation('importing', async () => {
     const r = await api.saveCompLibrary({ action: 'import' })
     requireSuccess(r)
+    // 工作空间按符号库归属过滤元件；导入新子库后必须同时刷新库列表。
     // 全局刷新读取的是最新查询，即使用户已关闭设置也要发布导入结果。
-    refreshSymbols(); loadStatus()
+    refreshSymbols(); loadLibraries(); loadStatus()
     if (!mountedRef.current) return
     toastMsg(t('toast.saved', { symbols: r.imported_symbols || 0, footprints: r.imported_footprints || 0 }))
     onClose()
@@ -208,133 +227,243 @@ export function SettingsModal({ settings, setSettings, compLibraries, loadCompLi
   // 打开设置时加载元件库列表
   useEffect(() => { loadCompLibraries() }, []) // eslint-disable-line
 
+  const renderLibraryForm = (isNew) => {
+    const idPrefix = isNew ? 'settings-new-lib' : `settings-edit-lib-${editingId}`
+    return (
+      <div className="settings-lib-form">
+        <h4 className="settings-lib-form-title">
+          {isNew ? t('settings.addCompLib') : t('settings.editCompLib')}
+        </h4>
+        <div className="settings-form-row">
+          <label htmlFor={`${idPrefix}-name`}>
+            {t('settings.libName')}<span className="settings-req" aria-hidden="true">*</span>
+          </label>
+          <div className="settings-form-control-col">
+            <input
+              id={`${idPrefix}-name`}
+              className={`settings-input${nameError ? ' has-error' : ''}`}
+              value={draftName}
+              onChange={e => { setDraftName(e.target.value); if (nameError) setNameError('') }}
+              placeholder={t('settings.namePlaceholder')}
+              autoFocus={isNew}
+            />
+            {nameError ? <div className="settings-field-error" role="alert">{nameError}</div> : null}
+          </div>
+        </div>
+        <div className="settings-form-row">
+          <label htmlFor={`${idPrefix}-sym`}>
+            {t('settings.symbolPath')}<span className="settings-req" aria-hidden="true">*</span>
+          </label>
+          <div className="settings-path-field">
+            <input
+              id={`${idPrefix}-sym`}
+              className="settings-input is-mono"
+              value={draftSym}
+              onChange={e => setDraftSym(e.target.value)}
+              placeholder="D:\KiCad\MyParts\symbols"
+            />
+            <button type="button" className="btn btn-sm settings-browse-btn"
+              onClick={() => browseFolder(setDraftSym)}>
+              <Icon name="folder" size={13} />
+              <span>{t('settings.browse')}</span>
+            </button>
+          </div>
+          <div className="settings-form-help">{t('settings.symbolPathHint')}</div>
+        </div>
+        <div className="settings-form-row">
+          <label htmlFor={`${idPrefix}-fp`}>{t('settings.footprintPath')}</label>
+          <div className="settings-path-field">
+            <input
+              id={`${idPrefix}-fp`}
+              className="settings-input is-mono"
+              value={draftFp}
+              onChange={e => setDraftFp(e.target.value)}
+              placeholder="D:\KiCad\MyParts\footprints.pretty"
+            />
+            <button type="button" className="btn btn-sm settings-browse-btn"
+              onClick={() => browseFolder(setDraftFp)}>
+              <Icon name="folder" size={13} />
+              <span>{t('settings.browse')}</span>
+            </button>
+          </div>
+          <div className="settings-form-help">{t('settings.footprintPathHint')}</div>
+        </div>
+        <div className="settings-form-row">
+          <label htmlFor={`${idPrefix}-m3d`}>{t('settings.3dPath')}</label>
+          <div className="settings-path-field">
+            <input
+              id={`${idPrefix}-m3d`}
+              className="settings-input is-mono"
+              value={draftM3d}
+              onChange={e => setDraftM3d(e.target.value)}
+              placeholder={t('settings.optionalPlaceholder')}
+            />
+            <button type="button" className="btn btn-sm settings-browse-btn"
+              onClick={() => browseFolder(setDraftM3d)}>
+              <Icon name="folder" size={13} />
+              <span>{t('settings.browse')}</span>
+            </button>
+          </div>
+        </div>
+        <div className="settings-form-actions">
+          <button type="button" className="btn btn-sm" onClick={cancelEdit}>
+            {t('plugin.cancel')}
+          </button>
+          <button type="button" className="btn-primary btn-sm" disabled={!!busy} onClick={saveLib}>
+            <Icon name={isNew ? 'plus' : 'check'} size={13} />
+            <span>{isNew ? t('types.add') : t('types.save')}</span>
+          </button>
+        </div>
+      </div>
+    )
+  }
+
   const Frame = inline ? CenterPage : Modal
   return (
     <Frame title={t('settings.title')} onClose={onClose}
       className={inline ? 'settings-page settings-modal' : 'settings-modal'}>
-      {busy && <p role="status" style={{fontSize:12,color:'var(--accent)',margin:'0 0 12px'}}>
+      {busy && <p role="status" className="settings-status-msg">
         {t(busy === 'importing' ? 'settings.importingStatus' : 'settings.savingStatus')}
       </p>}
-      {actionError && <p role="alert" style={{fontSize:12,color:'var(--red)',margin:'0 0 12px',whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>
+      {actionError && <p role="alert" className="settings-error-msg">
         {actionError}
       </p>}
-      <fieldset disabled={!!busy} style={{border:0,padding:0,margin:0,minWidth:0}} aria-busy={!!busy}>
-      <div style={{display:'flex', gap:16}}>
-        <div style={{width:140, borderRight:'1px solid var(--sep)', paddingRight:12}}>
+      <fieldset disabled={!!busy} className="settings-fieldset" aria-busy={!!busy}>
+      <div className="settings-layout">
+        <div className="settings-nav" role="tablist" aria-label={t('settings.title')}>
           {['paths','utils'].map(k => (
-            <div key={k} onClick={() => setTab(k)} style={{padding:'8px 10px',borderRadius:6,cursor:'pointer',fontSize:12,fontWeight:tab===k?600:400,background:tab===k?'var(--accent)':'transparent',color:tab===k?'#fff':'var(--text)'}}>
-              {k==='paths'?'📁 '+t('settings.libraryPaths'):'🔧 '+t('settings.utilities')}
-            </div>
+            <button key={k} type="button" role="tab"
+              aria-selected={tab === k}
+              data-settings-tab={k}
+              className={`settings-nav-btn${tab === k ? ' active' : ''}`}
+              onClick={() => setTab(k)}>
+              <Icon name={k === 'paths' ? 'folder' : 'wrench'} size={14} />
+              <span>{k === 'paths' ? t('settings.libraryPaths') : t('settings.utilities')}</span>
+            </button>
           ))}
         </div>
-        <div style={{flex:1,minHeight:200,overflow:'auto'}}>
+        <div className="settings-body">
           {tab==='paths'?<>
-            <div style={{marginBottom:12}}>
-              <p style={{fontSize:12,color:'var(--text2)',margin:'0 0 8px 0'}}>{t('settings.compLibHint')}</p>
-              <p style={{fontSize:11,color:'var(--text2)',margin:'0 0 4px 0'}}>{t('settings.symbolPathHint')}</p>
-              <p style={{fontSize:11,color:'var(--text2)',margin:'0 0 12px 0'}}>{t('settings.footprintPathHint')}</p>
-              <p style={{fontSize:11,color:'var(--red)',margin:'0 0 12px 0',padding:'8px 10px',border:'1px solid var(--red)',borderRadius:6,background:'rgba(220,38,38,0.06)'}}>
-                {t('settings.standardLibraryGuard')}
-              </p>
+            <div className="settings-paths-pane">
+              <p className="settings-intro">{t('settings.compLibHint')}</p>
+              <div className="settings-path-hints">
+                <p>{t('settings.symbolPathHint')}</p>
+                <p>{t('settings.footprintPathHint')}</p>
+              </div>
+              <div className="settings-notice-warning" role="note">
+                <Icon name="lock" size={14} className="settings-notice-icon" />
+                <span>{t('settings.standardLibraryGuard')}</span>
+              </div>
 
               {/* Existing component libraries */}
               {compLibraries.map(lib => (
-                <div key={lib.id} style={{padding:'8px 10px',border:'1px solid var(--sep)',borderRadius:8,marginBottom:8,background:editingId === lib.id ? 'var(--accent-soft)' : 'transparent'}}>
+                <div key={lib.id} className={`settings-lib-card${editingId === lib.id ? ' is-editing' : ''}`}>
                   {editingId === lib.id ? (
-                    <div style={{display:'flex',flexDirection:'column',gap:6}}>
-                      <input value={draftName} onChange={e => setDraftName(e.target.value)} placeholder={t('settings.libName')}
-                        style={{padding:'5px 8px',border:'1px solid var(--sep)',borderRadius:5,fontSize:12,background:'var(--bg)',color:'var(--text)'}} />
-                      <input value={draftSym} onChange={e => setDraftSym(e.target.value)} placeholder={t('settings.symbolPath')}
-                        style={{padding:'5px 8px',border:'1px solid var(--sep)',borderRadius:5,fontSize:12,background:'var(--bg)',color:'var(--text)'}} />
-                      <input value={draftFp} onChange={e => setDraftFp(e.target.value)} placeholder={t('settings.footprintPath')}
-                        style={{padding:'5px 8px',border:'1px solid var(--sep)',borderRadius:5,fontSize:12,background:'var(--bg)',color:'var(--text)'}} />
-                      <input value={draftM3d} onChange={e => setDraftM3d(e.target.value)} placeholder={t('settings.3dPath')}
-                        style={{padding:'5px 8px',border:'1px solid var(--sep)',borderRadius:5,fontSize:12,background:'var(--bg)',color:'var(--text)'}} />
-                      <div style={{display:'flex',gap:6,marginTop:2}}>
-                        <button className="btn-primary" disabled={!!busy} style={{padding:'4px 12px',fontSize:11}} onClick={saveLib}>✓ Save</button>
-                        <button className="btn-ghost" style={{padding:'4px 12px',fontSize:11}} onClick={cancelEdit}>✕ Cancel</button>
-                      </div>
-                    </div>
+                    renderLibraryForm(false)
                   ) : (
-                    <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
-                      <div style={{flex:1,minWidth:0}}>
-                        <div style={{fontSize:13,fontWeight:600,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>
-                          {lib.locked ? '🔒 ' : ''}{lib.id === 'default' ? '⭐ ' : '📦 '}{lib.name}
+                    <>
+                      <div className="settings-lib-head">
+                        <Icon name={lib.locked ? 'lock' : (lib.id === 'default' ? 'star' : 'package')} size={14} className="settings-lib-kind-icon" />
+                        <span className="settings-lib-name" title={lib.name}>{lib.name}</span>
+                        <div className="settings-lib-badges">
+                          {lib.is_protected && (
+                            <span className="settings-pill is-warn">
+                              <Icon name="lock" size={11} />
+                              <span>{t('settings.protectedBadge')}</span>
+                            </span>
+                          )}
+                          {lib.id === 'default' && (
+                            <span className="settings-pill">{t('settings.defaultBadge')}</span>
+                          )}
                         </div>
-                        <div style={{fontSize:10,color:'var(--text3)',marginTop:2,lineHeight:1.4}}>
-                          {lib.symbol_path && <div>⚡ {t('settings.symbol')}: {lib.symbol_path}</div>}
-                          {lib.footprint_path && lib.footprint_path !== lib.symbol_path && <div>🦶 {t('settings.footprint')}: {lib.footprint_path}</div>}
-                          {lib.model_3d_path && <div>🧊 {t('settings.3d')}: {lib.model_3d_path}</div>}
-                          {!lib.symbol_path && !lib.footprint_path && !lib.model_3d_path && <div style={{color:'var(--text3)'}}>{t('settings.noPaths')}</div>}
+                        <div className="settings-lib-ops">
+                          <button type="button" className="icon-btn"
+                            disabled={!!lib.is_protected}
+                            onClick={() => toggleLock(lib)}
+                            aria-label={lib.is_protected ? t('settings.officialLocked') : t(lib.locked ? 'settings.unlock' : 'settings.lock')}
+                            title={lib.is_protected ? t('settings.officialLocked') : t(lib.locked ? 'settings.unlock' : 'settings.lock')}>
+                            <Icon name={lib.locked ? 'lock' : 'unlock'} size={14} />
+                          </button>
+                          <button type="button" className="icon-btn"
+                            disabled={!!lib.locked}
+                            onClick={() => startEdit(lib)}
+                            aria-label={t('types.edit')}
+                            title={lib.locked ? t('toast.locked') : t('types.edit')}>
+                            <Icon name="edit" size={14} />
+                          </button>
+                          <button type="button" className="icon-btn icon-btn-danger"
+                            onClick={() => removeLib(lib)}
+                            aria-label={t('types.remove')}
+                            title={t('types.remove')}>
+                            <Icon name="trash" size={14} />
+                          </button>
                         </div>
                       </div>
-                      <div style={{display:'flex',gap:4,flexShrink:0}}>
-                        <button className="btn-ghost" style={{padding:'3px 8px',fontSize:11,opacity: lib.is_protected ? 0.5 : 1}}
-                          onClick={() => toggleLock(lib)}
-                          title={lib.is_protected ? t('settings.officialLocked') : t(lib.locked ? 'settings.unlock' : 'settings.lock')}>
-                          {lib.locked ? '🔒' : '🔓'}
-                        </button>
-                        <button className="btn-ghost" style={{padding:'3px 8px',fontSize:10,opacity: lib.locked ? 0.35 : 1}}
-                          onClick={() => startEdit(lib)} title={t('types.add')}>✎</button>
-                        <button className="btn-ghost" style={{padding:'3px 8px',fontSize:10,color:'var(--red)',opacity: lib.locked ? 0.35 : 1}}
-                          onClick={() => removeLib(lib)} title={t('inspector.deleteSymbol')}>×</button>
+                      <div className="settings-lib-paths">
+                        {lib.symbol_path && (
+                          <div className="settings-lib-path-row">
+                            <Icon name="chip" size={13} className="settings-path-icon" />
+                            <span className="settings-path-label">{t('settings.symbol')}</span>
+                            <span className="settings-path-val" title={lib.symbol_path}>{lib.symbol_path}</span>
+                          </div>
+                        )}
+                        {lib.footprint_path && lib.footprint_path !== lib.symbol_path && (
+                          <div className="settings-lib-path-row">
+                            <Icon name="footprint" size={13} className="settings-path-icon" />
+                            <span className="settings-path-label">{t('settings.footprint')}</span>
+                            <span className="settings-path-val" title={lib.footprint_path}>{lib.footprint_path}</span>
+                          </div>
+                        )}
+                        {lib.model_3d_path && (
+                          <div className="settings-lib-path-row">
+                            <Icon name="cube" size={13} className="settings-path-icon" />
+                            <span className="settings-path-label">{t('settings.3d')}</span>
+                            <span className="settings-path-val" title={lib.model_3d_path}>{lib.model_3d_path}</span>
+                          </div>
+                        )}
+                        {!lib.symbol_path && !lib.footprint_path && !lib.model_3d_path && (
+                          <div className="settings-no-paths">{t('settings.noPaths')}</div>
+                        )}
                       </div>
-                    </div>
+                    </>
                   )}
                 </div>
               ))}
 
               {/* "Add New Library" button or inline form */}
               {editingId === 'new' ? (
-                <div style={{padding:'8px 10px',border:'2px dashed var(--accent)',borderRadius:8,marginBottom:8}}>
-                  <div style={{display:'flex',flexDirection:'column',gap:6}}>
-                    <input value={draftName} onChange={e => setDraftName(e.target.value)} placeholder={t('settings.libName')}
-                      style={{padding:'5px 8px',border:'1px solid var(--sep)',borderRadius:5,fontSize:12,background:'var(--bg)',color:'var(--text)'}} autoFocus />
-                    <input value={draftSym} onChange={e => setDraftSym(e.target.value)} placeholder={t('settings.symbolPath')+' ('+t('settings.requiredHint')+')'}
-                      style={{padding:'5px 8px',border:'1px solid var(--sep)',borderRadius:5,fontSize:12,background:'var(--bg)',color:'var(--text)'}} />
-                    <input value={draftFp} onChange={e => setDraftFp(e.target.value)} placeholder={t('settings.footprintPath')}
-                      style={{padding:'5px 8px',border:'1px solid var(--sep)',borderRadius:5,fontSize:12,background:'var(--bg)',color:'var(--text)'}} />
-                    <input value={draftM3d} onChange={e => setDraftM3d(e.target.value)} placeholder={t('settings.3dPath')}
-                      style={{padding:'5px 8px',border:'1px solid var(--sep)',borderRadius:5,fontSize:12,background:'var(--bg)',color:'var(--text)'}} />
-                    <div style={{display:'flex',gap:6,marginTop:2}}>
-                      <button className="btn-primary" disabled={!!busy} style={{padding:'4px 12px',fontSize:11}} onClick={saveLib}>+ {t('types.add')}</button>
-                      <button className="btn-ghost" style={{padding:'4px 12px',fontSize:11}} onClick={cancelEdit}>✕ {t('plugin.cancel')}</button>
-                    </div>
-                  </div>
-                </div>
+                renderLibraryForm(true)
               ) : (
-                <button className="btn-ghost" style={{width:'100%',padding:'8px',fontSize:12,border:'1px dashed var(--sep)',borderRadius:8,color:'var(--accent)'}}
-                  onClick={() => { if (operationRef.current) return; setActionError(''); setEditingId('new'); setDraftName(''); setDraftSym(''); setDraftFp(''); setDraftM3d('') }}>
-                  + {t('settings.addCompLib')}
+                <button type="button" className="settings-add-lib-btn"
+                  onClick={() => { if (operationRef.current) return; setActionError(''); setNameError(''); setEditingId('new'); setDraftName(''); setDraftSym(''); setDraftFp(''); setDraftM3d('') }}>
+                  <Icon name="plus" size={14} />
+                  <span>{t('settings.addCompLib')}</span>
                 </button>
               )}
 
               {/* Import button */}
               {!editingId && (
-                <div className="btn-row" style={{marginTop:16}}>
-                  <button className="btn-primary" disabled={!!busy} onClick={importAll}>
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{marginRight:6,verticalAlign:'middle'}}>
-                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
-                    </svg>
-                    {t('settings.saveImport')}
+                <div className="btn-row settings-import-row">
+                  <button type="button" className="btn-primary" disabled={!!busy} onClick={importAll}>
+                    <Icon name="upload" size={14} />
+                    <span>{t('settings.saveImport')}</span>
                   </button>
                 </div>
               )}
             </div>
           </>:<>
-            <div style={{display:'flex',flexDirection:'column',gap:12}}>
+            <div className="settings-utils-pane">
               {/* Tool entries — moved here from the sidebar */}
               {onOpenTool && (
                 <UtilBox title={t('settings.tools')} desc="">
-                  <div style={{display:'flex',flexWrap:'wrap',gap:8}}>
+                  <div className="settings-util-tools">
                     {[
                       ['rules', t('sidebar.rules')],
                       ['plugins', t('sidebar.plugins')],
                       ['compTypes', t('sidebar.componentTypesMenu')],
                       ['pkgTypes', t('sidebar.packageTypes')],
                     ].map(([key, label]) => (
-                      <button key={key} className="btn-ghost"
-                        style={{padding:'6px 14px',fontSize:12,border:'1px solid var(--sep)',borderRadius:6}}
+                      <button key={key} type="button" className="btn btn-sm"
                         onClick={() => { if (!inline) onClose(); onOpenTool(key) }}>{label}</button>
                     ))}
                   </div>
@@ -342,14 +471,19 @@ export function SettingsModal({ settings, setSettings, compLibraries, loadCompLi
               )}
               <PluginSlot slot="settings.section" ownerProps={{ settings, workspaceId: workspaceId || null }} />
               <UtilBox title={t('settings.resetDb')} desc={t('settings.resetDbHint')}>
-                <button style={{padding:'6px 14px',border:'1px solid var(--red)',borderRadius:6,color:'var(--red)',background:'transparent',cursor:'pointer'}}
-                  onClick={resetDatabase}>{t('settings.resetDbButton')}</button>
+                <button type="button" className="btn-danger-outline btn-sm"
+                  onClick={resetDatabase}>
+                  <Icon name="trash" size={13} />
+                  <span>{t('settings.resetDbButton')}</span>
+                </button>
               </UtilBox>
               <UtilBox title={t('settings.reimportAll')} desc={t('settings.reimportHint')}>
-                <button className="btn-primary" disabled={!!busy} style={{padding:'6px 14px'}} onClick={importAll}>{t('settings.reimportButton')}</button>
+                <button type="button" className="btn-primary btn-sm" disabled={!!busy} onClick={importAll}>
+                  {t('settings.reimportButton')}
+                </button>
               </UtilBox>
               <UtilBox title={t('settings.writeKfId')} desc={t('settings.writeKfIdHint')}>
-                <label style={{display:'flex',alignItems:'center',gap:8,cursor:'pointer',fontSize:12}}>
+                <label className="settings-checkbox-row">
                   <input type="checkbox" checked={!!settings.write_kf_id_to_file}
                     onChange={e => {
                       const v = e.target.checked
@@ -360,15 +494,15 @@ export function SettingsModal({ settings, setSettings, compLibraries, loadCompLi
                         setSettings({...settings, write_kf_id_to_file: v})
                       })
                     }} />
-                  {t('settings.writeKfIdEnable')}
+                  <span>{t('settings.writeKfIdEnable')}</span>
                 </label>
               </UtilBox>
               <UtilBox title={t('settings.appearance')} desc="">
-                <label style={{display:'flex',alignItems:'center',gap:8,cursor:'pointer',fontSize:12}}>
+                <label className="settings-checkbox-row">
                   <input type="checkbox" checked={!!dark} onChange={() => onToggleTheme()} />
-                  {t('settings.darkMode')}
+                  <span>{t('settings.darkMode')}</span>
                 </label>
-                <div style={{display:'flex',alignItems:'center',gap:8,marginTop:10,fontSize:12}}>
+                <div className="settings-lang-row">
                   <span>{t('settings.language')}</span>
                   <select className="settings-select kf-select" value={i18n.language} onChange={e => i18n.changeLanguage(e.target.value)}>
                     <option value="en">English</option>
@@ -386,9 +520,9 @@ export function SettingsModal({ settings, setSettings, compLibraries, loadCompLi
   )
 }
 function UtilBox({ title, desc, children }) {
-  return <div style={{padding:12,border:'1px solid var(--sep)',borderRadius:8}}>
-    <strong>{title}</strong>
-    <p style={{fontSize:11,color:'var(--text2)',margin:'4px 0',wordBreak:'break-all'}}>{desc}</p>
+  return <div className="settings-util-box">
+    <strong className="settings-util-title">{title}</strong>
+    {desc ? <p className="settings-util-desc">{desc}</p> : null}
     {children}
   </div>
 }
@@ -586,13 +720,16 @@ export function TypeModal({
 }) {
   const [newName, setNewName] = useState('')
   const [newCat, setNewCat] = useState('Other')
+  const [query, setQuery] = useState('')
   const [editor, setEditor] = useState(null)   // null | { mode, entry }
   const [pendingRemove, setPendingRemove] = useState('')
   const [editorBusy, setEditorBusy] = useState(false)
   const removeLock = useRef(false)
   const editorBusyRef = useRef(false)
   const { t } = useTranslation()
-  const list = Array.isArray(items) ? items : []
+  const filter = query.trim().toLowerCase()
+  const list = (Array.isArray(items) ? items : []).filter(item =>
+    !filter || item.name?.toLowerCase().includes(filter) || item.id?.toLowerCase().includes(filter))
   // 快照不可写：已保存待刷新（只能重读）或还没有有效类型表 ——
   // 写入入口一律冻结，别让用户对着一份旧快照再写一次
   const writeBlocked = !canWrite
@@ -675,30 +812,43 @@ export function TypeModal({
             onClick={() => onRetryLoad?.()}>{t('types.retryLoad')}</button>
         </div>
       )}
-      <div className="rules-list" style={{maxHeight:350,overflow:'auto'}}>
+      <input className="types-search" type="search" value={query}
+        aria-label={t('types.search')} placeholder={t('types.search')}
+        onChange={event => setQuery(event.target.value)}
+        onKeyDown={event => {
+          if (event.key === 'Escape' && query) {
+            event.stopPropagation()
+            setQuery('')
+          }
+        }} />
+      <div className="rules-list">
+        {filter && list.length === 0 && <p className="matching-hint">{t('types.noSearchResults')}</p>}
         {list.map((item,i)=>(<div key={item.id || i} className="rule-item" data-testid={item.id ? `type-row-${item.id}` : undefined}>
           {showIcon&&<span className="type-icon" aria-hidden="true"
             style={item.color?{color:item.color,fontSize:16,width:24}:{fontSize:16,width:24}}>{item.icon||'○'}</span>}
           <span className="rule-name">{item.name}</span>
           {showCategory&&<span style={{fontSize:11,color:'var(--text2)'}}>{item.category}</span>}
           {showIcon&&(
-            <button className="btn-ghost type-edit" style={{padding:'3px 10px',fontSize:11}}
+            <button type="button" className="icon-btn type-edit"
               aria-label={`${t('types.edit')} ${item.name||''}`} title={t('types.edit')}
               disabled={!!pendingRemove || writeBlocked || editorBusy}
-              onClick={()=>setEditor({ mode:'edit', entry:item })}>✎</button>
+              onClick={()=>setEditor({ mode:'edit', entry:item })}>
+              <Icon name="edit" size={13} />
+          </button>
           )}
-          <button className="btn-ghost type-remove" style={{padding:'3px 10px',fontSize:11,color:'var(--red)'}}
+          <button type="button" className="icon-btn icon-btn-danger type-remove"
             aria-label={`${t('types.remove')} ${item.name||''}`}
             title={item.builtin ? t('types.builtinUndeletable') : t('types.remove')}
             disabled={item.builtin===true || pendingRemove===item.id || writeBlocked || editorBusy}
-            onClick={()=>handleRemove(item)}>×</button>
+            onClick={()=>handleRemove(item)}>
+            <Icon name="close" size={13} />
+          </button>
         </div>))}
       </div>
       <div style={{display:'flex',gap:8,marginTop:16}}>
         {showIcon && onOpenMatching && <button className="btn-ghost" disabled={!!pendingRemove || editorBusy}
           onClick={onOpenMatching}>{t('classifying.matchingRules')}</button>}
         {showIcon ? (
-          // 元件类型：新增与编辑共用编辑器，字段（名称/图标/颜色）完全一致
           <button className="btn-primary" data-testid="type-add-open"
             style={{padding:'6px 14px',fontSize:12}} disabled={!!pendingRemove || writeBlocked || editorBusy}
             onClick={()=>setEditor({ mode:'add' })}>{t('types.add')}</button>
@@ -833,12 +983,16 @@ export function CreateLibraryModal({ onClose, loadLibraries, toastMsg }) {
   const { t } = useTranslation()
 
   async function browse(setter) {
-    const r = await api.pickFolder()
-    if (r?.path) setter(r.path)
+    try {
+      const r = await api.pickFolder()
+      if (r?.path) setter(r.path)
+    } catch (error) {
+      toastMsg(t('settings.browseFailed', { error: error?.message || t('toast.failedUnknown') }))
+    }
   }
 
   async function create() {
-    if (!name.trim()) { toastMsg(t('toast.required', { label: 'Name' })); return }
+    if (!name.trim()) { toastMsg(t('toast.required', { label: t('settings.libName') })); return }
     const r = await api.createLibrary(name.trim())
     if (r?.ok) {
       toastMsg(t('toast.added', { name: name.trim() })); loadLibraries(); onClose()
@@ -850,30 +1004,36 @@ export function CreateLibraryModal({ onClose, loadLibraries, toastMsg }) {
       <div className="form-group">
         <label>{t('settings.libName')} *</label>
         <input value={name} onChange={e => setName(e.target.value)} autoFocus
-          placeholder="e.g. My Library"
+          placeholder={t('settings.namePlaceholder')}
           onKeyDown={e => { if (e.key === 'Enter') create() }} />
       </div>
       <div className="form-group">
         <label>{t('settings.symbolPath')}</label>
-        <div style={{display:'flex',gap:6}}>
-          <input value={symPath} onChange={e => setSymPath(e.target.value)} style={{flex:1}}
+        <div className="settings-path-field">
+          <input value={symPath} onChange={e => setSymPath(e.target.value)} className="is-mono"
             placeholder="D:\KiCad\Symbols" />
-          <button className="btn-ghost" style={{padding:'6px 10px',whiteSpace:'nowrap'}}
-            onClick={() => browse(setSymPath)}>Browse...</button>
+          <button type="button" className="btn btn-sm settings-browse-btn"
+            onClick={() => browse(setSymPath)}>
+            <Icon name="folder" size={13} />
+            <span>{t('settings.browse')}</span>
+          </button>
         </div>
       </div>
       <div className="form-group">
         <label>{t('settings.footprintPath')}</label>
-        <div style={{display:'flex',gap:6}}>
-          <input value={fpPath} onChange={e => setFpPath(e.target.value)} style={{flex:1}}
+        <div className="settings-path-field">
+          <input value={fpPath} onChange={e => setFpPath(e.target.value)} className="is-mono"
             placeholder="D:\KiCad\Footprints" />
-          <button className="btn-ghost" style={{padding:'6px 10px',whiteSpace:'nowrap'}}
-            onClick={() => browse(setFpPath)}>Browse...</button>
+          <button type="button" className="btn btn-sm settings-browse-btn"
+            onClick={() => browse(setFpPath)}>
+            <Icon name="folder" size={13} />
+            <span>{t('settings.browse')}</span>
+          </button>
         </div>
       </div>
       <div className="btn-row">
-        <button className="btn-ghost" onClick={onClose}>{t('plugin.cancel')}</button>
-        <button className="btn-primary" onClick={create}>{t('types.add')}</button>
+        <button type="button" className="btn-ghost" onClick={onClose}>{t('plugin.cancel')}</button>
+        <button type="button" className="btn-primary" onClick={create}>{t('types.add')}</button>
       </div>
     </Modal>
   )
@@ -998,24 +1158,17 @@ export function DeleteLibraryModal({ request, onClose, onConfirm }) {
   const isSymbol = kind === 'symbol'
   return (
     <Modal title={t('confirm.deleteLibraryTitle', { name: lib.name })} onClose={onClose}>
-      <p style={{ fontSize: 12, color: 'var(--text2)', margin: '0 0 12px 0', whiteSpace: 'pre-line' }}>
+      <p className="delete-lib-hint">
         {isSymbol ? t('confirm.deleteLibraryHint') : t('confirm.deleteComponentLibraryHint')}
       </p>
       {isSymbol && (
-        <label style={{
-          display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer',
-          fontSize: 12, padding: '8px 10px', border: '1px solid var(--sep)', borderRadius: 6,
-          background: deleteFile ? 'rgba(220,38,38,0.08)' : 'transparent'
-        }}>
+        <label className={`delete-lib-file-option${deleteFile ? ' is-checked' : ''}`}>
           <input type="checkbox" checked={deleteFile}
-            onChange={e => setDeleteFile(e.target.checked)} style={{ marginTop: 2 }} />
+            onChange={e => setDeleteFile(e.target.checked)} />
           <span>
             {t('confirm.deleteLibraryFile')}
             {lib.file_path && (
-              <span style={{
-                display: 'block', fontSize: 10, color: 'var(--text3)',
-                wordBreak: 'break-all', marginTop: 2
-              }}>
+              <span className="delete-lib-file-path" title={lib.file_path}>
                 {lib.file_path}
               </span>
             )}
@@ -1023,15 +1176,14 @@ export function DeleteLibraryModal({ request, onClose, onConfirm }) {
         </label>
       )}
       {isSymbol && deleteFile && (
-        <p style={{ fontSize: 11, color: 'var(--red)', margin: '8px 0 0 0' }}>
-          ⚠ {t('confirm.deleteLibraryFileWarning')}
+        <p className="delete-lib-warning" role="alert">
+          <Icon name="warning" size={14} />
+          <span>{t('confirm.deleteLibraryFileWarning')}</span>
         </p>
       )}
-      <div className="btn-row" style={{
-        marginTop: 16, display: 'flex', gap: 8, justifyContent: 'flex-end'
-      }}>
-        <button className="btn-ghost" onClick={onClose}>{t('plugin.cancel')}</button>
-        <button className="btn-primary" style={{ background: 'var(--red)' }}
+      <div className="btn-row delete-lib-actions">
+        <button type="button" className="btn-ghost" onClick={onClose}>{t('plugin.cancel')}</button>
+        <button type="button" className="btn-primary confirm-danger"
           onClick={() => onConfirm(isSymbol ? deleteFile : false)}>
           {t('confirm.deleteLibraryOk')}
         </button>

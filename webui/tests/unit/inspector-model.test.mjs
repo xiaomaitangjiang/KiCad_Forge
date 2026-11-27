@@ -49,6 +49,14 @@ test('binding reload failure preserves valid data and exposes the real error', a
   assert.equal(model.getSnapshot().binding.error.message, 'DB-DOWN')
 })
 
+test('an empty binding response ends the check with a read error', async () => {
+  const { model } = setup({ getBinding: async () => null })
+  const result = await model.select(symbol('A'))
+  assert.equal(result.status, 'failed')
+  assert.equal(model.getSnapshot().binding.status, 'error')
+  assert.equal(model.getSnapshot().binding.data, null)
+})
+
 test('search aborts superseded reads and closing blocks late success and failure', async () => {
   const requests = []
   const { model, calls } = setup({ searchFootprints: () => {

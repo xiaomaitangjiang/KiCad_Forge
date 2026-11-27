@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { formatTaskDiagnosticTime, formatTaskDiagnostics } from '../lib/task-diagnostics'
+import { formatNumber } from '../lib/format'
+import Icon from '../ui/Icon'
 
 const VIEWS = [
   { id: 'tasks', labelKey: 'workbench.tasks' },
@@ -15,14 +17,18 @@ function resolveViewId(value) {
 
 /** Read-only task/problems panel. Tasks are observed, never owned. */
 export default function BottomPanel({
-  activeViewId = 'tasks', onChange, onClose, tasks = [], problems = [],
+  activeViewId = 'tasks', onChange, onClose, tasks = [], problems = [], totalProblems = null,
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [expandedErrors, setExpandedErrors] = useState(() => new Set())
   const [copyState, setCopyState] = useState(null)
   const copyTimerRef = useRef(null)
   const viewId = resolveViewId(activeViewId)
-  const counts = { tasks: tasks.length, problems: problems.length }
+  const problemTotal = Number.isInteger(totalProblems) && totalProblems >= problems.length
+    ? totalProblems
+    : problems.length
+  const counts = { tasks: tasks.length, problems: problemTotal }
+  const truncatedProblems = problemTotal > problems.length
 
   useEffect(() => () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
@@ -66,11 +72,15 @@ export default function BottomPanel({
               onClick={() => onChange?.(view.id)}
             >
               {t(view.labelKey)}
-              {counts[view.id] > 0 && <span className="bottom-panel-count">{counts[view.id]}</span>}
+              {counts[view.id] > 0 && (
+                <span className="bottom-panel-count">{formatNumber(counts[view.id], i18n.language)}</span>
+              )}
             </button>
           ))}
         </div>
-        <button type="button" className="bottom-panel-close" title={t('workbench.closePanel')} onClick={onClose}>×</button>
+        <button type="button" className="bottom-panel-close" aria-label={t('workbench.closePanel')} title={t('workbench.closePanel')} onClick={onClose}>
+          <Icon name="close" size={13} />
+        </button>
       </div>
       <div className="bottom-panel-body bottom-panel-body-list">
         {viewId === 'tasks' && (tasks.length ? (
@@ -137,14 +147,24 @@ export default function BottomPanel({
           </ul>
         ) : <span className="bottom-panel-empty">{t('workbench.noTasks')}</span>)}
         {viewId === 'problems' && (problems.length ? (
-          <ul className="bottom-panel-list" data-testid="bottom-problem-list">
-            {problems.map((problem, index) => (
-              <li key={`${problem.source || 'problem'}:${index}`} className={`bottom-panel-problem severity-${problem.severity || 'error'}`}>
-                <span className="bottom-panel-problem-source">{problem.source || 'app'}</span>
-                <span className="bottom-panel-problem-message">{problem.message}</span>
-              </li>
-            ))}
-          </ul>
+          <div className="bottom-panel-problems-wrap">
+            {truncatedProblems && (
+              <div className="bottom-panel-truncation" role="status" data-testid="bottom-problems-truncated">
+                {t('workbench.problemsTruncated', {
+                  shown: formatNumber(problems.length, i18n.language),
+                  total: formatNumber(problemTotal, i18n.language),
+                })}
+              </div>
+            )}
+            <ul className="bottom-panel-list" data-testid="bottom-problem-list">
+              {problems.map((problem, index) => (
+                <li key={`${problem.source || 'problem'}:${index}`} className={`bottom-panel-problem severity-${problem.severity || 'error'}`}>
+                  <span className="bottom-panel-problem-source">{problem.source || 'app'}</span>
+                  <span className="bottom-panel-problem-message">{problem.message}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
         ) : <span className="bottom-panel-empty">{t('workbench.noProblems')}</span>)}
       </div>
     </section>

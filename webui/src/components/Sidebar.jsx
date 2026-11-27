@@ -71,11 +71,11 @@ export default function Sidebar({
               {pluginViews.map((view) => {
                 const viewId = view.options?.id || view.id
                 return (
-                  <div key={viewId}
+                  <button key={viewId} type="button"
                     className={`nav-item ${views.selectedId === viewId ? 'active' : ''}`}
                     onClick={() => views.onSelect?.(viewId)}>
                     {view.options?.label || view.contribution?.localId || viewId}
-                  </div>
+                  </button>
                 )
               })}
             </div>

@@ -13,6 +13,11 @@ export function createInspectorModel({ service, refresh = async () => {} }) {
   const store = createSnapshotStore(initial())
   const resources = createResourceModel({
     load: ({ method, args }, options) => service[method](...args, options),
+    validate(data, { method }) {
+      if (method === 'getBinding' && (!data || typeof data !== 'object' || Array.isArray(data))) {
+        throw new TypeError('Invalid binding response')
+      }
+    },
   })
   const subscriptions = new Map()
   let session = 0

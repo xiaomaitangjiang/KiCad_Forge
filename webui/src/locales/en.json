@@ -2,7 +2,7 @@
   "app": {
     "title": "KiCad Forge",
     "noSymbols": "No symbols loaded",
-    "noSymbolsHint": "Click Settings in the sidebar to configure your symbol library path, then click Save & Import.",
+    "noSymbolsHint": "Add a component library in Settings → Library Paths, then click Save & Import.",
     "importingTitle": "Importing Libraries",
     "importingHint": "Importing library. This may take a few minutes the first time.",
     "symbols": "Symbols",
@@ -14,12 +14,14 @@
     "retryLoad": "Retry",
     "clearSelection": "Clear selection",
     "noFilterMatch": "No symbols match the current filter",
-    "noFilterMatchHint": "Try another type or clear the filter",
+    "noFilterMatchHint": "Adjust your search or clear active filters and try again.",
     "centerTitle": "Components",
     "columnName": "Name / MPN",
     "columnFootprint": "Footprint",
     "columnType": "Type",
-    "columnRelation": "Related"
+    "columnRelation": "Related",
+    "openSettings": "Open Settings",
+    "typeUnknown": "Unclassified"
   },
   "topbar": {
     "edit": "Edit",
@@ -90,7 +92,6 @@
     "historyPaste": "Paste {{count}} symbol(s)",
     "historyMove": "Move {{count}} symbol(s)",
     "redoLabel": "Redo: {{action}}",
-
     "copiedSymbols": "Copied {{count}} symbol(s)",
     "clipboardSummary": "{{count}} symbol(s) from KiCad_Forge",
     "clipboardTooLarge": "Copied content exceeds the clipboard limit",
@@ -135,7 +136,8 @@
     "editStaleTarget": "The edit target changed, please retry",
     "clipboardDenied": "Clipboard access was denied: {{error}}",
     "undoWith": "Undo {{action}}",
-    "redoWith": "Redo {{action}}"
+    "redoWith": "Redo {{action}}",
+    "compactRows": "Compact Rows"
   },
   "importProgress": {
     "waitingProgress": "Waiting for import progress",
@@ -179,7 +181,11 @@
     "packageTypes": "Package Types",
     "settings": "Settings",
     "lightMode": "Light Mode",
-    "darkMode": "Dark Mode"
+    "darkMode": "Dark Mode",
+    "filterLibraries": "Filter libraries…",
+    "noMatchingLibraries": "No matching libraries",
+    "protectedLibrary": "Protected library",
+    "removeLibrary": "Remove library {{name}}"
   },
   "toolbar": {
     "label": "Symbol toolbar",
@@ -187,7 +193,14 @@
     "check": "Check",
     "autoMatch": "Auto Match",
     "searchPlaceholder": "Search symbols...",
-    "symbolsFootprints": "{{symbols}} symbols · {{footprints}} footprints"
+    "symbolsFootprints": "{{symbols}} symbols · {{footprints}} footprints",
+    "filterType": "Type",
+    "filterStatus": "Status",
+    "filterIssuesOnly": "Issues only",
+    "filterLibrary": "Library",
+    "clearFilter": "Clear filter: {{label}}",
+    "clearAllFilters": "Clear all filters",
+    "clearSearch": "Clear search"
   },
   "inspector": {
     "footprint": "Footprint",
@@ -222,7 +235,17 @@
     "searchModel": "Search 3D model…",
     "multiTitle": "{{count}} symbols selected",
     "multiHint": "Multi-selection shows a read-only summary; run bulk commands from the top edit menu or the list context menu.",
-    "multiActive": "Active object"
+    "multiActive": "Active object",
+    "source": "Source",
+    "relations": "Links",
+    "attributes": "Attributes",
+    "dangerZone": "Danger Zone",
+    "defaultTab": "Details",
+    "statusOkShort": "OK",
+    "emptyTitle": "No symbol selected",
+    "emptySelectionHint": "Click to select · Ctrl+Click to toggle · Shift+Click for range",
+    "statusLegend": "Status legend",
+    "shortcutsTitle": "Shortcuts"
   },
   "footprintStatus": {
     "available": "Footprint is available",
@@ -263,7 +286,11 @@
   },
   "symbolStatus": {
     "ok": "Footprint and 3D model are available",
-    "noModel": "Footprint ok, no 3D model linked"
+    "noModel": "Footprint ok, no 3D model linked",
+    "legendOk": "OK · Footprint & 3D available",
+    "legendWarn": "Attention · No footprint or 3D missing",
+    "legendBad": "Broken · Footprint reference invalid",
+    "legendTooltip": "Status: Green = OK · Amber = Missing footprint/3D · Red = Broken footprint"
   },
   "plugin": {
     "cancel": "Cancel",
@@ -391,7 +418,7 @@
     "symbol": "Symbol",
     "footprint": "Footprint",
     "3d": "3D Model",
-    "noPaths": "No paths configured — click ✎ to edit",
+    "noPaths": "No paths configured — click Edit to configure",
     "lock": "Lock",
     "unlock": "Unlock",
     "locked": "Locked",
@@ -401,7 +428,14 @@
     "writeKfId": "Write Kicad_Forge_ID",
     "writeKfIdHint": "Write Kicad_Forge_ID back to .kicad_sym files during import. Disabled by default to protect original files.",
     "writeKfIdEnable": "Enable writing (modifies library files)",
-    "standardLibraryGuard": "🔒 Standard KiCad libraries are protected. Do not unlock them. If you need to enable writing Kicad_Forge_ID back to .kicad_sym, be aware this will modify official library files."
+    "standardLibraryGuard": "Standard KiCad libraries are protected. Do not unlock them. If you need to enable writing Kicad_Forge_ID back to .kicad_sym, be aware this will modify official library files.",
+    "editCompLib": "Edit Component Library",
+    "namePlaceholder": "e.g. My Parts",
+    "optionalPlaceholder": "Optional",
+    "browse": "Browse…",
+    "browseFailed": "Could not open folder picker: {{error}}",
+    "defaultBadge": "Default",
+    "protectedBadge": "Protected"
   },
   "rules": {
     "title": "Classification Rules",
@@ -440,7 +474,9 @@
     "invalid": {
       "icon": "Icon too long: {{bytes}} bytes, limit {{max}} bytes",
       "color": "Color must be #RRGGBB or empty"
-    }
+    },
+    "search": "Search component types",
+    "noSearchResults": "No matching component types"
   },
   "confirm": {
     "title": "Confirm",
@@ -463,7 +499,11 @@
     "loadFailed": "Failed to load data: {{error}}",
     "tasks": "Tasks {{count}}",
     "problems": "Problems {{count}}",
-    "selected": "{{count}} selected / {{total}} in results"
+    "selected": "{{count}} selected / {{total}} in results",
+    "result": "{{count}} results",
+    "resultOfWorkspace": "{{count}} / {{total}} in workspace",
+    "libraryTotals": "Library {{symbols}} symbols · {{footprints}} footprints",
+    "selectedShort": "{{count}} selected"
   },
   "toast": {
     "classifying": "Classifying...",
@@ -707,6 +747,7 @@
     "moveToNextGroup": "Move current page to next group",
     "emptyGroup": "Empty group",
     "emptyGroupHint": "Open a page from the toolbar or sidebar, or drag a tab here.",
-    "openHome": "Open all symbols"
+    "openHome": "Open all symbols",
+    "problemsTruncated": "Showing first {{shown}} of {{total}}"
   }
 }

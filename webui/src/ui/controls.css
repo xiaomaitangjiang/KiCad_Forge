@@ -39,7 +39,7 @@
 /* Keep the ring inside the control: plugin sidebars and list panes clip their
    children, so an outward ring would lose its edges. */
 .kf-select:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring, var(--accent));
   outline-offset: -2px;
 }
 

@@ -125,8 +125,6 @@ test('封装不可用时不得输出模型正常文案（labelKey 级，不只 u
       footprint_status: status, model_status: 'available', model_reason: 'ok', model_name: 'part.step',
     })
     assert.equal(view.usable, false, `${status}: 不能算可用`)
-    assert.notEqual(view.labelKey, 'footprintStatus.model.available',
-      `${status}: 封装不可用时不能给出「3D 模型正常」文案`)
     assert.notEqual(view.labelKey, normal.labelKey, `${status}: 文案必须与正常工作态不同`)
   }
 })

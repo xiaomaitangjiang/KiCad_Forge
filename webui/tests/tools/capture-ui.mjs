@@ -41,6 +41,21 @@ async function measure(cdp) {
       const node = document.querySelector(selector)
       return node ? getComputedStyle(node) : null
     }
+    const smallText = []
+    for (const el of document.querySelectorAll('*')) {
+      const s = getComputedStyle(el)
+      if (s.display === 'none' || s.visibility === 'hidden') continue
+      const rect = el.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) continue
+      const hasDirectText = [...el.childNodes].some(
+        n => n.nodeType === Node.TEXT_NODE && n.textContent.trim().length > 0
+      )
+      if (!hasDirectText) continue
+      const size = parseFloat(s.fontSize)
+      if (Number.isFinite(size) && size < 11) {
+        smallText.push({ tag: el.tagName, cls: String(el.className || ''), size: Math.round(size * 10) / 10, text: el.textContent.trim().slice(0, 24) })
+      }
+    }
     return {
       scrollWidth: document.documentElement.scrollWidth,
       bodyScrollWidth: document.body.scrollWidth,
@@ -51,6 +66,8 @@ async function measure(cdp) {
       searchDisplay: style('.toolbar-search')?.display || '',
       dark: document.querySelector('.app.dark') !== null,
       toolbarLabel: document.querySelector('.toolbar')?.getAttribute('aria-label') || '',
+      smallTextCount: smallText.length,
+      smallText: smallText.slice(0, 10),
     }
   })()`)
 }
@@ -99,6 +116,25 @@ await runAppFixture('ui-screenshots', async ({ root, launch, stop, waitFor, resu
   await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
   await waitFor(() => cdp.eval('!document.querySelector(".topbar-dropdown")'), 3000, 'menu closes')
 
+  // 紧凑行密度 + 设置页截图（亮色中文）。
+  await cdp.eval(`[...document.querySelectorAll('.topbar-trigger')].find(n => n.textContent.trim() === '视图')?.click()`)
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".topbar-dropdown"))'), 3000, 'view menu opens')
+  await cdp.eval(`[...document.querySelectorAll('.topbar-item')].find(n => n.textContent.includes('紧凑行'))?.click()`)
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".symbol-list.density-compact"))'), 3000, 'compact rows active')
+  await sleep(150)
+  shots.push(await capture(cdp, results, 'ui-1280x900-light-zh-compact.png'))
+  await cdp.eval(`[...document.querySelectorAll('.topbar-trigger')].find(n => n.textContent.trim() === '视图')?.click()`)
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".topbar-dropdown"))'), 3000, 'view menu reopens')
+  await cdp.eval(`[...document.querySelectorAll('.topbar-item')].find(n => n.textContent.includes('紧凑行'))?.click()`)
+  await waitFor(() => cdp.eval('!document.querySelector(".symbol-list.density-compact")'), 3000, 'compact rows off')
+
+  await cdp.eval(`document.querySelector('.activitybar button[aria-label="设置"]')?.click()`)
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".settings-page"))'), 5000, 'settings page opens')
+  await sleep(150)
+  shots.push(await capture(cdp, results, 'ui-1280x900-light-zh-settings.png'))
+  await cdp.eval(`document.querySelector('[data-center-tab-close="kf:settings"]')?.click()`)
+  await waitFor(() => cdp.eval('!document.querySelector(".settings-page")'), 3000, 'settings page closes')
+
   // 内置插件只出现在左侧活动栏 + 主侧栏（WP-001/002）：记录完整面板视觉。
   const selectActivity = (title) => cdp.eval(`[...document.querySelectorAll('.activitybar .nav-item')].find((item) => item.title === ${JSON.stringify(title)})?.click()`)
   await selectActivity('Git')
@@ -137,6 +173,12 @@ await runAppFixture('ui-screenshots', async ({ root, launch, stop, waitFor, resu
     darkLight.push({ viewport: `${width}x${height}`, ...measured })
     shots.push(await capture(cdp, results, `ui-${width}x${height}-dark-en.png`))
   }
+
+  await setViewport(cdp, 1280, 900)
+  await cdp.eval(`document.querySelector('.activitybar button[aria-label="Settings"]')?.click()`)
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".settings-page"))'), 5000, 'dark settings page opens')
+  await sleep(150)
+  shots.push(await capture(cdp, results, 'ui-1280x900-dark-en-settings.png'))
 
   writeFileSync(path.join(output, 'summary.json'), JSON.stringify({
     sizes,

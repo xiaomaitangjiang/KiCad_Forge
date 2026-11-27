@@ -20,7 +20,7 @@ function CenterPanel({ panelId, size, groupId, panelRefs, children }) {
   )
 }
 
-function GroupView({ group, center, tabFor, breadcrumbFor, renderPage, isActive, onDropTarget }) {
+function GroupView({ group, center, tabFor, breadcrumbFor, breadcrumbTrailingFor, renderPage, isActive, onDropTarget }) {
   const tabs = group.pages.map(tabFor)
   const [draggingOver, setDraggingOver] = useState(false)
   return (
@@ -57,6 +57,7 @@ function GroupView({ group, center, tabFor, breadcrumbFor, renderPage, isActive,
         onBack={() => center.back(group.id)}
         canBack={group.index > 0}
         breadcrumb={breadcrumbFor(group.active)}
+        breadcrumbTrailing={breadcrumbTrailingFor ? breadcrumbTrailingFor(group.active) : null}
         onSplit={(direction) => center.splitGroup(direction)}
         onMoveNext={() => center.moveNext()}
         canSplit={center.canSplit}
@@ -80,7 +81,8 @@ function renderTreeNode(node, key, context, insideParent = false) {
       <CenterPanel key={key} panelId={node.groupId} size={node.size} groupId={node.groupId}
         panelRefs={context.panelRefs}>
         <GroupView group={group} center={context.center} tabFor={context.tabFor}
-          breadcrumbFor={context.breadcrumbFor} renderPage={context.renderPage}
+          breadcrumbFor={context.breadcrumbFor} breadcrumbTrailingFor={context.breadcrumbTrailingFor}
+          renderPage={context.renderPage}
           isActive={group.id === context.center.activeGroupId}
           onDropTarget={context.onDropTarget} />
       </CenterPanel>
@@ -119,7 +121,7 @@ function renderTreeNode(node, key, context, insideParent = false) {
  * 中心区第二棵树：split/group 只描述布局，页面身份由 useCenterNavigation 持有。
  * 用 ResizeObserver 只量中心宽度；窄窗临时只显示活动组，不改持久化尺寸。
  */
-export default function CenterGroups({ center, tabFor, breadcrumbFor, renderPage }) {
+export default function CenterGroups({ center, tabFor, breadcrumbFor, breadcrumbTrailingFor, renderPage }) {
   const rootRef = useRef(null)
   const panelRefs = useRef(new Map())
   const [width, setWidth] = useState(0)
@@ -155,7 +157,7 @@ export default function CenterGroups({ center, tabFor, breadcrumbFor, renderPage
     <div ref={rootRef} className="center-groups-root" data-center-collapsed={collapsed ? 'true' : 'false'}>
       <div className="center-groups" onPointerUp={flushSizes}>
         {renderTreeNode(tree, 'root', {
-          center, tabFor, breadcrumbFor, renderPage, panelRefs, dropTarget,
+          center, tabFor, breadcrumbFor, breadcrumbTrailingFor, renderPage, panelRefs, dropTarget,
           onDropTarget: setDropTarget,
         })}
         {collapsed && center.groups.filter((group) => group.id !== activeGroup.id).map((group) => (

@@ -129,7 +129,7 @@ test('App SSR：首次统计未知时中心页/状态栏/侧栏都显示占位�
   assert.equal(center.attribute('aria-label'), `${t('sidebar.allSymbols')}: … 元件 · … 封装`)
 
   const statusbar = byTestId(html, 'status-library-counts')
-  assert.equal(statusbar.text, `${t('sidebar.allSymbols')}: … 元件 · … 封装`)
+  assert.equal(statusbar.text, '全库 … 符号 · … 封装')
   assert.equal(statusbar.attribute('title'), t('app.loadingSymbols'))
   assert.equal(statusbar.attribute('role'), 'status')
 
@@ -144,7 +144,7 @@ test('App SSR：真实 0 显示 0，不会被当成未知或空', () => {
   const center = byTestId(html, 'center-library-counts')
   assert.equal(center.text, '0 元件 · 0 封装')
   assert.equal(center.attribute('aria-label'), `${t('sidebar.allSymbols')}: 0 元件 · 0 封装`)
-  assert.equal(byTestId(html, 'status-library-counts').text, `${t('sidebar.allSymbols')}: 0 元件 · 0 封装`)
+  assert.equal(byTestId(html, 'status-library-counts').text, '全库 0 符号 · 0 封装')
   assert.equal(byTestId(html, 'sidebar-all-symbols-count').text, '0')
 })
 
@@ -153,12 +153,19 @@ test('App SSR：后台忙时保留上一份有效计数，并用标题说明统�
   const center = byTestId(html, 'center-library-counts')
   assert.equal(center.text, '4 元件 · 2 封装')
   assert.equal(center.attribute('title'), t('lcsc.refreshReason.status'))
-  assert.equal(byTestId(html, 'status-library-counts').text, `${t('sidebar.allSymbols')}: 4 元件 · 2 封装`)
+  assert.equal(byTestId(html, 'status-library-counts').text, '全库 4 符号 · 2 封装')
   assert.equal(byTestId(html, 'status-library-counts').attribute('title'), t('lcsc.refreshReason.status'))
   const badge = byTestId(html, 'sidebar-all-symbols-count')
   assert.equal(badge.text, '4')
   assert.equal(badge.attribute('title'), t('lcsc.refreshReason.status'))
   assert.equal(badge.attribute('aria-label'), `${t('sidebar.allSymbols')}: 4`)
+})
+
+test('App SSR：大库数量在页头、状态栏与侧栏统一做千分位格式化', () => {
+  const html = mockStatus({ known: true, stale: false, reason: null, error: null, symbols: 22854, footprints: 15472 })
+  assert.equal(byTestId(html, 'center-library-counts').text, '22,854 元件 · 15,472 封装')
+  assert.equal(byTestId(html, 'status-library-counts').text, '全库 22,854 符号 · 15,472 封装')
+  assert.equal(byTestId(html, 'sidebar-all-symbols-count').text, '22,854')
 })
 
 test('App SSR：统计读取失败时保留旧计数，不显示虚假 0 或空徽标', () => {

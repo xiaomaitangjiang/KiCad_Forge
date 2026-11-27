@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { footprintView, modelIsUsable } from '../lib/footprintStatus'
-import { typeLabelOf } from '../lib/typeMetadata'
+import { typeColorOf, typeLabelOf } from '../lib/typeMetadata'
 import { editingRuntime } from '../editing/runtime'
 import { reasonLabel } from '../editing/reasons'
 import { isSelected } from '../editing/selection-model'
 import { shortcutLabel } from '../editing/command-service'
 import { PluginEntries, PluginSlot, usePluginEntries } from './PluginSlot'
 import { useOverlayLayer } from '../workbench/overlay'
+import Icon from '../ui/Icon'
+import {
+  ROW_HEIGHT_COMPACT, ROW_HEIGHT_DEFAULT, VIRTUAL_OVERSCAN, VIRTUAL_ROW_THRESHOLD, useVirtualRows,
+} from './useVirtualRows'
 
 const EDIT_ITEMS = [
   { id: 'copy', label: 'copy' },
@@ -18,24 +22,44 @@ const EDIT_ITEMS = [
   { id: 'redo', label: 'redo', history: 'redoLabel' },
 ]
 
-// Vertical card list — one card per component (name / footprint / type).
+const SKELETON_ROWS = [0, 1, 2, 3, 4, 5]
+
+// Vertical aligned row list — one row per component (status / name / footprint / type [/ plugin relation]).
 // 圆点与问题筛选只看服务端状态：旧的 has_footprint/has_3d_model 不能把
 // 失效封装显示成正常。
 // 多选（ED-020..024）：集合按 UUID 维护；单击替换、Ctrl/Cmd 切换、Shift 按
 // 当前排序连续选择；右键菜单与顶栏共用同一命令服务与可用状态。
 export default function SymbolTable({
-  symbols, selection, onSelect, onClearSelection, filter, issueFilter,
+  symbols = [], selection, onSelect, onClearSelection, filter, issueFilter,
+  hasLibraryFilter = false, search = '', compact = false,
   typeMap, workspaceId, libraryNames, pendingCutIds, loading, error, onRetry, onCommandResult,
+  onOpenSettings, onClearFilters, onClearSearch,
 }) {
   const { t } = useTranslation()
   const [menu, setMenu] = useState(null)
   const [, setBarTick] = useState(0)
   const menuRef = useRef(null)
+  const contentRef = useRef(null)
   const menuEntries = usePluginEntries('contextmenu.item')
+  const accessoryEntries = usePluginEntries('card.accessory')
+  const showAccessory = accessoryEntries.length > 0
 
   // 结果顺序由 App 提供（当前搜索/筛选/工作空间/排序），这里不再二次过滤，
   // 否则 Shift 连续选择与全选会和状态栏计数不一致。
   const filtered = symbols
+  const total = filtered.length
+  const rowHeight = compact ? ROW_HEIGHT_COMPACT : ROW_HEIGHT_DEFAULT
+
+  const {
+    virtualized, startIndex, endIndex, topSpacer, totalHeight, scrollToIndex,
+  } = useVirtualRows({
+    containerRef: contentRef,
+    totalCount: total,
+    rowHeight,
+    overscan: VIRTUAL_OVERSCAN,
+    threshold: VIRTUAL_ROW_THRESHOLD,
+    stickyHeaderHeight: 32,
+  })
 
   useOverlayLayer(() => setMenu(null), Boolean(menu))
 
@@ -59,17 +83,61 @@ export default function SymbolTable({
     onSelect?.(symbol, { mode })
   }
 
+  function focusIndex(nextIndex) {
+    if (total === 0) return
+    const clamped = Math.max(0, Math.min(total - 1, nextIndex))
+    scrollToIndex(clamped, { align: 'auto' })
+    requestAnimationFrame(() => {
+      const target = filtered[clamped]
+      if (!target || !contentRef.current) return
+      const selector = `[data-symbol-id="${String(target.id).replace(/"/g, '\\"')}"]`
+      contentRef.current.querySelector(selector)?.focus({ preventScroll: true })
+    })
+  }
+
+  function handleRowKeyDown(event, symbol, index) {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      selectFromEvent(event, symbol)
+      return
+    }
+    const pageStep = Math.max(1, Math.floor((contentRef.current?.clientHeight || 400) / rowHeight) - 1)
+    if (event.key === 'ArrowDown') { event.preventDefault(); focusIndex(index + 1) }
+    else if (event.key === 'ArrowUp') { event.preventDefault(); focusIndex(index - 1) }
+    else if (event.key === 'Home') { event.preventDefault(); focusIndex(0) }
+    else if (event.key === 'End') { event.preventDefault(); focusIndex(total - 1) }
+    else if (event.key === 'PageDown') { event.preventDefault(); focusIndex(index + pageStep) }
+    else if (event.key === 'PageUp') { event.preventDefault(); focusIndex(index - pageStep) }
+  }
+
+  function menuPosition(event) {
+    const width = 224
+    const height = 278
+    return {
+      x: Math.max(8, Math.min(event.clientX, (window.innerWidth || 1024) - width - 8)),
+      y: Math.max(8, Math.min(event.clientY, (window.innerHeight || 768) - height - 8)),
+    }
+  }
+
   function openContextMenu(event, symbol) {
     event.preventDefault()
     // 右键已选中的卡片保留现有多选；右键未选中的卡片先单选出它，避免命令
     // 作用在看不见的目标上。菜单打开前冻结快照（ED-002）。
     if (!isSelected(selection, symbol.id)) onSelect?.(symbol, { mode: 'single' })
     const frozen = editingRuntime.freeze('objects')
-    const width = 224
-    const height = 278
-    const x = Math.max(8, Math.min(event.clientX, (window.innerWidth || 1024) - width - 8))
-    const y = Math.max(8, Math.min(event.clientY, (window.innerHeight || 768) - height - 8))
-    setMenu({ x, y, frozen, symbol })
+    setMenu({ ...menuPosition(event), frozen, symbol })
+  }
+
+  // 列表空白区域右键：WebView2 会弹原生浏览器菜单，这里改为打开同一套软件
+  // 菜单（ED-002 冻结）。不改变现有选择，也没有具体符号目标 —— 插件插槽只在
+  // 卡片菜单渲染（插件入口需要 target symbol）。
+  function openBlankContextMenu(event) {
+    const target = event.target instanceof Element ? event.target : null
+    if (target?.closest('.symbol-card')) return      // 卡片菜单由卡片处理器负责
+    if (target?.closest('.context-menu')) return     // 菜单内部右键保持菜单不动
+    event.preventDefault()
+    const frozen = editingRuntime.freeze('objects')
+    setMenu({ ...menuPosition(event), frozen, symbol: null })
   }
 
   function runMenuCommand(commandId) {
@@ -109,46 +177,189 @@ export default function SymbolTable({
     })
   }
 
-  if (error && filtered.length === 0) {
-    return (
-      <div className="content" data-editing-domain="symbols">
-        <div className="empty-state">
-          <p style={{ fontWeight: 600 }}>{t('app.loadFailed')}</p>
-          <p>{error.message || String(error)}</p>
-          {onRetry ? (
-            <button type="button" className="btn" onClick={onRetry}>{t('app.retryLoad')}</button>
-          ) : null}
-        </div>
+  const listClasses = `symbol-list${showAccessory ? '' : ' no-accessory'}${compact ? ' density-compact' : ''}`
+  const renderSkeleton = (key) => (
+    <div key={key} className="symbol-card skeleton-row" aria-hidden="true">
+      <span className="skeleton-dot" />
+      <div className="symbol-main">
+        <span className="skeleton-bar skeleton-bar-name" />
+        {!compact && <span className="skeleton-bar skeleton-bar-sub" />}
       </div>
-    )
-  }
-
-  if (loading && filtered.length === 0) {
-    return (
-      <div className="content" data-editing-domain="symbols">
-        <div className="empty-state">
-          <p style={{ fontWeight: 600 }}>{t('app.loadingSymbols')}</p>
-        </div>
-      </div>
-    )
-  }
-
-  if (filtered.length === 0) return (
-    <div className="content" data-editing-domain="symbols">
-      <div className="empty-state">
-        <div className="icon"><svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></div>
-        <p style={{ fontWeight:600 }}>{issueFilter ? t('toast.noIssues') : (filter ? t('app.noFilterMatch') : t('app.noSymbols'))}</p>
-        <p>{issueFilter ? '' : (filter ? t('app.noFilterMatchHint') : t('app.noSymbolsHint'))}</p>
-      </div>
+      <span className="symbol-fp-cell"><span className="skeleton-bar skeleton-bar-fp" /></span>
+      <span className="skeleton-bar skeleton-bar-type" />
+      {showAccessory ? <span className="symbol-accessory" /> : null}
     </div>
   )
 
+  if (error && total === 0) {
+    return (
+      <div className="symbol-table-shell" data-editing-domain="symbols">
+        <div className="content">
+          <div className="empty-state">
+            <p className="empty-state-title">{t('app.loadFailed')}</p>
+            <p className="empty-state-hint">{error.message || String(error)}</p>
+            {onRetry ? (
+              <div className="empty-state-actions">
+                <button type="button" className="btn" onClick={onRetry}>{t('app.retryLoad')}</button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (loading && total === 0) {
+    return (
+      <div className="symbol-table-shell" data-editing-domain="symbols">
+        <div className="content">
+          <div className={listClasses} role="status" aria-label={t('app.loadingSymbols')}>
+            <div className="symbol-list-head">
+              <span title={t('symbolStatus.legendTooltip')}>
+                <span className="symbol-status-head-dot" aria-hidden="true" />
+              </span>
+              <span>{t('app.columnName')}</span>
+              <span className="symbol-col-fp">{t('app.columnFootprint')}</span>
+              <span className="symbol-col-type">{t('app.columnType')}</span>
+              {showAccessory ? <span>{t('app.columnRelation')}</span> : null}
+            </div>
+            {SKELETON_ROWS.map(renderSkeleton)}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (total === 0) {
+    const hasFilters = Boolean(filter || issueFilter || hasLibraryFilter)
+    const hasSearch = Boolean(search && search.trim())
+    const isFilteredEmpty = hasFilters || hasSearch
+    const heading = issueFilter
+      ? t('toast.noIssues')
+      : (isFilteredEmpty ? t('app.noFilterMatch') : t('app.noSymbols'))
+    const hint = issueFilter
+      ? ''
+      : (isFilteredEmpty ? t('app.noFilterMatchHint') : t('app.noSymbolsHint'))
+    return (
+      <div className="symbol-table-shell" data-editing-domain="symbols">
+        <div className="content">
+          <div className="empty-state">
+            <div className="icon"><Icon name="issue" size={36} strokeWidth={1.25} /></div>
+            <p className="empty-state-title">{heading}</p>
+            {hint ? <p className="empty-state-hint">{hint}</p> : null}
+            <div className="empty-state-actions">
+              {!isFilteredEmpty && onOpenSettings ? (
+                <button type="button" className="btn-primary empty-state-btn" onClick={onOpenSettings}>
+                  {t('app.openSettings')}
+                </button>
+              ) : null}
+              {hasFilters && onClearFilters ? (
+                <button type="button" className="btn empty-state-btn" onClick={onClearFilters}>
+                  {t('toolbar.clearAllFilters')}
+                </button>
+              ) : null}
+              {hasSearch && onClearSearch ? (
+                <button type="button" className="btn empty-state-btn" onClick={onClearSearch}>
+                  {t('toolbar.clearSearch')}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const visibleSlice = virtualized ? filtered.slice(startIndex, endIndex) : filtered
+  const baseIndex = virtualized ? startIndex : 0
+
+  const renderRow = (s, offset) => {
+    const index = baseIndex + offset
+    const fp = footprintView(s)
+    const hasModel = modelIsUsable(s)
+    const status = !fp.available
+      ? { cls: fp.tone === 'ok' ? 'warn' : fp.tone, key: fp.labelKey }
+      : hasModel
+        ? { cls: 'ok', key: 'symbolStatus.ok' }
+        : { cls: 'warn', key: 'symbolStatus.noModel' }
+    const reason = fp.reasonKey ? ` (${t(fp.reasonKey)})` : ''
+    const selected = isSelected(selection, s.id)
+    const active = selection?.activeId === s.id
+    // ED-020：selected 是集合，active 是当前对象；集合里的非活动项用
+    // multi-selected，避免把“最近点击”误当成批量目标。
+    const pendingCut = pendingCutIds?.has?.(s.id) === true
+    const stateClass = (selected ? (active ? ' selected active' : ' selected multi-selected') : '') +
+      (pendingCut ? ' pending-cut' : '')
+
+    const rawTypeId = s.type_id || s.type || ''
+    const isUnclassified = !rawTypeId || rawTypeId === 'Unknown'
+    const resolvedLabel = typeLabelOf(typeMap, rawTypeId, s.type)
+    const typeText = isUnclassified
+      ? (resolvedLabel && resolvedLabel !== 'Unknown' ? resolvedLabel : t('app.typeUnknown'))
+      : resolvedLabel
+    const typeColor = isUnclassified ? '' : typeColorOf(typeMap, rawTypeId)
+    const fpRef = fp.reference || ''
+    const fpClass = `symbol-fp-cell${!fpRef ? ' is-empty' : (fp.tone === 'bad' ? ' is-bad' : '')}`
+
+    return (
+      <div key={s.id} className={`symbol-card${stateClass}`}
+        role="button" tabIndex={0}
+        title={pendingCut ? t('topbar.movePending') : undefined}
+        aria-pressed={selected}
+        data-symbol-id={s.id}
+        onClick={(event) => selectFromEvent(event, s)}
+        onContextMenu={(event) => openContextMenu(event, s)}
+        onKeyDown={(event) => handleRowKeyDown(event, s, index)}>
+        <span className={`symbol-status ${status.cls === 'bad' ? 'bad' : status.cls}`}
+          data-testid={`symbol-status-${s.id}`}
+          data-status={fp.status}
+          title={`${t(status.key)}${reason}`} />
+        <div className="symbol-main">
+          <div className="symbol-name">{s.name}</div>
+          <div className="symbol-sub">
+            {s.pins ? <span className="symbol-meta">{s.pins}p</span> : null}
+            {s.mpn ? <span className="symbol-meta symbol-mpn">{s.mpn}</span> : null}
+            {!hasLibraryFilter ? (
+              <span className="symbol-source" title={s.library_id || ''}>
+                {libraryNames?.[s.library_id] || s.library_id || '—'}
+              </span>
+            ) : null}
+            {pendingCut ? (
+              <span className="symbol-cut-badge">
+                <Icon name="scissors" size={11} className="symbol-cut-icon" />
+                {t('topbar.movePending')}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        <span className={fpClass} title={fpRef}>{fpRef || '—'}</span>
+        {/* 类型文字与 Sidebar/Inspector 同源：登记名优先，认不出的 ID 原样显示；Unknown 弱化显示 */}
+        <span className={`type-tag${isUnclassified ? ' is-unknown' : ''}`}>
+          {typeColor ? <span className="type-swatch" style={{ background: typeColor }} aria-hidden="true" /> : null}
+          {typeText}
+        </span>
+        {showAccessory ? (
+          <div className="symbol-accessory">
+            <PluginSlot slot="card.accessory"
+              ownerProps={{ workspaceId: workspaceId || null, symbol: s, symbolId: s.id, selected }} />
+          </div>
+        ) : null}
+      </div>
+    )
+  }
+
   return (
-    <div className="content" data-editing-domain="symbols">
+    <div className="symbol-table-shell" data-editing-domain="symbols" onContextMenu={openBlankContextMenu}>
+      {error && onRetry && (
+        <div className="selection-bar" role="status">
+          <span>{error.message || String(error)}</span>
+          <button type="button" className="selection-clear" onClick={onRetry}>{t('app.retryLoad')}</button>
+        </div>
+      )}
       {selection?.ids?.length > 0 && (
         <div className="selection-bar" data-testid="selection-bar">
           <span className="selection-count">
-            {t('status.selected', { count: selection.ids.length, total: filtered.length })}
+            {t('status.selected', { count: selection.ids.length, total })}
           </span>
           <button type="button" className="selection-clear" onClick={() => onClearSelection?.()}>
             {t('app.clearSelection')}
@@ -172,74 +383,28 @@ export default function SymbolTable({
           </div>
         </div>
       )}
-      <div className="symbol-list" role="group" aria-label={t('app.symbols')}>
-        <div className="symbol-list-head" aria-hidden="true">
-          <span />
-          <span>{t('app.columnName')}</span>
-          <span className="symbol-col-fp">{t('app.columnFootprint')}</span>
-          <span className="symbol-col-type">{t('app.columnType')}</span>
-          <span>{t('app.columnRelation')}</span>
-        </div>
-        {filtered.map(s => {
-          const fp = footprintView(s)
-          const hasModel = modelIsUsable(s)
-          const status = !fp.available
-            ? { cls: fp.tone === 'ok' ? 'warn' : fp.tone, key: fp.labelKey }
-            : hasModel
-              ? { cls: 'ok', key: 'symbolStatus.ok' }
-              : { cls: 'warn', key: 'symbolStatus.noModel' }
-          const reason = fp.reasonKey ? ` (${t(fp.reasonKey)})` : ''
-          const selected = isSelected(selection, s.id)
-          const active = selection?.activeId === s.id
-          // ED-020：selected 是集合，active 是当前对象；集合里的非活动项用
-          // multi-selected，避免把“最近点击”误当成批量目标。
-          const pendingCut = pendingCutIds?.has?.(s.id) === true
-          const stateClass = (selected ? (active ? ' selected active' : ' selected multi-selected') : '') +
-            (pendingCut ? ' pending-cut' : '')
-          return (
-            <div key={s.id} className={`symbol-card${stateClass}`}
-              role="button" tabIndex={0}
-              title={pendingCut ? t('topbar.movePending') : undefined}
-              aria-pressed={selected}
-              data-symbol-id={s.id}
-              onClick={(event) => selectFromEvent(event, s)}
-              onContextMenu={(event) => openContextMenu(event, s)}
-              onKeyDown={e => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault(); selectFromEvent(e, s); return
-                }
-                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                  const cards = e.currentTarget.parentElement ? [...e.currentTarget.parentElement.querySelectorAll('.symbol-card')] : []
-                  const index = cards.indexOf(e.currentTarget)
-                  const next = cards[index + (e.key === 'ArrowDown' ? 1 : -1)]
-                  if (next) { e.preventDefault(); next.focus() }
-                }
-              }}>
-              <span className={`symbol-status ${status.cls === 'bad' ? 'bad' : status.cls}`}
-                data-testid={`symbol-status-${s.id}`}
-                data-status={fp.status}
-                title={`${t(status.key)}${reason}`} />
-              <div className="symbol-main">
-                <div className="symbol-name">{s.name}</div>
-                <div className="symbol-sub">
-                  {s.pins ? <span className="symbol-meta">{s.pins}p</span> : null}
-                  {s.mpn ? <span className="symbol-meta symbol-mpn">{s.mpn}</span> : null}
-                  <span className="symbol-source" title={s.library_id || ''}>
-                    {libraryNames?.[s.library_id] || s.library_id || '—'}
-                  </span>
-                  {pendingCut ? <span className="symbol-cut-badge">{t('topbar.movePending')}</span> : null}
-                </div>
-              </div>
-              <span className="symbol-fp-cell" title={fp.reference || ''}>{fp.reference || '—'}</span>
-              {/* 类型文字与 Sidebar/Inspector 同源：登记名优先，认不出的 ID 原样显示 */}
-              <span className="type-tag">{typeLabelOf(typeMap, s.type_id || s.type, s.type) || 'Unknown'}</span>
-              <div className="symbol-accessory">
-                <PluginSlot slot="card.accessory"
-                  ownerProps={{ workspaceId: workspaceId || null, symbol: s, symbolId: s.id, selected }} />
+      <div className="content" ref={contentRef}>
+        <div className={listClasses} role="group" aria-label={t('app.symbols')}
+          data-virtualized={virtualized ? 'true' : 'false'}>
+          <div className="symbol-list-head">
+            <span title={t('symbolStatus.legendTooltip')}>
+              <span className="symbol-status-head-dot" aria-hidden="true" />
+            </span>
+            <span>{t('app.columnName')}</span>
+            <span className="symbol-col-fp">{t('app.columnFootprint')}</span>
+            <span className="symbol-col-type">{t('app.columnType')}</span>
+            {showAccessory ? <span>{t('app.columnRelation')}</span> : null}
+          </div>
+          {virtualized ? (
+            <div className="symbol-virtual-track" style={{ height: totalHeight }}>
+              <div className="symbol-virtual-window" style={{ transform: `translateY(${topSpacer}px)` }}>
+                {visibleSlice.map(renderRow)}
               </div>
             </div>
-          )
-        })}
+          ) : (
+            visibleSlice.map(renderRow)
+          )}
+        </div>
       </div>
       {menu && (
         <div ref={menuRef} className="context-menu symbol-context-menu" role="menu"
@@ -265,8 +430,8 @@ export default function SymbolTable({
               <span>{t('app.clearSelection')}</span>
             </button>
           )}
-          {menuEntries.length > 0 && <div className="context-menu-separator" role="separator" />}
-          {menuEntries.length > 0 && (
+          {menu.symbol && menuEntries.length > 0 && <div className="context-menu-separator" role="separator" />}
+          {menu.symbol && menuEntries.length > 0 && (
             <PluginEntries slot="contextmenu.item"
               ownerProps={{ workspaceId: workspaceId || null, targetKind: 'symbol', target: menu.symbol, symbolId: menu.symbol.id }} />
           )}

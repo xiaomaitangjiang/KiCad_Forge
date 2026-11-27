@@ -197,6 +197,9 @@ export async function runAppFixture(name, scenario) {
         cdp.__origin = origin
         await cdp.send('Runtime.enable')
         await cdp.send('Page.enable')
+        await waitFor(() => cdp.eval(
+          `location.origin === ${JSON.stringify(origin)} && document.readyState !== 'loading'`,
+        ), 10000, 'fixture document ready')
         if (await seedFixtureLanguage(cdp)) {
           await waitFor(() => cdp.eval(`document.documentElement.lang === 'zh-CN' && Boolean(document.querySelector('.workbench'))`), 10000, 'fixture language after navigation')
         }

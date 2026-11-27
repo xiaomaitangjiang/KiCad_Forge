@@ -548,7 +548,7 @@ await runAppFixture('workbench-e2e', async ({ launch, stop, json, waitFor, resul
   check(await cdp.eval('Boolean(document.querySelector(".settings-page"))'), 'Escape on menu must not close the center page')
 
   // 设置 → 工具 → 重置数据库：确认框进浮层栈，Escape 只关确认并还焦点。
-  await cdp.eval(`[...document.querySelectorAll('.settings-page div')].find((node) => node.textContent.trim() === '🔧 工具')?.click()`)
+  await cdp.eval(`document.querySelector('.settings-page [data-settings-tab="utils"]')?.click()`)
   await waitFor(() => cdp.eval(`[...document.querySelectorAll('.settings-page button')].some((node) => node.textContent.trim() === '重置数据库')`), 5000, 'reset database button')
   const resetPoint = await cdp.eval(`(() => {
     const button = [...document.querySelectorAll('.settings-page button')].find((node) => node.textContent.trim() === '重置数据库')
@@ -580,7 +580,7 @@ await runAppFixture('workbench-e2e', async ({ launch, stop, json, waitFor, resul
   await cdp.eval(`document.querySelector('[data-center-tab-close="kf:settings"]')?.click()`)
   await waitFor(() => cdp.eval('!document.querySelector(".settings-page")'), 3000, 'settings page closes')
   await cdp.eval('document.querySelector(".toolbar input")?.focus()')
-  await cdp.eval(`[...document.querySelectorAll('.topbar-trigger')].find((node) => node.textContent.trim() === '关于')?.click()`)
+  await cdp.eval(`[...document.querySelectorAll('.topbar-trigger')].find((node) => node.textContent.trim() === '帮助')?.click()`)
   await waitFor(() => cdp.eval(`[...document.querySelectorAll('.topbar-item')].some((node) => node.textContent.trim() === '关于 KiCad Forge')`), 3000, 'about menu opens')
   await cdp.eval(`[...document.querySelectorAll('.topbar-item')].find((node) => node.textContent.trim() === '关于 KiCad Forge')?.click()`)
   await waitFor(() => cdp.eval('Boolean(document.querySelector(".about-modal[role=dialog]"))'), 4000, 'about dialog opens')

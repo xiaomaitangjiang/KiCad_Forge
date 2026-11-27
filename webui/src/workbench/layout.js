@@ -60,6 +60,7 @@ export function createDefaultWorkbenchLayout() {
     auxiliarySidebar: { visible: true, width: 280, activeViewId: null },
     bottomPanel: { visible: false, height: 220, activeViewId: 'tasks' },
     center: serializeCenterState(createCenterNavigation()),
+    compactRows: false,
   }
 }
 
@@ -152,8 +153,11 @@ export function parseWorkbenchLayout(raw) {
     }
   }
 
+  // 旧版本与未保存该偏好的 v2 快照迁移时默认 false，不视为损坏（FW-011）。
+  const compactRows = readBoolean(value, 'compactRows', fallback.compactRows, 'compactRows', issues)
+
   return {
-    layout: { version: WORKBENCH_LAYOUT_VERSION, primarySidebar, auxiliarySidebar, bottomPanel, center },
+    layout: { version: WORKBENCH_LAYOUT_VERSION, primarySidebar, auxiliarySidebar, bottomPanel, center, compactRows },
     recovered: issues.length > 0,
   }
 }
@@ -182,6 +186,7 @@ export function serializeWorkbenchLayout(layout) {
       activeViewId: normalizeBottomViewId(bottom.activeViewId, 'tasks'),
     },
     center: serializeCenterState(parseCenterState(value.center).state),
+    compactRows: value.compactRows === true,
   })
 }
 

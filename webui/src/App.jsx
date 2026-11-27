@@ -22,8 +22,11 @@ import TypeMatchingModal from './components/TypeMatchingModal'
 import { committedRefreshOutcome, isMatchingReport } from './lib/typeMatching'
 import { nextEditRefreshAttempt, planEditRefreshRetry, runEditRefreshFlow } from './lib/editRefresh'
 import { createSymbolRefresher, switchWorkspaceQuery, selectAllQuery } from './lib/symbolRefresh'
-import { startDesktopSession, statusCountText } from './lib/desktopSession'
+import { startDesktopSession } from './lib/desktopSession'
+import { formatNumber, formatStatusCount } from './lib/format'
+import { typeLabelOf } from './lib/typeMetadata'
 import { appPluginRuntime } from './plugin-host/app-host'
+import Icon from './ui/Icon'
 import { editingRuntime } from './editing/runtime'
 import { isUncertainWriteError } from './editing/command-service'
 import { reasonLabel } from './editing/reasons'
@@ -66,7 +69,7 @@ function EscapeCutClearer({ active, onClear }) {
 }
 
 export default function App() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { toast, toastMsg } = useToast()
   const { dark, toggleDark } = useDarkMode()
 
@@ -77,9 +80,15 @@ export default function App() {
   heartbeatCallbacksRef.current = { beginHeartbeatStatus, publishHeartbeatStatus }
   // 全库统计与当前筛选结果分开：只有完整合法计数才显示数字，未知用 …，过期保留旧数字并说明。
   const libraryStatsKnown = status.known === true
+  const formattedSymbolTotal = formatStatusCount(status, 'symbols', i18n.language)
+  const formattedFootprintTotal = formatStatusCount(status, 'footprints', i18n.language)
   const libraryStatsText = t('toolbar.symbolsFootprints', {
-    symbols: statusCountText(status, 'symbols'),
-    footprints: statusCountText(status, 'footprints'),
+    symbols: formattedSymbolTotal,
+    footprints: formattedFootprintTotal,
+  })
+  const libraryTotalsText = t('status.libraryTotals', {
+    symbols: formattedSymbolTotal,
+    footprints: formattedFootprintTotal,
   })
   const libraryStatsNotice = !libraryStatsKnown
     ? t('app.loadingSymbols')
@@ -965,6 +974,17 @@ export default function App() {
   function selectIssues() { center.ensureHomeOpen(); toggleIssues(); clearSymbolSelection() }
   function runAutoMatch() { autoMatch(); clearSymbolSelection() }
   function selectType(id) { center.ensureHomeOpen(); setFilter(id); clearSymbolSelection() }
+  const clearTypeFilter = useCallback(() => { setFilter(''); clearSymbolSelection() }, [setFilter, clearSymbolSelection])
+  const clearIssueFilter = useCallback(() => { setIssueFilter(false); clearSymbolSelection() }, [setIssueFilter, clearSymbolSelection])
+  const clearLibraryFilter = useCallback(() => {
+    setTargetLib('')
+    clearSymbolSelection()
+    loadSymbols(queryRef.current.search, '')
+  }, [setTargetLib, clearSymbolSelection, loadSymbols])
+  const clearSearch = useCallback(() => {
+    setSearch('')
+    loadSymbols('', queryRef.current.targetLib)
+  }, [setSearch, loadSymbols])
   function openSettings() { loadSettings(); center.select(CENTER_SETTINGS) }
   function requestDeleteLibrary(request) { setPendingDeleteLib(request) }
   async function togglePluginEnabled(plugin) {
@@ -1015,10 +1035,14 @@ export default function App() {
     return map
   }, [libraries])
 
-  const bottomProblems = useMemo(() => {
+  const { bottomProblems, totalProblemsCount } = useMemo(() => {
     const list = []
+    let nonIssueCount = 0
     const add = (source, error) => {
-      if (error) list.push({ source, severity: 'error', message: error.message || String(error) })
+      if (error) {
+        nonIssueCount += 1
+        list.push({ source, severity: 'error', message: error.message || String(error) })
+      }
     }
     add('symbols', symbolsError)
     add('libraries', librariesError)
@@ -1032,11 +1056,39 @@ export default function App() {
     }
     for (const task of taskSnapshot.tasks) {
       if (task.state === 'failed' && task.error) {
+        nonIssueCount += 1
         list.push({ source: task.pluginId || task.action, severity: 'error', message: task.error })
       }
     }
-    return list
+    return { bottomProblems: list, totalProblemsCount: nonIssueCount + issues.length }
   }, [symbolsError, librariesError, compTypesError, issues, taskSnapshot.tasks])
+
+  const activeFilters = useMemo(() => {
+    const chips = []
+    if (filter) {
+      const fallbackName = (typeList.find(([id]) => id === filter) || [])[1] || filter
+      const label = typeLabelOf(typeMap, filter, fallbackName) || t('app.typeUnknown')
+      chips.push({ kind: 'type', kindLabel: t('toolbar.filterType'), label, onClear: clearTypeFilter })
+    }
+    if (issueFilter) {
+      chips.push({ kind: 'issues', kindLabel: t('toolbar.filterStatus'), label: t('toolbar.filterIssuesOnly'), onClear: clearIssueFilter })
+    }
+    if (targetLib) {
+      chips.push({ kind: 'library', kindLabel: t('toolbar.filterLibrary'), label: libraryNames[targetLib] || targetLib, onClear: clearLibraryFilter })
+    }
+    return chips
+  }, [filter, issueFilter, targetLib, typeList, typeMap, libraryNames, t, clearTypeFilter, clearIssueFilter, clearLibraryFilter])
+
+  const breadcrumbTrailingFor = useCallback((active) => {
+    if (active !== CENTER_HOME) return null
+    return (
+      <span className="center-heading-meta" data-testid="center-library-counts"
+        title={libraryStatsNotice || undefined}
+        aria-label={`${t('sidebar.allSymbols')}: ${libraryStatsText}`}>
+        {libraryStatsText}
+      </span>
+    )
+  }, [libraryStatsNotice, libraryStatsText, t])
 
   const centerPageLabels = useMemo(() => ({
     [CENTER_SETTINGS]: t('settings.title'),
@@ -1081,7 +1133,7 @@ export default function App() {
     if (key === CENTER_SETTINGS) {
       return (
         <SettingsModal inline {...{settings, setSettings, compLibraries, loadCompLibraries,
-          onClose: () => center.close(CENTER_SETTINGS), refreshSymbols, loadStatus, toastMsg, showConfirm,
+          onClose: () => center.close(CENTER_SETTINGS), refreshSymbols, loadLibraries, loadStatus, toastMsg, showConfirm,
           onRequestDelete: setPendingDeleteLib, workspaceId: activeLib, dark, onToggleTheme: toggleDark,
           onOpenTool: (tool) => ({
             rules:     () => { loadRules(); setShowRules(true) },
@@ -1110,22 +1162,22 @@ export default function App() {
     }
     return (
       <>
-        <div className="center-heading">
-          <h1>{t('app.centerTitle')}</h1>
-          <span className="center-heading-meta" data-testid="center-library-counts"
-            title={libraryStatsNotice || undefined}
-            aria-label={`${t('sidebar.allSymbols')}: ${libraryStatsText}`}>
-            {libraryStatsText}
-          </span>
-        </div>
-        <Toolbar {...{classify, checkCorrespondence, autoMatch, workspaceId: activeLib, status, search, setSearch, loadSymbols,
-          onSearch: (q) => loadSymbols(q, queryRef.current.targetLib)}} />
+        <Toolbar {...{
+          classify, checkCorrespondence, autoMatch, workspaceId: activeLib, status, search, setSearch, loadSymbols,
+          onSearch: (q) => loadSymbols(q, queryRef.current.targetLib),
+          activeFilters, onClearAllFilters: selectAllSymbols,
+        }} />
         <SymbolTable {...{
           symbols: resultSymbols, selection, onSelect: selectSymbol, onClearSelection: clearSymbolSelection,
-          filter, issueFilter, typeMap, workspaceId: activeLib, libraryNames,
+          filter, issueFilter, hasLibraryFilter: Boolean(targetLib), search,
+          compact: Boolean(workbench.layout.compactRows),
+          typeMap, workspaceId: activeLib, libraryNames,
           pendingCutIds: pendingCut ? new Set(pendingCut.ids) : null,
           loading: symbolsLoading, error: symbolsError, onRetry: refreshSymbols,
           onCommandResult: reportEditingResult,
+          onOpenSettings: openSettings,
+          onClearFilters: selectAllSymbols,
+          onClearSearch: clearSearch,
         }} />
       </>
     )
@@ -1151,9 +1203,9 @@ export default function App() {
             navigation: {
               activeAll: center.active === CENTER_HOME && !filter && !issueFilter,
               activeIssues: center.active === CENTER_HOME && issueFilter,
-              allCount: statusCountText(status, 'symbols'),
+              allCount: formattedSymbolTotal,
               allCountTitle: libraryStatsNotice || undefined,
-              allCountLabel: `${t('sidebar.allSymbols')}: ${statusCountText(status, 'symbols')}`,
+              allCountLabel: `${t('sidebar.allSymbols')}: ${formattedSymbolTotal}`,
               issuesCount: issues.length, matchesCount: matches.length,
               onSelectAll: selectAllSymbols, onSelectIssues: selectIssues, onAutoMatch: runAutoMatch,
             },
@@ -1168,51 +1220,62 @@ export default function App() {
               center={center}
               tabFor={tabFor}
               breadcrumbFor={breadcrumbFor}
+              breadcrumbTrailingFor={breadcrumbTrailingFor}
               renderPage={renderCenterPage}
             />
           )}
           inspector={<Inspector {...{
             selected, selectionCount: selection.ids.length, onClearSelection: clearSymbolSelection,
-            classify, onDeleteSymbol: deleteSymbol, onRefresh: refreshSymbols, toastMsg, typeMap, workspaceId: activeLib,
+            classify, onDeleteSymbol: deleteSymbol, onRefresh: refreshSymbols, toastMsg, typeMap, workspaceId: activeLib, libraryNames,
           }} />}
           bottomTasks={taskSnapshot.tasks}
           bottomProblems={bottomProblems}
+          bottomProblemsTotal={totalProblemsCount}
           statusbar={(
             <div className="statusbar">
-              <span>{t('status.filtered', { count: resultSymbols.length, filter: filter ? ` · filtered by "${(typeList.find(([id]) => id === filter) || [])[1] || filter}"` : '' })}</span>
+              <span className="statusbar-results" data-testid="status-results">
+                {resultSymbols.length !== visibleSymbols.length
+                  ? t('status.resultOfWorkspace', {
+                      count: formatNumber(resultSymbols.length, i18n.language),
+                      total: formatNumber(visibleSymbols.length, i18n.language),
+                    })
+                  : t('status.result', { count: formatNumber(resultSymbols.length, i18n.language) })}
+              </span>
               {selection.ids.length > 0 && (
-                <span className="statusbar-selection" data-testid="status-selection" style={{ marginLeft: 12 }}>
-                  {t('status.selected', { count: selection.ids.length, total: resultSymbols.length })}
-                  <button type="button" className="statusbar-button" style={{ marginLeft: 6 }}
+                <span className="statusbar-selection" data-testid="status-selection">
+                  <span className="statusbar-dot" aria-hidden="true">·</span>
+                  <span>{t('status.selectedShort', { count: formatNumber(selection.ids.length, i18n.language) })}</span>
+                  <button type="button" className="statusbar-button statusbar-link"
                     onClick={clearSymbolSelection}>{t('app.clearSelection')}</button>
                 </span>
               )}
               {/* 加载失败要显示出来：空列表和「请求挂了」不是一回事 */}
               {(symbolsError || librariesError) && (
-                <span style={{ marginLeft: 12, color: 'var(--red)' }}>
+                <span className="statusbar-error">
                   {t('status.loadFailed', { error: (symbolsError || librariesError)?.message || '' })}
                 </span>
               )}
+              <span className="statusbar-divider" aria-hidden="true" />
               <span className="statusbar-item-group">
                 <button type="button" className="statusbar-button" data-testid="status-tasks"
                   onClick={() => workbench.openBottomPanel('tasks')}
                   title={t('workbench.tasks')}>
-                  {t('status.tasks', { count: taskSnapshot.tasks.length })}
+                  <Icon name="tasks" size={12} />
+                  <span>{t('status.tasks', { count: formatNumber(taskSnapshot.tasks.length, i18n.language) })}</span>
                 </button>
                 <button type="button" className="statusbar-button" data-testid="status-problems"
                   onClick={() => workbench.openBottomPanel('problems')}
                   title={t('workbench.problems')}>
-                  {t('status.problems', { count: bottomProblems.length })}
+                  <Icon name="issue" size={12} />
+                  <span>{t('status.problems', { count: formatNumber(totalProblemsCount, i18n.language) })}</span>
                 </button>
               </span>
               {/* 全库统计与上方「当前结果/已选择」分开：未知或过期时保留占位/旧值，并给出可访问说明 */}
               <span className="statusbar-library-counts" data-testid="status-library-counts" role="status"
-                style={{ marginLeft: 14 }}
                 aria-label={`${t('sidebar.allSymbols')}: ${libraryStatsText}`}
-                title={libraryStatsNotice || libraryStatsText}>
-                {t('sidebar.allSymbols')}: {libraryStatsText}
+                title={libraryStatsNotice || libraryTotalsText}>
+                {libraryTotalsText}
               </span>
-              <span style={{ marginLeft: 'auto' }}>{t('status.total', { count: visibleSymbols.length })}</span>
             </div>
           )}
         />

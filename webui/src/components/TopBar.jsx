@@ -291,6 +291,8 @@ export default function TopBar({ toastMsg, controller = null, editScopeKey = '' 
           checked: Boolean(controller.layout.auxiliarySidebar.visible), run: controller.toggleAuxiliarySidebar },
         { id: 'bottomPanel', label: t('topbar.bottomPanel'), shortcut: 'Ctrl+J',
           checked: Boolean(controller.layout.bottomPanel.visible), run: controller.toggleBottomPanel },
+        { id: 'compactRows', label: t('topbar.compactRows'),
+          checked: Boolean(controller.layout.compactRows), run: controller.toggleCompactRows },
         { id: 'view-separator', separator: true },
         { id: 'resetLayout', label: t('topbar.resetLayout'), run: controller.resetLayout },
         ...(controller.saveState === 'error' ? [{
@@ -303,12 +305,7 @@ export default function TopBar({ toastMsg, controller = null, editScopeKey = '' 
       label: t('topbar.help'),
       items: [
         { id: 'openLogs', label: t('topbar.openLogs'), run: openLogs },
-      ],
-    },
-    {
-      id: 'about',
-      label: t('topbar.about'),
-      items: [
+        { id: 'help-separator', separator: true },
         { id: 'aboutApp', label: t('topbar.aboutApp'), run: () => {
           setShowAbout(true)
           loadAppInfo().catch(() => {})

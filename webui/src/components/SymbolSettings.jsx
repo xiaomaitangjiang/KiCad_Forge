@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { api } from '../api'
 import { Modal } from './Modals'
 import { footprintView, modelView } from '../lib/footprintStatus'
+import Icon from '../ui/Icon'
 
 // Per-symbol settings dialog: assign the footprint bound to the symbol
 // and the 3D model bound to that footprint (KiCad symbol-properties style).
@@ -124,7 +125,10 @@ export default function SymbolSettings({ open, symbol, binding, bindingLoading =
   return (
     <Modal title={`${symbol.name} — ${t('inspector.settings')}`} onClose={onClose}>
         {locked && (
-          <div className="inspector-locked" style={{ margin: '0 0 12px' }}>🔒 {t('inspector.lockedHint')}</div>
+          <div className="inspector-locked inspector-locked-inline" role="note">
+            <Icon name="lock" size={13} className="inspector-locked-icon" />
+            <span>{t('inspector.lockedHint')}</span>
+          </div>
         )}
         <div className="modal-section">
           <label>{t('inspector.bindFootprint')}</label>

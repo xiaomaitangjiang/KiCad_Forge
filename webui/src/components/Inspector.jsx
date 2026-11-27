@@ -6,9 +6,20 @@ import { inspectorService } from '../services/inspector'
 import { createInspectorModel } from '../models/inspector.js'
 import SymbolSettings from './SymbolSettings'
 import { SymbolMatchModal } from './Modals'
-import { footprintView, modelView } from '../lib/footprintStatus'
-import { typeColorOf, typeIconOf, typeLabelOf } from '../lib/typeMetadata'
+import { footprintStatusOf, footprintView, modelStatusOf, modelView } from '../lib/footprintStatus'
+import { typeColorOf, typeLabelOf, typeMetaOf } from '../lib/typeMetadata'
+import { editingRuntime } from '../editing/runtime'
+import { shortcutLabel } from '../editing/command-service'
 import { useOverlayLayer } from '../workbench/overlay'
+import Icon from '../ui/Icon'
+
+const SHORTCUT_ITEMS = [
+  { id: 'copy', key: 'topbar.copy' },
+  { id: 'cut', key: 'topbar.cut' },
+  { id: 'paste', key: 'topbar.paste' },
+  { id: 'selectAll', key: 'topbar.selectAll' },
+  { id: 'undo', key: 'topbar.undo' },
+]
 
 // Fixed-position popover rendered via portal — escapes the .inspector scroll
 // container so it is never clipped. Prefers popping above the anchor row.
@@ -80,7 +91,11 @@ function SearchPopover({ open, anchorEl, query, results, kind, error, placeholde
       <div className="search-popover-header">
         <input ref={inputRef} autoFocus value={query} onChange={e => onQuery(e.target.value)}
           placeholder={placeholder} className="search-popover-input" />
-        <button className="search-popover-close" onClick={onClose}>✕</button>
+        <button type="button" className="search-popover-close"
+          aria-label={t('inspector.close')} title={t('inspector.close')}
+          onClick={onClose}>
+          <Icon name="close" size={13} />
+        </button>
       </div>
       <div className="search-popover-list">
         {/* 搜索失败要显示真实错误，不能伪装成「没有候选」 */}
@@ -112,7 +127,56 @@ function SearchPopover({ open, anchorEl, query, results, kind, error, placeholde
     document.body)
 }
 
-export default function Inspector({ selected, selectionCount = 0, onClearSelection, classify, onDeleteSymbol, onRefresh, toastMsg, typeMap, workspaceId }) {
+function RelationCard({
+  iconName, label, valueText, isEmpty, pillTone, pillText, reasonText,
+  locked, onClick, testid, dataStatus, clickTitle, lockedTitle,
+}) {
+  const interactive = Boolean(onClick)
+  return (
+    <div
+      className={`inspector-relation-card${interactive ? ' is-interactive' : ''}${locked ? ' is-locked' : ''}`}
+      data-testid={testid}
+      data-status={dataStatus}
+      tabIndex={interactive ? 0 : undefined}
+      role={interactive ? 'button' : undefined}
+      title={locked ? lockedTitle : (reasonText || (interactive ? clickTitle : undefined))}
+      onClick={onClick}
+      onKeyDown={interactive ? (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault()
+        onClick(event)
+      } : undefined}
+    >
+      <div className="inspector-relation-top">
+        <Icon name={iconName} size={13} className="inspector-relation-icon" />
+        <span className="inspector-relation-label">{label}</span>
+        <span className={`status-pill ${pillTone}`}>
+          {pillTone === 'ok' ? <Icon name="check" size={11} /> : null}
+          {pillTone === 'warn' || pillTone === 'bad' ? <Icon name="warning" size={11} /> : null}
+          <span>{pillText}</span>
+        </span>
+        {interactive ? (
+          <span className="inspector-relation-edit" aria-hidden="true">
+            <Icon name="edit" size={12} />
+          </span>
+        ) : null}
+      </div>
+      <div className={`inspector-relation-val${isEmpty ? ' is-empty' : ''}`} title={valueText}>
+        {valueText}
+      </div>
+      {reasonText ? (
+        <div className={`inspector-relation-reason tone-${pillTone}`} title={reasonText}>
+          {reasonText}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+export default function Inspector({
+  selected, selectionCount = 0, onClearSelection,
+  onDeleteSymbol, onRefresh, toastMsg, typeMap, workspaceId, libraryNames,
+}) {
   const { t } = useTranslation()
   const callbacks = useRef({ onRefresh })
   callbacks.current = { onRefresh }
@@ -124,8 +188,9 @@ export default function Inspector({ selected, selectionCount = 0, onClearSelecti
   const [pickerAnchor, setPickerAnchor] = useState(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const { picker, query: searchQ } = snapshot
-  const binding = snapshot.binding.data
-  const bindingError = snapshot.binding.error
+  const bindingRead = snapshot.selected === selected ? snapshot.binding : null
+  const binding = bindingRead?.data ?? null
+  const bindingError = bindingRead?.error
   const results = snapshot.search.data || []
   const searchError = snapshot.search.error
     ? snapshot.search.error.message || t('toast.failedUnknown') : ''
@@ -164,9 +229,12 @@ export default function Inspector({ selected, selectionCount = 0, onClearSelecti
         ) : null}
         {/* 多选时插件仍应拿到兼容的活动对象，而不是整块区域消失（plan §3） */}
         {selected ? (
-          <PluginTabs slot="inspector.tab" ownerProps={{ workspaceId: workspaceId || null, symbolId: selected.id, binding: null, typeMap }} defaultLabel="详情">
+          <PluginTabs slot="inspector.tab" ownerProps={{ workspaceId: workspaceId || null, symbolId: selected.id, binding: null, typeMap }} defaultLabel={t('inspector.defaultTab')}>
             <div className="inspector-section">
-              <div className="inspector-row"><span className="inspector-label">{t('inspector.multiActive')}</span><span>{selected.name}</span></div>
+              <div className="inspector-kv">
+                <span className="inspector-kv-key">{t('inspector.multiActive')}</span>
+                <span className="inspector-kv-val">{selected.name}</span>
+              </div>
             </div>
           </PluginTabs>
         ) : null}
@@ -174,14 +242,43 @@ export default function Inspector({ selected, selectionCount = 0, onClearSelecti
     </div>
   )
 
-  if (!selected) return (
-    <div className="inspector">
-      <div className="inspector-empty">
-        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" opacity="0.3"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
-        <p>{t('app.selectComponent')}<br/>{t('app.selectComponentHint')}</p>
+  if (!selected) {
+    const platform = editingRuntime.platform()
+    return (
+      <div className="inspector">
+        <div className="inspector-empty inspector-empty-guide" data-testid="inspector-empty">
+          <div className="inspector-empty-block">
+            <strong className="inspector-empty-title">{t('inspector.emptyTitle')}</strong>
+            <p className="inspector-empty-desc">{t('inspector.emptySelectionHint')}</p>
+          </div>
+
+          <div className="inspector-empty-block">
+            <h5>{t('inspector.statusLegend')}</h5>
+            <div className="inspector-legend">
+              <span className="symbol-status ok" aria-hidden="true" />
+              <span>{t('symbolStatus.legendOk')}</span>
+              <span className="symbol-status warn" aria-hidden="true" />
+              <span>{t('symbolStatus.legendWarn')}</span>
+              <span className="symbol-status bad" aria-hidden="true" />
+              <span>{t('symbolStatus.legendBad')}</span>
+            </div>
+          </div>
+
+          <div className="inspector-empty-block">
+            <h5>{t('inspector.shortcutsTitle')}</h5>
+            <div className="inspector-shortcuts">
+              {SHORTCUT_ITEMS.map((item) => (
+                <div key={item.id} className="inspector-shortcut-row">
+                  <span>{t(item.key)}</span>
+                  <kbd className="kf-kbd">{shortcutLabel(item.id, platform)}</kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
-    </div>
-  )
+    )
+  }
 
   function closePicker() {
     model.closePicker()
@@ -200,112 +297,190 @@ export default function Inspector({ selected, selectionCount = 0, onClearSelecti
   // 身份是 type_id（旧响应才回退到 type），展示名/图标/颜色取自同一份类型配置：
   // 改名不改 ID，重排与改图标都不影响已落库的数据；认不出的历史 ID 原样显示。
   const typeId = selected.type_id || selected.type
-  const typeIcon = typeIconOf(typeMap, typeId)
+  const configuredIcon = typeMetaOf(typeMap, typeId)?.icon || ''
   const typeColor = typeColorOf(typeMap, typeId)
-  const typeLabel = typeLabelOf(typeMap, typeId, selected.type) || 'Unknown'
+  const rawTypeLabel = typeLabelOf(typeMap, typeId, selected.type)
+  const isUnclassified = !typeId || typeId === 'Unknown'
+  const typeLabel = isUnclassified
+    ? (rawTypeLabel && rawTypeLabel !== 'Unknown' ? rawTypeLabel : t('app.typeUnknown'))
+    : (rawTypeLabel || t('app.typeUnknown'))
+  const sourceLibName = libraryNames?.[selected.library_id] || selected.library_id || ''
 
   const locked = !!selected.locked
-  // 存在性只认服务端状态：加载中/请求失败都不显示正常，也不靠 selected.footprint 猜
-  const bindingFailed = !!bindingError
+  // 分页已检查过的关联可立即展示，绑定读取完成后使用（或报告）最新结果。
+  const bindingFailed = bindingRead?.status === 'error'
   const bindingErrorText = bindingError?.message || ''
-  const bindingLoading = snapshot.binding.status === 'loading' || (binding === null && !bindingFailed)
-  const fpState = footprintView(binding || selected, { loading: bindingLoading, failed: bindingFailed })
-  const modelState = modelView(binding || selected, { loading: bindingLoading, failed: bindingFailed })
-  const statusSuffix = (state) => {
+  const bindingLoading = !bindingFailed && bindingRead?.status !== 'ready'
+  const statusSource = binding ?? selected
+  const summaryFootprint = footprintStatusOf(selected)
+  const useSummary = binding === null && summaryFootprint !== 'unknown'
+  const useSummaryModel = useSummary &&
+    (summaryFootprint !== 'available' || modelStatusOf(selected) !== 'unknown')
+  const fpState = footprintView(statusSource, { loading: bindingLoading && !useSummary, failed: bindingFailed })
+  const modelState = modelView(statusSource, { loading: bindingLoading && !useSummaryModel, failed: bindingFailed })
+
+  const stateBadgeText = (state, isOk) => {
+    if (isOk) return t('inspector.statusOkShort')
     if (state.loading) return t('footprintStatus.loading')
-    // 失败时带上真实原因（服务端的 DB-DOWN、网络错误……），不能只剩一句通用文案
+    if (state.failed) return t('footprintStatus.error')
+    return t(state.labelKey)
+  }
+  const stateReasonText = (state, isOk) => {
+    if (isOk || state.loading) return ''
     if (state.failed) {
       return bindingErrorText
         ? t('footprintStatus.errorWithReason', { error: bindingErrorText })
         : t('footprintStatus.error')
     }
-    const reason = state.reasonKey ? `（${t(state.reasonKey)}）` : ''
-    return `${t(state.labelKey)}${reason}`
+    return state.reasonKey ? t(state.reasonKey) : ''
   }
-  const footprintText = fpState.available
-    ? (binding?.footprint_name || fpState.reference || t('inspector.notAssigned'))
-    : `${fpState.reference || '—'} · ${statusSuffix(fpState)}`
-  const modelText = modelState.usable
-    ? (binding?.model_name || t('inspector.notLinked'))
-    : `${binding?.model_name || t('inspector.notLinked')} · ${statusSuffix(modelState)}`
+
+  const fpValue = fpState.available
+    ? (statusSource.footprint_name || fpState.reference || t('inspector.notAssigned'))
+    : (fpState.reference || t('inspector.notAssigned'))
+  const fpIsEmpty = !fpState.available && !fpState.reference
+  const fpPillTone = fpState.available ? 'ok' : (fpState.loading || fpState.failed ? 'unknown' : fpState.tone)
+  const fpPillText = stateBadgeText(fpState, fpState.available)
+  const fpReason = stateReasonText(fpState, fpState.available)
+
+  const modelValue = statusSource.model_name || t('inspector.notLinked')
+  const modelIsEmpty = !statusSource.model_name
+  const modelPillTone = modelState.usable ? 'ok' : (modelState.status === 'loading' || modelState.status === 'error' ? 'unknown' : modelState.tone)
+  const modelPillText = stateBadgeText(modelState, modelState.usable)
+  const modelReason = stateReasonText(modelState, modelState.usable)
+
+  const showFindMatches = !bindingLoading && !fpState.reference
+  const showReplaceFootprint = !locked && fpState.canReplace
+  const showQuickActions = showFindMatches || showReplaceFootprint
+
   return (
     <div className="inspector">
       <div className="inspector-header">
         <div className="inspector-icon" aria-hidden="true"
-          style={typeColor ? { color: typeColor } : undefined}>{typeIcon}</div>
-        <div><h4>{selected.name}</h4><div className="inspector-type" data-testid="inspector-type">{typeLabel}</div></div>
-        <button className="inspector-gear" onClick={() => setSettingsOpen(true)} disabled={locked}
-          title={t('inspector.settings')}>⚙</button>
+          data-placeholder={configuredIcon ? undefined : 'true'}
+          style={typeColor ? { color: typeColor } : undefined}>
+          {configuredIcon || <Icon name="chip" size={20} />}
+        </div>
+        <div className="inspector-header-title">
+          <h4 title={selected.name}>{selected.name}</h4>
+          <div className="inspector-type" data-testid="inspector-type">
+            {typeColor ? <span className="type-swatch" style={{ background: typeColor }} aria-hidden="true" /> : null}
+            {typeLabel}
+          </div>
+          {sourceLibName ? (
+            <div className="inspector-source-line" title={sourceLibName}>{sourceLibName}</div>
+          ) : null}
+        </div>
+        <button type="button" className="inspector-gear" onClick={() => setSettingsOpen(true)} disabled={locked}
+          aria-label={t('inspector.settings')} title={locked ? t('inspector.lockedHint') : t('inspector.settings')}>
+          <Icon name="gear" size={15} />
+        </button>
       </div>
       {locked && (
-        <div className="inspector-locked">🔒 {t('inspector.lockedHint')}</div>
+        <div className="inspector-locked" role="note">
+          <Icon name="lock" size={13} className="inspector-locked-icon" />
+          <span>{t('inspector.lockedHint')}</span>
+        </div>
       )}
-      <PluginTabs slot="inspector.tab" ownerProps={{ workspaceId: workspaceId || null, symbolId: selected.id, binding, typeMap }} defaultLabel="详情">
-      <div className="inspector-section">
-        {[
-          ['footprint', footprintText,
-           locked ? undefined : (ev) => openPicker('footprint', ev),
-           fpState.available ? 'ok' : (fpState.loading || fpState.failed ? 'unknown' : 'bad'),
-           `fp-state-${fpState.status}`],
-          ['3dModel', modelText,
-           locked ? undefined : (ev) => openPicker('model', ev),
-           modelState.usable ? 'ok' : (modelState.status === 'loading' || modelState.status === 'error' ? 'unknown' : 'bad'),
-           `model-state-${modelState.status}`],
-          ['pinCount', selected.pins || '—'],
-          ['mpn', selected.mpn || '—'],
-          ['value', selected.value || '—'],
-        ].map(([key, val, onClick, cls, testid]) => (
-          <div className="field" key={key}>
-            <label>{t(`inspector.${key}`)}</label>
-            <div className={`val ${cls || ''} ${onClick ? 'wrap' : ''}`}
-              data-testid={testid}
-              tabIndex={onClick ? 0 : undefined}
-              role={onClick ? 'button' : undefined}
-              onKeyDown={onClick ? (event) => {
-                if (event.key !== 'Enter' && event.key !== ' ') return
-                event.preventDefault()
-                onClick(event)
-              } : undefined}
-              data-status={key === 'footprint' ? fpState.status : (key === '3dModel' ? modelState.status : undefined)}
-              style={{ fontSize: (key === 'mpn' || key === 'value' || key === 'footprint' || key === '3dModel') ? 12 : undefined,
-                      cursor: onClick ? 'pointer' : undefined,
-                      opacity: locked && onClick ? 0.5 : undefined }}
-              onClick={onClick} title={locked ? t('inspector.lockedHint') : (onClick ? t('inspector.clickToChange') : undefined)}>
-              {val}
+      <PluginTabs slot="inspector.tab" ownerProps={{ workspaceId: workspaceId || null, symbolId: selected.id, binding, typeMap }} defaultLabel={t('inspector.defaultTab')}>
+        <div className="inspector-section">
+          <h5>{t('inspector.relations')}</h5>
+          <div className="inspector-relations">
+            <RelationCard
+              iconName="footprint"
+              label={t('inspector.footprint')}
+              valueText={fpValue}
+              isEmpty={fpIsEmpty}
+              pillTone={fpPillTone}
+              pillText={fpPillText}
+              reasonText={fpReason}
+              locked={locked}
+              onClick={locked ? undefined : (ev) => openPicker('footprint', ev)}
+              testid={`fp-state-${fpState.status}`}
+              dataStatus={fpState.status}
+              clickTitle={t('inspector.clickToChange')}
+              lockedTitle={t('inspector.lockedHint')}
+            />
+            <RelationCard
+              iconName="cube"
+              label={t('inspector.3dModel')}
+              valueText={modelValue}
+              isEmpty={modelIsEmpty}
+              pillTone={modelPillTone}
+              pillText={modelPillText}
+              reasonText={modelReason}
+              locked={locked}
+              onClick={locked ? undefined : (ev) => openPicker('model', ev)}
+              testid={`model-state-${modelState.status}`}
+              dataStatus={modelState.status}
+              clickTitle={t('inspector.clickToChange')}
+              lockedTitle={t('inspector.lockedHint')}
+            />
+          </div>
+        </div>
+
+        <div className="inspector-section">
+          <h5>{t('inspector.attributes')}</h5>
+          <dl className="inspector-kv">
+            <dt className="inspector-kv-key">{t('inspector.pinCount')}</dt>
+            <dd className="inspector-kv-val">{selected.pins || '—'}</dd>
+            <dt className="inspector-kv-key">{t('inspector.mpn')}</dt>
+            <dd className="inspector-kv-val is-mono" title={selected.mpn || ''}>{selected.mpn || '—'}</dd>
+            <dt className="inspector-kv-key">{t('inspector.value')}</dt>
+            <dd className="inspector-kv-val is-mono" title={selected.value || ''}>{selected.value || '—'}</dd>
+            {sourceLibName ? (
+              <>
+                <dt className="inspector-kv-key">{t('inspector.source')}</dt>
+                <dd className="inspector-kv-val is-mono" title={sourceLibName}>{sourceLibName}</dd>
+              </>
+            ) : null}
+          </dl>
+        </div>
+
+        <SearchPopover
+          open={!!picker}
+          anchorEl={pickerAnchor}
+          query={searchQ}
+          results={results}
+          kind={picker}
+          error={searchError}
+          placeholder={picker === 'footprint' ? t('inspector.searchFootprint') : t('inspector.searchModel')}
+          onQuery={onQuery}
+          onSelect={onSelect}
+          onClose={closePicker}
+        />
+
+        {showQuickActions && (
+          <div className="inspector-section">
+            <h5>{t('inspector.quickActions')}</h5>
+            <div className="actions">
+              {showReplaceFootprint && (
+                <button type="button" data-testid="inspector-replace-footprint"
+                  onClick={(ev) => openPicker('footprint', ev)}>
+                  <Icon name="swap" size={14} />
+                  <span>{t('inspector.replaceFootprint')}</span>
+                </button>
+              )}
+              {showFindMatches && (
+                <button type="button" onClick={findMatches}>
+                  <Icon name="search" size={14} />
+                  <span>{t('inspector.findFootprint')}</span>
+                </button>
+              )}
             </div>
           </div>
-        ))}
-      </div>
+        )}
 
-      <SearchPopover
-        open={!!picker}
-        anchorEl={pickerAnchor}
-        query={searchQ}
-        results={results}
-        kind={picker}
-        error={searchError}
-        placeholder={picker === 'footprint' ? t('inspector.searchFootprint') : t('inspector.searchModel')}
-        onQuery={onQuery}
-        onSelect={onSelect}
-        onClose={closePicker}
-      />
-
-      <div className="inspector-section">
-        <h5>{t('inspector.quickActions')}</h5>
-        <div className="actions">
-          <button className="primary" onClick={classify}>{t('toolbar.autoClassify')}</button>
-          {!bindingLoading && !fpState.reference && (
-            <button onClick={findMatches}>{t('inspector.findFootprint')}</button>
-          )}
-          {/* 未找到/已失效/多个同名来源/检查失败：给一个明确的更换入口 */}
-          {!locked && fpState.canReplace && (
-            <button data-testid="inspector-replace-footprint"
-              onClick={(ev) => openPicker('footprint', ev)}>{t('inspector.replaceFootprint')}</button>
-          )}
-          <button style={{ color:'var(--red)', borderColor:'var(--red)', opacity: locked ? 0.4 : 1 }}
-            onClick={() => onDeleteSymbol(selected)} disabled={locked}>{t('inspector.deleteSymbol')}</button>
+        <div className="inspector-danger-zone">
+          <h5>{t('inspector.dangerZone')}</h5>
+          <button type="button" className="btn-danger-ghost"
+            onClick={() => onDeleteSymbol(selected)}
+            disabled={locked}
+            title={locked ? t('inspector.lockedHint') : undefined}>
+            <Icon name="trash" size={14} />
+            <span>{t('inspector.deleteSymbol')}</span>
+          </button>
         </div>
-      </div>
       </PluginTabs>
 
       {/* 加载中/请求失败（含真实原因）必须一起传进去：
