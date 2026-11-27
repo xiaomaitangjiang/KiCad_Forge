@@ -285,6 +285,14 @@ export interface ImportSelection {
   footprintChoice: FootprintChoice
   /** Idempotency key for one confirmed intent; separate from task id. */
   operationId?: ImportOperationId
+  expectedTarget?: {
+    name: string
+    symbolPath: string
+    footprintPath: string
+    enabled: boolean
+    locked: boolean
+    isProtected: boolean
+  }
 }
 
 export interface ImportResult {
@@ -301,6 +309,10 @@ export interface ImportResult {
   createdLibrary?: boolean
   warnings?: string[]
   error?: string
+  code?: string
+  currentTarget?: unknown
+  instanceId?: string
+  dataRevision?: number
 }
 
 export type CancelStatus =

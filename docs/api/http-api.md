@@ -578,6 +578,8 @@ UUID 是否非空或来源键是否非空。
 只读回放已提交导入：`{ "ok": true, "operation_id": "...", "result": { ... } }`；
 不存在 404 `operation_not_found`，绝不创建记录。
 
+首方 LCSC 任务可以在 `args.expected_target` 附上用户确认时的包快照。该对象包含 `name`、`symbol_path`、`footprint_path` 和布尔字段 `enabled`、`locked`、`protected`。宿主在解析目标身份和检查幂等成功记录之后，对新意图执行转换前预检。目标、子库或复用封装校验失败时，任务以 `failed` 结束，`result` 包含 `ok:false`、`code`、`error` 和 `current_target`。已提交结果包含 `instance_id` 和该次提交的 `data_revision`，历史记录保留原值。
+
 ### GET /api/plugin-diagnostics
 
 返回宿主发现阶段的诊断数组：`[{ "code": "...", "plugin_id": "...", "message": "..." }]`。

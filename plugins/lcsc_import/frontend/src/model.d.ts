@@ -1,5 +1,5 @@
 import type { ModelApi, SnapshotStore, TaskSnapshot } from '@kiforge/plugin-sdk'
-import type { TaskApi } from './task-adapter.js'
+import type { LcscTaskApi } from './task-adapter.js'
 
 export interface LcscModelSnapshot {
   step: 'lookup' | 'target' | 'symbol' | 'footprint'
@@ -18,7 +18,7 @@ export interface LcscModel extends SnapshotStore<LcscModelSnapshot> {
   dispose(): void
 }
 export function createLcscModel(options: {
-  api: TaskApi
+  api: LcscTaskApi
   createStore: ModelApi['createStore']
   pluginAction: { plugin: { id: string }; action: { name: string; analyze_action: string } }
   onRefresh: () => Promise<void>

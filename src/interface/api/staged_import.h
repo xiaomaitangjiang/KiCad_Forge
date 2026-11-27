@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 
 #include "util/error.h"
@@ -19,6 +20,18 @@ namespace kforge::api
 class StagedImporter
 {
 public:
+    struct TargetSnapshot
+    {
+        std::string name;
+        std::string symbol_path;
+        std::string footprint_path;
+        bool enabled{};
+        bool locked{};
+        bool is_protected{};
+
+        bool operator==(const TargetSnapshot&) const = default;
+    };
+
     /// 使用最终符号字段匹配类型；未注入时使用启动阶段已加载的进程级仓储。
     /// 新操作需要健康配置，已成功操作仍可直接回放原结果。
     StagedImporter(storage::Database& db, plugin::PluginManager& plugins,
@@ -50,6 +63,7 @@ public:
         std::string footprint_mode;
         std::string footprint_id;  // reuse 时必须是已登记封装 UUID（新模式下必须显式给出）
         std::string operation_id;           // 幂等键（可空 = 不启用）
+        std::optional<TargetSnapshot> expected_target;
     };
 
     /// 执行一次暂存导入。ok:true 只在宿主提交完成后返回。

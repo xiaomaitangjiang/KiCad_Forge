@@ -345,18 +345,37 @@ export default function LcscImportModal(props) {
           <div className="btn-row" style={{ marginTop: 12 }}>
             <button className="btn-ghost" data-testid="lcsc-back-target" disabled={frozenEdits}
               onClick={backToSymbols}>{t('lcsc.back')}</button>
-            <button className="btn-primary" data-testid="lcsc-import" disabled={!canImport || completed}
-              onClick={runImport}>{busy ? t('lcsc.importing') : t('lcsc.import')}</button>
-            {completed && !canBeginNewIntent && (
-              <button className="btn-ghost" data-testid="lcsc-retry-refresh" disabled={refreshing || busy}
-                onClick={async () => { if (await refreshAfterImport()) model.requestClose() }}>
-                {t('lcsc.retryRefresh')}
-              </button>
+            {!completed && (
+              <button className="btn-primary" data-testid="lcsc-import" disabled={!canImport}
+                onClick={runImport}>{busy ? t('lcsc.importing') :
+                  t(snapshot.resultUnknown ? 'lcsc.checkImportResult' : 'lcsc.import')}</button>
             )}
-            {inline && canBeginNewIntent && (
+            {snapshot.canRetryIntent && (
+              <button className="btn-ghost" data-testid="lcsc-retry-intent" disabled={busy}
+                onClick={model.retrySameIntent}>{t('lcsc.retrySameIntent')}</button>
+            )}
+            {/* 导入意图提交成功后的收尾区，同一时刻只给一个收尾动作：
+                刷新成功给“导入下一个”（要求刷新成功，见 LW-017），刷新没成功
+                给“重试刷新”和“完成”；两者都回到查询步骤，“完成”不要求刷新成功。 */}
+            {completed && canBeginNewIntent && (
               <button className="btn-primary" data-testid="lcsc-next-import" onClick={model.beginNewIntent}>
                 {t('lcsc.importAnother')}
               </button>
+            )}
+            {completed && !canBeginNewIntent && (
+              <>
+                <button className="btn-ghost" data-testid="lcsc-retry-refresh" disabled={refreshing || busy}
+                  onClick={async () => { if (await refreshAfterImport()) model.requestClose() }}>
+                  {t('lcsc.retryRefresh')}
+                </button>
+                <button
+                  className={!refreshing && !busy ? 'btn-primary' : 'btn-ghost'}
+                  data-testid="lcsc-done"
+                  disabled={refreshing || busy}
+                  onClick={() => { if (model.finishIntent()) { if (!inline) model.requestClose() } }}>
+                  {t('lcsc.done')}
+                </button>
+              </>
             )}
           </div>
         </div>

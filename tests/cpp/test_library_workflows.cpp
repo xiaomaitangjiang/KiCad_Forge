@@ -6304,6 +6304,58 @@ TEST_CASE_FIXTURE(LibraryFixture, "LCSCSUB new child name chooses its own file a
     CHECK_FALSE(importer.run(parsed->request).has_value());
 }
 
+TEST_CASE_FIXTURE(LibraryFixture, "LCSCSUB preflight checks the confirmed target and preserves staging baselines")
+{
+    if (!audit_python_available()) return;
+    const auto root = temp.path() / "lcsc_preflight";
+    const auto symbols = root / "symbols";
+    const auto footprint = root / "footprints";
+    const auto chosen = symbols / "Target.kicad_sym";
+    const std::string new_content = "(kicad_symbol_lib (version 20231120) (generator changed))\n";
+    write(chosen, "(kicad_symbol_lib (version 20231120))\n");
+    const auto owner = lcsc01_register_package(*db, "Preflight", symbols.string(), footprint.string());
+    auto plugins = lcsc01_plugins(temp.path() / "lcsc_preflight_plugins");
+    api::StagedImporter importer(*db, *plugins, &matching_store);
+    auto request = lcsc01_request(owner, "C901", "lcsc-preflight");
+    request.symbol_library_mode = "existing";
+    request.symbol_library_path = "Target.kicad_sym";
+    request.expected_target = api::StagedImporter::TargetSnapshot{
+        "Outdated", symbols.string(), footprint.string(), true, false, false};
+    int stages = 0;
+    api::StagedImporter::RunHooks hooks;
+    hooks.on_phase = [&](const std::string& phase) {
+        if (phase == "staging")
+        {
+            ++stages;
+            write(chosen, new_content);
+        }
+    };
+    auto rejected = importer.run(request, hooks);
+    REQUIRE(rejected.has_value());
+    CHECK((*rejected)["code"] == "target_changed");
+    CHECK((*rejected)["current_target"]["name"] == "Preflight");
+    CHECK(stages == 0);
+
+    request.expected_target->name = "Preflight";
+    const auto previous_revision = db->data_version();
+    auto drift = importer.run(request, hooks);
+    REQUIRE(drift.has_value());
+    CHECK((*drift)["code"] == "symbol_changed");
+    CHECK(read(chosen) == new_content);
+    CHECK(db->data_version() == previous_revision);
+
+    auto committed = importer.run(request);
+    REQUIRE(committed.has_value());
+    REQUIRE(committed->value("ok", false));
+    CHECK((*committed)["data_revision"] == db->data_version());
+    request.expected_target->name = "Old name after commit";
+    auto replayed = importer.run(request, hooks);
+    REQUIRE(replayed.has_value());
+    CHECK(replayed->value("replayed", false));
+    CHECK((*replayed)["data_revision"] == (*committed)["data_revision"]);
+    CHECK(stages == 1);
+}
+
 TEST_CASE_FIXTURE(LibraryFixture, "LCSCSUB listing includes physical empty and unregistered nested files")
 {
     const auto root = temp.path() / "lcscsub_list";

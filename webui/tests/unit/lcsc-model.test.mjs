@@ -54,6 +54,66 @@ test('LCSC preserves package/sub-library identity and retries only refresh after
   model.dispose()
 })
 
+test('LCSC sends the confirmed target with the task and handles structured preflight rejection', async () => {
+  let submitting = false
+  let imports = 0
+  const { model } = setup({ api: {
+    compLibraries: async () => {
+      assert.equal(submitting, false, 'confirmation does not re-read package choices')
+      return [library]
+    },
+    componentSymbolLibraries: async () => {
+      assert.equal(submitting, false, 'confirmation does not re-read symbol choices')
+      return catalog
+    },
+    executePlugin: async (_plugin, body) => {
+      if (body.action === 'analyze') return analyzed('C123')
+      imports++
+      assert.deepEqual(body.expected_target, {
+        name: library.name, symbol_path: library.symbol_path, footprint_path: library.footprint_path,
+        enabled: true, locked: false, protected: false,
+      })
+      return { ok: false, plugin_result: { ok: false, code: 'target_changed', error: 'changed',
+        current_target: { ...library, symbol_path: 'C:/新目录' } } }
+    },
+  } })
+  await ready(model)
+  submitting = true
+  await model.runImport()
+  assert.equal(imports, 1)
+  assert.equal(model.getSnapshot().step, 'target')
+  assert.equal(model.getSnapshot().symbolChoice, null)
+  assert.equal(model.getSnapshot().device.id, 'C123')
+  model.dispose()
+})
+
+test('LCSC keeps the original ID after an unknown write and reconciles before sending again', async () => {
+  const calls = []
+  let committed = false
+  const { model } = setup({ api: {
+    executePlugin: async (_plugin, body) => {
+      if (body.action === 'analyze') return analyzed('C123')
+      calls.push(['write', body.operation_id])
+      return { ok: false, uncertain: true, error: 'lost response' }
+    },
+    importOperation: async id => {
+      calls.push(['read', id])
+      return committed ? { ok: true, operationId: id, mode: 'new' } : null
+    },
+  } })
+  await ready(model)
+  await model.runImport()
+  assert.equal(model.getSnapshot().resultUnknown, true)
+  await model.runImport()
+  assert.equal(model.getSnapshot().resultUnknown, true)
+  committed = true
+  await model.runImport()
+  assert.equal(model.getSnapshot().completed, true)
+  const [, id] = calls[0]
+  assert.deepEqual(calls, [['write', id], ['read', id], ['read', id]])
+  model.dispose()
+})
+
 test('LCSC candidate UUID and query guard isolate same-name candidates and late search', async () => {
   const pending = deferred()
   const { model } = setup({ api: { searchFootprints: () => pending.promise } })
@@ -120,6 +180,46 @@ test('LCSC begins a new explicit import intent only after the committed write re
   const imports = calls.filter(call => call.action === 'import')
   assert.equal(imports.length, 2)
   assert.notEqual(imports[1].operation_id, firstOperation)
+  model.dispose()
+})
+
+test('LCSC finishIntent closes a committed intent without requiring the refresh to succeed', async () => {
+  let refreshes = 0
+  const { model, calls } = setup({ onRefresh: async () => { if (++refreshes === 1) throw new Error('REFRESH-DOWN') } })
+  await ready(model); await model.runImport()
+  const firstOperation = calls.find(call => call.action === 'import').operation_id
+  assert.equal(model.getSnapshot().completed, true)
+  assert.equal(model.getSnapshot().refreshSucceeded, false)
+  const libraries = model.getSnapshot().compLibraries
+  assert.equal(typeof model.finishIntent, 'function')
+  assert.equal(model.finishIntent(), true, 'Finishing must not require a successful refresh')
+  const fresh = model.getSnapshot()
+  assert.equal(fresh.completed, false)
+  assert.equal(fresh.frozen, false)
+  assert.equal(fresh.partNumber, '')
+  assert.equal(fresh.device, null)
+  assert.equal(fresh.choice, null)
+  assert.equal(fresh.task, null)
+  assert.equal(fresh.compLibraries, libraries)
+  // A finished intent allows a fresh import with a new operation id.
+  await ready(model); await model.runImport()
+  const imports = calls.filter(call => call.action === 'import')
+  assert.equal(imports.length, 2)
+  assert.notEqual(imports[1].operation_id, firstOperation)
+  model.dispose()
+})
+
+test('LCSC finishIntent is refused before completion and while a refresh is in flight', async () => {
+  const refresh = deferred()
+  const { model } = setup({ onRefresh: () => refresh.promise })
+  assert.equal(model.finishIntent(), false, 'Nothing committed yet')
+  await ready(model)
+  const writing = model.runImport(); await tick()
+  assert.equal(model.getSnapshot().completed, true)
+  assert.equal(model.getSnapshot().refreshing, true)
+  assert.equal(model.finishIntent(), false, 'In-flight refresh must not be interrupted')
+  refresh.resolve(); await writing
+  assert.equal(model.finishIntent(), true)
   model.dispose()
 })
 

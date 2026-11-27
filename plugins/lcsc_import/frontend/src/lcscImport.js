@@ -222,7 +222,7 @@ export function candidateChoice(candidate) {
 // 元件库包用独立字段 target_component_library_id；绝不带 target_library(_id)
 // —— 旧字段是符号库语义，混进来会被宿主按「两种模式同时给」拒绝。
 // reuse 带顶层 footprint_id，new 会清掉任何旧 UUID（withFootprintChoice）。
-export function buildImportBody({ lcscId, targetComponentLibraryId, symbolLibraryChoice, choice, operationId }) {
+export function buildImportBody({ lcscId, targetComponentLibraryId, symbolLibraryChoice, choice, operationId, target }) {
   const body = {
     action: 'import',
     lcsc_id: lcscId,
@@ -230,6 +230,10 @@ export function buildImportBody({ lcscId, targetComponentLibraryId, symbolLibrar
   }
   if (operationId) body.operation_id = operationId
   if (symbolLibraryChoice) body.symbol_library_choice = { ...symbolLibraryChoice }
+  if (target) body.expected_target = {
+    name: target.name, symbol_path: target.symbolPath, footprint_path: target.footprintPath,
+    enabled: target.enabled, locked: target.locked, protected: target.isProtected,
+  }
   return withFootprintChoice(body, choice)
 }
 

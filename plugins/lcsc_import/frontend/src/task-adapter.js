@@ -12,7 +12,7 @@ export async function waitTask(tasks, task) {
   return current
 }
 
-export function createTaskApi({ tasks, libraries, footprints }) {
+export function createTaskApi({ tasks, libraries, footprints, imports }) {
   const pending = new Set()
   let generation = 0
 
@@ -55,13 +55,16 @@ export function createTaskApi({ tasks, libraries, footprints }) {
         onTask?.(handle)
         const final = await waitHandle(handle, started)
         if (!final || final.state !== 'succeeded') {
-          return { ok: false, error: final?.error || `Task ${final?.state || 'failed'}` }
+          return { ok: false, error: final?.error || `Task ${final?.state || 'failed'}`,
+            plugin_result: final?.result, uncertain: !terminalState(final) || final?.uncertain === true }
         }
         return { ok: true, plugin_result: final.result }
       } catch (error) {
-        return { ok: false, error: error?.message || String(error) }
+        return { ok: false, error: error?.message || String(error),
+          uncertain: !Number.isInteger(error?.status) || error.status >= 500 }
       }
     },
+    importOperation(operationId) { return imports.operation(operationId) },
     async compLibraries() {
       const values = await libraries.componentLibraries()
       return values.map(({ symbolPath, footprintPath, isProtected, ...value }) => ({
@@ -94,4 +97,8 @@ export function createTaskApi({ tasks, libraries, footprints }) {
       }))
     },
   }
+}
+
+function terminalState(task) {
+  return ['succeeded', 'failed', 'cancelled'].includes(task?.state)
 }

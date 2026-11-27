@@ -208,7 +208,8 @@ function normalizeImportResult(dto) {
     ok: 'ok', noop: 'noop', replayed: 'replayed', operationId: 'operation_id', externalId: 'lcsc_id',
     symbolId: 'symbol_id', symbolName: 'symbol_name', footprintId: 'footprint_id',
     footprintReference: 'footprint_reference', mode: 'mode', createdLibrary: 'created_library',
-    warnings: 'warnings', error: 'error',
+    warnings: 'warnings', error: 'error', code: 'code', currentTarget: 'current_target',
+    instanceId: 'instance_id', dataRevision: 'data_revision',
   })
 }
 
@@ -261,6 +262,7 @@ export function createImportsApi(tasks, fetchImpl = globalThis.fetch, { resolveP
     },
     commit(selection) {
       const service = provider(selection)
+      const expected = selection.expectedTarget
       return service.tasks.run(service.importAction, {
         lcsc_id: selection.externalId,
         target_component_library_id: selection.targetComponentLibraryId,
@@ -269,6 +271,9 @@ export function createImportsApi(tasks, fetchImpl = globalThis.fetch, { resolveP
           ? { mode: 'reuse', footprint_id: selection.footprintChoice.footprintId }
           : { mode: selection.footprintChoice?.mode },
         ...(selection.operationId !== undefined ? { operation_id: selection.operationId } : {}),
+        ...(expected ? { expected_target: { name: expected.name, symbol_path: expected.symbolPath,
+          footprint_path: expected.footprintPath, enabled: expected.enabled,
+          locked: expected.locked, protected: expected.isProtected } } : {}),
       }, { mapResult: normalizeImportResult })
     },
     cancel(taskId) {

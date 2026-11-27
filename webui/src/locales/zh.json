@@ -386,7 +386,11 @@
       "locked": "元件库已锁定",
       "protected": "受保护的官方库",
       "paths": "缺少符号库或封装库路径"
-    }
+    },
+    "checkImportResult": "核对导入结果",
+    "importResultUnknown": "暂未确认导入结果，请按原操作核对。",
+    "retrySameIntent": "重试同一导入",
+    "done": "完成"
   },
   "settings": {
     "title": "设置",

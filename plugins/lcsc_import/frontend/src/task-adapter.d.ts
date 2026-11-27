@@ -1,9 +1,10 @@
-import type { FootprintsContract, LibrariesContract, TasksContract, TaskHandle, TaskSnapshot } from '@kiforge/plugin-sdk'
+import type { FootprintsContract, ImportResult, ImportsContract, LibrariesContract, TasksContract, TaskHandle, TaskSnapshot } from '@kiforge/plugin-sdk'
 
 export interface LcscServices {
   tasks: TasksContract
   libraries: LibrariesContract
   footprints: FootprintsContract
+  imports: ImportsContract
 }
 
 export interface LcscTaskApi {
@@ -12,7 +13,8 @@ export interface LcscTaskApi {
     pluginId: string,
     body: Record<string, unknown>,
     onTask?: (handle: TaskHandle) => void,
-  ): Promise<{ ok: boolean; error?: string; plugin_result?: unknown }>
+  ): Promise<{ ok: boolean; error?: string; plugin_result?: unknown; uncertain?: boolean }>
+  importOperation(operationId: string): Promise<ImportResult | null>
   compLibraries(): Promise<Array<Record<string, unknown>>>
   componentSymbolLibraries(id: string): Promise<unknown>
   searchFootprints(query: string, near?: string): Promise<Array<Record<string, unknown>>>

@@ -64,10 +64,11 @@ test('failed and cancelled tasks never look successful', async () => {
 })
 
 test('task submission errors are surfaced as plugin errors', async () => {
-  const tasks = { run: async () => { throw new Error('plugin_disabled') }, get: async () => null }
+  const tasks = { run: async () => { throw Object.assign(new Error('plugin_disabled'), { status: 403 }) },
+    get: async () => null }
   const api = createTaskApi({ tasks, libraries: {}, footprints: {} })
   const wrapper = await api.executePlugin('plugin', { action: 'import' })
-  assert.deepEqual(wrapper, { ok: false, error: 'plugin_disabled' })
+  assert.deepEqual(wrapper, { ok: false, error: 'plugin_disabled', uncertain: false })
 })
 
 test('symbol library normalization preserves snake_case parse shape', async () => {

@@ -1,6 +1,6 @@
 import {
   normalizeLcscId, createRequestGuard, pluginOutcome, parseAnalyzeResult,
-  validateTargetLibrary, targetSnapshot, sameTarget,
+  validateTargetLibrary, targetSnapshot,
   candidateIdentity, candidateSelectable, candidateChoice, sanitizeCandidates,
   buildImportBody, newOperationId, refreshOutcome,
   parseSymbolLibraries, validateSymbolLibraryChoice,
@@ -12,6 +12,7 @@ import { createSnapshotStore } from '@kiforge/plugin-sdk'
 // reused; no React state, independent polling or result cache lives here.
 export function createLcscModel(initialOptions) {
   let options = { ...initialOptions }
+  let configuredCompLibraries = initialOptions.compLibraries
   const initial = {
     step: 'lookup',
     partNumber: '',
@@ -34,6 +35,8 @@ export function createLcscModel(initialOptions) {
     manualError: '',
     manualDropped: 0,
     importError: '',
+    resultUnknown: false,
+    canRetryIntent: false,
     busy: false,
     completed: false,
     refreshing: false,
@@ -50,7 +53,7 @@ export function createLcscModel(initialOptions) {
   const patch = values => { if (!disposed) store.update(previous =>
     Object.entries(values).every(([key, value]) => Object.is(previous[key], value))
       ? previous : { ...previous, ...values }) }
-  const { setStep, setPartNumber, setInputError, setLooking, setLookupError, setDevice, setTargetId, setTarget, setSymbolCatalog, setSymbolLoading, setSymbolError, setSymbolChoice, setNewSymbolName, setChoice, setChoiceFrom, setManualQuery, setManualResults, setManualLoading, setManualError, setManualDropped, setImportError, setBusy, setCompleted, setRefreshing, setRefreshError, setFrozen } = Object.fromEntries(Object.keys(initial).map(key => [
+  const { setStep, setPartNumber, setInputError, setLooking, setLookupError, setDevice, setTargetId, setTarget, setSymbolCatalog, setSymbolLoading, setSymbolError, setSymbolChoice, setNewSymbolName, setChoice, setChoiceFrom, setManualQuery, setManualResults, setManualLoading, setManualError, setManualDropped, setImportError, setBusy, setRefreshing, setRefreshError, setFrozen } = Object.fromEntries(Object.keys(initial).map(key => [
     `set${key[0].toUpperCase()}${key.slice(1)}`, value => patch({ [key]: value }),
   ]))
   let lastRaw, snapshot
@@ -70,8 +73,9 @@ export function createLcscModel(initialOptions) {
     const liveTargetCheck = target ? validateTargetLibrary(liveTarget) : { ok: false, reason: 'missing' }
     snapshot = { ...raw, targetOptions, selectableTargets, selectedTarget, selectedTargetUsable: !!selectedTarget?.check.ok,
       draftSymbolChoice, symbolCheck, manualChoice, deviceLabel, liveTargetCheck,
-      canImport: !!device && !!target && !!symbolChoice && !!choice && !busy && !refreshing && !completed && liveTargetCheck.ok,
-      frozenEdits: busy || refreshing || completed,
+      canImport: !busy && !refreshing && !completed &&
+        (raw.resultUnknown || (!!device && !!target && !!symbolChoice && !!choice && liveTargetCheck.ok)),
+      frozenEdits: busy || refreshing || completed || raw.resultUnknown,
       canBeginNewIntent: completed && raw.refreshSucceeded && !busy && !refreshing }
     return snapshot
   }
@@ -369,15 +373,43 @@ export function createLcscModel(initialOptions) {
     }
   }
 
-  async function runImport() {
-    const { completed, device, target, symbolChoice, choice, partNumber } = getSnapshot()
+  function applyPreflightFailure(result, target) {
+    const code = result?.code
+    if (['target_changed', 'target_missing', 'target_disabled', 'target_locked', 'target_protected',
+      'target_paths', 'target_protected_path'].includes(code)) {
+      const current = result.current_target
+      const remaining = getSnapshot().compLibraries.filter(item => item.id !== target.id)
+      const live = current && current.id === target.id ? current : null
+      clearSymbolSelection()
+      patch({ compLibraries: live ? [live, ...remaining] : remaining,
+        target: live ? targetSnapshot(live) : null, targetId: live?.id || '', step: 'target' })
+      if (code === 'target_changed') return t('lcsc.errorTargetChanged')
+      if (code === 'target_missing') return t('lcsc.errorTargetGone')
+      return reasonText(validateTargetLibrary(live).reason) || result.error
+    }
+    if (['symbol_conflict', 'symbol_changed', 'symbol_missing'].includes(code)) {
+      clearSymbolSelection()
+      setStep('symbol')
+    } else if (code === 'footprint_unavailable') {
+      const oldChoice = getSnapshot().choice
+      const device = getSnapshot().device
+      clearFootprintIntent()
+      if (device && oldChoice?.id) setDevice({
+        ...device, candidates: device.candidates.filter(candidate => candidateIdentity(candidate) !== oldChoice.id),
+      })
+    }
+    return result?.error || ''
+  }
+
+  async function submitImport(retry) {
+    const { completed, device, target, symbolChoice, choice, partNumber, resultUnknown } = getSnapshot()
     const { api } = options
-  const toastMsg = options.toastMsg || (toast => patch({ toast }))
+    const toastMsg = options.toastMsg || (toast => patch({ toast }))
     const { plugin } = options.pluginAction || {}
     const ownEpoch = viewEpoch
     if (!isCurrent(ownEpoch)) return false
-    if (getSnapshot().frozen || (getSnapshot().busy || getSnapshot().refreshing) || completed) return
-    if (!device || !target || !symbolChoice || !choice) return
+    if ((!resultUnknown && getSnapshot().frozen) || getSnapshot().busy || getSnapshot().refreshing || completed) return
+    if (!device || !target || !symbolChoice || !choice || (retry && !getSnapshot().canRetryIntent)) return
     // 同步冻结：从这一刻起到关闭为止，编辑/查找/返回/关闭全部拒绝（React 重渲染
     // 之前用户就能再点一次，只靠 disabled 挡不住）。
     setFrozen(true)
@@ -385,76 +417,92 @@ export function createLcscModel(initialOptions) {
     setBusy(true)
     setImportError('')
     let submitted = false
+    let reloadSymbols = false
+    let sending = false
     try {
-      // 提交前刷新元件库列表：包可能已被删除/锁定/改路径。刷新失败（null）
-      // 不能当成空库继续，也不能沿用缓存。
-      const fresh = await loadCompLibraries?.()
-      if (!isCurrent(ownEpoch)) return
-      if (!Array.isArray(fresh)) { setImportError(t('lcsc.errorRefresh')); return }
-      const freshLib = fresh.find(l => l.id === target.id)
-      if (!freshLib) { setImportError(t('lcsc.errorTargetGone')); return }
-      const check = validateTargetLibrary(freshLib)
-      if (!check.ok) { setImportError(reasonText(check.reason)); return }
-      const snapshot = targetSnapshot(freshLib)
-      if (!sameTarget(target, snapshot)) {
-        // 名称/路径/保护状态变了：更新显示，要求用户按新信息重新确认
-        setTarget(snapshot)
-        intentOperationId = null
-        clearSymbolSelection()
-        setStep('target')
-        setImportError(t('lcsc.errorTargetChanged'))
-        return
-      }
-      // 已发出的意图可能已在宿主成功写入，但返回途中断网。此时新建文件已经存在，
-      // 仍须原样发送同一个 operation_id，由宿主优先重放已完成结果。
-      const freshCatalog = parseSymbolLibraries(await api.componentSymbolLibraries(target.id))
-      if (!isCurrent(ownEpoch)) return
-      if (!freshCatalog.ok) { setImportError(t('lcsc.symbolReason.badResponse')); return }
-      const symbolValidation = validateSymbolLibraryChoice(symbolChoice, freshCatalog,
-        { replay: !!intentOperationId })
-      if (!symbolValidation.ok) {
-        setSymbolCatalog(freshCatalog)
-        setImportError(t(`lcsc.symbolReason.${symbolValidation.reason}`))
-        return
-      }
       const operationId = intentOperationId || newOperationId()
-      intentOperationId = operationId   // 失败后重试沿用同一个意图
-      const body = buildImportBody({
-        lcscId: device.id || normalizeLcscId(partNumber).value,
-        targetComponentLibraryId: target.id,
-        symbolLibraryChoice: symbolValidation.choice,
-        choice,
-        operationId,
-      })
-      const ownsTask = () => isCurrent(ownEpoch) && intentOperationId === operationId
-      const wrapper = await api.executePlugin(plugin.id, body,
-        handle => { if (ownsTask()) watchTask(handle, ownsTask) })
-      if (!isCurrent(ownEpoch)) return
-      const outcome = pluginOutcome(wrapper)
-      if (!outcome.ok) { setImportError(outcome.error); return }
+      intentOperationId = operationId
+      let outcome
+      if (resultUnknown) {
+        const record = await api.importOperation(operationId)
+        if (!isCurrent(ownEpoch)) return
+        if (record?.ok === true) outcome = { ok: true, data: record }
+        else if (record === null && !retry) {
+          patch({ canRetryIntent: true, importError: t('lcsc.importResultUnknown') })
+          return
+        } else if (record !== null) {
+          setImportError(t('lcsc.importResultUnknown'))
+          return
+        }
+      }
+      if (!outcome) {
+        const body = buildImportBody({
+          lcscId: device.id || normalizeLcscId(partNumber).value,
+          targetComponentLibraryId: target.id,
+          symbolLibraryChoice: symbolChoice,
+          choice, operationId, target,
+        })
+        const ownsTask = () => isCurrent(ownEpoch) && intentOperationId === operationId
+        sending = true
+        const wrapper = await api.executePlugin(plugin.id, body,
+          handle => { if (ownsTask()) watchTask(handle, ownsTask) })
+        if (!isCurrent(ownEpoch)) return
+        outcome = pluginOutcome(wrapper)
+        if (!outcome.ok) {
+          if (resultUnknown || wrapper?.uncertain === true) {
+            patch({ resultUnknown: true, canRetryIntent: false,
+              importError: `${t('lcsc.importResultUnknown')} ${outcome.error}` })
+          } else {
+            const error = applyPreflightFailure(wrapper?.plugin_result, target)
+            reloadSymbols = getSnapshot().step === 'symbol'
+            setImportError(error || outcome.error)
+          }
+          return
+        }
+      }
       submitted = true
       // 写入已经发生：先把意图标记为完成，再刷新。刷新失败也不能重发 import ——
       // completed 与 operation_id 都保留，重试只重试刷新。
-      setCompleted(true)
+      patch({ completed: true, resultUnknown: false, canRetryIntent: false })
       const out = outcome.data || {}
       toastMsg?.(t(out.mode === 'reuse' ? 'plugin.footprintReused' : 'plugin.footprintNew',
-        { name: out.footprint_reference || out.reused_from || '' }))
+        { name: out.footprint_reference || out.footprintReference || out.reused_from || '' }))
     } catch (cause) {
       if (!isCurrent(ownEpoch)) return false
+      if (sending && (!Number.isInteger(cause?.status) || cause.status >= 500))
+        patch({ resultUnknown: true, canRetryIntent: false })
       setImportError(cause?.message || String(cause))
     } finally {
       if (isCurrent(ownEpoch)) {
         // A committed intent stays frozen even when its refresh fails.
-        if (!submitted) setFrozen(false)
+        if (!submitted && !getSnapshot().resultUnknown) setFrozen(false)
         setBusy(false)
+        if (reloadSymbols) void loadSymbolLibraries()
       }
     }
     // 刷新完成之后才关闭；刷新失败时弹窗留着，并给出重试刷新的入口
     if (submitted && await refreshAfterImport()) options.onClose?.()
   }
 
+  const runImport = () => submitImport(false)
+  const retrySameIntent = () => submitImport(true)
+
   function beginNewIntent() {
     if (disposed || !active || !getSnapshot().canBeginNewIntent) return false
+    viewEpoch++
+    invalidateReads()
+    releaseTask()
+    intentOperationId = null
+    patch({ ...initial, task: null, toast: '' })
+    return true
+  }
+
+  // “完成”收尾：与 beginNewIntent 相同的视图清理，但不要求 refreshSucceeded ——
+  // 导入意图已提交成功（completed）即可收尾；刷新失败想直接放弃也允许。
+  // busy/refreshing 期间仍然拒绝，避免打断进行中的刷新。
+  function finishIntent() {
+    const { busy, refreshing, completed } = getSnapshot()
+    if (disposed || !active || !completed || busy || refreshing) return false
     viewEpoch++
     invalidateReads()
     releaseTask()
@@ -467,7 +515,10 @@ export function createLcscModel(initialOptions) {
     if (disposed) return
     options = { ...options, ...next }
     if (next.pluginAction !== undefined && next.pluginAction !== getSnapshot().pluginAction) patch({ pluginAction: next.pluginAction })
-    if (next.compLibraries !== undefined && next.compLibraries !== getSnapshot().compLibraries) patch({ compLibraries: next.compLibraries })
+    if (next.compLibraries !== undefined && next.compLibraries !== configuredCompLibraries) {
+      configuredCompLibraries = next.compLibraries
+      patch({ compLibraries: next.compLibraries })
+    }
   }
   function activate() { if (!disposed) active = true }
   function suspend() {
@@ -486,6 +537,6 @@ export function createLcscModel(initialOptions) {
     active = false; viewEpoch++; invalidateReads(); releaseTask()
     options.api?.dispose?.(); disposed = true; store.dispose()
   }
-  return { getSnapshot, subscribe: store.subscribe, configure, activate, suspend, start, dispose, requestClose, beginNewIntent,
-    loadCompLibraries, cancelTask, clearChoice, clearFootprintIntent, clearSymbolSelection, clearDerived, changePartNumber, runLookup, selectTarget, confirmTarget, backToTargets, loadSymbolLibraries, selectSymbolLibrary, confirmSymbolLibrary, backToSymbols, pickCandidate, pickNew, runManualSearch, reasonText, refreshAfterImport, runImport, setNewSymbolName, isFrozen }
+  return { getSnapshot, subscribe: store.subscribe, configure, activate, suspend, start, dispose, requestClose, beginNewIntent, finishIntent,
+    loadCompLibraries, cancelTask, clearChoice, clearFootprintIntent, clearSymbolSelection, clearDerived, changePartNumber, runLookup, selectTarget, confirmTarget, backToTargets, loadSymbolLibraries, selectSymbolLibrary, confirmSymbolLibrary, backToSymbols, pickCandidate, pickNew, runManualSearch, reasonText, refreshAfterImport, runImport, retrySameIntent, setNewSymbolName, isFrozen }
 }

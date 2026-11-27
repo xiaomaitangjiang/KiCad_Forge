@@ -385,6 +385,20 @@ util::Result<void> check_selected_symbol_state(const fs::path& path,
 
 using ComponentLibrary = storage::ComponentLibraryRepository::ComponentLibrary;
 
+StagedImporter::TargetSnapshot snapshot_of(const ComponentLibrary& library)
+{
+    return {library.name, library.symbol_path, library.footprint_path,
+            library.enabled, library.locked, library.is_protected};
+}
+
+nlohmann::json component_json(const ComponentLibrary& library)
+{
+    return {{"id", library.id}, {"name", library.name}, {"symbol_path", library.symbol_path},
+            {"footprint_path", library.footprint_path}, {"model_3d_path", library.model_3d_path},
+            {"enabled", library.enabled}, {"locked", library.locked},
+            {"is_protected", library.is_protected}};
+}
+
 util::Result<ComponentLibrary> writable_component(const storage::DbSession& session,
                                                   const std::string& id)
 {
@@ -710,6 +724,27 @@ util::Result<StagedRequestFields> parse_staged_request(const nlohmann::json& bod
             return std::unexpected(invalid("target_component_library_id must not be empty"));
     }
 
+    if (body.contains("expected_target"))
+    {
+        const auto& expected = body["expected_target"];
+        if (request.target_component_library_id.empty() || !expected.is_object())
+            return std::unexpected(invalid("expected_target requires a component library target"));
+        for (const char* key : {"name", "symbol_path", "footprint_path"})
+        {
+            if (!expected.contains(key) || !expected[key].is_string())
+                return std::unexpected(invalid(std::string("expected_target.") + key + " must be a string"));
+        }
+        for (const char* key : {"enabled", "locked", "protected"})
+        {
+            if (!expected.contains(key) || !expected[key].is_boolean())
+                return std::unexpected(invalid(std::string("expected_target.") + key + " must be a boolean"));
+        }
+        request.expected_target = StagedImporter::TargetSnapshot{
+            expected["name"].get<std::string>(), expected["symbol_path"].get<std::string>(),
+            expected["footprint_path"].get<std::string>(), expected["enabled"].get<bool>(),
+            expected["locked"].get<bool>(), expected["protected"].get<bool>()};
+    }
+
     if (body.contains("symbol_library_choice"))
     {
         if (request.target_component_library_id.empty() || !request.target_library_id.empty() ||
@@ -960,6 +995,15 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
     std::string component_footprint_prefix;
     std::string target_footprint_configured;  // 新模式：包的封装路径（授权/归属基准）
     std::string target_symbol_configured;
+    std::optional<ComponentLibrary> current_target;
+    const auto reject = [&](const char* code, util::Error error) -> util::Result<nlohmann::json>
+    {
+        if (!request.expected_target)
+            return std::unexpected(std::move(error));
+        return nlohmann::json{{"ok", false}, {"code", code}, {"error", error.format_message()},
+                              {"current_target", current_target ? component_json(*current_target)
+                                                                : nlohmann::json(nullptr)}};
+    };
     if (component_mode)
     {
         std::string component_id = request.target_component_library_id;
@@ -976,26 +1020,32 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                 if (group.id != component_id)
                     continue;
                 found = true;
+                current_target = group;
                 if (!group.enabled)
-                    return std::unexpected(invalid("Component library is disabled: " + component_id));
-                if (group.locked || group.is_protected)
-                    return std::unexpected(
-                        invalid("Component library is locked or protected: " + component_id));
+                    return reject("target_disabled", invalid("Component library is disabled: " + component_id));
+                if (group.is_protected)
+                    return reject("target_protected", invalid("Component library is protected: " + component_id));
+                if (group.locked)
+                    return reject("target_locked", invalid("Component library is locked: " + component_id));
                 symbol_path = group.symbol_path;
                 footprint_path = group.footprint_path;
                 break;
             }
             if (!found)
-                return std::unexpected(invalid("Component library not found: " + component_id));
+                return reject("target_missing", invalid("Component library not found: " + component_id));
         }
         if (symbol_path.empty() || footprint_path.empty())
-            return std::unexpected(
+            return reject("target_paths",
                 invalid("Component library has no symbol or footprint path: " + component_id));
         target_symbol_configured = symbol_path;
         auto symbol_target = selected_child ? selected_symbol_target(symbol_path, request)
                                             : component_symbol_target(symbol_path);
         if (!symbol_target)
-            return std::unexpected(symbol_target.error());
+        {
+            if (request.expected_target && snapshot_of(*current_target) != *request.expected_target)
+                return reject("target_changed", invalid("Component library changed after confirmation"));
+            return reject("symbol_changed", symbol_target.error());
+        }
         const std::string symbol_key = storage::source_key(*symbol_target);
         if (symbol_key.empty())
             return std::unexpected(invalid("Cannot normalize the component library symbol path: " +
@@ -1015,7 +1065,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             target_library_id = registered->id;
             if (!registered->component_library_id.empty() &&
                 registered->component_library_id != component_id)
-                return std::unexpected(invalid(
+                return reject("symbol_changed", invalid(
                     "Symbol library is owned by another component library: " + target_symbol_path));
         }
         else if (registered.error().kind() != Kind::NotFound)
@@ -1026,14 +1076,18 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
 
         if (io::is_official_kicad_source(fs::path(symbol_key)) ||
             io::is_official_kicad_source(fs::path(storage::source_key(footprint_path))))
-            return std::unexpected(invalid("Target library lives in an official KiCad directory"));
+            return reject("target_protected_path", invalid("Target library lives in an official KiCad directory"));
 
         // 封装落点目录由包的封装路径决定（与是否已有封装文件无关，摘要才稳定）
         target_footprint_configured = footprint_path;
         auto footprint_dir = component_footprint_target_dir(
             footprint_path, services::path_to_utf8(services::path_from_utf8(target_symbol_path).stem()));
         if (!footprint_dir)
-            return std::unexpected(footprint_dir.error());
+        {
+            if (request.expected_target && snapshot_of(*current_target) != *request.expected_target)
+                return reject("target_changed", invalid("Component library changed after confirmation"));
+            return reject("target_paths", footprint_dir.error());
+        }
         component_footprint_dir = *footprint_dir;
         component_footprint_prefix = services::path_to_utf8(component_footprint_dir.filename().stem());
         const std::string footprint_dir_key = storage::source_key(component_footprint_dir);
@@ -1158,7 +1212,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
         if (recorded_before)
         {
             if (stored_digest != request_digest)
-                return std::unexpected(invalid("Operation id reused with different request"));
+                return reject("operation_conflict", invalid("Operation id reused with different request"));
             try
             {
                 auto json = nlohmann::json::parse(stored_result.empty() ? "{}" : stored_result);
@@ -1173,12 +1227,34 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
         }
     }
 
+    if (request.expected_target && current_target)
+    {
+        auto session = db_->session();
+        auto libraries = storage::ComponentLibraryRepository(session).find_all();
+        if (!libraries)
+            return std::unexpected(libraries.error());
+        auto found = std::ranges::find_if(*libraries, [&](const auto& library) {
+            return library.id == target_owner;
+        });
+        if (found == libraries->end())
+        {
+            current_target.reset();
+            return reject("target_missing", invalid("Component library not found: " + target_owner));
+        }
+        current_target = *found;
+        if (snapshot_of(*current_target) != *request.expected_target ||
+            current_target->symbol_path != target_symbol_configured ||
+            current_target->footprint_path != target_footprint_configured)
+            return reject("target_changed", invalid("Component library changed after confirmation"));
+    }
+
     // new 的存在性检查必须晚于历史成功回放，否则网络未知后的同 operation 重试
     // 会因为首次导入已经创建了文件而失败。existing 的真实文件检查同样只约束新操作。
     if (selected_child)
         if (auto valid = check_selected_symbol_state(
                 services::path_from_utf8(target_symbol_path), request.symbol_library_mode); !valid)
-            return std::unexpected(valid.error());
+            return reject(request.symbol_library_mode == "new" ? "symbol_conflict" : "symbol_missing",
+                          valid.error());
 
     // 历史成功回放不依赖后来修改的配置；新操作先领取健康快照。
     // 租约保持到文件和数据库提交/回滚结束，保护在途旧规则引用的类型。
@@ -1193,6 +1269,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
     // 复用的封装必须此刻仍然真实存在（行 + 文件 + 身份），否则整次拒绝。
     core::Footprint reused;
     services::FootprintIdentity reused_identity;
+    std::string reused_digest;
     if (footprint_mode == "reuse")
     {
         auto session = db_->session();
@@ -1202,7 +1279,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             // 读失败是 DbError，不能包装成「封装不存在」
             if (found.error().kind() != Kind::NotFound)
                 return std::unexpected(found.error());
-            return std::unexpected(invalid("Footprint not found: " + request.footprint_id));
+            return reject("footprint_unavailable", invalid("Footprint not found: " + request.footprint_id));
         }
         reused = *found;
         // 身份快照：提交前要确认还是用户选中的那一行（同 UUID 改名/换源也算漂移）
@@ -1210,10 +1287,38 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
         services::FileCheckContext files;  // 全新上下文 = fresh，不看任何缓存
         auto inspected = services::inspect_footprint_files(reused, files);
         if (inspected.status != services::FootprintStatus::Available)
-            return std::unexpected(invalid(
+            return reject("footprint_unavailable", invalid(
                 "Reused footprint is unavailable: " +
                 std::string(services::to_string(inspected.status)) + " (" + inspected.reason + ")"));
+        std::string content;
+        if (!read_file(services::path_from_utf8(reused.library_path()), content))
+            return reject("footprint_unavailable", io_error("Cannot read selected footprint"));
+        reused_digest = io::content_digest(content);
     }
+
+    const auto symbol_file = services::path_from_utf8(target_symbol_path);
+    std::string target_text;
+    std::error_code target_error;
+    const bool target_exists = fs::is_regular_file(symbol_file, target_error);
+    if (target_exists && !read_file(symbol_file, target_text))
+        return reject("symbol_changed", io_error("Cannot read target symbol library: " + target_symbol_path));
+    const auto symbol_unchanged = [&] {
+        std::error_code error;
+        const bool present = fs::is_regular_file(symbol_file, error);
+        if (target_exists != present)
+            return false;
+        if (!target_exists)
+            return !fs::exists(symbol_file, error);
+        std::string contents;
+        return read_file(symbol_file, contents) && contents == target_text;
+    };
+    const auto reused_unchanged = [&] {
+        if (footprint_mode != "reuse")
+            return true;
+        std::string contents;
+        return read_file(services::path_from_utf8(reused.library_path()), contents)
+            && io::content_digest(contents) == reused_digest;
+    };
 
     // ---- 3. 私有暂存目录 + 插件执行（不持有数据库会话与源文件锁）----    // 目录名永远由宿主生成：外部 operation_id 不是路径的一部分，
     // 同一个 operation_id 的并发请求也因此不会共用同一个暂存目录。
@@ -1393,13 +1498,12 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             storage::source_key(services::path_from_utf8(target_symbol_path)))
             return std::unexpected(invalid("Symbol library target changed during plugin execution"));
         if (auto valid = check_selected_symbol_state(*fresh_target, request.symbol_library_mode); !valid)
-            return std::unexpected(valid.error());
+            return reject("symbol_changed", valid.error());
     }
-    std::string target_text;
-    std::error_code exists_error;
-    bool target_exists = fs::is_regular_file(services::path_from_utf8(target_symbol_path), exists_error) && !exists_error;
-    if (target_exists && !read_file(services::path_from_utf8(target_symbol_path), target_text))
-        return std::unexpected(io_error("Cannot read target symbol library: " + target_symbol_path));
+    if (!symbol_unchanged())
+        return reject("symbol_changed", invalid("Target symbol library changed during staging"));
+    if (!reused_unchanged())
+        return reject("footprint_unavailable", invalid("Selected footprint changed during staging"));
 
     std::string library_stem = services::path_to_utf8(services::path_from_utf8(target_symbol_path).stem());
     std::string footprint_reference;
@@ -1611,6 +1715,10 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
 
         if (intact)
         {
+            if (!symbol_unchanged())
+                return reject("symbol_changed", invalid("Target symbol library changed before recording the result"));
+            if (!reused_unchanged())
+                return reject("footprint_unavailable", invalid("Selected footprint changed before recording the result"));
             // no-op 与成功返回同一组字段：调用方不用为「没重跑」写第二套解析
             nlohmann::json result;
             result["ok"] = true;
@@ -1624,6 +1732,8 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             result["mode"] = footprint_mode;
             result["created_library"] = false;
             result["warnings"] = nlohmann::json::array();
+            result["instance_id"] = storage::Database::instance_id();
+            result["data_revision"] = db_->data_version();
             // 可回放：同一个 operation_id 再来一次拿到同样的结果。
             // 复用当前 session：同一线程不能再开第二个（会死锁）
             sqlite3_stmt* insert = nullptr;
@@ -1685,7 +1795,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
     if (selected_child)
         if (auto valid = check_selected_symbol_state(
                 services::path_from_utf8(target_symbol_path), request.symbol_library_mode); !valid)
-            return std::unexpected(valid.error());
+            return reject("symbol_changed", valid.error());
     auto applied = mutations.apply(
         changes, [&](storage::DbSession& session) -> util::Result<void>
         {
@@ -1694,7 +1804,8 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                 auto component = writable_component(session, target_owner);
                 if (!component) return std::unexpected(component.error());
                 if (component->symbol_path != target_symbol_configured ||
-                    component->footprint_path != target_footprint_configured)
+                    component->footprint_path != target_footprint_configured ||
+                    (request.expected_target && snapshot_of(*component) != *request.expected_target))
                     return std::unexpected(invalid("Component library configuration changed before commit"));
                 auto fresh_target = selected_symbol_target(component->symbol_path, request);
                 if (!fresh_target) return std::unexpected(fresh_target.error());
@@ -1726,6 +1837,8 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                         reused_identity, services::capture_footprint_identity(*fresh)))
                     return std::unexpected(invalid(
                         "Reused footprint changed before commit: " + footprint_id));
+                if (!reused_unchanged())
+                    return std::unexpected(invalid("Reused footprint contents changed before commit: " + footprint_id));
                 services::FileCheckContext files;
                 auto inspected = services::inspect_footprint_files(*fresh, files);
                 if (inspected.status != services::FootprintStatus::Available)
@@ -1963,6 +2076,10 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             result["mode"] = footprint_mode;
             result["created_library"] = created_new;
             result["warnings"] = std::move(type_warnings);
+            // This branch publishes a mutation. The revision advances once in the
+            // same writing session, after this transaction successfully commits.
+            result["instance_id"] = storage::Database::instance_id();
+            result["data_revision"] = db_->data_version() + 1;
             sqlite3_stmt* op_stmt = nullptr;
             if (sqlite3_prepare_v2(session.handle(),
                                    "INSERT INTO import_operations(id,request_digest,result_json) "

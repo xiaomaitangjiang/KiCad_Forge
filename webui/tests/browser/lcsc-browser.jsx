@@ -94,6 +94,9 @@ function installFetch() {
 // tests while recording logical task calls locally.
 const lcscApi = {
   dispose() {},
+  async importOperation(id) {
+    return window.fetch(`/api/imports/operations/${encodeURIComponent(id)}`).then(r => r.json())
+  },
   executePlugin(pluginId, body, onTask) {
     const url = `/api/plugins/execute?id=${encodeURIComponent(pluginId)}`
     const call = { url, method: 'POST', body, at: net.calls.length }
@@ -982,8 +985,10 @@ async function newScenarios() {
     assert(tid('lcsc-symbol-validation').textContent.includes('已存在'), 'existing-library action is explained')
     setInput(tid('lcsc-symbol-name'), 'Switches'); click(tid('lcsc-symbol-next')); click(tid('lcsc-new-footprint'))
     net.overrides['/symbol-libraries'] = () => ({ ok: true, can_create: true, libraries: [{ name: 'Switches', path: 'Switches.kicad_sym' }] })
+    net.queue.push({ ok: false, plugin_result: { ok: false, code: 'symbol_conflict', error: '子库已存在' } })
     click(tid('lcsc-import')); await settle(5)
-    assertEq(importCalls().length, 0, 'collision found at final check does not write')
+    assertEq(importCalls().length, 1, 'the host checks the collision inside the single task')
+    assert(tid('lcsc-symbol-list'), 'collision returns to the symbol choice')
     assert(tid('lcsc-import-error').textContent.includes('已存在'), 'collision is shown')
   })
 
@@ -1001,8 +1006,12 @@ async function newScenarios() {
     lost.reject(new Error('connection lost')); await settle(6)
     const first = importCalls()[0].body
     net.overrides['/symbol-libraries'] = () => ({ ok: true, can_create: true, libraries: [{ name: 'Switches', path: 'Switches.kicad_sym' }] })
+    net.overrides['/api/imports/operations/'] = () => null
+    click(tid('lcsc-import')); await settle(5)
+    assertEq(importCalls().length, 1, 'first check is read-only')
+    assert(countCalls(`/api/imports/operations/${first.operation_id}`) > 0, 'the operation is checked before retry')
     net.queue.push({ ok: true, plugin_result: { ok: true, replayed: true, mode: 'new' } })
-    click(tid('lcsc-import')); await settle(9)
+    click(tid('lcsc-retry-intent')); await settle(9)
     assertEq(importCalls().length, 2, 'same intention is resent for host replay')
     assertEq(importCalls()[1].body.operation_id, first.operation_id, 'same operation id retained')
     assertEq(JSON.stringify(importCalls()[1].body.symbol_library_choice), JSON.stringify(first.symbol_library_choice), 'same new mode and normalized stem retained')
@@ -1291,7 +1300,7 @@ async function newScenarios() {
     // 同一个事件循环内连点两次，中间没有 await
     click(tid('lcsc-import'))
     click(tid('lcsc-import'))
-    assertEq(importCalls().length, 0, 'the first click is still blocked on the pre-submit refresh')
+    assertEq(importCalls().length, 1, 'the first click creates the task immediately')
     await settle(2)
     assertEq(importCalls().length, 1, 'double click sends exactly one import request')
   })
@@ -1474,12 +1483,10 @@ async function newScenarios() {
     await settle(6)
     assertEq(harnessApi.closed, false, 'dialog stays open when the refresh fails')
     assert((tid('lcsc-refresh-error')?.textContent || '').includes('symbols offline'), 'refresh error shown')
-    assertEq(tid('lcsc-import').disabled, true, 'the finished import cannot run again')
+    assert(!tid('lcsc-import'), 'the finished import shows no confirm button')
     assert(tid('lcsc-retry-refresh'), 'a refresh retry is offered')
-
-    click(tid('lcsc-import'))
-    await settle(2)
-    assertEq(importCalls().length, 1, 'clicking import again sends nothing')
+    assert(tid('lcsc-done'), 'a finish action is offered')
+    assertEq(importCalls().length, 1, 'no import can be re-sent in the finished state')
     harnessApi.refreshFail = ''
     const before = harnessApi.refreshedSymbols
     // 同一事件循环内连点两次：重试刷新必须同步防重，只能跑一次
@@ -1531,9 +1538,8 @@ async function newScenarios() {
         assertEq(countCalls('/api/status'), before.status + 1, '统计刷新确实发出去过')
       }
       assert(tid('lcsc-retry-refresh'), `${label}：提供重试刷新入口`)
-      assertEq(tid('lcsc-import').disabled, true, `${label}：不能再导入`)
-      click(tid('lcsc-import'))
-      await settle(2)
+      assert(tid('lcsc-done'), `${label}：提供完成入口`)
+      assert(!tid('lcsc-import'), `${label}：完成后不再显示确认导入`)
       assertEq(importCalls().length, 1, `${label}：重复导入被拦住`)
       // 放开接口后重试刷新：三个刷新都成功 → 关闭，且 import 始终只有一次
       delete net.overrides[endpoint]
@@ -1591,7 +1597,8 @@ async function newScenarios() {
     await settle(8)
     assert(tid('lcsc-refresh-error'), '刷新失败要说明原因')
     assertEq(harnessApi.closed, false, '刷新失败不自动关闭')
-    assertEq(tid('lcsc-import').disabled, true, '刷新失败后不能再导入')
+    assert(!tid('lcsc-import'), '刷新失败后不能再导入（确认按钮不显示）')
+    assert(tid('lcsc-done'), '刷新失败后仍提供完成入口')
     setInput(tid('lcsc-id-input'), 'C88888')
     enter(tid('lcsc-id-input'))
     click(tid('lcsc-back-target'))
@@ -1622,11 +1629,10 @@ async function newScenarios() {
     assertEq(harnessApi.closed, true, '第二次导入刷新成功后关闭')
   })
 
-  await scenario('new: 提交前刷新发现包被锁定/删除/刷新失败 → 阻断并说明原因', async () => {
-    for (const [label, override, expected] of [
-      ['锁定', () => [{ ...WORKSPACES[0], locked: true }], '锁定'],
-      ['删除', () => [], '不存在'],
-      ['刷新失败', () => { throw new Error('offline') }, ''],
+  await scenario('new: 宿主预检发现包被锁定/删除 → 单任务返回确认步骤', async () => {
+    for (const [code, current, expected] of [
+      ['target_locked', { ...WORKSPACES[0], locked: true }, '锁定'],
+      ['target_missing', null, '不存在'],
     ]) {
       net.overrides = {}
       harnessApi.compLibraries = WORKSPACES.slice()
@@ -1634,16 +1640,20 @@ async function newScenarios() {
       await lookupOk()
       await clickTargetNext()
       click(tid(`lcsc-cand-${uuids.A}`))
-      net.overrides['/api/component-libraries'] = override
-      net.hold = true
+      const packageReads = countCalls('/api/component-libraries')
+      const symbolReads = countCalls('/symbol-libraries')
+      const beforeImports = importCalls().length
+      net.queue.push({ ok: false, plugin_result: { ok: false, code, current_target: current, error: expected } })
       click(tid('lcsc-import'))
       await settle(5)
-      assertEq(importCalls().length, 0, `${label}：不得发出 import 请求`)
-      assert(tid('lcsc-import-error'), `${label}：要显示阻断原因`)
+      assertEq(importCalls().length - beforeImports, 1, `${code}：只创建一个 import 任务`)
+      assertEq(countCalls('/api/component-libraries'), packageReads, '提交不重拉元件库包')
+      assertEq(countCalls('/symbol-libraries'), symbolReads, '提交不重拉子库')
+      assert(tid('lcsc-import-error'), `${code}：要显示阻断原因`)
       if (expected) {
-        assert((tid('lcsc-import-error').textContent || '').includes(expected), `${label}：原因文案`)
+        assert((tid('lcsc-import-error').textContent || '').includes(expected), `${code}：原因文案`)
       }
-      assertEq(harnessApi.closed, false, `${label}：弹窗保持打开`)
+      assertEq(harnessApi.closed, false, `${code}：弹窗保持打开`)
     }
   })
 
@@ -1652,12 +1662,11 @@ async function newScenarios() {
     await lookupOk()
     await clickTargetNext()
     click(tid(`lcsc-cand-${uuids.A}`))
-    net.overrides['/api/component-libraries'] = () => [
-      { ...WORKSPACES[0], name: '改名后的库', symbol_path: 'E:\\other\\symbols' },
-    ]
+    net.queue.push({ ok: false, plugin_result: { ok: false, code: 'target_changed', error: 'name changed',
+      current_target: { ...WORKSPACES[0], name: '改名后的库', symbol_path: 'E:\\other\\symbols' } } })
     click(tid('lcsc-import'))
     await settle(5)
-    assertEq(importCalls().length, 0, 'changed package is never written without a fresh confirmation')
+    assertEq(importCalls().length, 1, 'changed package is rejected by the host task')
     const summary = tid('lcsc-target-list')?.textContent || ''
     assert(summary.includes('改名后的库'), 'target selection updated to the fresh package')
     assert(summary.includes('E:\\other\\symbols'), 'selection shows the fresh symbol path')
@@ -1673,6 +1682,7 @@ async function newScenarios() {
     const resent = importCalls().at(-1)
     assert(resent, 'after re-confirming, the import goes through')
     assertEq(resent.body.target_component_library_id, 'pkg-ok', 'fresh package id')
+    assert(resent.body.operation_id !== importCalls()[0].body.operation_id, 'new confirmation uses a new operation id')
   })
 
   await scenario('new: 返回上一步清掉不适用的封装选择', async () => {
@@ -1760,6 +1770,7 @@ async function newScenarios() {
       pending.resolve({ ok: true, plugin_result: { ok: true, mode: 'new' } }); await settle(6)
       click(tid('toggle-inline')); await settle(4)
       assert(tid('lcsc-next-import'), '重开面板显示完成状态和下一次导入入口')
+      assert(!tid('lcsc-done'), '刷新成功时只有一个收尾动作，不与“导入下一个”并列')
       assertEq(refreshes, 1, '面板关闭期间成功只刷新一次')
       click(tid('lcsc-next-import'))
       assertEq(tid('lcsc-id-input').value, '', '新意图清空旧编号')
@@ -1771,6 +1782,33 @@ async function newScenarios() {
       assertEq(importCalls().length, 2, '两个明确意图各提交一次')
       assert(importCalls()[1].body.operation_id !== firstOperation, '第二次使用新的operation ID')
       assertEq(refreshes, 2, '每个意图各刷新一次')
+    } finally { unmount(); model.dispose() }
+  })
+
+  await scenario('model: inline 完成入口在刷新失败时也可收尾（finishIntent）', async () => {
+    const { createLcscModel } = await import('../../../plugins/lcsc_import/frontend/src/model.js')
+    const View = (await import('../../../plugins/lcsc_import/frontend/src/LcscImportModal.jsx')).default
+    let refreshes = 0
+    const model = createLcscModel({ api: lcscApi, pluginAction: PLUGIN_ACTION,
+      compLibraries: WORKSPACES.slice(),
+      onRefresh: async () => { if (++refreshes === 1) throw new Error('REFRESH-DOWN') } })
+    try {
+      mountElement(<View inline model={model} />)
+      await lookupOk()
+      await clickTargetNext()
+      click(tid('lcsc-new-footprint'))
+      net.queue.push({ ok: true, plugin_result: { ok: true, mode: 'reuse' } })
+      click(tid('lcsc-import')); await settle(5)
+      assertEq(importCalls().length, 1, '一次提交')
+      assert((tid('lcsc-refresh-error')?.textContent || '').includes('REFRESH-DOWN'), '刷新失败原因可见')
+      assert(!tid('lcsc-import'), '完成后不再显示“确认导入”')
+      assert(tid('lcsc-retry-refresh'), '提供重试刷新')
+      assert(tid('lcsc-done'), '提供完成')
+      click(tid('lcsc-done')); await settle(2)
+      assertEq(tid('lcsc-id-input').value, '', '完成收尾回到起始状态')
+      assertEq(tid('lcsc-id-input').disabled, false, '完成收尾后允许输入新编号')
+      assert(!tid('lcsc-done'), '完成按钮收尾后消失')
+      assertEq(refreshes, 1, '收尾不再触发刷新')
     } finally { unmount(); model.dispose() }
   })
 

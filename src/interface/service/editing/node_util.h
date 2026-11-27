@@ -383,21 +383,12 @@ struct FileState
     std::unordered_map<std::string, std::string> parent_of;  // name -> extends parent
 };
 
-/// 读取并校验一个 .kicad_sym 文件。role 只用于错误消息（如 "Target library"）。
-inline Result<FileState> read_library_file(const fs::path& path, std::string_view role)
+inline Result<FileState> parse_library_file(std::string bytes, const fs::path& path,
+                                                std::string_view role)
 {
     FileState state;
-    const auto exists = path_exists(path);
-    if (!exists)
-        return std::unexpected(exists.error());
-    state.exists = *exists;
-    if (!state.exists)
-        return state;
-
-    auto bytes = read_file_bytes(path);
-    if (!bytes)
-        return std::unexpected(bytes.error());
-    state.text = std::move(*bytes);
+    state.exists = true;
+    state.text = std::move(bytes);
     state.digest = io::content_digest(state.text);
 
     const std::string label = std::string(role) + " file " + to_utf8(path);
@@ -451,6 +442,17 @@ inline Result<FileState> read_library_file(const fs::path& path, std::string_vie
         return std::unexpected(Error::make<Error::Kind::InternalError>(
             label + " cannot be parsed: " + parsed.error().format_message()));
     return state;
+}
+
+/// 读取并校验一个 .kicad_sym 文件。role 用于错误消息。
+inline Result<FileState> read_library_file(const fs::path& path, std::string_view role)
+{
+    const auto exists = path_exists(path);
+    if (!exists) return std::unexpected(exists.error());
+    if (!*exists) return FileState{};
+    auto bytes = read_file_bytes(path);
+    if (!bytes) return std::unexpected(bytes.error());
+    return parse_library_file(std::move(*bytes), path, role);
 }
 
 inline Result<std::string> file_symbol_node(const FileState& file, std::string_view name,

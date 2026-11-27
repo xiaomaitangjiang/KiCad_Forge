@@ -60,6 +60,7 @@ export default definePlugin({
       footprints: ctx.footprints,
       commands: ctx.commands,
       tasks: ctx.tasks,
+      imports: ctx.imports,
     }
     const api = createTaskApi(services)
     const model = createLcscModel({ api, createStore: ctx.model.createStore,

@@ -386,7 +386,11 @@
       "locked": "library locked",
       "protected": "protected official library",
       "paths": "symbol or footprint path missing"
-    }
+    },
+    "checkImportResult": "Check import result",
+    "importResultUnknown": "The import result is unknown. Check the original operation.",
+    "retrySameIntent": "Retry the same import",
+    "done": "Done"
   },
   "settings": {
     "title": "Settings",
