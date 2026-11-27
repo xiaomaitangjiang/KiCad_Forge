@@ -27,19 +27,21 @@ struct TypeMatchingStartup
 {
     classifier::TypeMatchingStore* store;
     std::string configured_path;
+    std::string seed_path;
     bool attempted = false;
 
     // 构造只保存正式装配决定的路径；I/O 发生在 Registry 启动之后。
-    TypeMatchingStartup(classifier::TypeMatchingStore& matching_store, std::string path)
-        : store(&matching_store), configured_path(std::move(path)) {}
+    TypeMatchingStartup(classifier::TypeMatchingStore& matching_store, std::string path,
+                        std::string seed)
+        : store(&matching_store), configured_path(std::move(path)), seed_path(std::move(seed)) {}
 
     util::Result<void> build()
     {
-        if (!store || configured_path.empty())
+        if (!store || (configured_path.empty() || seed_path.empty()))
             return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
                 "Type matching startup is not configured"));
         attempted = true;
-        auto loaded = store->load(configured_path);
+        auto loaded = store->load(configured_path, seed_path);
         if (!loaded)
             util::log_error{}("Type matching config load failed ({}): {}",
                               configured_path, loaded.error().format_message());
@@ -53,10 +55,12 @@ struct TypeMatchingContext
     storage::Database& db;
     classifier::TypeMatchingStore& store;
     std::string configured_path;
+    std::string seed_path;
 
     TypeMatchingContext(storage::Database& database, classifier::TypeMatchingStore& matching_store,
-                        std::string path)
-        : db(database), store(matching_store), configured_path(std::move(path)) {}
+                        std::string path, std::string seed = {})
+        : db(database), store(matching_store), configured_path(std::move(path)),
+          seed_path(std::move(seed)) {}
 };
 
 // 只在路由注册时读取启动上下文；请求闭包持有路径副本，不再查询全局装配。
@@ -66,7 +70,7 @@ inline util::Result<TypeMatchingContext> configured_type_matching_context(
     if (!startup || !startup->attempted || !startup->store || startup->configured_path.empty())
         return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
             "Type matching API assembly error: startup has not attempted its configured load"));
-    return TypeMatchingContext(db, *startup->store, startup->configured_path);
+    return TypeMatchingContext(db, *startup->store, startup->configured_path, startup->seed_path);
 }
 
 inline nlohmann::json type_matching_error(std::string message)
@@ -120,6 +124,23 @@ inline util::Result<std::uint64_t> expected_revision(const nlohmann::json& body)
     return value;
 }
 
+inline util::Result<storage::SymbolScope> scope(const nlohmann::json& body)
+{
+    storage::SymbolScope scope;
+    for (auto [key, value] : {std::pair{"component_library_id", &scope.component_library_id},
+                             std::pair{"library_id", &scope.library_id}})
+    {
+        const auto it = body.find(key);
+        if (it == body.end()) continue;
+        if (!it->is_string() || it->get_ref<const std::string&>().empty()
+            || it->get_ref<const std::string&>().find('\0') != std::string::npos)
+            return std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(
+                std::string(key) + " must be a non-empty registered ID"));
+        *value = it->get<std::string>();
+    }
+    return scope;
+}
+
 inline util::Result<classifier::MatchSample> sample(const nlohmann::json& input)
 {
     if (!input.is_object())
@@ -127,7 +148,8 @@ inline util::Result<classifier::MatchSample> sample(const nlohmann::json& input)
             "sample must be an object"));
     classifier::MatchSample result;
     for (const auto field : {classifier::MatchField::Name, classifier::MatchField::Value,
-                             classifier::MatchField::Model, classifier::MatchField::Reference})
+                             classifier::MatchField::Model, classifier::MatchField::Reference,
+                             classifier::MatchField::Description, classifier::MatchField::Keywords})
     {
         const auto* key = classifier::match_field_name(field);
         const auto it = input.find(key);
@@ -142,9 +164,12 @@ inline util::Result<classifier::MatchSample> sample(const nlohmann::json& input)
             case classifier::MatchField::Value: result.value = value; break;
             case classifier::MatchField::Model: result.model = value; break;
             case classifier::MatchField::Reference: result.reference = value; break;
+            case classifier::MatchField::Description: result.description = value; break;
+            case classifier::MatchField::Keywords: result.keywords = value; break;
         }
     }
-    const auto error = validate_keys(input, {"name", "value", "model", "reference"});
+    const auto error = validate_keys(
+        input, {"name", "value", "model", "reference", "description", "keywords"});
     if (!error.empty())
         return std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(
             "sample: " + error));
@@ -156,7 +181,8 @@ inline nlohmann::json type_matching_sample_json(const classifier::MatchSample& s
 {
     nlohmann::json out = nlohmann::json::object();
     for (const auto field : {classifier::MatchField::Name, classifier::MatchField::Value,
-                             classifier::MatchField::Model, classifier::MatchField::Reference})
+                             classifier::MatchField::Model, classifier::MatchField::Reference,
+                             classifier::MatchField::Description, classifier::MatchField::Keywords})
         if (const auto* text = sample.field(field)) out[classifier::match_field_name(field)] = *text;
     return out;
 }
@@ -197,7 +223,7 @@ inline nlohmann::json type_matching_summary_json(const services::ClassificationS
             {"evaluation_errors", summary.evaluation_errors}, {"would_update", summary.would_update},
             {"unchanged", summary.unchanged}, {"type_updated", summary.type_updated},
             {"source_changed", summary.source_changed}, {"cas_skipped", summary.cas_skipped},
-            {"deleted", summary.deleted}, {"rolled_back", summary.rolled_back},
+            {"deleted", summary.deleted}, {"out_of_scope", summary.out_of_scope}, {"rolled_back", summary.rolled_back},
             {"not_attempted", summary.not_attempted}};
 }
 
@@ -210,6 +236,7 @@ inline nlohmann::json type_matching_report_json(const services::ClassificationSe
         details.push_back(type_matching_result_json(result));
     }
     return {{"ok", true}, {"summary", type_matching_summary_json(summary)},
+            {"instance_id", storage::Database::instance_id()}, {"data_revision", summary.data_revision},
             {"details", std::move(details)}};
 }
 
@@ -265,7 +292,7 @@ inline nlohmann::json type_matching_reload(const TypeMatchingContext& context, c
     if (!error.empty()) return type_matching_error(error);
     if (context.configured_path.empty())
         return type_matching_error("Type matching API assembly error: configured path is empty");
-    auto loaded = context.store.load(context.configured_path);
+    auto loaded = context.store.load(context.configured_path, context.seed_path);
     auto out = type_matching_get(context);
     if (!loaded)
     {
@@ -277,13 +304,15 @@ inline nlohmann::json type_matching_reload(const TypeMatchingContext& context, c
 
 inline nlohmann::json type_matching_preview(const TypeMatchingContext& context, const nlohmann::json& body)
 {
-    const auto error = type_matching_detail::validate_keys(body, {"config", "sample"});
+    const auto error = type_matching_detail::validate_keys(body, {"config", "sample", "component_library_id", "library_id"});
     if (!error.empty()) return type_matching_error(error);
     const bool has_sample = body.contains("sample");
     const bool has_draft = body.contains("config");
     std::optional<classifier::MatchSample> sample;
     if (has_sample)
     {
+        if (body.contains("component_library_id") || body.contains("library_id"))
+            return type_matching_error("Database scope is not available in sample preview");
         auto parsed = type_matching_detail::sample(body.at("sample"));
         if (!parsed) return type_matching_error(parsed.error().format_message());
         sample = std::move(*parsed);
@@ -315,7 +344,9 @@ inline nlohmann::json type_matching_preview(const TypeMatchingContext& context, 
                 {"load_error", load_error}, {"saved_healthy", load_error.empty() && context.store.has_snapshot()}};
     }
     services::ClassificationService service(&context.db, &context.store);
-    auto summary = service.preview_all(std::move(draft), 100);
+    auto scope = type_matching_detail::scope(body);
+    if (!scope) return type_matching_error(scope.error().format_message());
+    auto summary = service.preview_all(std::move(draft), 100, *scope);
     if (!summary) return type_matching_error(summary.error().format_message());
     auto out = type_matching_report_json(*summary);
     out["mode"] = "database";
@@ -339,18 +370,25 @@ inline nlohmann::json type_matching_apply_report_json(
 
 inline nlohmann::json type_matching_apply(const TypeMatchingContext& context, const nlohmann::json& body)
 {
-    const auto error = type_matching_detail::validate_keys(body, {"expected_revision"});
+    const auto error = type_matching_detail::validate_keys(body, {"expected_revision", "component_library_id", "library_id"});
     if (!error.empty()) return type_matching_error(error);
     auto revision = type_matching_detail::expected_revision(body);
     if (!revision) return type_matching_error(revision.error().format_message());
     services::ClassificationService service(&context.db, &context.store);
-    return type_matching_apply_report_json(service.apply_all(*revision));
+    auto scope = type_matching_detail::scope(body);
+    if (!scope) return type_matching_error(scope.error().format_message());
+    return type_matching_apply_report_json(service.apply_all(*revision, *scope));
 }
 
-inline nlohmann::json type_matching_classify(const TypeMatchingContext& context)
+inline nlohmann::json type_matching_classify(const TypeMatchingContext& context,
+                                             const nlohmann::json& body = nlohmann::json::object())
 {
+    const auto error = type_matching_detail::validate_keys(body, {"component_library_id", "library_id"});
+    if (!error.empty()) return type_matching_error(error);
+    auto scope = type_matching_detail::scope(body);
+    if (!scope) return type_matching_error(scope.error().format_message());
     services::ClassificationService service(&context.db, &context.store);
-    auto report = service.apply_all({});
+    auto report = service.apply_all({}, *scope);
     auto out = type_matching_apply_report_json(report);
     if (report)
     {

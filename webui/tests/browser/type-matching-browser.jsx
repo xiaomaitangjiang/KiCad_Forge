@@ -11,6 +11,7 @@ import { useTypeMatching } from '../../src/hooks/useTypeMatching'
 import { committedRefreshOutcome } from '../../src/lib/typeMatching'
 import { buildTypeMap } from '../../src/lib/typeMetadata'
 import { setLoadingCallback } from '../../src/api'
+import { symbolPageResponse } from './symbol-page-fixture.js'
 import '../../src/App.css'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -42,8 +43,8 @@ function report(overrides = {}) {
     protected_count: 1, matched: 1, unmatched: 1, conflicts: 0, input_too_long: 0,
     evaluation_limited: 0, evaluation_errors: 0, would_update: 1, unchanged: 1,
     type_updated: 1, source_changed: 0, cas_skipped: 0, deleted: 0, rolled_back: 0, not_attempted: 0 },
-  details: [{ name: 'SYNTH_SYMBOL', library: 'Synthetic', type_id: TYPE, type: TYPES[1].name,
-    confidence: 1, symbol_id: 'fixture-symbol', status: 'matched', reason: '合成后端诊断',
+  details: [{ name: 'SYNTH_SYMBOL', type_id: TYPE, type: TYPES[1].name,
+    symbol_id: 'fixture-symbol', status: 'matched', reason: '合成后端诊断',
     evidence: '', raw_type_id: 'Unknown', sample: { name: 'SYNTH_SYMBOL', reference: '  ' },
     candidate_type_id: TYPE, structured_evidence: clone(evidence), is_protected: false,
     would_update: true, write_status: 'updated', write_reason: '' }], ...overrides }
@@ -55,7 +56,7 @@ const symbol = (known = false) => ({ id: 'fixture-symbol', library_id: 'fixture-
   name: 'SYNTH_SYMBOL', type_id: known ? TYPE : 'Unknown', type: known ? TYPES[1].name : 'Unknown',
   pins: 2, value: 'SYNTH_VALUE', mpn: 'SYNTH_MPN', footprint: '', footprint_reference: '',
   footprint_status: 'unassigned', footprint_reason: '', model_status: 'unassigned', locked: false })
-const backend = { config: config(), known: false, extraSymbols: [] }
+const backend = { config: config(), known: false, extraSymbols: [], status: null }
 const net = { calls: [], once: [], pending: [], unknown: [] }
 const originalFetch = window.fetch
 function response(payload, status = 200) {
@@ -70,7 +71,12 @@ function deferred() {
 function hold(path, method = 'POST') {
   const pending = deferred()
   const item = { done: false, call: null,
-    resolve(payload, status = 200) { item.done = true; pending.resolve(response(payload, status)) },
+    resolve(payload, status = 200) {
+      item.done = true
+      const call = item.call
+      const body = call ? symbolPageResponse(payload, new URL(call.path + call.search, location.origin), call.symbolRevision) : payload
+      pending.resolve(response(body, status))
+    },
     reject() { item.done = true; pending.reject(new Error('synthetic connection lost')) },
   }
   once(path, call => { item.call = call; return pending.promise }, method)
@@ -91,13 +97,25 @@ function route(call) {
   if (path === '/api/classify') { backend.known = true; return report() }
   if (path.endsWith('/binding')) return { footprint_status: 'unassigned', footprint_reference: '',
     footprint_reason: '', model_status: 'unassigned', footprint_id: '', model_id: '' }
+  if (method === 'POST' && path === '/api/symbols/verify-selection') {
+    const rows = [symbol(backend.known), ...backend.extraSymbols]
+    const ids = Array.isArray(body?.ids) ? body.ids : []
+    return {
+      matched_ids: rows.filter(row => ids.includes(row.id)).map(row => row.id),
+      anchor_index: rows.some(row => row.id === body?.anchor_id)
+        ? rows.findIndex(row => row.id === body.anchor_id) : null,
+      locked_ids: [],
+      instance_id: 'fixture',
+      data_revision: call.symbolRevision,
+    }
+  }
   const reads = {
-    '/api/status': { symbols: 1, footprints: 0, models_3d: 0 },
+    '/api/status': backend.status || { symbols: 1, footprints: 0, models_3d: 0 },
     '/api/symbols': [symbol(backend.known), ...backend.extraSymbols],
     '/api/libraries': [{ id: 'fixture-library', name: 'Synthetic', symbol_count: 1, component_library_id: '' }],
     '/api/component-libraries': [], '/api/config': { active_component_library: '' },
-    '/api/component-types': TYPES, '/api/package-types': [], '/api/plugins': [],
-    '/api/rules': [], '/api/check': [], '/api/automatch': [],
+    '/api/component-types': TYPES, '/api/plugins': [],
+    '/api/check': [], '/api/automatch': [],
     '/api/editing/history': { ok: true, can_undo: false, can_redo: false, undo: null, redo: null, entries: [] },
     '/api/import-status': { importing: false, symbols: 1, footprints: 0 },
   }
@@ -106,21 +124,35 @@ function route(call) {
   throw new Error(`未配置的合成接口：${method} ${path}`)
 }
 function installFetch() {
+  let revision = 0
   window.fetch = (input, options = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url, location.origin)
+    if (url.pathname === '/api/symbols') revision += 1
     const call = { path: url.pathname, method: options.method || 'GET',
-      body: options.body ? JSON.parse(options.body) : null, search: url.search, signal: options.signal }
+      body: options.body ? JSON.parse(options.body) : null, search: url.search, signal: options.signal,
+      symbolRevision: revision }
     net.calls.push(call)
     const index = net.once.findIndex(item => item.path === call.path && item.method === call.method)
     try {
       const output = index < 0 ? route(call) : net.once.splice(index, 1)[0].handler(call)
-      return output && typeof output.then === 'function' ? output : Promise.resolve(response(output))
+      return output && typeof output.then === 'function' ? output
+        : Promise.resolve(response(symbolPageResponse(output, url, call.symbolRevision)))
     } catch (cause) { return Promise.reject(cause) }
   }
 }
 const $ = selector => document.querySelector(selector)
 const $$ = selector => [...document.querySelectorAll(selector)]
-const label = name => $(`[aria-label="${name}"]`)
+function label(name) {
+  const control = $(`[aria-label="${name}"]`)
+  if (control) return control
+  const entry = name.match(/^(正则规则|精确特例|Regex rule|Exact exception) \d+/)?.[0]
+  const summary = entry && $(`button.matching-rule-summary[aria-label="${entry}"]`)
+  if (summary && !summary.disabled) {
+    click(summary)
+    return $(`[aria-label="${name}"]`)
+  }
+  return null
+}
 const button = text => $$('button').find(node => node.textContent.trim() === text)
 const activityBarItem = text =>
   $$('.activitybar .nav-item').find(node => (node.getAttribute('title') || '').includes(text))
@@ -163,7 +195,7 @@ async function reopen() { start(() => setOpen(true)); await settle() }
 const close = () => click($('.matching-modal .modal-close'))
 function dirty(text = '  ^SYNTH_NEW$  ') { input(label('正则规则 1 模式'), text) }
 function reset() {
-  backend.config = config(); backend.known = false; backend.extraSymbols = []
+  backend.config = config(); backend.known = false; backend.extraSymbols = []; backend.status = null
   net.calls = []; net.once = []; net.pending = []; net.unknown = []
   refreshCount = 0; refreshImpl = async () => ({ status: 'published' })
   setLoadingCallback(null)
@@ -200,6 +232,43 @@ async function loadAndDirty() {
   assert(!button('保存配置').disabled, '有效草稿可保存')
   assert($('.matching-modal').textContent.includes('PCRE2'), '显示宿主引擎语义')
 }
+async function pagedRulesAndScopedPreview() {
+  backend.config = { ...config(), rules: Array.from({ length: 65 }, (_, index) => ({
+    ...config().rules[0], id: `rule-${index + 1}`, pattern: `^ROW_${index + 1}$`,
+  })) }
+  mount(<TypeMatchingModal open onClose={() => {}} types={TYPES} typeMap={TYPE_MAP}
+    packages={[{ id: 'package-a', name: 'Package A' }]}
+    libraries={[{ id: 'library-a', component_library_id: 'package-a', name: 'Child A' }]}
+    activePackageId="package-a" onRefreshCommitted={async () => ({ status: 'published' })} />)
+  await settle()
+  const rules = label('正则规则')
+  equal(rules.querySelectorAll('.matching-rule-summary').length, 30, '规则默认收起且每页 30 项')
+  click(button('下一页'))
+  assert(rules.querySelector('[data-entry-id="rule-31"]'), '第二页仍使用规则身份')
+  click(rules.querySelector('[data-entry-id="rule-31"]'))
+  input(label('正则规则 31 模式'), '^SAVED_DRAFT$')
+  const search = rules.querySelector('input[type="search"]')
+  input(search, 'SAVED_DRAFT')
+  equal(rules.querySelectorAll('fieldset').length, 1, '按正则搜索保留草稿与编辑条目')
+  click(button('新增正则规则'))
+  equal(rules.querySelectorAll('fieldset').length, 1, '新增规则展开且只挂一份表单')
+  click(button('放弃草稿')); await settle()
+  const pending = hold(`${PATH}/preview`)
+  click(button('数据库影响预览')); await settle()
+  equal(pending.call.body.component_library_id, 'package-a', '数据库预览默认当前包')
+  const selector = $('.matching-db-scope select')
+  act(() => {
+    selector.value = 'library:library-a'
+    selector.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  pending.resolve({ ...report(), mode: 'database', source: 'draft' }); await settle()
+  assert(!label('预览结果'), '切范围丢弃旧预览响应')
+  click(button('数据库影响预览')); await settle()
+  equal(posts(`${PATH}/preview`).at(-1).body.library_id, 'library-a', '新预览使用子库 UUID')
+  click(button('样本预览')); await settle()
+  assert(!Object.hasOwn(posts(`${PATH}/preview`).at(-1).body, 'library_id'), '样本预览不带数据库范围')
+}
+
 async function samplePresence() {
   await modal()
   click(button('样本预览')); await settle()
@@ -523,8 +592,7 @@ async function openSettingsTools() {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
   }
   assert($('.settings-page'), '设置页应作为中心页打开')
-  const utilsTab = $$('.settings-page div').find((el) =>
-    (el.textContent || '').trim().startsWith('🔧') && !el.querySelector('div'))
+  const utilsTab = $('.settings-page [data-settings-tab="utils"]')
   assert(utilsTab, '夹具无效：设置页里没有「工具」页签')
   click(utilsTab)
   await settle(1)
@@ -542,17 +610,19 @@ async function appFlow() {
   assert($('.inspector'), '真实 Inspector 已打开')
   assert($('.inspector').textContent.includes(TYPES[0].name), 'Inspector 起始同步 Unknown 类型')
   await openSettingsTools()
-  click(button('元件类型')); await settle()
+  click($$('.settings-page button').find(node => node.textContent.trim() === '元件类型')); await settle()
   click(button('匹配规则')); await settle()
   assert($('.matching-modal'), '设置→工具→元件类型→匹配规则可达')
   dirty('^APP_SYNTH$'); click(button('保存配置')); await settle()
   click(button('数据库影响预览')); await settle()
   equal(posts(`${PATH}/preview`).at(-1).body.config.revision, 8, '真实 App 使用保存后版本预览')
-  const paths = ['/api/symbols', '/api/status', '/api/libraries', '/api/check', '/api/component-types']
+  const paths = ['/api/symbols', '/api/status', '/api/libraries']
+  const checkBefore = posts('/api/check').length
   const before = paths.map(path => calls(path).length)
   click(button('应用到未分类元件')); await settle(6)
   paths.forEach((path, index) => assert(calls(path).length > before[index], `应用刷新 ${path}`))
-  assert($('.matching-modal').textContent.includes('界面同步完成'), '五视图发布后提示同步完成')
+  equal(posts('/api/check').length, checkBefore, '应用后不自动运行检查')
+  assert($('.matching-modal').textContent.includes('界面同步完成'), '受影响视图发布后提示同步完成')
   const refreshed = $$('.symbol-card').find(node => node.querySelector('.symbol-name')?.textContent === 'SYNTH_SYMBOL')
   assert(refreshed.textContent.includes(TYPES[1].name), 'Unknown 元件卡片更新为已知类型')
   assert($('.inspector').textContent.includes(TYPES[1].name), 'selected Inspector 同步相同 UUID 最新类型')
@@ -613,8 +683,9 @@ async function legacyPartialRefresh(httpStatus) {
     backend.known = true
     return Promise.resolve(response(actual, httpStatus))
   })
-  const sources = ['/api/symbols', '/api/status', '/api/libraries', '/api/check', '/api/component-types']
-  const gates = sources.map(path => hold(path, path === '/api/check' ? 'POST' : 'GET'))
+  const sources = ['/api/symbols', '/api/libraries', '/api/status']
+  const checkBefore = posts('/api/check').length
+  const gates = sources.map(path => hold(path, 'GET'))
   click(button('自动分类')); await settle()
   const modal = classifyModal()
   assert(modal, `HTTP ${httpStatus} 部分提交仍显示真实分类报告`)
@@ -624,13 +695,14 @@ async function legacyPartialRefresh(httpStatus) {
   equal(modal.querySelector('[data-write-status="updated"]')?.textContent.trim(), '已写入', '实际更新行明确显示已写入')
   equal(modal.querySelector('[data-write-status="rolled_back"]')?.textContent.trim(), '已回滚', '候选类型的回滚行明确显示未落库')
   equal(modal.querySelector('[data-write-status="not_attempted"]')?.textContent.trim(), '未尝试写入', '未尝试行不冒充已分类')
-  assert(gates.every(gate => gate.call), '部分提交仍发起五个受影响视图读取')
+  assert(gates[0].call && !gates[1].call, '先读取分页元件，再读取库和统计')
   assert(modal.textContent.includes('正在刷新'), '写入已结束后保持刷新pending')
-  const payloads = [[symbol(true)], { symbols: 1, footprints: 0 },
-    [{ id: 'fixture-library', name: 'Synthetic', symbol_count: 1, component_library_id: '' }], [], TYPES]
-  gates.forEach((gate, index) => { if (index !== 3) gate.resolve(payloads[index]) }); await settle()
-  assert(classifyModal().textContent.includes('正在刷新'), '四个读取结束不能提前宣布同步完成')
-  gates[3].reject(); await settle()
+  gates[0].resolve([symbol(true)]); await settle()
+  assert(gates[1].call, '分页读取完成后刷新库')
+  gates[1].reject(); await settle()
+  assert(gates[2].call, '库读取失败后仍核对统计')
+  gates[2].resolve({ symbols: 1, footprints: 0 }); await settle()
+  equal(posts('/api/check').length, checkBefore, '分类不自动运行检查')
   assert(classifyModal().textContent.includes('写入已结束') && classifyModal().textContent.includes('待刷新'),
     '刷新失败明确写入已结束、界面待刷新')
   assert(button('重试刷新视图'), '提供读取重试入口')
@@ -643,10 +715,46 @@ async function legacyPartialRefresh(httpStatus) {
   const before = sources.map(path => calls(path).length)
   click(button('重试刷新视图'), 2); await settle(6)
   equal(posts('/api/classify').length, 1, '刷新失败重试不能重发classify')
-  sources.forEach((path, index) => equal(calls(path).length - before[index], 1, `双击重试只读一次 ${path}`))
-  assert(classifyModal().textContent.includes('界面同步完成'), '全部五读发布后才完成')
+  sources.forEach((path, index) => equal(calls(path).length - before[index], path === '/api/libraries' ? 1 : 0, `只重试失败来源 ${path}`))
+  assert(classifyModal().textContent.includes('界面同步完成'), '待同步来源发布后完成')
   assert($('.inspector').textContent.includes(TYPES[1].name), '旧分类部分提交也同步当前Inspector')
 }
+async function heartbeatRecoversOnlyStatus() {
+  await appClassifyReady()
+  backend.status = { ok: true, busy: true }
+  once('/api/classify', () => report({ instance_id: 'fixture', data_revision: 22 }))
+  once('/api/libraries', () => { throw new Error('library unavailable') }, 'GET')
+  click(button('自动分类'))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 420)) })
+  const pending = classifyModal()
+  assert(pending?.textContent.includes('待刷新'), '统计 busy 与库读取失败保留报告')
+  backend.status = { ok: true, instance_id: 'fixture', data_revision: 21, symbols: 1, footprints: 0 }
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)) })
+  assert(classifyModal()?.textContent.includes('待刷新'), '旧版本心跳不清除待刷新结果')
+  backend.status = { ...backend.status, data_revision: 22 }
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)) })
+  assert(classifyModal()?.textContent.includes('待刷新'), '统计恢复后保留库读取反馈')
+  const before = calls('/api/libraries').length
+  click(button('重试刷新视图')); await settle(6)
+  equal(calls('/api/libraries').length - before, 1, '只重试还未同步的库读取')
+  assert(classifyModal()?.textContent.includes('界面同步完成'), '所有来源健康后结束同步')
+}
+
+async function hostRestartReconcilesReceipt() {
+  await appClassifyReady()
+  backend.status = { ok: true, busy: true }
+  once('/api/classify', () => report({ instance_id: 'fixture', data_revision: 22 }))
+  click(button('自动分类'))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 420)) })
+  assert(classifyModal()?.textContent.includes('待刷新'), '旧宿主统计忙时保留回执')
+  const librariesBefore = calls('/api/libraries').length
+  backend.status = { ok: true, instance_id: 'new-host', data_revision: 1, symbols: 1, footprints: 0 }
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
+  assert(calls('/api/libraries').length > librariesBefore, '新宿主自动重读受影响数据')
+  assert(classifyModal()?.textContent.includes('界面同步完成'), '完成新宿主对账后清除待刷新')
+  equal(posts('/api/classify').length, 1, '新宿主对账只读取')
+}
+
 async function legacyClassifySingleWrite() {
   await appClassifyReady()
   const pending = hold('/api/classify')
@@ -799,6 +907,9 @@ async function legacyReportLanguage() {
 
 const cases = [
   ['真实弹窗：加载、两类原文、dirty 禁止 apply', loadAndDirty],
+  ['分页规则与数据库范围切换', pagedRulesAndScopedPreview],
+  ['心跳按提交版本恢复统计并保留库读取反馈', heartbeatRecoversOnlyStatus],
+  ['新宿主连接后自动重读并核对旧回执', hostRestartReconcilesReceipt],
   ['样本 Reference：缺失 / 空串 / 两个空格', samplePresence],
   ['保存：双击只写一次、原文与版本、确认 GET', saveSingleWrite],
   ['保存拒绝：保草稿、屏障跨重开、显式 reload 使用新版本', rejectedSave],
@@ -823,8 +934,8 @@ const cases = [
   ['真实 useRequest：StrictMode 及卸载隔离', strictUnmount],
   ['真实 App：设置入口→保存→DB 预览→应用→五视图与 Inspector', appFlow],
   ['真实 App：新增 Unknown 后显式 reload 以同版本再次应用', appNewUnknownSameRevision],
-  ['旧分类真实 App：HTTP 500部分提交报告、五读等待、失败只读重试', () => legacyPartialRefresh(500)],
-  ['旧分类真实 App：HTTP 200部分提交报告、五读等待、失败只读重试', () => legacyPartialRefresh(200)],
+  ['旧分类真实 App：HTTP 500部分提交报告、顺序读取、只重试失败来源', () => legacyPartialRefresh(500)],
+  ['旧分类真实 App：HTTP 200部分提交报告、顺序读取、只重试失败来源', () => legacyPartialRefresh(200)],
   ['旧分类真实 App：正常结果与并发点击单次写入', legacyClassifySingleWrite],
   ['旧分类真实 App：纯未提交错误保原因且不刷新', legacyClassifyPureError],
   ['旧分类真实 App：网络结果未知不自动重放', legacyClassifyUnknown],
@@ -874,6 +985,7 @@ window.__harness = {
         equal(style.getPropertyValue('--text').trim(), dark ? '#e5e9e9' : '#252a2d', 'FW 文字主题变量生效')
         equal(style.color, dark ? 'rgb(229, 233, 233)' : 'rgb(37, 42, 45)', '正文实际颜色使用主题')
         assert(style.color !== style.backgroundColor, `文字与背景不可相同：${style.color}`)
+        label(i18n.t('matching.entryPattern', { entry: i18n.t('matching.entry', { kind: i18n.t('matching.kind.rules'), index: 1 }) }))
         const grids = $$('.matching-entry-grid, .matching-sample-grid')
         assert(grids.every(grid => grid.scrollWidth <= grid.clientWidth + 1), '来源/类型/样本网格不得横向溢出')
         if (width < 500) {

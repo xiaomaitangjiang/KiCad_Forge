@@ -24,8 +24,8 @@ namespace kforge::classifier {
 //     PCRE2 适配层（classifier/matching_regex.h）/ std::filesystem / 锁、
 //     util::replace_file。不依赖 HTTP、DB、业务 service，也不复制 ConfigStore；
 //     类型注册表不反向依赖本模块。
-//   * 唯一的类型依据是「实际存在的源字段」：name / value / model / reference。
-//     reference 只读 Symbol::property("reference")；字段缺失就是没有这个字段，
+//   * 唯一的类型依据是「实际存在的源字段」：name / value / model / reference / description / keywords。
+//     reference 和 keywords 只读 Symbol::property(...)；字段缺失就是没有这个字段，
 //     不从 name、reference_prefix 默认值或历史名字兜底推断。
 //   * 解析、字段结构（含 field 枚举取值）、id 唯一性、容量、type 引用与正则编译
 //     在发布前一次做完；匹配循环里不重新编译正则，也不持有仓储锁。
@@ -59,16 +59,18 @@ inline constexpr std::int64_t kMatchingSchemaVersion = 1;
 
 // ---------------- 字段 ----------------
 
-/// 四个可匹配来源字段。model 是型号（MPN），不是 3D 模型。
+/// 六个可匹配来源字段。model 是型号（MPN），不是 3D 模型。
 enum class MatchField
 {
-    Name,       // Symbol::name()
-    Value,      // Symbol::default_value()
-    Model,      // Symbol::mpn()
-    Reference,  // Symbol::property("reference")；缺失 = 没有这个字段
+    Name,         // Symbol::name()
+    Value,        // Symbol::default_value()
+    Model,        // Symbol::mpn()
+    Reference,    // Symbol::property("reference")；缺失 = 没有这个字段
+    Description,  // Symbol::description()
+    Keywords,     // Symbol::property("keywords")；缺失 = 没有这个字段
 };
 
-/// 配置里用的字段名（name/value/model/reference）；不认识返回 nullopt。
+/// 配置里用的字段名（name/value/model/reference/description/keywords）；不认识返回 nullopt。
 std::optional<MatchField> parse_match_field(std::string_view text);
 /// 稳定的字段名，与配置 JSON 里写的文本一致。
 const char* match_field_name(MatchField field);
@@ -83,8 +85,10 @@ struct MatchSample
     std::optional<std::string> value;
     std::optional<std::string> model;
     std::optional<std::string> reference;
+    std::optional<std::string> description;
+    std::optional<std::string> keywords;
 
-    /// 取符号的四个真实来源字段：name / default_value / mpn / 实际 reference 属性。
+    /// 取符号的六个真实来源字段：name / default_value / mpn / reference 属性 / description / keywords 属性。
     /// 不读 reference_prefix，也不按名字补 Reference。
     static MatchSample from_symbol(const core::Symbol& symbol);
 
@@ -225,9 +229,6 @@ util::Result<MatchingConfig> parse_matching_config_json(std::string_view json);
 /// 规范 JSON（字段顺序固定、2 空格缩进），保存与 API 展示共用。
 std::string matching_config_to_json(const MatchingConfig& config);
 
-/// 缺文件时使用的默认种子（与分发 config/component_type_matching.json 同一份内容）。
-std::string default_matching_config_json();
-
 /// 严格解析 + 编译：结构校验之外再查 type 引用（含 disabled 条目）与正则编译
 /// （含 disabled 条目，打开后不能变坏）。全部通过才返回快照。
 util::Result<std::shared_ptr<const MatchingSnapshot>> compile_matching_config(
@@ -311,7 +312,8 @@ public:
     static TypeMatchingStore& instance();
 
     /// 显式路径加载。
-    ///   * 文件缺失：安装默认种子并把该路径绑为保存目标（首次运行语义），返回成功。
+    ///   * 用户文件缺失时读取显式分发种子，并把用户路径绑为保存目标。
+    ///     种子缺失或读取失败会发布加载错误。
     ///     种子引用了当前 TypeRegistry 里不存在的类型时不算成功：不静默过滤种子规则，
     ///     也不绑定保存目标，只记录 load_error。
     ///   * 内容坏 / 读取失败：当前有效快照与保存绑定一律不动，记录 load_error 并返回错误。
@@ -322,7 +324,7 @@ public:
     ///     ServiceError：不编译、不记录旧错误、不重绑路径、不发布快照，
     ///     current/path/load_error 一个都不动。重新 load 可以恢复。
     ///   * 代次到 uint64 上限时本次 load 明确失败并保持当前状态，不回绕。
-    util::Result<void> load(const std::string& path);
+    util::Result<void> load(const std::string& path, const std::string& seed_path = {});
 
     /// CAS 保存：候选过了全部校验（含 type 引用与正则编译）、candidate.revision 与
     /// expected_revision 一致、且写盘成功之后，才发布 revision+1 的新快照。

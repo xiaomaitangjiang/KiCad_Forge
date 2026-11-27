@@ -3299,6 +3299,9 @@ void register_type_routes(httplib::Server& srv, storage::Database& db, const Typ
                 out = body ? operation(*matching_context, *body)
                            : type_matching_error(body.error().format_message());
             }
+            if (operation == type_matching_apply && out.contains("summary") &&
+                out["summary"].value("type_updated", 0) > 0)
+                services::note_successful_edit();
             response.set_content(out.dump(), "application/json");
         });
     };
@@ -3475,7 +3478,6 @@ void register_status_routes(httplib::Server& srv, storage::Database& /*db*/)
                  }
                  r.set_content(j.dump(), "application/json");
              });
-
 
 }
 

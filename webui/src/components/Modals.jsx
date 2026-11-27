@@ -526,7 +526,6 @@ function UtilBox({ title, desc, children }) {
   </div>
 }
 
-
 // ---- Plugins Modal ----
 // The legacy Python action interface is gone; this only manages plugin state.
 export function PluginsModal({ plugins, onClose, onTogglePlugin }) {
@@ -1030,7 +1029,7 @@ export function ClassifyResultModal({ result, refresh, onRetryRefresh, onClose }
   const summary = result?.summary || result
   const rows = result?.details || result?.results || []
   const writeStatuses = ['updated', 'rolled_back', 'not_attempted', 'unchanged', 'not_eligible',
-    'read_only', 'source_changed', 'cas_skipped', 'deleted']
+    'read_only', 'source_changed', 'cas_skipped', 'out_of_scope', 'deleted']
   const sourceLabel = source => source?.startsWith('classifying.sources.') ? t(source) : source
   return (
     <Modal title={t('inspector.classifyResult')} onClose={onClose}>
@@ -1039,15 +1038,16 @@ export function ClassifyResultModal({ result, refresh, onRetryRefresh, onClose }
           : t('toast.classified', { matched: summary?.matched ?? 0, total: summary?.total ?? 0 })}
         {summary?.type_updated != null && ` · ${t('inspector.typeUpdated', { count: summary.type_updated })}`}
       </p>
+      {result?.scopeLabel && <p>{t('matching.reportScope', { scope: result.scopeLabel })}</p>}
       {result?.error && <p role="alert" style={{ fontSize: 12, color: 'var(--red)', whiteSpace: 'pre-wrap' }}>{result.error}</p>}
       {refresh && <div className="type-notice" role="status">
-        <span>{t(refresh.status === 'published' ? 'classifying.refreshPublished'
+        <span>{t(refresh.discarded ? 'classifying.refreshDiscarded' : refresh.status === 'published' ? 'classifying.refreshPublished'
           : refresh.status === 'pending' ? 'classifying.refreshPending' : 'classifying.refreshRequired')}</span>
         {refresh.details?.filter(item => item.status !== 'published').map(item =>
           <span key={item.source}>{t('classifying.refreshDetail', { source: sourceLabel(item.source),
             reason: item.status === 'superseded' ? t('classifying.refreshSuperseded')
               : translateMatchingMessage(item.errorMessage, t) || item.error || t('classifying.refreshUnpublished') })}</span>)}
-        {['failed', 'superseded'].includes(refresh.status) && onRetryRefresh &&
+        {!refresh.discarded && ['failed', 'superseded'].includes(refresh.status) && onRetryRefresh &&
           <button className="btn-ghost" onClick={onRetryRefresh}>{t('classifying.retryRefresh')}</button>}
       </div>}
       <div className="modal-results">
@@ -1117,7 +1117,6 @@ export function SymbolMatchModal({ symbol, matches, onClose, onPick }) {
     </Modal>
   )
 }
-
 
 // ---- Two-step Delete Library Confirmation ----
 // request.kind: 'symbol'    → symbol library (.kicad_sym); unregister by

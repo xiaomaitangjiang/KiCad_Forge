@@ -11,6 +11,7 @@
 #include "../third_party/httplib.h"
 #include "core/db/database.h"
 #include "core/db/db_service.hpp"
+#include "interface/api/status_counts.h"
 #include "plugin/plugin_manager.h"
 #include "interface/api/import_manager.h"
 #include "util/config_store.h"
@@ -66,6 +67,7 @@ private:
     std::unique_ptr<httplib::Server> srv_;
     std::unique_ptr<std::thread> thread_;
     storage::Database* db_{nullptr};
+    StatusCountsCache status_counts_;
     plugin::PluginManager* plugins_{nullptr};
     std::unique_ptr<plugin::TaskService> tasks_;  // owns async plugin/import tasks
     std::shared_ptr<EventHub> events_;

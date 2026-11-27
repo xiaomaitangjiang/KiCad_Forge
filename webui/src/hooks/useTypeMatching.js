@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { receiptHostChanged, statusConfirmsReceipt } from '../lib/desktopSession'
 import { api } from '../api'
 import { configFrom, emptySample, isMatchingReport, isMatchingSamplePreview, parseMatchingRead, sameMatchingContent,
   sampleBody, validateMatchingDraft, matchingError, matchingErrorMessage, matchingMessage as message, translateMatchingMessage } from '../lib/typeMatching'
@@ -9,7 +10,8 @@ const initial = () => ({ saved: null, draft: null, healthy: false, loading: fals
   refresh: null, sample: emptySample() })
 
 // 稳定挂载的独立编辑会话。写屏障跨关闭保留，旧读/预览按 token 丢弃。
-export function useTypeMatching({ open, typeMap, onRefreshCommitted }) {
+export function useTypeMatching({ open, typeMap, onRefreshCommitted, scope, status,
+  beginWrite = () => true, endWrite = () => {} }) {
   const { t } = useTranslation()
   const [state, setState] = useState(initial)
   const current = useRef(state)
@@ -21,9 +23,13 @@ export function useTypeMatching({ open, typeMap, onRefreshCommitted }) {
   const editId = useRef(0)
   const readAbort = useRef(null)
   const previewAbort = useRef(null)
+  const previewMode = useRef(null)
+  const scopeRef = useRef(scope)
+  scopeRef.current = scope
   const writeLock = useRef(false)
   const saveReceipt = useRef(null)
   const refreshLock = useRef(false)
+  const reconciledHost = useRef(null)
   const refreshCallback = useRef(onRefreshCommitted)
   refreshCallback.current = onRefreshCommitted
   const map = useRef(typeMap)
@@ -40,6 +46,11 @@ export function useTypeMatching({ open, typeMap, onRefreshCommitted }) {
     previewAbort.current?.abort()
     update({ preview: null, previewing: false })
   }, [update])
+
+  const scopeKey = scope?.key
+  useEffect(() => {
+    if (previewMode.current === 'database') invalidatePreview()
+  }, [scopeKey, invalidatePreview])
 
   const read = useCallback(async ({ explicit = false, accepted = null, minRevision } = {}) => {
     if (writeLock.current && !accepted) return { status: 'superseded' }
@@ -121,29 +132,37 @@ export function useTypeMatching({ open, typeMap, onRefreshCommitted }) {
     previewAbort.current?.abort()
     const controller = new AbortController()
     previewAbort.current = controller
-    const body = { config: configFrom(s.draft), ...(mode === 'sample' ? { sample: sampleBody(s.sample) } : {}) }
+    const requestedScope = scopeRef.current
+    if (mode === 'database' && !requestedScope) return
+    previewMode.current = mode
+    const body = { config: configFrom(s.draft), ...(mode === 'sample'
+      ? { sample: sampleBody(s.sample) } : requestedScope.params) }
     update({ previewing: true, error: '', preview: null })
     const valid = () => mounted.current && opened.current && id === previewId.current
+      && (mode === 'sample' || scopeRef.current?.key === requestedScope.key)
     try {
       const response = await api.previewTypeMatching(body, controller.signal)
       if (!valid()) return
       if (!response?.ok) throw (response?.error ? new Error(response.error) : matchingError('previewFailed'))
       if (mode === 'sample' ? !isMatchingSamplePreview(response) : !isMatchingReport(response)) throw matchingError('invalidPreview')
-      update({ preview: response })
+      update({ preview: mode === 'database' ? { ...response, scopeLabel: requestedScope.label } : response })
     } catch (cause) { if (valid()) update({ error: matchingErrorMessage(cause) }) }
     finally { if (valid()) update({ previewing: false }) }
   }, [update])
 
-  const refreshCommitted = useCallback(async () => {
+  const refreshCommitted = useCallback(async (restart = false) => {
     if (refreshLock.current) return
     refreshLock.current = true
+    const { report, refresh } = current.current
+    const previous = refresh?.status === 'failed' ? refresh : null
     update({ busy: 'refresh', barrier: 'apply', refresh: { status: 'pending' } })
     try {
-      const result = await refreshCallback.current()
+      const result = await refreshCallback.current(report, previous, restart === true)
       if (!mounted.current) return
       const published = result?.status === 'published'
       update({ refresh: result?.status ? result : { status: 'failed' },
-        barrier: published ? 'applied' : 'apply', notice: published
+        barrier: published || result?.discarded ? 'applied' : 'apply', notice: result?.discarded
+          ? '' : published
           ? message('notices.synchronized')
           : message('notices.refreshRequired') })
     } catch (cause) {
@@ -154,6 +173,24 @@ export function useTypeMatching({ open, typeMap, onRefreshCommitted }) {
       update({ busy: '' })
     }
   }, [update])
+
+  useEffect(() => {
+    const { report, refresh, busy } = current.current
+    if (busy || !refresh || refresh.status === 'published' || refresh.discarded) return
+    if (receiptHostChanged(status, report) && reconciledHost.current !== status.version.instance_id) {
+      reconciledHost.current = status.version.instance_id
+      void refreshCommitted(true)
+      return
+    }
+    if (!statusConfirmsReceipt(status, report)
+        || !refresh.details?.some(item => item.source === 'classifying.sources.status'
+          && item.status !== 'published')) return
+    const details = refresh.details.filter(item => item.source !== 'classifying.sources.status')
+    const pending = details.some(item => item.status !== 'published')
+    update({ refresh: { status: pending ? 'failed' : 'published', details },
+      barrier: pending ? 'apply' : 'applied',
+      notice: message(pending ? 'notices.refreshRequired' : 'notices.synchronized') })
+  }, [status, state.refresh, state.busy, refreshCommitted, update])
 
   const save = useCallback(async () => {
     const s = current.current
@@ -191,13 +228,16 @@ export function useTypeMatching({ open, typeMap, onRefreshCommitted }) {
     const s = current.current
     if (writeLock.current || refreshLock.current || s.loading || !s.healthy || s.barrier || !s.saved
         || !sameMatchingContent(s.draft, s.saved) || validateMatchingDraft(s.draft, map.current, true)) return
+    const requestedScope = scopeRef.current
+    if (!requestedScope || !beginWrite()) return
     writeLock.current = true
     readId.current += 1
     invalidatePreview()
+    reconciledHost.current = null
     update({ busy: 'apply', error: '', notice: '', report: null, refresh: null })
     try {
       let response
-      try { response = await api.applyTypeMatching({ expected_revision: s.saved.revision }) }
+      try { response = await api.applyTypeMatching({ expected_revision: s.saved.revision, ...requestedScope.params }) }
       catch (cause) {
         if (isMatchingReport(cause.payload)) response = cause.payload
         else throw cause
@@ -211,14 +251,14 @@ export function useTypeMatching({ open, typeMap, onRefreshCommitted }) {
         throw matchingError('invalidApply')
       }
       // 包括部分提交：先落屏障和实际计数，再等待全部读取。
-      update({ report: response, barrier: 'apply', error: response.ok ? '' : response.error || message('errors.partialApply'),
+      update({ report: { ...response, scopeLabel: requestedScope.label }, barrier: 'apply', error: response.ok ? '' : response.error || message('errors.partialApply'),
         notice: message('notices.appliedRefreshing', { count: response.summary.type_updated }) })
       await refreshCommitted()
     } catch (cause) {
       update({ barrier: 'unknown', error: matchingErrorMessage(cause),
         notice: message('notices.applyUnknown') })
-    } finally { writeLock.current = false; update({ busy: '' }) }
-  }, [invalidatePreview, refreshCommitted, update])
+    } finally { writeLock.current = false; endWrite(); update({ busy: '' }) }
+  }, [beginWrite, endWrite, invalidatePreview, refreshCommitted, update])
 
   // 显式 reload 是恢复动作；保留合法草稿，不借 GET 暗中重试写请求。
   const reload = useCallback(async () => {
@@ -257,10 +297,12 @@ export function useTypeMatching({ open, typeMap, onRefreshCommitted }) {
 
   const dirty = !!state.draft && !sameMatchingContent(state.draft, state.saved)
   const validation = state.draft ? validateMatchingDraft(state.draft, typeMap, true) : ''
-  return { ...state, error: translateMatchingMessage(state.error, t), notice: translateMatchingMessage(state.notice, t),
+  const issueEntry = validation?.params?.entryId || state.error?.params?.entryId
+    || (typeof state.error === 'string' ? state.error.match(/\(id '([^']+)'\)/)?.[1] : null)
+  return { ...state, issueEntry, error: translateMatchingMessage(state.error, t), notice: translateMatchingMessage(state.notice, t),
     dirty, validation: translateMatchingMessage(validation, t), edit, setSample, discard, previewSample: () => preview('sample'),
     previewDatabase: () => preview('database'), save, apply, reload, retryRead: () => read(), refreshCommitted,
     canSave: state.healthy && dirty && !state.loading && !state.busy && !state.barrier && !validation,
-    canApply: state.healthy && !!state.saved && !dirty && !state.loading && !state.busy && !state.barrier && !validation,
+    canApply: !!scope && state.healthy && !!state.saved && !dirty && !state.loading && !state.busy && !state.barrier && !validation,
     canClose: () => !writeLock.current && !refreshLock.current }
 }

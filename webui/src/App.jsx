@@ -23,7 +23,7 @@ import { committedRefreshOutcome, isMatchingReport } from './lib/typeMatching'
 import { nextEditRefreshAttempt, planEditRefreshRetry, runEditRefreshFlow } from './lib/editRefresh'
 import { createSymbolRefresher, switchWorkspaceQuery, selectAllQuery } from './lib/symbolRefresh'
 import { createSymbolPageModel, symbolQuery } from './models/symbol-pages'
-import { startDesktopSession } from './lib/desktopSession'
+import { readDataVersion, receiptHostChanged, startDesktopSession, statusConfirmsReceipt } from './lib/desktopSession'
 import { desktopEvents, watchDesktopData } from './lib/desktopEvents'
 import { formatNumber, formatStatusCount } from './lib/format'
 import { typeLabelOf } from './lib/typeMetadata'
@@ -111,7 +111,7 @@ export default function App() {
   useEffect(() => symbolPages.invalidate, [symbolPages])
   const { libraries, librariesError, loadLibraries, loadLibrariesTracked } = useLibraries()
   const { plugins, loadPlugins } = usePlugins()
-  const { issues, loadIssues, loadIssuesTracked } = useIssues()
+  const { issues, loadIssues } = useIssues()
   const { matches, loadMatches } = useMatches()
   const { settings, setSettings, loadSettings, configReady } = useSettings()
   const { compLibraries, compLibrariesReady, loadCompLibraries } = useComponentLibraries()
@@ -220,23 +220,73 @@ export default function App() {
     const result = await loadSymbolsTracked(q, lib)
     return result.status === 'published' ? result.data : null
   }, [loadSymbolsTracked])
-
   // ---- Unified query state: keyword + library travel together ----
   // 稳定的刷新回调：调用时才从 ref 取最新查询，所有“操作完成后刷新”都用它。
   const refreshSymbols = useMemo(
     () => createSymbolRefresher(loadSymbols, () => queryRef.current),
     [loadSymbols])
 
-  const refreshMatchingViews = useCallback(async () => {
-    const query = queryRef.current
-    const sources = ['symbols', 'status', 'libraries', 'issues', 'types']
-      .map(source => `classifying.sources.${source}`)
-    const results = await Promise.allSettled([
-      loadSymbolsTracked(query.search, query.targetLib), loadStatusTracked(),
-      loadLibrariesTracked(), loadIssuesTracked(), loadCompTypes(),
-    ])
-    return committedRefreshOutcome(results, sources)
-  }, [loadSymbolsTracked, loadStatusTracked, loadLibrariesTracked, loadIssuesTracked, loadCompTypes])
+  const matchingRefreshRef = useRef(null)
+  const matchingWriteRef = useRef(false)
+  const matchingWatchRef = useRef(null)
+  const statusRef = useRef(status)
+  statusRef.current = status
+
+  const refreshMatchingViews = useCallback(async (report, previous, restart = false) => {
+    const key = JSON.stringify(currentSymbolQuery())
+    const discarded = { status: 'superseded', discarded: true, details: [] }
+    if (previous && (matchingRefreshRef.current?.key !== key
+      || matchingRefreshRef.current.report !== report)) return discarded
+    const run = { key, report }
+    matchingRefreshRef.current = run
+    const current = () => matchingRefreshRef.current === run && JSON.stringify(currentSymbolQuery()) === key
+    const receipt = readDataVersion(report)
+    const knownHostAtStart = statusRef.current.version?.instance_id
+    const jobs = {
+      symbols: loadSymbolsTracked,
+      libraries: loadLibrariesTracked,
+      status: async () => {
+        if (statusConfirmsReceipt(statusRef.current, receipt)) return { status: 'published' }
+        const result = await loadStatusTracked()
+        if (result.status !== 'published' || !receipt) return result
+        const version = result.version
+        if (version?.instance_id === receipt.instance_id && version.data_revision >= receipt.data_revision)
+          return result
+        if (version?.instance_id && version.instance_id !== receipt.instance_id) {
+          // With no previous refresh, both sources were read after this host was observed.
+          if ((!previous || restart) && knownHostAtStart === version.instance_id) return result
+          const symbols = await loadSymbolsTracked()
+          if (symbols.status !== 'published') return symbols
+          return loadLibrariesTracked()
+        }
+        return { status: 'failed', reason: 'busy' }
+      },
+    }
+    const pending = !restart && previous?.details
+      ? previous.details.filter(item => item.status !== 'published').map(item => item.source.split('.').at(-1))
+      : Object.keys(jobs)
+    const results = []
+    const sources = []
+    for (const name of pending) {
+      if (!current()) return discarded
+      if (!jobs[name]) continue
+      sources.push(`classifying.sources.${name}`)
+      try {
+        let outcome = await jobs[name]()
+        for (const delay of [80, 180]) {
+          if (outcome?.reason !== 'busy' && outcome?.error?.status !== 503) break
+          await new Promise(resolve => setTimeout(resolve, delay))
+          if (!current()) return discarded
+          outcome = await jobs[name]()
+        }
+        results.push({ status: 'fulfilled', value: outcome })
+      } catch (reason) { results.push({ status: 'rejected', reason }) }
+    }
+    if (!current()) return discarded
+    const result = committedRefreshOutcome(results, sources)
+    if (result.status === 'published') run.confirmed = receipt
+    return result
+  }, [currentSymbolQuery, loadSymbolsTracked, loadStatusTracked, loadLibrariesTracked])
 
   const [loading, setLoading] = useState(false)
   const [pluginsReady, setPluginsReady] = useState(false)
@@ -723,6 +773,18 @@ export default function App() {
     appObjectWriteRef.current = false
     editingRuntime.setExternalBusy(false)
   }, [])
+  const beginMatchingWrite = useCallback(() => {
+    if (!beginAppObjectWrite()) return false
+    matchingWriteRef.current = true
+    matchingRefreshRef.current = null
+    matchingWatchRef.current?.pause()
+    return true
+  }, [beginAppObjectWrite])
+  const endMatchingWrite = useCallback(() => {
+    matchingWriteRef.current = false
+    endAppObjectWrite()
+    matchingWatchRef.current?.resume(matchingRefreshRef.current?.confirmed)
+  }, [endAppObjectWrite])
   selectionCommandsRef.current = { selectAll: selectAllLoaded }
   editingObjectStateRef.current = {
     domain: 'symbols',
@@ -946,22 +1008,24 @@ export default function App() {
   useEffect(() => desktopEvents.start(), [])
 
   useEffect(() => {
-    return watchDesktopData({
-      canRead: () => true,
-      readStatus: loadStatusTracked,
-      refreshLibraries: loadLibraries,
-      syncData(version) {
-        const current = symbolPages.getSnapshot()
-        const { configReady: cfgReady, compLibrariesReady: compReady } = dataReadyRef.current
-        if (!cfgReady || !compReady || current.loading
-            || editRefreshRef.current?.status === 'refreshing') return false
-        const visible = current.version
-        if (!visible || visible.instance_id !== version.instance_id || visible.data_revision < version.data_revision) {
-          void refreshSymbols()
-        }
-        return true
-      },
+    const watch = watchDesktopData({
+    canRead: () => !matchingWriteRef.current,
+    readStatus: loadStatusTracked,
+    refreshLibraries: loadLibraries,
+    syncData(version) {
+      const current = symbolPages.getSnapshot()
+      const { configReady: cfgReady, compLibrariesReady: compReady } = dataReadyRef.current
+      if (!cfgReady || !compReady || current.loading
+          || editRefreshRef.current?.status === 'refreshing') return false
+      const visible = current.version
+      if (!visible || visible.instance_id !== version.instance_id || visible.data_revision < version.data_revision) {
+        void refreshSymbols()
+      }
+      return true
+    },
     })
+    matchingWatchRef.current = watch
+    return () => { matchingWatchRef.current = null; watch() }
   }, [loadLibraries, loadStatusTracked, refreshSymbols, symbolPages])
 
   // Keep the 1s heartbeat until the Linux and macOS external-browser sessions
@@ -985,20 +1049,43 @@ export default function App() {
   const classifyReadLock = useRef(false)
   const classifyAwaitingRefresh = useRef(false)
   const classifyLastReport = useRef(null)
+  const classifyLastRefresh = useRef(null)
+  const classifyReconciledHost = useRef(null)
   const [matchList, setMatchList] = useState(null)
 
-  const refreshClassifyViews = useCallback(async () => {
+  const refreshClassifyViews = useCallback(async (restart = false) => {
     if (classifyReadLock.current || !classifyAwaitingRefresh.current) return
     classifyReadLock.current = true
     setClassifyRefresh({ status: 'pending' })
     try {
-      const result = await refreshMatchingViews()
+      const result = await refreshMatchingViews(classifyLastReport.current, classifyLastRefresh.current, restart === true)
+      classifyLastRefresh.current = result
       setClassifyRefresh(result)
-      classifyAwaitingRefresh.current = result.status !== 'published'
+      classifyAwaitingRefresh.current = !result.discarded && result.status !== 'published'
     } catch (cause) {
       setClassifyRefresh({ status: 'failed', details: [{ source: 'classifying.sources.interface', error: cause.message }] })
     } finally { classifyReadLock.current = false }
   }, [refreshMatchingViews])
+
+  useEffect(() => {
+    if (classifyReadLock.current || !classifyAwaitingRefresh.current) return
+    if (receiptHostChanged(status, classifyLastReport.current)
+        && classifyReconciledHost.current !== status.version.instance_id) {
+      classifyReconciledHost.current = status.version.instance_id
+      void refreshClassifyViews(true)
+      return
+    }
+    if (!statusConfirmsReceipt(status, classifyLastReport.current)) return
+    const refresh = classifyLastRefresh.current
+    if (!refresh?.details?.some(item => item.source === 'classifying.sources.status'
+        && item.status !== 'published')) return
+    const details = refresh.details.filter(item => item.source !== 'classifying.sources.status')
+    const pending = details.some(item => item.status !== 'published')
+    const result = { status: pending ? 'failed' : 'published', details }
+    classifyLastRefresh.current = result
+    classifyAwaitingRefresh.current = pending
+    setClassifyRefresh(result)
+  }, [status, classifyRefresh, refreshClassifyViews])
 
   async function classify() {
     // Toolbar 与 Inspector 共用同步锁；待刷新时重新打开已提交报告，不再发写请求。
@@ -1007,14 +1094,28 @@ export default function App() {
       setClassifyResult(classifyLastReport.current)
       return
     }
-    if (!beginAppObjectWrite()) return
+    const selectedLibrary = queryRef.current.targetLib
+    const packageId = settings.active_component_library ?? activeLib
+    const library = selectedLibrary && libraries.find(item => item.id === selectedLibrary)
+    const pkg = packageId && compLibraries.find(item => item.id === packageId)
+    if ((selectedLibrary && !library) || (!selectedLibrary && packageId && !pkg)) {
+      toastMsg(t('matching.scopeUnavailable'))
+      return
+    }
+    const scope = library ? { library_id: library.id } : pkg ? { component_library_id: pkg.id } : {}
+    const scopeLabel = library
+      ? [compLibraries.find(item => item.id === library.component_library_id)?.name, library.name].filter(Boolean).join(' / ')
+      : pkg?.name || t('matching.allLibraries')
+    if (!beginMatchingWrite()) return
     classifyLock.current = true
     setClassifyResult(null)
+    classifyLastRefresh.current = null
+    classifyReconciledHost.current = null
     setClassifyRefresh(null)
-    toastMsg(t('toast.classifying'))
+    toastMsg(t('toast.classifying', { scope: scopeLabel }))
     try {
       let r
-      try { r = await api.classify() }
+      try { r = await api.classify(scope) }
       catch (cause) {
         if (isMatchingReport(cause.payload)) r = cause.payload
         else throw cause
@@ -1027,6 +1128,7 @@ export default function App() {
         throw new Error(t('classifying.invalidResponse'))
       }
       // 有可信报告就保留真实提交计数，即使 ok:false 或 HTTP 非2xx。
+      r = { ...r, scopeLabel }
       classifyLastReport.current = r
       classifyAwaitingRefresh.current = true
       setClassifyResult(r)
@@ -1038,7 +1140,7 @@ export default function App() {
         : t('classifying.resultUnknown', { error: cause.message }))
     } finally {
       classifyLock.current = false
-      endAppObjectWrite()
+      endMatchingWrite()
     }
   }
   function toggleIssues() {
@@ -1076,7 +1178,6 @@ export default function App() {
       toastMsg(cause?.message || t('toast.failedUnknown'))
     } finally { endAppObjectWrite() }
   }
-
 
   // ---- Sidebar 六组意图：状态、加载与筛选都留在 App，区块只发意图 ----
   // “All” 保留关键词（那是用户输入）：清筛选与选中，只同步清 targetLib 并按最新
@@ -1184,17 +1285,6 @@ export default function App() {
     return chips
   }, [filter, issueFilter, targetLib, typeList, typeMap, libraryNames, t, clearTypeFilter, clearIssueFilter, clearLibraryFilter])
 
-  const breadcrumbTrailingFor = useCallback((active) => {
-    if (active !== CENTER_HOME) return null
-    return (
-      <span className="center-heading-meta" data-testid="center-library-counts"
-        title={libraryStatsNotice || undefined}
-        aria-label={`${t('sidebar.allSymbols')}: ${libraryStatsText}`}>
-        {libraryStatsText}
-      </span>
-    )
-  }, [libraryStatsNotice, libraryStatsText, t])
-
   const centerPageLabels = useMemo(() => ({
     [CENTER_SETTINGS]: t('settings.title'),
     [CENTER_TYPES]: t('types.componentTypes'),
@@ -1222,6 +1312,17 @@ export default function App() {
     const tab = tabFor(active)
     return tab?.label ? [workspace, { label: tab.label, page: active }] : [workspace]
   }, [t, tabFor])
+
+  const breadcrumbTrailingFor = useCallback((active) => {
+    if (active !== CENTER_HOME) return null
+    return (
+      <span className="center-heading-meta" data-testid="center-library-counts"
+        title={libraryStatsNotice || undefined}
+        aria-label={`${t('sidebar.allSymbols')}: ${libraryStatsText}`}>
+        {libraryStatsText}
+      </span>
+    )
+  }, [libraryStatsNotice, libraryStatsText, t])
 
   // 页面只按身份渲染；分组容器负责把每组的全部页面 keep-alive，切组/切页不丢内部状态。
   const renderCenterPage = (key) => {
@@ -1260,7 +1361,9 @@ export default function App() {
       return (
         <TypeMatchingModal inline open types={compTypes} typeMap={typeMap}
           onClose={() => center.close(CENTER_MATCHING)}
-          onRefreshCommitted={refreshMatchingViews} />
+          onRefreshCommitted={refreshMatchingViews} status={status}
+          beginWrite={beginMatchingWrite} endWrite={endMatchingWrite}
+          packages={compLibraries} libraries={libraries} activePackageId={activeLib} />
       )
     }
     return (

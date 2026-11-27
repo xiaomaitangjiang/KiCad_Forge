@@ -1,5 +1,6 @@
 #include "core/model/type_registry.h"
 
+#include <algorithm>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <random>
@@ -18,11 +19,14 @@ constexpr const char* kBuiltinComponentIds[] = {
     "VoltageRegulator", "OpAmp", "Comparator", "LogicGate", "Microcontroller", "FPGA",
     "Memory", "Connector", "Switch", "Fuse", "Crystal", "Oscillator", "Transformer",
     "Relay", "Jumper", "TestPoint", "MountingHole", "FerriteBead", "Varistor",
-    "Thermistor", "Photodiode", "Phototransistor", "TRIAC", "SCR", "Unknown",
+    "Thermistor", "Photodiode", "Phototransistor", "TRIAC", "SCR",
+    "PowerManagement", "Sensor", "Interface", "Isolator", "Driver", "DataConverter",
+    "AnalogSwitch", "AnalogIC", "RF", "Filter", "AudioVideo", "Display", "Timer",
+    "Processor", "Motor", "Battery", "PowerSymbol", "Mechanical", "Graphic",
+    "Simulation", "Unknown",
 };
 static_assert(std::size(kBuiltinComponentIds) ==
               static_cast<std::size_t>(ComponentType::Unknown) + 1);
-
 
 const char* builtin_component_id(ComponentType type) {
     auto index = static_cast<std::size_t>(type);
@@ -30,14 +34,12 @@ const char* builtin_component_id(ComponentType type) {
     return kBuiltinComponentIds[index];
 }
 
-
 bool is_builtin_component_id(std::string_view id) {
     for (const char* candidate : kBuiltinComponentIds) {
         if (id == candidate) return true;
     }
     return false;
 }
-
 
 ComponentType builtin_component_type(std::string_view id) {
     for (std::size_t i = 0; i < std::size(kBuiltinComponentIds); ++i) {
@@ -80,9 +82,29 @@ static const char* DEFAULT_COMPONENT_TYPES = R"JSON({
     {"name":"Thermistor","icon":"◎","color":"#FF9500"},
     {"name":"Photodiode","icon":"☀","color":"#FFCC00"},
     {"name":"Phototransistor","icon":"☀","color":"#FFCC00"},
-    {"name":"TRIAC","icon":"△","color":"#FF3B30"},
-    {"name":"SCR","icon":"△","color":"#FF3B30"},
-    {"name":"Unknown","icon":"○","color":"#8E8E93"}
+    {"id":"TRIAC","name":"TRIAC","icon":"△","color":"#FF3B30"},
+    {"id":"SCR","name":"SCR","icon":"△","color":"#FF3B30"},
+    {"id":"PowerManagement","name":"PowerManagement","icon":"⚡","color":"#5856D6"},
+    {"id":"Sensor","name":"Sensor","icon":"◎","color":"#30B0C7"},
+    {"id":"Interface","name":"Interface","icon":"⇄","color":"#5856D6"},
+    {"id":"Isolator","name":"Isolator","icon":"⫼","color":"#AF52DE"},
+    {"id":"Driver","name":"Driver","icon":"▶","color":"#FF9500"},
+    {"id":"DataConverter","name":"DataConverter","icon":"≍","color":"#007AFF"},
+    {"id":"AnalogSwitch","name":"AnalogSwitch","icon":"⏣","color":"#5856D6"},
+    {"id":"AnalogIC","name":"AnalogIC","icon":"∿","color":"#FF9500"},
+    {"id":"RF","name":"RF","icon":"◈","color":"#AF52DE"},
+    {"id":"Filter","name":"Filter","icon":"≋","color":"#34C759"},
+    {"id":"AudioVideo","name":"AudioVideo","icon":"♫","color":"#FF2D55"},
+    {"id":"Display","name":"Display","icon":"▤","color":"#FFCC00"},
+    {"id":"Timer","name":"Timer","icon":"◷","color":"#AF52DE"},
+    {"id":"Processor","name":"Processor","icon":"⬢","color":"#007AFF"},
+    {"id":"Motor","name":"Motor","icon":"⚙","color":"#8E8E93"},
+    {"id":"Battery","name":"Battery","icon":"▮","color":"#34C759"},
+    {"id":"PowerSymbol","name":"PowerSymbol","icon":"⏚","color":"#FF3B30"},
+    {"id":"Mechanical","name":"Mechanical","icon":"⬚","color":"#8E8E93"},
+    {"id":"Graphic","name":"Graphic","icon":"✦","color":"#8E8E93"},
+    {"id":"Simulation","name":"Simulation","icon":"∑","color":"#30B0C7"},
+    {"id":"Unknown","name":"Unknown","icon":"○","color":"#8E8E93"}
   ]}
 )JSON";
 
@@ -371,7 +393,41 @@ util::Result<void> TypeRegistry::build() {
 
     if (!r.load_component_types(resolve("component_types.json")))
         kforge::util::log_warn{}("component_types.json not found — using built-in defaults");
+    else
+        r.ensure_builtin_component_types();
     return {};
+}
+
+bool TypeRegistry::ensure_builtin_component_types() {
+    std::vector<TypeEntry> defaults;
+    std::string error;
+    if (!parse_types(DEFAULT_COMPONENT_TYPES, defaults, error))
+        return false;
+
+    std::lock_guard lock(mutex_);
+    std::vector<TypeEntry> missing;
+    for (const auto& entry : defaults) {
+        if (!comp_id_map_.contains(entry.id))
+            missing.push_back(entry);
+    }
+    if (missing.empty())
+        return false;
+
+    TypeStore candidate{component_types_, comp_id_map_, comp_name_map_};
+    const std::string unknown_id = builtin_component_id(ComponentType::Unknown);
+    auto insert_pos = std::find_if(candidate.entries.begin(), candidate.entries.end(),
+                                   [&](const TypeEntry& e) { return e.id == unknown_id; });
+    candidate.entries.insert(insert_pos, missing.begin(), missing.end());
+    candidate.reindex();
+
+    if (!comp_json_path_.empty()) {
+        if (auto saved = persist_types(comp_json_path_, candidate.entries, "component"); !saved) {
+            kforge::util::log_warn{}("Cannot persist upgraded built-in component types to {}: {}",
+                                     comp_json_path_, saved.error().format_message());
+        }
+    }
+    publish(component_types_, comp_id_map_, comp_name_map_, candidate);
+    return true;
 }
 
 TypeRegistry::TypeRegistry() {
@@ -435,7 +491,6 @@ bool TypeRegistry::parse_types(const std::string& json,
         return false;
     }
 
-
     out = std::move(candidate);
     return true;
 }
@@ -490,8 +545,6 @@ std::vector<TypeEntry> TypeRegistry::component_types() const {
     return component_types_;
 }
 
-
-
 std::optional<TypeEntry> TypeRegistry::find_component(std::string_view id) const {
     std::lock_guard lock(mutex_);
     auto it = comp_id_map_.find(std::string(id));
@@ -517,7 +570,6 @@ std::optional<TypeEntry> TypeRegistry::component_by_name(std::string_view name) 
     if (it == comp_name_map_.end()) return std::nullopt;
     return component_types_[it->second];
 }
-
 
 // --------------- mutation ---------------
 
@@ -571,7 +623,6 @@ bool TypeRegistry::remove_component_type(std::string_view id) {
     return true;
 }
 
-
 // --------------- persistent mutation ---------------
 // 顺序固定：拷贝候选 → 校验 → 序列化 + 原子替换 → 成功后才 no-throw 发布。
 // 失败路径上内存与文件都保持调用前的样子，不靠事后回滚拼。
@@ -613,7 +664,6 @@ util::Result<void> TypeRegistry::remove_component_type_persistent(std::string_vi
     publish(component_types_, comp_id_map_, comp_name_map_, candidate);
     return {};
 }
-
 
 // --------------- 持久化目标 ---------------
 

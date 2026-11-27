@@ -28,6 +28,24 @@ struct SymbolQueryFilter {
     std::string type_id;
 };
 
+struct SymbolScope {
+    std::string component_library_id;
+    std::string library_id;
+
+    util::Result<void> validate(const DbSession& session) const;
+    bool contains(const std::string& package, const std::string& library) const;
+};
+
+struct ClassificationCounts {
+    int total{};
+    int protected_count{};
+};
+
+struct ClassificationRow {
+    core::Symbol symbol;
+    std::string component_library_id;
+};
+
 struct SymbolSummaryRow {
     core::Symbol symbol;
     bool locked{};
@@ -77,6 +95,11 @@ public:
                                                        const std::string& new_type_id);
     util::Result<void> remove(const core::Uuid& id);
     util::Result<core::Symbol> find_by_id(const core::Uuid& id);
+    util::Result<ClassificationCounts> classification_counts(const SymbolScope& scope);
+    util::Result<std::vector<ClassificationRow>> classification_rows(
+        const SymbolScope& scope, bool unclassified_only, std::size_t limit,
+        const std::optional<std::pair<std::string, std::string>>& after = {});
+    util::Result<ClassificationRow> classification_row(const core::Uuid& id);
     util::Result<bool> is_library_locked(const core::Uuid& id) const;
     util::Result<core::Symbol> find_by_name(const std::string& name);
     util::Result<std::vector<core::Symbol>> find_by_library(const core::Uuid& lib_id);
@@ -116,6 +139,7 @@ public:
     /// 查询失败返回错误 —— 绝不能当成 0 引用放行删除。
     util::Result<int> count_by_component_type(const std::string& type_id) const;
     int count() const;
+    util::Result<int> count_checked() const;
 
 private:
     core::Symbol row_to_symbol(sqlite3_stmt* stmt) const;
@@ -151,6 +175,7 @@ public:
     util::Result<std::vector<core::Footprint>> search(const std::string& keyword);
     /// 查询失败返回错误 —— 绝不能当成 0 引用放行删除。
     int count() const;
+    util::Result<int> count_checked() const;
 
 private:
     core::Footprint row_to_footprint(sqlite3_stmt* stmt) const;

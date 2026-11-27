@@ -61,7 +61,8 @@ static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout
         core::TypeRegistry::instance(),
         launcher::emplace<api::TypeMatchingStartup>(
             classifier::TypeMatchingStore::instance(),
-            (std::filesystem::path(data_dir) / "config" /
+            (std::filesystem::path(data_dir) / "config" / "component_type_matching.json").string(),
+            (std::filesystem::path(util::get_resource_dir()) / "config" /
              "component_type_matching.json").string()),
         launcher::emplace<api::ImportManager>(),
         launcher::emplace<api::ApiServer>());

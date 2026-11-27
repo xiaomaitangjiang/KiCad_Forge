@@ -1406,6 +1406,32 @@ function expandTypeFilter() {
   if (!sidebarTypeRows().length) click(title)
   return title
 }
+async function sidebarLargeTypeListScrolls() {
+  const items = Array.from({ length: 53 }, (_, index) => [
+    `type-${index + 1}`, `Category ${index + 1}`, index + 1,
+  ])
+  const libs = Array.from({ length: 20 }, (_, index) => ({
+    id: `library-${index + 1}`, name: `Library ${index + 1}`,
+  }))
+  mount(<div className="workbench" style={{ display: 'block', width: 220, height: 300 }}>
+    <Sidebar {...sidebarProps({ types: typesGroup({ items }), libraries: libsGroup({ items: libs }) })} />
+  </div>)
+  const title = expandTypeFilter()
+  await settle()
+  assert(title.textContent.includes('53'), '标题显示类型数量')
+  const typeList = $('.sidebar-type-list')
+  const libraryList = $('.sidebar-library-list')
+  assert(typeList.clientHeight > 0 && typeList.scrollHeight > typeList.clientHeight, '长类型列表独立滚动')
+  assert(libraryList.clientHeight > 0 && libraryList.scrollHeight > libraryList.clientHeight, '短窗符号库仍有可滚动空间')
+  const search = $('.sidebar-types input[type="search"]')
+  setInput(search, 'Category 53')
+  assertEq(sidebarTypeRows().length, 1, '搜索按名称筛选')
+  act(() => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  await settle()
+  assertEq(search.value, '', 'Escape 清空类型搜索')
+  assertEq(sidebarTypeRows().length, 53, '清空后恢复所有类型')
+}
+
 function sidebarLibraryRows() {
   return $$('.sidebar .nav-item').filter((el) => el.querySelector('.dot.dot-ok'))
 }
@@ -2429,6 +2455,7 @@ const harness = {
     await scenario('Sidebar：工作库为空列全部库，选定工作库只列归属匹配的库，空归属给空状态', sidebarScopesLibrariesByWorkspace)
     await scenario('Sidebar：类型行按稳定 ID 筛选，图标/名称/颜色取自共享配置，历史 ID 原样显示', sidebarTypeFilterUsesStableIds)
     await scenario('Sidebar：类型表更新即时生效，展开状态不被类型表/工作库切换重置', sidebarTypeMetadataUpdatesLive)
+    await scenario('Sidebar：53 个类型在短窗内独立滚动和搜索', sidebarLargeTypeListScrolls)
     await scenario('Sidebar：库行点击选中，删除只请求删除且不触发选中', sidebarLibraryRowSelectAndDelete)
     await scenario('Sidebar：全部/问题/匹配各发一个意图，可选 onSelectAll 与徽标', sidebarNavigationIntents)
     await scenario('活动栏：设置入口只发打开意图', sidebarSettingsEntry)

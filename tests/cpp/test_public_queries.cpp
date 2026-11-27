@@ -1,13 +1,16 @@
 #include <doctest/doctest.h>
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <future>
 #include <nlohmann/json.hpp>
 
+#include "classifier/type_matching.h"
 #include "core/db/database.h"
 #include "core/io/parser/footprint_parser.h"
 #include "core/repo/repositories.h"
 #include "interface/api/symbol_page.h"
+#include "interface/api/status_counts.h"
 #include "interface/service/correspondence/service.h"
 #include "../support/test_environment.h"
 
@@ -425,4 +428,103 @@ TEST_CASE("SDKQUERY footprint parser keeps positional pad fields")
     CHECK(second.type == "thru_hole");
     CHECK(second.shape == "circle");
     CHECK(second.drill == doctest::Approx(0.6));
+}
+
+
+TEST_CASE("Status count snapshots distinguish failure, zero, and revision changes")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "status.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    api::StatusCountsCache cache;
+    using namespace std::chrono_literals;
+    const auto first = cache.read(db);
+    REQUIRE(first.has_value());
+    REQUIRE(*first);
+    CHECK((*first)->symbols == 0);
+    CHECK((*first)->footprints == 0);
+
+    {
+        auto held = db.session();
+        auto reader = std::async(std::launch::async, [&] { return cache.read(db, 5ms); });
+        REQUIRE(reader.wait_for(1s) == std::future_status::ready);
+        const auto result = reader.get();
+        REQUIRE(result.has_value());
+        CHECK(*result == *first);
+    }
+
+    {
+        auto session = db.session();
+        core::Footprint footprint;
+        footprint.set_name("After initial counts");
+        REQUIRE(storage::FootprintRepository(session).insert(footprint).has_value());
+    }
+    {
+        auto held = db.session();
+        auto reader = std::async(std::launch::async, [&] { return cache.read(db, 5ms); });
+        const auto result = reader.get();
+        REQUIRE(result.has_value());
+        CHECK_FALSE(*result);
+        sqlite3_set_authorizer(held.handle(), [](void*, int op, const char* table,
+                                                const char*, const char*, const char*) {
+            return op == SQLITE_READ && table && std::string_view(table) == "footprints"
+                ? SQLITE_DENY : SQLITE_OK;
+        }, nullptr);
+    }
+    const auto failed = cache.read(db);
+    CHECK_FALSE(failed.has_value());
+    {
+        auto held = db.session();
+        sqlite3_set_authorizer(held.handle(), nullptr, nullptr);
+    }
+    const auto fresh = cache.read(db);
+    REQUIRE(fresh.has_value());
+    REQUIRE(*fresh);
+    CHECK((*fresh)->data_revision > (*first)->data_revision);
+    CHECK((*fresh)->data_revision == db.data_version());
+    CHECK((*fresh)->symbols == 0);
+    CHECK((*fresh)->footprints == 1);
+}
+
+
+TEST_CASE("Classification projection preserves property decoding without interpreting pins")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "projection.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    auto session = db.session();
+    core::LibraryMeta lib;
+    lib.id = "library";
+    lib.name = "Projection";
+    REQUIRE(storage::LibraryRepository(session).insert(lib).has_value());
+    storage::SymbolRepository repo(session);
+    core::Symbol symbol;
+    symbol.set_id("projected");
+    symbol.set_name("Sample");
+    symbol.set_library_id(lib.id);
+    REQUIRE(repo.insert(symbol).has_value());
+    sqlite3_stmt* statement{};
+    REQUIRE(sqlite3_prepare_v2(session.handle(),
+        "UPDATE symbols SET properties_json = ? WHERE id = 'projected'",
+        -1, &statement, nullptr) == SQLITE_OK);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> update(statement, sqlite3_finalize);
+    for (auto serialized : {"{}", "{", R"({"reference":"","keywords":17})",
+             R"({"reference":"first","reference":"R\u0000Z","keywords":{"a":2},"_pins_json":"[not pins"})"})
+    {
+        CAPTURE(serialized);
+        REQUIRE(sqlite3_bind_text(statement, 1, serialized, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        REQUIRE(sqlite3_step(statement) == SQLITE_DONE);
+        REQUIRE(sqlite3_reset(statement) == SQLITE_OK);
+        const auto full = repo.find_by_id(symbol.id());
+        const auto light = repo.classification_row(symbol.id());
+        REQUIRE(full.has_value());
+        REQUIRE(light.has_value());
+        const auto old_sample = classifier::MatchSample::from_symbol(*full);
+        const auto new_sample = classifier::MatchSample::from_symbol(light->symbol);
+        CHECK(new_sample.reference == old_sample.reference);
+        CHECK(new_sample.keywords == old_sample.keywords);
+        CHECK_FALSE(light->symbol.property("_pins_json"));
+    }
 }

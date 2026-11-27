@@ -141,14 +141,15 @@ util::Result<MatchField> require_field(const json& object, const char* key, cons
         return std::unexpected(text.error());
     const auto field = parse_match_field(*text);
     if (!field)
-        return std::unexpected(invalid(where + " must be one of name/value/model/reference"));
+        return std::unexpected(
+            invalid(where + " must be one of name/value/model/reference/description/keywords"));
     return *field;
 }
 
 // ---------------- 结构校验（JSON 与直接构造的 DTO 走同一份规则） ----------------
 
 /// 直接构造 DTO 时 field 可能是越界的枚举值（JSON 文本那条路径已被 require_field 挡住）：
-/// 只有这四种取值合法，disabled 条目一样要查 —— 否则它会永远匹配不上，却按 field 名字
+/// 只有这六种取值合法，disabled 条目一样要查 —— 否则它会永远匹配不上，却按 field 名字
 /// 序列化成一条语义完全不同的正常规则。
 bool is_known_match_field(MatchField field)
 {
@@ -158,6 +159,8 @@ bool is_known_match_field(MatchField field)
         case MatchField::Value:
         case MatchField::Model:
         case MatchField::Reference:
+        case MatchField::Description:
+        case MatchField::Keywords:
             return true;
     }
     return false;
@@ -187,8 +190,8 @@ util::Result<void> validate_structure(const MatchingConfig& config)
         if (!ids.insert(rule.id).second)
             return std::unexpected(invalid("duplicate id: " + rule.id));
         if (!is_known_match_field(rule.field))
-            return std::unexpected(
-                invalid(at + ".field is not one of name/value/model/reference"));
+            return std::unexpected(invalid(
+                at + ".field is not one of name/value/model/reference/description/keywords"));
         if (rule.pattern.size() > kMaxPatternBytes)
             return std::unexpected(invalid(at + ".pattern is " + std::to_string(rule.pattern.size()) +
                                            " bytes (limit " + std::to_string(kMaxPatternBytes) + ")"));
@@ -208,8 +211,8 @@ util::Result<void> validate_structure(const MatchingConfig& config)
         if (!ids.insert(entry.id).second)
             return std::unexpected(invalid("duplicate id: " + entry.id));
         if (!is_known_match_field(entry.field))
-            return std::unexpected(
-                invalid(at + ".field is not one of name/value/model/reference"));
+            return std::unexpected(invalid(
+                at + ".field is not one of name/value/model/reference/description/keywords"));
         if (entry.key.empty())
             return std::unexpected(invalid(at + ".key must not be empty"));
         if (entry.key.size() > kMaxExceptionKeyBytes)
@@ -265,173 +268,6 @@ Decision resolve_hits(std::vector<MatchEvidence> hits)
     return decision;
 }
 
-// ---------------- 缺文件时的默认种子 ----------------
-// 与随包分发的 config/component_type_matching.json 是同一份内容：没有另一套私有映射。
-// 全部是 field=reference、enabled=true、case_sensitive=false、同级 priority 的可编辑规则，
-// 用户可以禁用/删除/改写；U（通用 IC）故意没有规则。
-
-constexpr std::string_view kDefaultMatchingConfigJson = R"JSON({
-  "exceptions": [],
-  "revision": 0,
-  "rules": [
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-r",
-      "pattern": "^R[0-9?]*$",
-      "priority": 0,
-      "type_id": "Resistor"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-c",
-      "pattern": "^C[0-9?]*$",
-      "priority": 0,
-      "type_id": "Capacitor"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-l",
-      "pattern": "^L[0-9?]*$",
-      "priority": 0,
-      "type_id": "Inductor"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-d",
-      "pattern": "^D[0-9?]*$",
-      "priority": 0,
-      "type_id": "Diode"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-led",
-      "pattern": "^(LE|LED)[0-9?]*$",
-      "priority": 0,
-      "type_id": "LED"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-sw",
-      "pattern": "^SW[0-9?]*$",
-      "priority": 0,
-      "type_id": "Switch"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-fb",
-      "pattern": "^FB[0-9?]*$",
-      "priority": 0,
-      "type_id": "FerriteBead"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-jp",
-      "pattern": "^JP[0-9?]*$",
-      "priority": 0,
-      "type_id": "Jumper"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-tp",
-      "pattern": "^TP[0-9?]*$",
-      "priority": 0,
-      "type_id": "TestPoint"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-vr",
-      "pattern": "^VR[0-9?]*$",
-      "priority": 0,
-      "type_id": "VoltageRegulator"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-q",
-      "pattern": "^Q[0-9?]*$",
-      "priority": 0,
-      "type_id": "Transistor"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-j",
-      "pattern": "^J[0-9?]*$",
-      "priority": 0,
-      "type_id": "Connector"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-xy",
-      "pattern": "^(X|Y)[0-9?]*$",
-      "priority": 0,
-      "type_id": "Crystal"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-f",
-      "pattern": "^F[0-9?]*$",
-      "priority": 0,
-      "type_id": "Fuse"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-k",
-      "pattern": "^K[0-9?]*$",
-      "priority": 0,
-      "type_id": "Relay"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-t",
-      "pattern": "^T[0-9?]*$",
-      "priority": 0,
-      "type_id": "Transformer"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-h",
-      "pattern": "^H[0-9?]*$",
-      "priority": 0,
-      "type_id": "MountingHole"
-    }
-  ],
-  "schema_version": 1
-}
-)JSON";
-
 }  // namespace
 
 // ---------------- 文件读取：只有「确实不存在」才允许走种子 ----------------
@@ -440,7 +276,7 @@ ConfigFileReadResult read_matching_config_file(const std::string& path)
 {
     ConfigFileReadResult result;
     std::error_code error;
-    const auto status = std::filesystem::status(path, error);
+    auto status = std::filesystem::symlink_status(path, error);
     if ((!error && status.type() == std::filesystem::file_type::not_found) ||
         error == std::errc::no_such_file_or_directory)
     {
@@ -451,6 +287,15 @@ ConfigFileReadResult read_matching_config_file(const std::string& path)
     {
         result.detail = "cannot inspect the path: " + error.message();
         return result;
+    }
+    if (std::filesystem::is_symlink(status))
+    {
+        status = std::filesystem::status(path, error);
+        if (error)
+        {
+            result.detail = "cannot read the symlink target: " + error.message();
+            return result;
+        }
     }
     if (status.type() != std::filesystem::file_type::regular)
     {
@@ -494,6 +339,10 @@ std::optional<MatchField> parse_match_field(std::string_view text)
         return MatchField::Model;
     if (text == "reference")
         return MatchField::Reference;
+    if (text == "description")
+        return MatchField::Description;
+    if (text == "keywords")
+        return MatchField::Keywords;
     return std::nullopt;
 }
 
@@ -509,8 +358,12 @@ const char* match_field_name(MatchField field)
             return "model";
         case MatchField::Reference:
             return "reference";
+        case MatchField::Description:
+            return "description";
+        case MatchField::Keywords:
+            return "keywords";
     }
-    // 校验已经保证只有上面四种取值；万一将来漏改，也绝不再把未知枚举悄悄写成 reference。
+    // 校验已经保证只有上面六种取值；万一将来漏改，也绝不再把未知枚举悄悄写成 reference。
     return "unknown";
 }
 
@@ -542,8 +395,10 @@ MatchSample MatchSample::from_symbol(const core::Symbol& symbol)
     sample.name = symbol.name();
     sample.value = symbol.default_value();
     sample.model = symbol.mpn();
-    // reference 只读实际属性：缺失就是没有这个字段，不从 prefix/名字补出来
+    // reference / keywords 只读实际属性：缺失就是没有这个字段，不从 prefix/名字补出来
     sample.reference = symbol.property("reference");
+    sample.description = symbol.description();
+    sample.keywords = symbol.property("keywords");
     return sample;
 }
 
@@ -559,6 +414,10 @@ const std::string* MatchSample::field(MatchField which) const
             return model ? &*model : nullptr;
         case MatchField::Reference:
             return reference ? &*reference : nullptr;
+        case MatchField::Description:
+            return description ? &*description : nullptr;
+        case MatchField::Keywords:
+            return keywords ? &*keywords : nullptr;
     }
     return nullptr;
 }
@@ -584,8 +443,9 @@ Decision MatchingSnapshot::evaluate(const MatchSample& sample) const
     Decision decision;
 
     // 容量保护：任一个待匹配字段超长就整体拒绝，绝不截断后去匹配。
-    constexpr MatchField kFields[] = {MatchField::Name, MatchField::Value, MatchField::Model,
-                                      MatchField::Reference};
+    constexpr MatchField kFields[] = {MatchField::Name,      MatchField::Value,
+                                      MatchField::Model,     MatchField::Reference,
+                                      MatchField::Description, MatchField::Keywords};
     for (MatchField field : kFields)
     {
         const std::string* text = sample.field(field);
@@ -837,11 +697,6 @@ std::string matching_config_to_json(const MatchingConfig& config)
     return root.dump(2);
 }
 
-std::string default_matching_config_json()
-{
-    return std::string(kDefaultMatchingConfigJson);
-}
-
 // ---------------- 编译 ----------------
 
 bool registry_has_component_type(const std::string& type_id)
@@ -925,7 +780,7 @@ TypeMatchingStore& TypeMatchingStore::instance()
     return store;
 }
 
-util::Result<void> TypeMatchingStore::load(const std::string& path)
+util::Result<void> TypeMatchingStore::load(const std::string& path, const std::string& seed_path)
 {
     // 1) 进锁只捕获当前发布代次，立刻放锁：读取在锁外完成（不把 I/O 关进锁里）。
     //    已有 load_error 不阻止 reload —— 重新 load 正是恢复错误状态的路径。
@@ -938,20 +793,21 @@ util::Result<void> TypeMatchingStore::load(const std::string& path)
     // 2) 锁外调用读取器：注入的读取器必须自己先调用生产读取器，不能另写一套语义；
     //    没注入时直接用生产默认读取器。读取器抛出的 std::exception 就是这次读取失败，
     //    在这里就地转成失败结果，但不发布任何状态 —— 回锁后先核代次。
-    ConfigFileReadResult read;
-    try
-    {
-        if (read_file_)
-            read = read_file_(path);
-        else
-            read = read_matching_config_file(path);
-    }
-    catch (const std::exception& error)
-    {
-        read = ConfigFileReadResult{};
-        read.status = ConfigFileReadStatus::Failed;
-        read.detail = std::string("the reader threw: ") + error.what();
-    }
+    const auto read_config = [&](const std::string& source) -> ConfigFileReadResult {
+        try
+        {
+            return read_file_ ? read_file_(source) : read_matching_config_file(source);
+        }
+        catch (const std::exception& error)
+        {
+            return {ConfigFileReadStatus::Failed, {}, std::string("the reader threw: ") + error.what()};
+        }
+    };
+    auto read = read_config(path);
+    const bool fallback = read.status == ConfigFileReadStatus::Missing && !seed_path.empty();
+    const auto& source = fallback ? seed_path : path;
+    if (fallback)
+        read = read_config(source);
 
     // 3) 回锁先核代次：读取期间有更新的状态发布（成功 save、被接受的成功/失败 load）时，
     //    这份读取已经过期 —— 不编译、不记错误、不清错误、不重绑路径、不发布快照，
@@ -963,14 +819,16 @@ util::Result<void> TypeMatchingStore::load(const std::string& path)
     if (generation_ == std::numeric_limits<std::uint64_t>::max())
         return std::unexpected(generation_exhausted_error());
 
-    if (read.status == ConfigFileReadStatus::Failed)
+    if (read.status != ConfigFileReadStatus::Ok)
     {
         // 目录 / 权限 / 读取中断：保留当前快照与保存绑定，只记录错误。
         // 字符串和完整错误结果都在发布前准备好（两者都可能分配），发布只用
         // noexcept 的 swap / ++，避免仓储已进入坏状态、代次已推进后才构造错误。
         // 具名返回的 NRVO 非强制，Error 也只有复制（无 noexcept move）：
         // 不保证任意 OOM 都能以 Result 返回，只保证这里的已知构造发生在提交之前。
-        std::string next_error = "cannot read matching config " + path + ": " + read.detail;
+        std::string next_error = std::string(fallback ? "cannot read matching seed " : "cannot read matching config ")
+                                 + source + ": " + (read.status == ConfigFileReadStatus::Missing
+                                     ? "file does not exist" : read.detail);
         util::Result<void> failure =
             std::unexpected(util::Error::make<util::Error::Kind::IoError>(next_error));
         load_error_.swap(next_error);
@@ -978,17 +836,15 @@ util::Result<void> TypeMatchingStore::load(const std::string& path)
         return failure;
     }
 
-    const bool missing = read.status == ConfigFileReadStatus::Missing;
-    const std::string text = missing ? default_matching_config_json() : read.bytes;
-    auto compiled = compile_matching_config(text, type_exists_);
+    auto compiled = compile_matching_config(read.bytes, type_exists_);
     if (!compiled)
     {
         // 坏内容不发布、不绑定：下一次普通保存不会覆盖用户原本的文件。
         // 同样的失败再次完成也照样发布（错误字符串会一模一样），代次照常推进。
         // 与读失败分支同样：错误文本、Error 和结果对象全部先于状态提交构造。
         std::string next_error =
-            missing ? "default matching seed rejected: " + compiled.error().format_message()
-                    : "matching config rejected " + path + ": " + compiled.error().format_message();
+            std::string(fallback ? "default matching seed rejected: " : "matching config rejected ")
+            + source + ": " + compiled.error().format_message();
         util::Result<void> failure =
             std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(next_error));
         load_error_.swap(next_error);

@@ -50,9 +50,28 @@ enum class ComponentType {
     Phototransistor,
     TRIAC,
     SCR,
+    PowerManagement,
+    Sensor,
+    Interface,
+    Isolator,
+    Driver,
+    DataConverter,
+    AnalogSwitch,
+    AnalogIC,
+    RF,
+    Filter,
+    AudioVideo,
+    Display,
+    Timer,
+    Processor,
+    Motor,
+    Battery,
+    PowerSymbol,
+    Mechanical,
+    Graphic,
+    Simulation,
     Unknown,
 };
-
 
 // ============================================================
 // Value types

@@ -426,15 +426,19 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
                  touch_heartbeat();
                  json j;
                  j["ok"] = true;
-                 // 心跳不能被长事务拖住：限时取会话，拿不到就只回存活
-                 if (auto session = db_->try_session(std::chrono::milliseconds(250)))
+                 const auto counts = status_counts_.read(*db_);
+                 if (!counts)
                  {
-                     storage::SymbolRepository sr(*session);
-                     j["symbols"] = sr.count();
-                     storage::FootprintRepository fr(*session);
-                     j["footprints"] = fr.count();
-                     j["instance_id"] = storage::Database::instance_id();
-                     j["data_revision"] = db_->data_version();
+                     j["ok"] = false;
+                     j["error"] = counts.error().format_message();
+                 }
+                 else if (*counts)
+                 {
+                     const auto& snapshot = **counts;
+                     j["instance_id"] = snapshot.instance_id;
+                     j["data_revision"] = snapshot.data_revision;
+                     j["symbols"] = snapshot.symbols;
+                     j["footprints"] = snapshot.footprints;
                  }
                  else
                  {
@@ -473,11 +477,13 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
     // ---- Classify / Check / Automatch (need Database*) ----
     const auto matching_context = configured_type_matching_context(*db_, type_matching_);
     srv_->Post("/api/classify",
-              [matching_context](const httplib::Request&, httplib::Response& r)
+              [matching_context](const httplib::Request& req, httplib::Response& r)
               {
-                  auto j = matching_context ? type_matching_classify(*matching_context)
+                  auto body = type_matching_parse_request_body(req.body.empty() ? "{}" : req.body);
+                  auto j = !body ? type_matching_error(body.error().format_message())
+                      : matching_context ? type_matching_classify(*matching_context, *body)
                       : type_matching_error(matching_context.error().format_message());
-                  if (j.value("ok", false) && j.contains("summary") &&
+                  if (j.contains("summary") &&
                       j["summary"].value("type_updated", 0) > 0)
                       services::note_successful_edit();
                   r.set_content(j.dump(), "application/json");

@@ -10,7 +10,7 @@
 namespace kforge::classifier {
 
 // ============================================================
-// 匹配引擎适配层：正则引擎收敛在这一个模块里，核心（type_matching）不直接碰它的头/API。
+// 匹配引擎适配层：正则引擎模块，核心（type_matching）不直接碰它的头/API。
 //
 // 方言与字节语义（API/README 必须保持一致的说法）：
 //   * 语法是 PCRE2，不是 ECMAScript/JavaScript —— 本模块不做语法翻译，也不假装等价。
@@ -25,7 +25,7 @@ namespace kforge::classifier {
 //   * case_sensitive=false 走 PCRE2_CASELESS，只做 ASCII 大小写折叠；不承诺 Unicode 折叠。
 //   * 不启用 JIT，也不设置任何 JIT 相关选项。
 //
-// 工作量限制（不是墙钟超时，也不是「所有内部指令」的计数）：
+// 工作量限制：
 //   * 编译时打开 PCRE2_AUTO_CALLOUT；一次 RegexSession 的 callout 计数在所有规则、
 //     所有起点上共享，达到上限后回调返回负值中止整次匹配 —— 是显式的超限结果，
 //     不会被当成普通的不匹配。PCRE2 自己的优化会跳过一部分 callout，所以这个计数是
@@ -46,7 +46,7 @@ inline constexpr std::uint32_t kRegexHeapLimitKib = 1024;
 /// 编译期的括号嵌套上限。
 inline constexpr std::uint32_t kRegexParensNestLimit = 256;
 
-enum class RegexOutcome
+enum class RegexOutcome :std::uint8_t
 {
     Matched,        // 命中
     NoMatch,        // 普通不匹配（只有 PCRE2_ERROR_NOMATCH 会走到这里）

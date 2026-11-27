@@ -1865,6 +1865,14 @@ button:disabled { cursor: default; }
 .center-page-surface.types-page { display: flex; flex-direction: column; }
 .types-page .rules-list { flex: 1; min-height: 0; max-height: none; }
 .types-search { width: min(100%, 320px); margin: 0 0 10px; }
+.matching-entry-grid > label { min-width: 0; }
+.matching-rule-summary { display: flex; gap: 8px; align-items: center; width: 100%; text-align: left; }
+.matching-rule-summary code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.matching-rule-filters, .matching-rule-pages { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.matching-rule-filters input { min-width: 120px; flex: 1; }
+.matching-rule-pages { justify-content: center; align-items: center; }
+.matching-db-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 8px; }
+.matching-db-scope select { min-width: 0; max-width: 100%; }
 .rule-item {
   display: flex;
   align-items: center;

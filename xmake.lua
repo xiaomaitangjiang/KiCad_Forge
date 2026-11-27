@@ -282,6 +282,7 @@ target_end()
 
 target("test_service_startup")
     set_kind("binary")
+    add_defines('KFORGE_TEST_PROJECT_ROOT="' .. string.gsub(os.projectdir(), "\\", "/") .. '"')
     add_files("tests/cpp/test_service_startup.cpp")
     storage_test_sources()
     register_test()

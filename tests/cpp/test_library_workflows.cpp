@@ -27,12 +27,14 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <expected>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -125,7 +127,7 @@ struct LibraryFixture
         // 完整内置元件表显式来自内存：默认种子引用的类型必须在案，
         // 不依赖前序用例或用户数据目录里的注册表状态（RegistrySnapshot 负责还原）。
         u04a_load_full_registry();
-        write(matching_config, classifier::default_matching_config_json());
+        write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
         REQUIRE(matching_store.load(matching_config.string()).has_value());
         REQUIRE(matching_store.acquire_business_snapshot().has_value());
         auto opened = storage::Database::open(temp.path() / "test.db");
@@ -10939,7 +10941,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
                                  "WHERE id = 'u04-b2-health-first'") == op1_json);
 
     // ---- 5. 恢复配置：重试同 op（红：旧错误提交只能被回放，replayed=true） ----
-    write(matching_config, classifier::default_matching_config_json());
+    write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
     auto healed = matching_store.load(matching_config.string());
     if (!healed)
         MESSAGE("config restore load failed: ", healed.error().format_message());
@@ -11502,6 +11504,39 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A oversized source fields are refused instea
     CHECK(snapshot->evaluate(other).status == MatchStatus::InputTooLong);
 }
 
+TEST_CASE_FIXTURE(U04AFixture, "Matching seed is read only when the user config is missing")
+{
+    const auto seed = temp.path() / "seed.json";
+    const auto good = u04a_config(nlohmann::json::array(), nlohmann::json::array(), 3);
+    TypeMatchingStore store;
+    CHECK_FALSE(store.load(config.string(), seed.string()).has_value());
+    CHECK(store.load_error().find(seed.string()) != std::string::npos);
+    CHECK_FALSE(store.current());
+
+    write(seed, "{broken");
+    CHECK_FALSE(store.load(config.string(), seed.string()).has_value());
+    CHECK(store.load_error().find(seed.string()) != std::string::npos);
+    write(seed, good);
+    REQUIRE(store.load(config.string(), seed.string()).has_value());
+    CHECK_FALSE(fs::exists(config));
+
+    write(config, "{broken user config");
+    CHECK_FALSE(store.load(config.string(), seed.string()).has_value());
+    CHECK(store.load_error().find(config.string()) != std::string::npos);
+    REQUIRE(store.current());
+    CHECK(store.current()->revision() == 3);
+    CHECK_FALSE(store.acquire_business_snapshot().has_value());
+
+    fs::remove(config);
+    REQUIRE(store.load(config.string(), seed.string()).has_value());
+    REQUIRE(store.save(store.current()->config(), 3).has_value());
+    CHECK(read(seed) == good);
+    fs::remove(seed);
+    TypeMatchingStore reopened;
+    REQUIRE(reopened.load(config.string(), seed.string()).has_value());
+    CHECK(reopened.current()->revision() == 4);
+}
+
 TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable seed and binds the save target")
 {
     TypeMatchingStore store;
@@ -11509,7 +11544,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable see
     CHECK(store.load_error().empty());
     CHECK_FALSE(fs::exists(config));  // 缺文件：加载不写盘
 
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(store.load_error().empty());
     CHECK(store.has_snapshot());
     CHECK(store.path() == config.string());
@@ -11519,11 +11554,21 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable see
     REQUIRE(snapshot != nullptr);
     CHECK(snapshot->revision() == 0);
 
-    // 种子就是分发的那份可编辑位号规则：没有任何私有隐藏映射
+    // 种子就是分发的那份可编辑分类规则：没有任何私有隐藏映射
     const std::vector<std::string> expected_types = {
-        "Capacitor", "Connector", "Crystal",     "Diode",        "FerriteBead",    "Fuse",
-        "Inductor",  "Jumper",    "LED",         "MountingHole", "Relay",          "Resistor",
-        "Switch",    "TestPoint", "Transformer", "Transistor",   "VoltageRegulator"};
+        "AnalogIC",        "AnalogSwitch",  "AudioVideo",      "Battery",
+        "Capacitor",       "Comparator",    "Connector",       "Crystal",
+        "DataConverter",   "Diode",         "Display",         "Driver",
+        "FPGA",            "FerriteBead",   "Filter",          "Fuse",
+        "Graphic",         "Inductor",      "Interface",       "Isolator",
+        "JFET",            "Jumper",        "LED",             "LogicGate",
+        "MOSFET",          "Mechanical",    "Memory",          "Microcontroller",
+        "Motor",           "MountingHole",  "OpAmp",           "Oscillator",
+        "Photodiode",      "Phototransistor","PowerManagement","PowerSymbol",
+        "Processor",       "RF",            "Relay",           "Resistor",
+        "SCR",             "Sensor",        "Simulation",      "Switch",
+        "TRIAC",           "TestPoint",     "Thermistor",      "Timer",
+        "Transformer",     "Transistor",    "Varistor",        "VoltageRegulator"};
     CHECK(snapshot->referenced_type_ids() == expected_types);
 
     auto classify = [&](const std::string& reference)
@@ -11601,7 +11646,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable see
 TEST_CASE_FIXTURE(U04AFixture, "U04-A a failed save keeps the file bytes and the published snapshot")
 {
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const std::string good = u04a_config(
         nlohmann::json::array({u04a_rule("r", "reference", "^R", "Resistor")}), nlohmann::json::array(), 0);
     REQUIRE(store.save(good, 0).has_value());
@@ -11669,7 +11714,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a failed save keeps the file bytes and the
 TEST_CASE_FIXTURE(U04AFixture, "U04-A a bound target that is no longer a regular file fails the save")
 {
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store
                 .save(u04a_config(nlohmann::json::array({u04a_rule("r", "reference", "^R", "Resistor")}),
                                   nlohmann::json::array(), 0),
@@ -11698,7 +11743,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a bad file is never silently replaced by t
     // 初始就是坏文件：没有快照、没有绑定目标、错误明确，普通保存被拒
     write(config, "{ not json");
     TypeMatchingStore store;
-    auto first = store.load(config.string());
+    auto first = store.load(config.string(), u04a_project_seed_path().string());
     REQUIRE_FALSE(first.has_value());
     MESSAGE("initial load error: ", first.error().format_message());
     CHECK(store.load_error().find("invalid JSON") != std::string::npos);
@@ -11711,7 +11756,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a bad file is never silently replaced by t
     const std::string good = u04a_config(
         nlohmann::json::array({u04a_rule("only-r", "reference", "^R", "Resistor")}), nlohmann::json::array(), 3);
     write(config, good);
-    auto recovered = store.load(config.string());
+    auto recovered = store.load(config.string(), u04a_project_seed_path().string());
     if (!recovered)
         MESSAGE("reload failed: ", recovered.error().format_message());
     REQUIRE(recovered.has_value());
@@ -11725,7 +11770,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a bad file is never silently replaced by t
     REQUIRE(published != nullptr);
     write(config,
           u04a_config(nlohmann::json::array({u04a_rule("x", "reference", "^R", "custom:not-registered")})));
-    auto rejected = store.load(config.string());
+    auto rejected = store.load(config.string(), u04a_project_seed_path().string());
     REQUIRE_FALSE(rejected.has_value());
     MESSAGE("reload rejection: ", rejected.error().format_message());
     CHECK(store.load_error().find("not a loaded component type") != std::string::npos);
@@ -11739,7 +11784,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a bad file is never silently replaced by t
 
     // 再次修好并重载：错误清除，保存重新可用
     write(config, good);
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(store.load_error().empty());
     CHECK(store.acquire_reference_guard().has_value());
     auto saved = store.save(good, 3);
@@ -11786,10 +11831,10 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A type references are checked against the lo
     // 缺文件时的默认种子引用了一堆不在表里的类型：明确报缺失 ID，不静默过滤种子规则，
     // 也不把路径绑成保存目标 —— 普通保存不会把种子写到用户文件上
     TypeMatchingStore store;
-    auto loaded = store.load(config.string());
+    auto loaded = store.load(config.string(), u04a_project_seed_path().string());
     REQUIRE_FALSE(loaded.has_value());
     MESSAGE("seed rejection: ", loaded.error().format_message());
-    CHECK(store.load_error().find("Capacitor") != std::string::npos);
+    CHECK(store.load_error().find("Simulation") != std::string::npos);
     CHECK_FALSE(store.has_snapshot());
     CHECK(store.path().empty());
     CHECK_FALSE(store.save(u04a_config(nlohmann::json::array(), nlohmann::json::array(), 0), 0).has_value());
@@ -11797,7 +11842,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A type references are checked against the lo
 
     // 用户恢复/注册缺失类型之后再加载同一个路径就恢复：错误可见，但不是死局
     u04a_load_full_registry();
-    auto recovered = store.load(config.string());
+    auto recovered = store.load(config.string(), u04a_project_seed_path().string());
     if (!recovered)
         MESSAGE("reload after registry repair failed: ", recovered.error().format_message());
     REQUIRE(recovered.has_value());
@@ -11817,7 +11862,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A the revision limit refuses to wrap around"
     write(config, at_limit);
 
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(store.current()->revision() == maximum);
 
     const std::string before = read(config);
@@ -11847,7 +11892,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a held snapshot keeps its type references 
     CHECK(selector.starts_with("custom:"));
 
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const std::string first = u04a_config(
         nlohmann::json::array({u04a_rule("selector", "name", "^SPECIAL_", selector),
                                u04a_rule("off", "reference", "^C", "Capacitor", 0, false)}),
@@ -11904,7 +11949,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a held snapshot keeps its type references 
 
     // 后来坏掉的加载：guard 必须报错，不能把未知配置当成 0 引用
     write(config, "{ broken");
-    REQUIRE_FALSE(store.load(config.string()).has_value());
+    REQUIRE_FALSE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK_FALSE(store.acquire_reference_guard().has_value());
 
     // 一开始就是坏文件时同样拒绝
@@ -11974,7 +12019,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a DTO whose field is not one of the four k
     {
         candidate.revision = 1;  // 与仓储当前 revision 一致：唯一缺陷就是 field
         TypeMatchingStore store;
-        REQUIRE(store.load(target.string()).has_value());
+        REQUIRE(store.load(target.string(), u04a_project_seed_path().string()).has_value());
         const std::string baseline =
             u04a_config(nlohmann::json::array({u04a_rule("only-r", "reference", "^R[0-9?]*$", "Resistor")}),
                         nlohmann::json::array(), 0);
@@ -12011,7 +12056,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A exception only type references are protect
     CHECK(enabled_only != disabled_only);
 
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store
                 .save(u04a_config(nlohmann::json::array({u04a_rule("r", "reference", "^R[0-9?]*$", "Resistor")}),
                                   nlohmann::json::array(
@@ -12087,7 +12132,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A repeated snapshot leases expire on their o
     const std::string custom = *added;
 
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store
                 .save(u04a_config(nlohmann::json::array({u04a_rule("custom", "name", "^ONLY_", custom)}),
                                   nlohmann::json::array(), 0),
@@ -12178,7 +12223,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A business snapshot acquisition is atomic wi
                                u04a_rule("off", "reference", "^C", "Capacitor", 0, false)}),
         nlohmann::json::array({u04a_exception("off-exception", "name", "KEY", "Capacitor", false)}), 0);
     write(config, first);
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     auto lease = store.acquire_business_snapshot();
     if (!lease)
         MESSAGE("business acquisition failed: ", lease.error().format_message());
@@ -12205,7 +12250,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A business snapshot acquisition is atomic wi
     // 坏 reload：current 仍只读展示最后有效内容，但业务领取必须拒绝 ——
     // 坏/未知配置不能靠「还有旧快照」继续跑业务，也不能当成 0 引用放行
     write(config, "{ broken");
-    REQUIRE_FALSE(store.load(config.string()).has_value());
+    REQUIRE_FALSE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK_FALSE(store.load_error().empty());
     REQUIRE(store.current() != nullptr);
     CHECK(store.current()->revision() == 1);
@@ -12219,7 +12264,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A business snapshot acquisition is atomic wi
     write(config,
           u04a_config(nlohmann::json::array({u04a_rule("only-r", "reference", "^R", "Resistor")}),
                       nlohmann::json::array(), 1));
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(store.load_error().empty());
     auto recovered = store.acquire_business_snapshot();
     if (!recovered)
@@ -12262,8 +12307,8 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A an explicitly empty read function falls ba
     TypeMatchingStore plain;
 
     // 缺文件：两边都安装同一份内存种子并绑定同一个保存目标
-    REQUIRE(fallback.load(config.string()).has_value());
-    REQUIRE(plain.load(config.string()).has_value());
+    REQUIRE(fallback.load(config.string(), u04a_project_seed_path().string()).has_value());
+    REQUIRE(plain.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(fallback.load_error().empty());
     CHECK(fallback.path() == config.string());
     CHECK(plain.path() == config.string());
@@ -12717,40 +12762,22 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A capacity is counted in utf-8 bytes and eac
     CHECK(too_many_exceptions.error().message().find("too many exceptions") != std::string::npos);
 }
 
-TEST_CASE_FIXTURE(U04AFixture, "U04-A the distributed seed file is the same editable config as the built-in default")
+TEST_CASE_FIXTURE(U04AFixture, "Distributed matching seed loads through the store and uses generic fields")
 {
-    // 只读项目里的分发种子：路径由编译期项目根唯一确定；找不到就明确失败，
-    // 不静默跳过，也不碰用户数据目录。
     const fs::path seed = u04a_project_seed_path();
-    if (seed.empty())
-        MESSAGE("distributed seed not found under ", KFORGE_TEST_PROJECT_ROOT);
     REQUIRE_FALSE(seed.empty());
-    MESSAGE("distributed seed: ", seed.string());
-    CHECK(seed.parent_path().filename() == "config");
-    CHECK(seed.filename() == "component_type_matching.json");
-
-    auto from_file = classifier::parse_matching_config_json(read(seed));
-    if (!from_file)
-        MESSAGE("distributed seed rejected: ", from_file.error().format_message());
-    REQUIRE(from_file.has_value());
-    const auto from_default = classifier::parse_matching_config_json(
-        classifier::default_matching_config_json());
-    REQUIRE(from_default.has_value());
-
-    // 规范序列化逐字节相同 = 同一份可编辑配置，没有隐藏的第二套映射
-    CHECK(classifier::matching_config_to_json(*from_file) ==
-          classifier::matching_config_to_json(*from_default));
-    CHECK(from_file->rules.size() == from_default->rules.size());
-    CHECK(from_file->exceptions.size() == from_default->exceptions.size());
-
-    // 分发文件也必须能被真实仓储装进快照（引用的类型都在完整注册表里）
     TypeMatchingStore store;
-    REQUIRE(store.load(seed.string()).has_value());
-    CHECK(store.load_error().empty());
+    REQUIRE(store.load(config.string(), seed.string()).has_value());
+    CHECK_FALSE(fs::exists(config));
     CHECK(store.current()->revision() == 0);
-    const auto default_snapshot = u04a_snapshot(classifier::default_matching_config_json());
-    CHECK(store.current()->referenced_type_ids() == default_snapshot->referenced_type_ids());
     CHECK_FALSE(store.current()->referenced_type_ids().empty());
+    for (const auto& rule : store.current()->config().rules)
+    {
+        CAPTURE(rule.id);
+        CHECK((rule.field == classifier::MatchField::Reference ||
+               rule.field == classifier::MatchField::Description ||
+               rule.field == classifier::MatchField::Keywords));
+    }
     MatchSample sample;
     sample.reference = "R?";
     CHECK(store.current()->evaluate(sample).type_id == "Resistor");
@@ -12780,7 +12807,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A the distributed seed file is the same edit
 TEST_CASE_FIXTURE(U04AFixture, "U04-A a serialization failure is a save error and publishes nothing")
 {
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const std::string baseline = u04a_config(
         nlohmann::json::array({u04a_rule("only-r", "reference", "^R[0-9?]*$", "Resistor")}),
         nlohmann::json::array(), 0);
@@ -12828,7 +12855,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A load-race a stale good read must not roll 
 
     ReadGate gate;
     TypeMatchingStore store(classifier::registry_has_component_type, u04a_gated_reader());
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store.current() != nullptr);
     CHECK(store.current()->revision() == 1);
 
@@ -12879,7 +12906,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A load-race a stale failed read must not ove
 
     ReadGate gate;
     TypeMatchingStore store(classifier::registry_has_component_type, u04a_gated_reader());
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store.current() != nullptr);
 
     // 磁盘换成坏内容：旧读取拿到的就是这份真实的坏字节，然后停在锁外
@@ -12927,7 +12954,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A load-race a stale good read must not clear
     ReadGate crossing_gate;
     ReadGate after_failure_gate;
     TypeMatchingStore store(classifier::registry_has_component_type, u04a_gated_reader());
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const auto published = store.current();
     REQUIRE(published != nullptr);
 
@@ -12984,7 +13011,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A load-race a failed save does not make an i
 
     ReadGate gate;
     TypeMatchingStore store(classifier::registry_has_component_type, u04a_gated_reader());
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const std::string before = read(config);
     const auto published = store.current();
     REQUIRE(published != nullptr);
@@ -13220,7 +13247,10 @@ struct U04B1Library
 // 回调里不执行 SQL、不碰应用 Database/session、不抛异常；所有清理走 RAII。
 struct U04B1SourceRace
 {
+    enum class TracePoint { BeforeWrite, AfterReadPage };
+
     storage::Database& db;
+    TracePoint point;
     fs::path db_path;
     std::string worker_sql;
     sqlite3* main_handle = nullptr;
@@ -13243,22 +13273,27 @@ struct U04B1SourceRace
 
     static int on_trace(unsigned mask, void* context, void* stmt_ptr, void* expanded)
     {
-        if ((mask & SQLITE_TRACE_STMT) == 0 || context == nullptr)
+        if (context == nullptr)
             return 0;
         auto* self = static_cast<U04B1SourceRace*>(context);
+        const bool reading = self->point == TracePoint::AfterReadPage;
+        if ((mask & (reading ? SQLITE_TRACE_PROFILE : SQLITE_TRACE_STMT)) == 0)
+            return 0;
         try
         {
             // 语句原文：sqlite3_sql 给原始 SQL；sqlite3_exec 的展开文本作为兜底
             const char* text =
                 stmt_ptr ? sqlite3_sql(static_cast<sqlite3_stmt*>(stmt_ptr)) : nullptr;
-            if (text == nullptr)
+            if (text == nullptr && !reading)
                 text = static_cast<const char*>(expanded);
             if (text == nullptr)
                 return 0;
             std::unique_lock lock(self->mutex);
             if (!self->armed)
                 return 0;
-            if (std::string_view(text).find("BEGIN IMMEDIATE") == std::string_view::npos)
+            const auto marker = reading ? " IN ('', 'Unknown') ORDER BY s.name, s.id LIMIT"
+                                        : "BEGIN IMMEDIATE";
+            if (std::string_view(text).find(marker) == std::string_view::npos)
                 return 0;
             self->armed = false;
             self->begin_seen = true;
@@ -13275,13 +13310,15 @@ struct U04B1SourceRace
         return 0;
     }
 
-    U04B1SourceRace(storage::Database& database, const fs::path& path, std::string sql)
-        : db(database), db_path(path), worker_sql(std::move(sql))
+    U04B1SourceRace(storage::Database& database, const fs::path& path, std::string sql,
+                    TracePoint trace_point = TracePoint::BeforeWrite)
+        : db(database), point(trace_point), db_path(path), worker_sql(std::move(sql))
     {
         {
             auto session = db.session();   // 只借连接装 trace，随即释放（不跨线程用）
             main_handle = session.handle();
-            REQUIRE(sqlite3_trace_v2(main_handle, SQLITE_TRACE_STMT, &U04B1SourceRace::on_trace,
+            const auto trace = point == TracePoint::AfterReadPage ? SQLITE_TRACE_PROFILE : SQLITE_TRACE_STMT;
+            REQUIRE(sqlite3_trace_v2(main_handle, trace, &U04B1SourceRace::on_trace,
                                      this) == SQLITE_OK);
         }
         try
@@ -13363,6 +13400,9 @@ struct U04B1SourceRace
                     error = raw_error ? std::string(raw_error) : sqlite3_errmsg(conn);
             }
         }
+        // The second connection bypasses the primary connection's temporary
+        // revision triggers. Publish its commit as a host-visible test revision.
+        if (ok && point == TracePoint::AfterReadPage) db.bump_data_version();
         {
             std::lock_guard lock(mutex);
             worker_ok = ok;
@@ -13691,7 +13731,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a bad matching config blocks classific
     CHECK(fix02_stored_type(*db, symbol_id) == "Unknown");
 
     // 修复文件并 reload 后，同一个 service 恢复正常分类
-    write(matching_config, classifier::default_matching_config_json());
+    write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
     REQUIRE(matching_store.load(matching_config.string()).has_value());
     REQUIRE(matching_store.acquire_business_snapshot().has_value());
     auto fixed = service.classify_all();
@@ -13772,7 +13812,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a bad matching config blocks ordinary 
     }
 
     // 修复配置 reload：完全相同的源、不改 mtime 也要能重试成功
-    write(matching_config, classifier::default_matching_config_json());
+    write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
     REQUIRE(matching_store.load(matching_config.string()).has_value());
     services::ImportPipeline retry(*db, nullptr, false, &matching_store);
     auto retried = retry | services::symbols_from{lib.symbol_dir.string(), ""} | services::execute;
@@ -13818,6 +13858,18 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a concurrent source change is not over
         plan_sql = "UPDATE symbols SET mpn = 'm2'";
         plan_expect_field = "model";
         plan_expect_value = "m2";
+    }
+    SUBCASE("description")
+    {
+        plan_sql = "UPDATE symbols SET description = 'Precision OpAmp'";
+        plan_expect_field = "description";
+        plan_expect_value = "Precision OpAmp";
+    }
+    SUBCASE("keywords")
+    {
+        plan_sql = "UPDATE symbols SET properties_json = json_set(properties_json, '$.keywords', 'opamp')";
+        plan_expect_field = "keywords";
+        plan_expect_value = "opamp";
     }
     SUBCASE("missing reference becomes explicit empty")
     {
@@ -13889,8 +13941,12 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a concurrent source change is not over
         CHECK(after.name() == plan_expect_value);
     else if (plan_expect_field == "value")
         CHECK(after.default_value() == plan_expect_value);
-    else
+    else if (plan_expect_field == "model")
         CHECK(after.mpn() == plan_expect_value);
+    else if (plan_expect_field == "description")
+        CHECK(after.description() == plan_expect_value);
+    else
+        CHECK(after.property("keywords") == std::optional<std::string>(plan_expect_value));
     CHECK(after.component_type_id == "Unknown");       // 红：当前写 Resistor
 
     REQUIRE(summary.has_value());
@@ -14632,16 +14688,16 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
 {
     enum class Plan
     {
-        Description,
+        Datasheet,
         Properties,
         KnownBuiltin,
         KnownCustom,
         KnownRaw,
         Deleted,
     };
-    Plan plan = Plan::Description;
+    Plan plan = Plan::Datasheet;
     std::string known_type;
-    SUBCASE("description and datasheet only") { plan = Plan::Description; }
+    SUBCASE("datasheet only") { plan = Plan::Datasheet; }
     SUBCASE("unrelated properties key only") { plan = Plan::Properties; }
     SUBCASE("concurrent known builtin type")
     {
@@ -14677,9 +14733,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
     std::string worker_sql;
     switch (plan)
     {
-        case Plan::Description:
+        case Plan::Datasheet:
             worker_sql =
-                "UPDATE symbols SET description = 'race-desc', datasheet = 'https://example.invalid/race'";
+                "UPDATE symbols SET datasheet = 'https://example.invalid/race'";
             break;
         case Plan::Properties:
             worker_sql = "UPDATE symbols SET properties_json = json_set(properties_json, "
@@ -14723,12 +14779,12 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
         return;
     }
 
-    if (plan == Plan::Description)
+    if (plan == Plan::Datasheet)
     {
         CHECK(summary->type_updated == 1);   // 绿：无关字段不能被当成来源变化
         CHECK(fix02_stored_type(*db, symbol_id) == "Resistor");
         const core::Symbol after = lib.read(symbol_id);
-        CHECK(after.description() == "race-desc");      // 新元数据保留
+        CHECK(after.description().empty());
         CHECK(after.datasheet() == "https://example.invalid/race");
     }
     else if (plan == Plan::Properties)
@@ -14738,10 +14794,12 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
         const core::Symbol after = lib.read(symbol_id);
         const classifier::MatchSample before_sample = classifier::MatchSample::from_symbol(before);
         const classifier::MatchSample after_sample = classifier::MatchSample::from_symbol(after);
-        CHECK(after_sample.name == before_sample.name);          // 四字段完全相等
+        CHECK(after_sample.name == before_sample.name);          // 六字段完全相等
         CHECK(after_sample.value == before_sample.value);
         CHECK(after_sample.model == before_sample.model);
         CHECK(after_sample.reference == before_sample.reference);
+        CHECK(after_sample.description == before_sample.description);
+        CHECK(after_sample.keywords == before_sample.keywords);
         REQUIRE(after.property("unrelated_key").has_value());
         CHECK(*after.property("unrelated_key") == "race-value");
     }
@@ -14750,13 +14808,14 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
         CHECK(summary->type_updated == 0);   // 绿：原值 CAS 继续有效
         CHECK(fix02_stored_type(*db, symbol_id) == known_type);
         const core::Symbol after = lib.read(symbol_id);
-        CHECK(after.description() == "race-known");     // 无关元数据保留
+        CHECK(after.description() == "race-known");     // description 是来源列但竞态前已切为 known_type
         const classifier::MatchSample before_sample = classifier::MatchSample::from_symbol(before);
         const classifier::MatchSample after_sample = classifier::MatchSample::from_symbol(after);
-        CHECK(after_sample.name == before_sample.name);          // 四输入不变
+        CHECK(after_sample.name == before_sample.name);
         CHECK(after_sample.value == before_sample.value);
         CHECK(after_sample.model == before_sample.model);
         CHECK(after_sample.reference == before_sample.reference);
+        CHECK(after_sample.keywords == before_sample.keywords);
     }
 }
 
@@ -15036,7 +15095,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a bad config force import preserves ca
         CHECK(parked_kept);   // 被拒的 force 不得消费旧快照
 
         // 修复配置 reload 后：同一来源、不改 mtime，非 force 必须按缓存跳过
-        write(matching_config, classifier::default_matching_config_json());
+        write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
         REQUIRE(matching_store.load(matching_config.string()).has_value());
         REQUIRE(matching_store.acquire_business_snapshot().has_value());
         auto resumed = manager.import_all({});
@@ -16083,7 +16142,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 bridges and the manager surface a bad 
     // 目录不存在同样是真实错误，不是「没有可导入的文件」。
     // 前提：先把配置恢复成健康状态（execute 的健康门先于目录检查，这是正确顺序，
     // 不能为了迁就夹具把目录检查挪到健康门之前）。
-    write(matching_config, classifier::default_matching_config_json());
+    write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
     REQUIRE(matching_store.load(matching_config.string()).has_value());
     REQUIRE(matching_store.acquire_business_snapshot().has_value());
     auto missing = manager.import_directory((temp.path() / "no_such_dir").string());
@@ -17735,6 +17794,29 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 apply publishes the real write status 
         CHECK(fix02_stored_type(*db, row) == "Capacitor");   // 并发写的值保留，没有被覆盖
     }
 
+    SUBCASE("a candidate moved to another symbol library is skipped at write time")
+    {
+        U04B1Library before(*db, matching_store, temp.path(), "ScopeBefore");
+        U04B1Library after(*db, matching_store, temp.path(), "ScopeAfter");
+        const auto row = before.insert(u04b1_part("U04B1WSMove", "U", std::string("U")));
+        U04B1SourceRace race(*db, db->path(),
+            "UPDATE symbols SET library_id = " + u04b1_sql_literal(after.library_id)
+            + " WHERE id = " + u04b1_sql_literal(row));
+        services::ClassificationService service(db.get(), &matching_store);
+        auto applied = service.apply_all({}, {.library_id = before.library_id});
+        race.finish_join();
+        REQUIRE(race.worker_ok);
+        REQUIRE(applied.has_value());
+        REQUIRE_FALSE(applied->error.has_value());
+        CHECK(applied->summary.type_updated == 0);
+        CHECK(applied->summary.would_update == 1);
+        CHECK(applied->summary.out_of_scope == 1);
+        CHECK(applied->summary.results.front().write_status ==
+              services::ClassificationService::WriteStatus::OutOfScope);
+        CHECK(after.read(row).library_id() == after.library_id);
+        CHECK(after.read(row).component_type_id == "Unknown");
+    }
+
     SUBCASE("a concurrently deleted row is reported as deleted")
     {
         U04B1Library lib(*db, matching_store, temp.path(), "WriteDeletedRace");
@@ -19211,7 +19293,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API sample preview preserves optional 
     const auto trimmed = api::type_matching_preview(context, {{"sample", {{"value", "10kµF"}}}});
     REQUIRE(trimmed.value("ok", false));
     CHECK(trimmed.at("status") == "unmatched");
-    for (const auto* field : {"name", "value", "model", "reference"})
+    for (const auto* field : {"name", "value", "model", "reference", "description", "keywords"})
         for (const auto& invalid : nlohmann::json::array({nullptr, 7, false}))
             u04b2_api_error(api::type_matching_preview(context,
                 {{"sample", nlohmann::json{{field, invalid}}}}));
@@ -19241,6 +19323,91 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API sample preview preserves optional 
     CHECK(u04b2_api_row(*db, id) == row_before);
     CHECK(read(lib.target) == file_before);
     u04b1_check_snapshots_equal(snapshots_before, u04b1_imported_map(*db));
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "Classification retries the entire cursor scan after a revision change")
+{
+    U04B1Library lib(*db, matching_store, temp.path(), "CursorRevision");
+    std::vector<std::string> ids;
+    for (int i = 0; i < 520; ++i)
+    {
+        char name[32];
+        std::snprintf(name, sizeof(name), "Cursor_%03d", i);
+        ids.push_back(lib.insert(u04b1_part(name, "R", std::string("R"))));
+    }
+    const auto initial_revision = db->data_version();
+    U04B1SourceRace race(*db, db->path(),
+        "BEGIN; UPDATE symbols SET name = 'Z_Renamed' WHERE id = " + u04b1_sql_literal(ids[0])
+        + "; DELETE FROM symbols WHERE id = " + u04b1_sql_literal(ids[1])
+        + "; UPDATE symbols SET component_type = 'Capacitor' WHERE id = " + u04b1_sql_literal(ids[2])
+        + "; INSERT INTO symbols(id,library_id,name,lib_id,properties_json)"
+          " VALUES('cursor-new'," + u04b1_sql_literal(lib.library_id)
+        + ",'A_New','A_New','{\"reference\":\"R\"}'); COMMIT;",
+        U04B1SourceRace::TracePoint::AfterReadPage);
+
+    services::ClassificationService service(db.get(), &matching_store);
+    auto preview = service.preview_all({}, 100, {.library_id = lib.library_id});
+    race.finish_join();
+    REQUIRE_FALSE(race.handshake_timeout);
+    REQUIRE(race.worker_ok);
+    REQUIRE(preview.has_value());
+    CHECK(preview->data_revision > initial_revision);
+    CHECK(preview->total == 520);
+    CHECK(preview->matched == 519);
+    CHECK(preview->protected_count == 1);
+    REQUIRE(preview->results.size() == 100);
+    CHECK(preview->results.front().symbol_id == "cursor-new");
+    CHECK(preview->results[1].symbol_id == ids[2]);
+    CHECK(preview->results[1].is_protected);
+    CHECK(!u04b1_detail(*preview, ids[0]));
+    CHECK(!u04b1_detail(*preview, ids[1]));
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "Classification checks registered UUID scopes and reports the committed revision")
+{
+    U04B1Library first(*db, matching_store, temp.path() / "a", "SameName");
+    U04B1Library second(*db, matching_store, temp.path() / "b", "SameName");
+    U04B1Library empty(*db, matching_store, temp.path() / "c", "Empty");
+    const auto a = first.insert(u04b1_part("SamePart", "R", std::string("R")));
+    const auto b = second.insert(u04b1_part("SamePart", "R", std::string("R")));
+    const auto protected_id = first.insert(u04b1_part("Existing", "R", std::string("R"),
+                                                     "v", "m", "LegacyType"));
+    const auto package = [&](const std::string& lib_id) {
+        auto session = db->session();
+        auto found = storage::LibraryRepository(session).find_all();
+        REQUIRE(found.has_value());
+        for (const auto& lib : *found)
+            if (lib.id == lib_id) return lib.component_library_id;
+        return std::string{};
+    };
+    const auto first_package = package(first.library_id);
+    const auto second_package = package(second.library_id);
+    REQUIRE_FALSE(first_package.empty());
+    REQUIRE(first_package != second_package);
+    api::TypeMatchingContext context(*db, matching_store, matching_config.string());
+    const auto preview = api::type_matching_preview(context, {{"component_library_id", first_package}});
+    REQUIRE(preview.value("ok", false));
+    CHECK(preview.at("summary").at("total") == 2);
+    CHECK(preview.at("summary").at("protected_count") == 1);
+    CHECK(preview.at("data_revision") == db->data_version());
+    CHECK(api::type_matching_preview(context, {{"library_id", empty.library_id}})
+              .at("summary").at("total") == 0);
+    CHECK(api::type_matching_preview(context, nlohmann::json::object()).at("summary").at("total") == 3);
+    for (const auto& invalid : nlohmann::json::array({"", "unknown", nullptr, 12}))
+        u04b2_api_error(api::type_matching_classify(context, {{"library_id", invalid}}));
+    u04b2_api_error(api::type_matching_preview(context,
+        {{"library_id", first.library_id}, {"component_library_id", second_package}}));
+    u04b2_api_error(api::type_matching_preview(context,
+        {{"library_id", first.library_id}, {"sample", nlohmann::json::object()}}));
+    const auto applied = api::type_matching_apply(context, {{"expected_revision", 0},
+        {"library_id", first.library_id}, {"component_library_id", first_package}});
+    REQUIRE(applied.value("ok", false));
+    CHECK(applied.at("summary").at("type_updated") == 1);
+    CHECK(applied.at("instance_id") == storage::Database::instance_id());
+    CHECK(applied.at("data_revision") == db->data_version());
+    CHECK(first.read(a).component_type_id == "Resistor");
+    CHECK(second.read(b).component_type_id == "Unknown");
+    CHECK(first.read(protected_id).component_type_id == "LegacyType");
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API database preview reports full counts and caps only its details")
@@ -19283,7 +19450,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API database preview reports full coun
         {"unmatched", 1}, {"conflicts", 0}, {"input_too_long", 0},
         {"evaluation_limited", 0}, {"evaluation_errors", 0}, {"would_update", 106},
         {"unchanged", 0}, {"type_updated", 0}, {"source_changed", 0}, {"cas_skipped", 0},
-        {"deleted", 0}, {"rolled_back", 0}, {"not_attempted", 0}};
+        {"deleted", 0}, {"out_of_scope", 0}, {"rolled_back", 0}, {"not_attempted", 0}};
     CHECK(report.at("summary") == expected_summary);
     REQUIRE(report.at("details").size() == 100);
     for (const auto& id : {builtin, custom, legacy})
@@ -19302,7 +19469,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API database preview reports full coun
     CHECK(rich_detail->at("raw_type_id") == "Unknown");
     CHECK(rich_detail->at("sample") == nlohmann::json({
         {"name", "API_003_Rich"}, {"reference", " R? "},
-        {"value", " 10kµF "}, {"model", "MPN-Ω-1"}}));
+        {"value", " 10kµF "}, {"model", "MPN-Ω-1"}, {"description", ""}}));
     CHECK(rich_detail->at("type_id") == "custom:api-rich");
     CHECK(rich_detail->at("candidate_type_id") == "custom:api-rich");
     CHECK(rich_detail->at("would_update") == true);
@@ -19470,7 +19637,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API apply and legacy classify retain a
         {"unmatched", 0}, {"conflicts", 0}, {"input_too_long", 0},
         {"evaluation_limited", 0}, {"evaluation_errors", 0}, {"would_update", 1001},
         {"unchanged", 0}, {"type_updated", 500}, {"source_changed", 0}, {"cas_skipped", 0},
-        {"deleted", 0}, {"rolled_back", 500}, {"not_attempted", 1}};
+        {"deleted", 0}, {"out_of_scope", 0}, {"rolled_back", 500}, {"not_attempted", 1}};
     CHECK(report.at("summary") == expected_summary);
     REQUIRE(report.at("details").size() == 100);
     for (const auto& detail : report.at("details"))
@@ -20055,4 +20222,372 @@ TEST_CASE_FIXTURE(LibraryFixture, "DERIVED import and reimport inherit metadata 
     REQUIRE(links.size() == 1);
     CHECK(links.front().footprint_id == footprint_id("B"));
     CHECK(links.front().link_type == "imported");
+}
+
+TEST_CASE_FIXTURE(U04AFixture,
+                  "U04-A description and keywords participate in matching, byte limits and sample JSON")
+{
+    using classifier::MatchField;
+    using classifier::MatchSample;
+    using classifier::MatchStatus;
+
+    const std::string json = u04a_config(nlohmann::json::array({
+        u04a_rule("by-name", "name", "^SIX_N$", "Resistor"),
+        u04a_rule("by-value", "value", "^SIX_V$", "Capacitor"),
+        u04a_rule("by-model", "model", "^SIX_M$", "Inductor"),
+        u04a_rule("by-ref", "reference", "^U[0-9?]*$", "Diode"),
+        u04a_rule("by-desc", "description", "I2C sensor", "Sensor"),
+        u04a_rule("by-kw", "keywords", "flash memory", "Memory"),
+    }));
+    const auto snapshot = u04a_snapshot(json);
+
+    core::Symbol symbol;
+    symbol.set_name("SIX_N");
+    symbol.set_default_value("SIX_V");
+    symbol.set_mpn("SIX_M");
+    symbol.set_property("reference", "U1");
+    symbol.set_description("Low-power I2C sensor");
+    symbol.set_property("keywords", "SPI Flash Memory");
+
+    const MatchSample sample = MatchSample::from_symbol(symbol);
+    REQUIRE(sample.description.has_value());
+    CHECK(*sample.description == "Low-power I2C sensor");
+    REQUIRE(sample.keywords.has_value());
+    CHECK(*sample.keywords == "SPI Flash Memory");
+
+    const auto conflict = snapshot->evaluate(sample);
+    REQUIRE(conflict.status == MatchStatus::Conflict);
+    CHECK(conflict.evidence.size() == 6);
+
+    // 缺失 keywords 与显式空串不同
+    core::Symbol no_kw;
+    no_kw.set_name("BarePart");
+    const MatchSample no_kw_sample = MatchSample::from_symbol(no_kw);
+    CHECK_FALSE(no_kw_sample.keywords.has_value());
+    REQUIRE(no_kw_sample.description.has_value());
+    CHECK(no_kw_sample.description->empty());
+
+    const auto empty_kw_snap = u04a_snapshot(
+        u04a_config(nlohmann::json::array({u04a_rule("empty-kw", "keywords", "^$", "Memory")})));
+    CHECK(empty_kw_snap->evaluate(no_kw_sample).status == MatchStatus::Unmatched);
+    MatchSample explicit_empty_kw;
+    explicit_empty_kw.keywords = std::string("");
+    CHECK(empty_kw_snap->evaluate(explicit_empty_kw).type_id == "Memory");
+
+    // description / keywords 同样受 4096 字节长度保护
+    MatchSample long_desc;
+    long_desc.description = std::string(classifier::kMaxSourceFieldBytes + 1, 'a');
+    CHECK(snapshot->evaluate(long_desc).status == MatchStatus::InputTooLong);
+    MatchSample long_kw;
+    long_kw.keywords = std::string(classifier::kMaxSourceFieldBytes + 1, 'k');
+    CHECK(snapshot->evaluate(long_kw).status == MatchStatus::InputTooLong);
+
+    // API sample 解析与回显支持六个字段并拒绝非字符串 description / keywords
+    const auto parsed_sample = api::type_matching_detail::sample({
+        {"name", "N1"},
+        {"value", "V1"},
+        {"model", "M1"},
+        {"reference", "U1"},
+        {"description", "Low-power I2C sensor"},
+        {"keywords", ""},
+    });
+    REQUIRE(parsed_sample.has_value());
+    CHECK(parsed_sample->description == std::optional<std::string>("Low-power I2C sensor"));
+    CHECK(parsed_sample->keywords == std::optional<std::string>(""));
+    const nlohmann::json echoed = api::type_matching_sample_json(*parsed_sample);
+    CHECK(echoed.at("description") == "Low-power I2C sensor");
+    CHECK(echoed.at("keywords") == "");
+    CHECK_FALSE(api::type_matching_detail::sample({{"description", 42}}).has_value());
+    CHECK_FALSE(api::type_matching_detail::sample({{"keywords", nullptr}}).has_value());
+}
+
+TEST_CASE("U04 TypeRegistry::ensure_builtin_component_types upgrades legacy 33-type files while load remains strict")
+{
+    RegistrySnapshot registry_restore;
+    test_support::TempDirectory temp;
+    const fs::path types_file = temp.path() / "component_types.json";
+
+    // Legacy 32 built-ins up to SCR + one user custom type + Unknown (missing the 20 new built-ins)
+    nlohmann::json legacy_types = nlohmann::json::array();
+    for (int idx = 0; idx <= static_cast<int>(core::ComponentType::SCR); ++idx)
+    {
+        const auto ct = static_cast<core::ComponentType>(idx);
+        const char* id = core::builtin_component_id(ct);
+        legacy_types.push_back({{"id", id}, {"name", id}, {"icon", "o"}, {"color", "#8E8E93"}});
+    }
+    legacy_types.push_back({{"id", "custom:legacy"}, {"name", "Legacy Custom"}, {"icon", "*"}, {"color", "#123456"}});
+    legacy_types.push_back({{"id", "Unknown"}, {"name", "Unknown"}, {"icon", "○"}, {"color", "#8E8E93"}});
+    write(types_file, nlohmann::json{{"types", legacy_types}}.dump(2));
+
+    auto& reg = core::TypeRegistry::instance();
+    REQUIRE(reg.load_component_types(types_file.string()));
+    CHECK(reg.component_types().size() == 34);
+    CHECK(reg.find_component("Microcontroller").has_value());
+    CHECK_FALSE(reg.find_component("PowerManagement").has_value());
+
+    CHECK(reg.ensure_builtin_component_types());
+    CHECK_FALSE(reg.ensure_builtin_component_types());
+    CHECK(reg.component_types().size() == 54);  // 53 built-ins + custom:legacy
+    CHECK(reg.find_component("PowerManagement").has_value());
+    CHECK(reg.find_component("Simulation").has_value());
+    CHECK(reg.find_component("custom:legacy").has_value());
+    CHECK(reg.component_types().back().id == "Unknown");
+
+    // Reload persisted file directly to confirm ensure_builtin_component_types wrote it out
+    core::TypeRegistry::instance().load_component_types_json(R"({"types":[]})");
+    REQUIRE(reg.load_component_types(types_file.string()));
+    CHECK(reg.component_types().size() == 54);
+    CHECK(reg.find_component("PowerManagement").has_value());
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "KICAD default matching rules classify representative symbols and survive SQLite import round-trip")
+{
+    const auto snapshot = matching_store.current();
+    REQUIRE(snapshot != nullptr);
+
+    // Representative KiCad symbols across semantic description/keywords/reference rules
+    struct SampleExpectation
+    {
+        const char* name;
+        const char* ref;
+        const char* desc;
+        const char* kw;
+        const char* expected_type;
+    };
+    const SampleExpectation cases[] = {
+        {"STM32F405RGTx", "U", "ARM Cortex-M4 MCU, 1MB Flash, 192KB RAM, LQFP-64", "ARM Cortex-M4 STM32F4 STM32", "Microcontroller"},
+        {"NE555P", "U", "Precision Timers, 555 compatible, PDIP-8", "single timer 555", "Timer"},
+        {"ADS1115IDGS", "U", "Ultra-Small, Low-Power, I2C-Compatible, 860-SPS, 16-Bit ADC, VSSOP-10", "ADC 16bit I2C", "DataConverter"},
+        {"W25Q128JVS", "U", "128Mb Serial Flash Memory, Standard/Dual/Quad SPI, SOIC-8", "SPI Flash", "Memory"},
+        {"MAX485E", "U", "Half-Duplex RS-485/RS-422, 2.5Mbps, Slew-Rate-Limited Transceiver, SOIC-8", "RS485 RS422", "Interface"},
+        {"ADuM1201ARZ", "U", "Dual-Channel Digital Isolator, 2500 Vrms, SOIC-8", "Digital Isolator", "Isolator"},
+        {"BME280", "U", "3-in-1 environmental sensor: humidity, barometric pressure, ambient temperature", "humidity pressure temperature sensor", "Sensor"},
+        {"IRLML6344", "Q", "30V Vds, 5A Id, N-Channel MOSFET, SOT-23", "N-Channel MOSFET", "MOSFET"},
+        {"+3V3", "#PWR", "Power symbol creates a global label with name \"+3V3\"", "power-flag", "PowerSymbol"},
+        {"MountingHole_Pad", "H", "Mounting Hole with connection", "mounting hole", "MountingHole"},
+        {"R_SPICE", "R", "Resistor model for simulation", "simulation", "Simulation"},
+    };
+    for (const auto& item : cases)
+    {
+        classifier::MatchSample sample;
+        sample.name = item.name;
+        sample.value = item.name;
+        sample.reference = item.ref;
+        sample.description = item.desc;
+        sample.keywords = item.kw;
+        const auto decision = snapshot->evaluate(sample);
+        if (decision.status != classifier::MatchStatus::Matched || decision.type_id != item.expected_type)
+            MESSAGE("Unexpected classification for ", item.name, ": status=",
+                    classifier::match_status_name(decision.status), " type=", decision.type_id,
+                    " reason=", decision.reason);
+        CHECK(decision.status == classifier::MatchStatus::Matched);
+        CHECK(decision.type_id == item.expected_type);
+    }
+
+    // Bare U / IC without semantic fields still remain unmatched (no guessing)
+    for (const char* generic_name : {"LM358", "CD4011", "R123", "LEDdriver", "CustomPart"})
+    {
+        classifier::MatchSample bare;
+        bare.name = generic_name;
+        bare.value = generic_name;
+        bare.reference = "U";
+        bare.description = "";
+        CHECK(snapshot->evaluate(bare).status == classifier::MatchStatus::Unmatched);
+    }
+
+    // Real .kicad_sym -> ImportPipeline -> SQLite -> ClassificationService round-trip (including extends)
+    const fs::path kicad_dir = temp.path() / "kicad_roundtrip";
+    fs::create_directories(kicad_dir);
+    const fs::path kicad_file = kicad_dir / "SampleLib.kicad_sym";
+    write(kicad_file, R"KICAD((kicad_symbol_lib (version 20231120)
+  (symbol "STM32F103C8Tx"
+    (property "Reference" "U")
+    (property "Value" "STM32F103C8Tx")
+    (property "Description" "ARM Cortex-M3 MCU, 64KB flash, 20KB RAM, LQFP-48")
+    (property "ki_keywords" "ARM Cortex-M3 STM32F1 STM32")
+  )
+  (symbol "STM32F103CBTx" (extends "STM32F103C8Tx")
+    (property "Value" "STM32F103CBTx")
+    (property "Description" "ARM Cortex-M3 MCU, 128KB flash, 20KB RAM, LQFP-48")
+  )
+))KICAD");
+
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    auto imported = pipe | services::symbols_from{kicad_dir.string(), ""} | services::execute;
+    REQUIRE(imported.ok());
+    CHECK(imported.symbols == 1);
+
+    auto session = db->session();
+    storage::SymbolRepository repo(session);
+    auto parent = repo.find_by_name("STM32F103C8Tx");
+    REQUIRE(parent.has_value());
+    CHECK(parent->description() == "ARM Cortex-M3 MCU, 64KB flash, 20KB RAM, LQFP-48");
+    CHECK(parent->property("keywords") == std::optional<std::string>("ARM Cortex-M3 STM32F1 STM32"));
+    CHECK(parent->component_type_id == "Microcontroller");
+
+    auto child = repo.find_by_name("STM32F103CBTx");
+    REQUIRE(child.has_value());
+    CHECK(child->description() == "ARM Cortex-M3 MCU, 128KB flash, 20KB RAM, LQFP-48");
+    CHECK(child->property("keywords") == std::optional<std::string>("ARM Cortex-M3 STM32F1 STM32"));
+    CHECK(child->component_type_id == "Microcontroller");
+}
+
+TEST_CASE_FIXTURE(U04AFixture, "Distributed generic rules classify engineering terms without part-number shortcuts")
+{
+    TypeMatchingStore store;
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
+    const auto snapshot = store.current();
+    for (const auto& [text, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"Three-terminal Off-line PWM Switch", "VoltageRegulator"},
+             {"Energy-Efficient, Accurate CV/CC Switcher for Adapters and Chargers", "VoltageRegulator"},
+             {"Automatic Capacitor Discarger", "PowerManagement"},
+             {"2048x9 CMOS Asynchronous FIFO, DIP-28", "Memory"},
+             {"Full Speed Quad Channel USB UART/FIFO", "Interface"},
+             {"Single Board Computer", "Microcontroller"},
+             {"100kHz to 1GHz RF Power Detector", "RF"},
+             {"Current/power/voltage monitor", "Sensor"},
+             {"Programmable cmos slic/codec with ringing/battery voltage generation", "Interface"},
+             {"Programmable Delay Block, Noise Discriminator", "Timer"},
+             {"X capacitor discharge IC", "PowerManagement"}})
+    {
+        CAPTURE(text);
+        MatchSample description;
+        description.description = text;
+        MatchSample keyword;
+        keyword.keywords = text;
+        const auto decision = snapshot->evaluate(description);
+        const auto keyword_decision = snapshot->evaluate(keyword);
+        CHECK((decision.type_id == expected || keyword_decision.type_id == expected));
+    }
+    MatchSample name_only;
+    name_only.name = "MAX9031AU";
+    name_only.reference = "U";
+    CHECK(snapshot->evaluate(name_only).status == MatchStatus::Unmatched);
+    for (const auto& rule : snapshot->config().rules)
+    {
+        auto pattern = rule.pattern;
+        std::transform(pattern.begin(), pattern.end(), pattern.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        for (const auto* term : {"capzero", "greenpak", "spartan", "onion", "sla7042m",
+                 "icoupler", "nexfet", "hexfet", "omnifet", "vipower", "proslic", "enc ethernet",
+                 "ezradiopro", "trupwr", "twelite", "fv-1", "timerblox", "smartrectifier",
+                 "linkswitch", "tinyswitch", "topswitch", "silent switcher"})
+        {
+            CAPTURE(rule.id);
+            CAPTURE(term);
+            CHECK(pattern.find(term) == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("KICAD official symbol library full audit meets generic rule coverage with zero conflicts and zero PCRE2 limits")
+{
+    const char* env_dir = std::getenv("KFORGE_KICAD_SYMBOLS_DIR");
+    if (env_dir == nullptr || *env_dir == '\0')
+        return;
+
+    const fs::path sym_dir(env_dir);
+    REQUIRE(fs::exists(sym_dir));
+    REQUIRE(fs::is_directory(sym_dir));
+
+    u04a_load_full_registry();
+    test_support::TempDirectory temp;
+    classifier::TypeMatchingStore store;
+    REQUIRE(store.load((temp.path() / "matching.json").string(), u04a_project_seed_path().string()).has_value());
+    const auto snapshot = store.current();
+
+    std::vector<fs::path> lib_files;
+    for (const auto& entry : fs::directory_iterator(sym_dir))
+    {
+        if (entry.is_regular_file() && entry.path().extension() == ".kicad_sym")
+            lib_files.push_back(entry.path());
+    }
+    std::sort(lib_files.begin(), lib_files.end());
+    REQUIRE_FALSE(lib_files.empty());
+
+    std::size_t total = 0;
+    std::size_t matched = 0;
+    std::size_t unmatched = 0;
+    std::size_t documented = 0;
+    std::size_t documented_unmatched = 0;
+    std::size_t conflicts = 0;
+    std::size_t eval_limit = 0;
+    std::size_t eval_error = 0;
+    std::size_t too_long = 0;
+    std::map<std::string, std::size_t> type_counts;
+
+    const auto start = std::chrono::steady_clock::now();
+    for (const auto& lib_path : lib_files)
+    {
+        auto parsed = parser::SymbolLibParser::parse(lib_path);
+        if (!parsed)
+        {
+            MESSAGE("Parse failed for ", lib_path.string(), ": ", parsed.error().format_message());
+            REQUIRE(parsed.has_value());
+        }
+        const std::string lib_stem = lib_path.stem().string();
+        for (const auto& sym : parsed->items)
+        {
+            ++total;
+            const bool has_text = !sym.description().empty() ||
+                !sym.property("keywords").value_or("").empty();
+            documented += has_text;
+            const auto decision = snapshot->evaluate(classifier::MatchSample::from_symbol(sym));
+            switch (decision.status)
+            {
+                case classifier::MatchStatus::Matched:
+                    ++matched;
+                    ++type_counts[decision.type_id];
+                    break;
+                case classifier::MatchStatus::Unmatched:
+                    ++unmatched;
+                    documented_unmatched += has_text;
+                    MESSAGE((std::string_view(has_text ? "[UNMATCHED_TEXT] " : "[UNMATCHED] ")), lib_stem, "/", sym.name(),
+                                " ref=", sym.property("reference").value_or("<none>"),
+                                " desc=", sym.description(),
+                                " kw=", sym.property("keywords").value_or(""));
+                    break;
+                case classifier::MatchStatus::Conflict:
+                    ++conflicts;
+                    if (conflicts <= 20)
+                        MESSAGE("[CONFLICT] ", lib_stem, "/", sym.name(), " -> ", decision.reason);
+                    break;
+                case classifier::MatchStatus::EvaluationLimit:
+                    ++eval_limit;
+                    MESSAGE("[EVAL_LIMIT] ", lib_stem, "/", sym.name(), " -> ", decision.reason);
+                    break;
+                case classifier::MatchStatus::EvaluationError:
+                    ++eval_error;
+                    MESSAGE("[EVAL_ERROR] ", lib_stem, "/", sym.name(), " -> ", decision.reason);
+                    break;
+                case classifier::MatchStatus::InputTooLong:
+                    ++too_long;
+                    MESSAGE("[TOO_LONG] ", lib_stem, "/", sym.name(), " -> ", decision.reason);
+                    break;
+            }
+        }
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+            .count();
+    const double pct = total > 0 ? (static_cast<double>(matched) * 100.0 / static_cast<double>(total)) : 0.0;
+    std::printf("[KICAD_AUDIT] files=%zu total=%zu matched=%zu (%.3f%%) unmatched=%zu "
+                "conflicts=%zu limit=%zu err=%zu too_long=%zu elapsed_ms=%lld\n",
+                lib_files.size(), total, matched, pct, unmatched, conflicts, eval_limit, eval_error,
+                too_long, static_cast<long long>(elapsed_ms));
+    for (const auto& [tid, cnt] : type_counts)
+        std::printf("[KICAD_TYPE] %-20s %zu\n", tid.c_str(), cnt);
+    std::fflush(stdout);
+
+    std::printf("[KICAD_AUDIT] documented=%zu documented_unmatched=%zu\n", documented, documented_unmatched);
+    REQUIRE(lib_files.size() == 222);
+    REQUIRE(total == 22776);
+    REQUIRE(documented > 0);
+    CHECK(conflicts == 0);
+    CHECK(eval_limit == 0);
+    CHECK(eval_error == 0);
+    CHECK(too_long == 0);
+    CHECK(matched * 1000 >= total * 985);
+    CHECK(documented_unmatched * 1000 <= documented);
 }

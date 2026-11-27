@@ -74,7 +74,7 @@ export const api = {
   deleteLibrary:(id, deleteFile = true) => request('/libraries', { method: 'POST', body: JSON.stringify({ action: 'delete', id, delete_file: deleteFile }) }),
   deleteSymbol: (id)            => request('/libraries', { method: 'POST', body: JSON.stringify({ action: 'delete_symbol', id }) }),
   plugins:      ()              => request('/plugins'),
-  classify:     ()              => request('/classify', { method: 'POST' }),
+  classify:     (scope = {})    => request('/classify', { method: 'POST', body: JSON.stringify(scope) }),
   check:        ()              => request('/check', { method: 'POST' }),
   autoMatch:    ()              => request('/automatch', { method: 'POST' }),
   loadConfig:   ()              => request('/config'),

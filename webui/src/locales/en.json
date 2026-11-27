@@ -3,6 +3,8 @@
     "title": "KiCad Forge",
     "noSymbols": "No symbols loaded",
     "noSymbolsHint": "Add a component library in Settings → Library Paths, then click Save & Import.",
+    "openSettings": "Open Settings",
+    "typeUnknown": "Unclassified",
     "importingTitle": "Importing Libraries",
     "importingHint": "Importing library. This may take a few minutes the first time.",
     "symbols": "Symbols",
@@ -19,9 +21,7 @@
     "columnName": "Name / MPN",
     "columnFootprint": "Footprint",
     "columnType": "Type",
-    "columnRelation": "Related",
-    "openSettings": "Open Settings",
-    "typeUnknown": "Unclassified"
+    "columnRelation": "Related"
   },
   "topbar": {
     "edit": "Edit",
@@ -120,12 +120,16 @@
     "primarySidebar": "Primary Sidebar",
     "auxiliarySidebar": "Auxiliary Sidebar",
     "bottomPanel": "Bottom Panel",
+    "compactRows": "Compact Rows",
     "resetLayout": "Reset Layout",
     "layoutSaveFailed": "Failed to save layout: {{error}}",
     "retrySave": "Retry Save",
     "editNoSelectionSupport": "This field does not support text selection",
     "editNoObjectSelection": "Select a symbol first",
     "editNoResults": "The current list has no symbols to select",
+    "editResultTooLarge": "More than 200 results. Narrow the filters to select all.",
+    "editResultsIncomplete": "Some results are still loading",
+    "selectionReadFailed": "Could not verify the selection. Refresh the list and try again.",
     "editObjectUnsupported": "Symbol editing is not connected to the host service yet",
     "editClipboardEmpty": "The clipboard has no symbols to paste",
     "editHistoryEmpty": "Nothing to undo or redo",
@@ -136,11 +140,7 @@
     "editStaleTarget": "The edit target changed, please retry",
     "clipboardDenied": "Clipboard access was denied: {{error}}",
     "undoWith": "Undo {{action}}",
-    "redoWith": "Redo {{action}}",
-    "compactRows": "Compact Rows",
-    "editResultTooLarge": "More than 200 results. Narrow the filters to select all.",
-    "editResultsIncomplete": "Some results are still loading",
-    "selectionReadFailed": "Could not verify the selection. Refresh the list and try again."
+    "redoWith": "Redo {{action}}"
   },
   "importProgress": {
     "waitingProgress": "Waiting for import progress",
@@ -176,17 +176,17 @@
     "workspace": "Workspace",
     "allWorkspaces": "All workspaces",
     "noLibraries": "No symbol libraries in this workspace — import one in Settings",
+    "filterLibraries": "Filter libraries…",
+    "noMatchingLibraries": "No matching libraries",
+    "protectedLibrary": "Protected library",
+    "removeLibrary": "Remove library {{name}}",
     "newLibrary": "+ New Library",
     "tools": "Tools",
     "plugins": "Plugins",
     "componentTypesMenu": "Component Types",
     "settings": "Settings",
     "lightMode": "Light Mode",
-    "darkMode": "Dark Mode",
-    "filterLibraries": "Filter libraries…",
-    "noMatchingLibraries": "No matching libraries",
-    "protectedLibrary": "Protected library",
-    "removeLibrary": "Remove library {{name}}"
+    "darkMode": "Dark Mode"
   },
   "toolbar": {
     "label": "Symbol toolbar",
@@ -212,6 +212,16 @@
     "pinCount": "Pin Count",
     "mpn": "MPN",
     "value": "Value",
+    "source": "Source",
+    "relations": "Links",
+    "attributes": "Attributes",
+    "dangerZone": "Danger Zone",
+    "defaultTab": "Details",
+    "statusOkShort": "OK",
+    "emptyTitle": "No symbol selected",
+    "emptySelectionHint": "Click to select · Ctrl+Click to toggle · Shift+Click for range",
+    "statusLegend": "Status legend",
+    "shortcutsTitle": "Shortcuts",
     "quickActions": "Quick Actions",
     "findFootprint": "Find Matching Footprint",
     "deleteSymbol": "Delete Symbol",
@@ -235,17 +245,7 @@
     "searchModel": "Search 3D model…",
     "multiTitle": "{{count}} symbols selected",
     "multiHint": "Multi-selection shows a read-only summary; run bulk commands from the top edit menu or the list context menu.",
-    "multiActive": "Active object",
-    "source": "Source",
-    "relations": "Links",
-    "attributes": "Attributes",
-    "dangerZone": "Danger Zone",
-    "defaultTab": "Details",
-    "statusOkShort": "OK",
-    "emptyTitle": "No symbol selected",
-    "emptySelectionHint": "Click to select · Ctrl+Click to toggle · Shift+Click for range",
-    "statusLegend": "Status legend",
-    "shortcutsTitle": "Shortcuts"
+    "multiActive": "Active object"
   },
   "footprintStatus": {
     "available": "Footprint is available",
@@ -365,9 +365,13 @@
     "summaryPick": "no footprint chosen yet",
     "import": "Import",
     "importing": "Importing…",
+    "checkImportResult": "Check import result",
+    "importResultUnknown": "The import result is unknown. Check the original operation.",
+    "retrySameIntent": "Retry the same import",
     "refreshing": "Refreshing symbols, libraries and counters…",
     "retryRefresh": "Retry refresh",
     "importAnother": "Import another",
+    "done": "Done",
     "importedRefreshFailed": "Import succeeded, but refreshing the lists failed: {{error}}. Retry the refresh (the import will not run again).",
     "errorRefresh": "Could not refresh the component libraries; the import was cancelled, please retry.",
     "errorTargetGone": "The target component library no longer exists; go back and pick another one.",
@@ -383,11 +387,7 @@
       "locked": "library locked",
       "protected": "protected official library",
       "paths": "symbol or footprint path missing"
-    },
-    "checkImportResult": "Check import result",
-    "importResultUnknown": "The import result is unknown. Check the original operation.",
-    "retrySameIntent": "Retry the same import",
-    "done": "Done"
+    }
   },
   "settings": {
     "title": "Settings",
@@ -418,7 +418,14 @@
     "dbLocation": "Database Location",
     "compLibHint": "A component library bundles symbol, footprint, and 3D model paths together. Add libraries then click Save & Import to scan.",
     "addCompLib": "Add Component Library",
+    "editCompLib": "Edit Component Library",
     "libName": "Library Name",
+    "namePlaceholder": "e.g. My Parts",
+    "optionalPlaceholder": "Optional",
+    "browse": "Browse…",
+    "browseFailed": "Could not open folder picker: {{error}}",
+    "defaultBadge": "Default",
+    "protectedBadge": "Protected",
     "symbol": "Symbol",
     "footprint": "Footprint",
     "3d": "3D Model",
@@ -432,18 +439,13 @@
     "writeKfId": "Write Kicad_Forge_ID",
     "writeKfIdHint": "Write Kicad_Forge_ID back to .kicad_sym files during import. Disabled by default to protect original files.",
     "writeKfIdEnable": "Enable writing (modifies library files)",
-    "standardLibraryGuard": "Standard KiCad libraries are protected. Do not unlock them. If you need to enable writing Kicad_Forge_ID back to .kicad_sym, be aware this will modify official library files.",
-    "editCompLib": "Edit Component Library",
-    "namePlaceholder": "e.g. My Parts",
-    "optionalPlaceholder": "Optional",
-    "browse": "Browse…",
-    "browseFailed": "Could not open folder picker: {{error}}",
-    "defaultBadge": "Default",
-    "protectedBadge": "Protected"
+    "standardLibraryGuard": "Standard KiCad libraries are protected. Do not unlock them. If you need to enable writing Kicad_Forge_ID back to .kicad_sym, be aware this will modify official library files."
   },
   "types": {
     "add": "Add",
     "componentTypes": "Component Types",
+    "search": "Search component types",
+    "noSearchResults": "No matching component types",
     "saveHint": "Types are saved to the type config in the user data directory. Changes take effect immediately; type IDs never change.",
     "edit": "Edit",
     "remove": "Delete",
@@ -471,9 +473,7 @@
     "invalid": {
       "icon": "Icon too long: {{bytes}} bytes, limit {{max}} bytes",
       "color": "Color must be #RRGGBB or empty"
-    },
-    "search": "Search component types",
-    "noSearchResults": "No matching component types"
+    }
   },
   "confirm": {
     "title": "Confirm",
@@ -493,17 +493,17 @@
   "status": {
     "filtered": "{{count}} components{{filter}}",
     "total": "{{count}} total",
-    "loadFailed": "Failed to load data: {{error}}",
-    "tasks": "Tasks {{count}}",
-    "problems": "Problems {{count}}",
-    "selected": "{{count}} selected / {{total}} in results",
     "result": "{{count}} results",
     "resultOfWorkspace": "{{count}} / {{total}} in workspace",
     "libraryTotals": "Library {{symbols}} symbols · {{footprints}} footprints",
-    "selectedShort": "{{count}} selected"
+    "selectedShort": "{{count}} selected",
+    "loadFailed": "Failed to load data: {{error}}",
+    "tasks": "Tasks {{count}}",
+    "problems": "Problems {{count}}",
+    "selected": "{{count}} selected / {{total}} in results"
   },
   "toast": {
-    "classifying": "Classifying...",
+    "classifying": "Classifying {{scope}}…",
     "classified": "Classified: {{matched}}/{{total}} matched",
     "noIssues": "No issues found",
     "loadFailed": "Loading failed — please retry",
@@ -525,6 +525,23 @@
     "required": "{{label}} is required"
   },
   "matching": {
+    "locateEntryError": "Open the affected entry",
+    "searchEntries": "Search ID, pattern, or exact text",
+    "allFields": "All source fields",
+    "allTypes": "All target types",
+    "enabledFilter": "Enabled state",
+    "allStates": "All states",
+    "disabled": "Disabled",
+    "noSearchResults": "No matching entries",
+    "previousPage": "Previous",
+    "nextPage": "Next",
+    "page": "Page {{page}} of {{total}}",
+    "databaseScope": "Database scope",
+    "packageScopes": "Component library packages",
+    "libraryScopes": "Symbol libraries",
+    "allLibraries": "All libraries",
+    "scopeUnavailable": "The classification scope is unavailable. Choose another scope.",
+    "reportScope": "Scope {{scope}}",
     "title": "Component Type Matching Rules",
     "unclassified": "Unclassified",
     "selectType": "Select target type",
@@ -556,7 +573,9 @@
       "name": "Name",
       "value": "Value",
       "model": "Model / MPN",
-      "reference": "Reference"
+      "reference": "Reference",
+      "description": "Description",
+      "keywords": "Keywords"
     },
     "priority": "Priority {{priority}}",
     "entryId": "Entry ID: {{id}}",
@@ -581,6 +600,7 @@
       "unchanged": "Unchanged",
       "source_changed": "Source changed",
       "cas_skipped": "Concurrent changes skipped",
+      "out_of_scope": "Moved out of scope",
       "deleted": "Deleted",
       "rolled_back": "Rolled back",
       "not_attempted": "Not attempted"
@@ -593,6 +613,7 @@
       "not_eligible": "Not eligible",
       "source_changed": "Source changed",
       "cas_skipped": "Concurrent change skipped",
+      "out_of_scope": "Moved out of scope",
       "deleted": "Deleted",
       "rolled_back": "Rolled back",
       "not_attempted": "Not attempted",
@@ -608,7 +629,7 @@
       "source_changed": "Source changed",
       "protected": "Classified and protected"
     },
-    "scope": "Rules apply to every component library, regardless of sidebar filters. Applying only fills empty types / Unknown; classified components keep their types.",
+    "scope": "Rules are saved globally. Database preview and apply use the scope selected below.",
     "orderHint": "Exact exceptions → highest-priority regex → Unknown. Equal-priority matches for different types remain unclassified and report a conflict. Model reads MPN; Reference is read only when the field exists.",
     "engineHint": "PCRE2 8-bit matches bytes with UTF/UCP off; case-insensitive matching folds ASCII only. Patterns are limited to {{pattern}} bytes and source fields to {{source}} bytes. Exceeding the matching work limit reports a limit error, rather than an unmatched result.",
     "savedRevision": "Saved revision: {{revision}}",
@@ -686,6 +707,7 @@
     }
   },
   "classifying": {
+    "refreshDiscarded": "The query changed while refreshing.",
     "sources": {
       "symbols": "Components",
       "status": "Statistics",
@@ -712,6 +734,7 @@
       "not_eligible": "Not eligible",
       "source_changed": "Source changed",
       "cas_skipped": "Concurrent change skipped",
+      "out_of_scope": "Moved out of scope",
       "deleted": "Deleted",
       "rolled_back": "Rolled back",
       "not_attempted": "Not attempted"
@@ -723,6 +746,7 @@
     "emptyPanel": "Nothing here yet",
     "noTasks": "No tasks",
     "noProblems": "No problems",
+    "problemsTruncated": "Showing first {{shown}} of {{total}}",
     "copyDiagnostics": "Copy diagnostics",
     "diagnosticsCopied": "Diagnostics copied",
     "diagnosticsCopyFailed": "Copy failed; select the error text manually",
@@ -744,7 +768,6 @@
     "moveToNextGroup": "Move current page to next group",
     "emptyGroup": "Empty group",
     "emptyGroupHint": "Open a page from the toolbar or sidebar, or drag a tab here.",
-    "openHome": "Open all symbols",
-    "problemsTruncated": "Showing first {{shown}} of {{total}}"
+    "openHome": "Open all symbols"
   }
 }

@@ -384,8 +384,14 @@ def check_matching_http(request, bundle):
     def rejected(response, label):
         require(response.get("ok") is False and bool(response.get("error")), label + ": " + str(response))
 
+    config_path = bundle / "data/config/component_type_matching.json"
+    seed_path = bundle / "config/component_type_matching.json"
+    seed_bytes = seed_path.read_bytes()
     initial = request(base)
     healthy(initial)
+    require(not config_path.exists(), "Startup materialized the read-only seed in user data")
+    healthy(request(base + "/reload", {}), initial.get("revision"))
+    require(not config_path.exists(), "Reload materialized the read-only seed in user data")
     config = matching_config_payload(initial)
     revision = config["revision"]
     require(type(revision) is int and revision >= 0, "Invalid initial matching revision")
@@ -418,7 +424,6 @@ def check_matching_http(request, bundle):
 
     # This path is rooted in the TemporaryDirectory bundle. The source project
     # seeds and the user's installed/portable configuration are never edited.
-    config_path = bundle / "data/config/component_type_matching.json"
     require(config_path.is_file(), "Matching save did not create the portable configuration")
     valid_bytes = config_path.read_bytes()
     invalid_bytes = b'{"schema_version": 1, "rules": [ invalid smoke configuration\n'
@@ -444,6 +449,19 @@ def check_matching_http(request, bundle):
     require(matching_config_payload(recovered) == current_config,
             "Reload did not recover the saved configuration")
     require(config_path.read_bytes() == valid_bytes, "Recovery changed the restored configuration bytes")
+    require(seed_path.read_bytes() == seed_bytes, "Matching save or reload modified the distributed seed")
+    health = request("/api/status")
+    require(applied.get("instance_id") == health.get("instance_id")
+            and type(applied.get("data_revision")) is int
+            and applied["data_revision"] <= health.get("data_revision", -1),
+            "Classification receipt cannot be reconciled against host status")
+    for scope in ({}, {"component_library_id": "default"}):
+        classified = request("/api/classify", scope)
+        require(classified.get("ok") is True and classified.get("total") == 0,
+                "Registered empty classification scope failed: " + str(classified))
+    rejected(request("/api/classify", {"library_id": "unknown"}), "Unknown classification scope was accepted")
+    rejected(request(base + "/preview", {"sample": {}, "component_library_id": "default"}),
+             "Database selection was accepted for sample preview")
     require(not (bundle / "config/package_types.json").exists(), "Old package type dictionary was distributed")
 
 
@@ -623,7 +641,6 @@ def smoke_test(binary, log_dir, symbol_page_benchmark=False):
                 for asset in assets:
                     with opener.open(url + asset, timeout=3) as response:
                         require(bool(response.read()), "Empty frontend asset: " + asset)
-
                 if symbol_page_benchmark:
                     benchmark_symbol_pages(opener, url, bundle, stdout_path, log_dir)
 

@@ -1,6 +1,6 @@
 // 只校验传输结构与输入；匹配和正则编译始终交给宿主。
-export const MATCH_FIELDS = ['name', 'value', 'model', 'reference']
-export const FIELD_LABELS = { name: '名称', value: '值', model: '型号 / MPN', reference: 'Reference' }
+export const MATCH_FIELDS = ['name', 'value', 'model', 'reference', 'description', 'keywords']
+export const FIELD_LABELS = { name: '名称', value: '值', model: '型号 / MPN', reference: 'Reference', description: '描述', keywords: '关键词' }
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const revision = value => Number.isSafeInteger(value) && value >= 0
 const bytes = value => new TextEncoder().encode(value).length
@@ -35,14 +35,14 @@ export function configFrom(value) {
     for (const row of rows) {
       if (!object(row) || typeof row.id !== 'string' || !row.id || ids.has(row.id)
           || !MATCH_FIELDS.includes(row.field) || typeof row.enabled !== 'boolean'
-          || typeof row.type_id !== 'string' || !row.type_id) throw matchingError('invalidEntry')
+          || typeof row.type_id !== 'string' || !row.type_id) throw matchingError('invalidEntry', { entryId: row?.id })
       ids.add(row.id)
       if (kind === 'rules') {
         if (typeof row.pattern !== 'string' || bytes(row.pattern) > 512
             || typeof row.case_sensitive !== 'boolean' || !Number.isInteger(row.priority)
-            || row.priority < -2147483648 || row.priority > 2147483647) throw matchingError('invalidRule')
+            || row.priority < -2147483648 || row.priority > 2147483647) throw matchingError('invalidRule', { entryId: row.id })
       } else if (typeof row.key !== 'string' || !row.key || bytes(row.key) > 4096) {
-        throw matchingError('invalidException')
+        throw matchingError('invalidException', { entryId: row.id })
       }
     }
   }
@@ -92,7 +92,7 @@ export function validateMatchingDraft(draft, typeMap, messages = false) {
     const config = configFrom(draft)
     if (typeMap) {
       const missing = [...config.rules, ...config.exceptions].find(entry => !typeMap.has(entry.type_id))
-      if (missing) return messages ? matchingMessage('errors.missingType', { id: missing.type_id }) : `目标类型不存在：${missing.type_id}`
+      if (missing) return messages ? matchingMessage('errors.missingType', { id: missing.type_id, entryId: missing.id }) : `目标类型不存在：${missing.type_id}`
     }
     return ''
   } catch (cause) { return messages ? matchingErrorMessage(cause) : cause.message }

@@ -58,6 +58,11 @@ public:
     /// Direct load from JSON string (for defaults bundled in binary).
     void load_component_types_json(const std::string& json);
 
+    /// Ensure all current built-in component types exist in the loaded registry,
+    /// inserting missing built-ins before "Unknown" and persisting if bound.
+    /// Returns true if any missing built-in types were added.
+    bool ensure_builtin_component_types();
+
     // --- Component types ---
     std::vector<TypeEntry> component_types() const;
     std::optional<TypeEntry> find_component(std::string_view id) const;

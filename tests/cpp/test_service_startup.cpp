@@ -235,6 +235,10 @@ struct MatchingStartupFixture
     ~MatchingStartupFixture() { MatchingApiProbe::context.reset(); }
 
     std::filesystem::path matching_path() const { return temp.path() / "component_type_matching.json"; }
+    static std::filesystem::path seed_path()
+    {
+        return std::filesystem::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json";
+    }
     static std::string config_bytes(std::uint64_t revision)
     {
         return nlohmann::json{
@@ -268,7 +272,7 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup adapter construction d
     REQUIRE_FALSE(missing.has_value());
     CHECK(missing.error().format_message().find("assembly error") != std::string::npos);
 
-    TypeMatchingStartup startup(matching_store, matching_path().string());
+    TypeMatchingStartup startup(matching_store, matching_path().string(), seed_path().string());
     CHECK_FALSE(startup.attempted);
     CHECK_FALSE(matching_store.has_snapshot());
     CHECK(matching_store.path().empty());
@@ -291,7 +295,7 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup loads the existing con
             db_service,
             config,
             emplace<TypeReadyProbe>(),
-            emplace<TypeMatchingStartup>(matching_store, matching_path().string()),
+            emplace<TypeMatchingStartup>(matching_store, matching_path().string(), seed_path().string()),
             emplace<ImportManager>(&matching_store),
             emplace<MatchingApiProbe>());
         CHECK_FALSE(l.get<TypeMatchingStartup>().attempted);
@@ -333,7 +337,7 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup installs the missing-f
         auto& logger = host.emplace<TestLogger>();
         auto& db_service = host.own(DbService{(temp.path() / "test.db").string()});
         auto& types = host.emplace<TypeReadyProbe>();
-        auto& matching = host.emplace<TypeMatchingStartup>(matching_store, matching_path().string());
+        auto& matching = host.emplace<TypeMatchingStartup>(matching_store, matching_path().string(), seed_path().string());
         auto& imports = host.emplace<ImportManager>(&matching_store);
         auto& api = host.emplace<MatchingApiProbe>();
         Launcher l(logger, db_service, config, types, matching, imports, api);
@@ -348,8 +352,10 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup installs the missing-f
         CHECK(matching_store.path() == matching_path().string());
         auto lease = matching_store.acquire_business_snapshot();
         REQUIRE(lease.has_value());
+        std::ifstream seed(seed_path());
+        REQUIRE(seed.good());
         CHECK(nlohmann::json::parse(kforge::classifier::matching_config_to_json((*lease)->config()))
-              == nlohmann::json::parse(kforge::classifier::default_matching_config_json()));
+              == nlohmann::json::parse(seed));
         // 首次 load 只安装内存默认值；普通保存才负责持久化。
         CHECK_FALSE(std::filesystem::exists(matching_path()));
     }
@@ -367,7 +373,7 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup bad initial JSON keeps
             own(DbService{(temp.path() / "test.db").string()}),
             config,
             emplace<TypeReadyProbe>(),
-            emplace<TypeMatchingStartup>(matching_store, matching_path().string()),
+            emplace<TypeMatchingStartup>(matching_store, matching_path().string(), seed_path().string()),
             emplace<ImportManager>(&matching_store),
             emplace<MatchingApiProbe>());
         REQUIRE(l.launch_all().ok());
@@ -422,7 +428,7 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup DB failure prevents ma
             own(DbService{temp.path().string()}),
             config,
             emplace<TypeReadyProbe>(),
-            emplace<TypeMatchingStartup>(matching_store, matching_path().string()),
+            emplace<TypeMatchingStartup>(matching_store, matching_path().string(), seed_path().string()),
             emplace<ImportManager>(&matching_store),
             emplace<MatchingApiProbe>());
         const auto result = l.launch_all();

@@ -722,6 +722,10 @@ UUID 是否非空或来源键是否非空。
 
 ### POST /api/classify
 
+请求体可为空，或提供 `component_library_id`、`library_id`。省略两者时处理全库。
+两个 ID 同时提供时，符号子库必须属于指定元件库包。空字符串、未知 ID、错误类型及归属冲突返回错误。
+数据库预览和规则应用接受相同范围。样本预览只接受样本与可选草稿。
+
 使用已保存的元件类型匹配配置执行批量应用。只补齐空类型 / 字面 `Unknown`；已有内置、
 自定义及未登记历史类型身份均保留。此兼容入口不要求 `expected_revision`，与下文
 `/api/component-type-matching/apply` 使用同一应用服务。
@@ -777,7 +781,8 @@ UUID 是否非空或来源键是否非空。
 
 配置作用域固定为 `global`，所有库共用；读取不会重新加载文件或触发分类。正式启动顺序是
 类型注册表 → 匹配配置加载 → 导入管理器 → API。匹配配置路径在启动时确定为数据目录下
-`config/component_type_matching.json`，API 注册时保存该路径副本。
+`config/component_type_matching.json`。仅用户文件缺失时读取资源目录中的同名分发种子，
+首次保存才创建用户文件。API 注册时保存两条路径的副本。
 
 ```json
 {
@@ -821,9 +826,10 @@ UUID 是否非空或来源键是否非空。
 `id/enabled/field/key/type_id`。两张表的 `id` 全局唯一；exception 的 `field + key` 组合唯一，
 `key` 非空。`type_id` 必须登记为元件类型，禁用条目同样进行结构、类型引用及正则编译校验。
 
-四个匹配来源字段均使用原文、不 trim：`name` 是名称，`value` 是值，`model` 是型号 MPN，
-`reference` 是实际 Reference 属性。`model` 与 3D 模型无关。缺失的 Reference 与显式空串不同：
-缺失不参与该字段匹配，显式 `"reference":""` 可以命中 `^$`；不按名称或 `reference_prefix`
+六个匹配来源字段均使用原文、不 trim：`name` 是名称，`value` 是值，`model` 是型号 MPN，
+`reference` 是实际 Reference 属性，`description` 是描述，`keywords` 是关键字 `ki_keywords`。
+`model` 与 3D 模型无关。缺失的 Reference / Keywords 与显式空串不同：
+缺失不参与该字段匹配，显式 `"reference":""` 或 `"keywords":""` 可以命中 `^$`；不按名称或 `reference_prefix`
 补造来源。精确特例先于正则、区分大小写；正则采用搜索语义，取命中项的最高数值 priority，
 同级最高命中给出多个类型时报告冲突。
 
@@ -873,7 +879,7 @@ UUID 是否非空或来源键是否非空。
 
 请求体只接受可选的完整草稿 `config` 和可选的 `sample`。仅按 `sample` 键是否存在选择模式：
 `{"sample":{}}` 是纯样本预览；`sample:null`、数组、非字符串字段均拒绝。样本只接受
-`name/value/model/reference` 四个可选字符串，省略与空串原样保留。
+`name/value/model/reference/description/keywords` 六个可选字符串，省略与空串原样保留。
 
 ```json
 {"sample":{"reference":"R12"}}
@@ -940,6 +946,11 @@ UUID 是否非空或来源键是否非空。
 ```
 
 ### 匹配批量报告字段
+
+报告顶层的 `instance_id` 与 `data_revision` 可与 `GET /api/status` 对账。
+部分提交使用最后一个实际写入批次的版本。零写入报告返回操作完成时确认的版本。
+`summary.revision` 仍表示本次使用的规则版本。已移出请求范围的候选计入
+`summary.out_of_scope`，对应明细的 `write_status` 为 `out_of_scope`。
 
 数据库 preview、apply 和旧 classify 共用同一 serializer。`summary` 覆盖全部行，`details`
 最多 100 条，明细上限不限制计数。上述示例的 details 只摘录一条的部分字段；实际每条返回
@@ -1033,6 +1044,7 @@ source_changed/cas_skipped/deleted/rolled_back`；不要从 `reason` 文本反�
 `"references":0,"matching_referenced":false,"reason":""`，以及被删除的 `id`。
 
 ---
+
 
 ## 9. 其他
 

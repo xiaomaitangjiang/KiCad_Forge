@@ -3,6 +3,8 @@
     "title": "KiCad Forge",
     "noSymbols": "暂无元件",
     "noSymbolsHint": "在设置 → 库路径中添加元件库，然后点击「保存并导入」。",
+    "openSettings": "打开设置",
+    "typeUnknown": "未分类",
     "importingTitle": "正在导入元件库",
     "importingHint": "正在导入元件库，首次导入可能需要几分钟。",
     "symbols": "符号",
@@ -19,9 +21,7 @@
     "columnName": "名称 / 型号",
     "columnFootprint": "封装",
     "columnType": "类型",
-    "columnRelation": "关联",
-    "openSettings": "打开设置",
-    "typeUnknown": "未分类"
+    "columnRelation": "关联"
   },
   "topbar": {
     "edit": "编辑",
@@ -120,12 +120,16 @@
     "primarySidebar": "主侧栏",
     "auxiliarySidebar": "辅助侧栏",
     "bottomPanel": "底部面板",
+    "compactRows": "紧凑行",
     "resetLayout": "重置布局",
     "layoutSaveFailed": "布局保存失败：{{error}}",
     "retrySave": "重试保存",
     "editNoSelectionSupport": "该输入框不支持文本选区",
     "editNoObjectSelection": "请先选择符号",
     "editNoResults": "当前列表没有可选择的符号",
+    "editResultTooLarge": "结果超过 200 项，请先缩小筛选范围",
+    "editResultsIncomplete": "当前结果尚未全部加载",
+    "selectionReadFailed": "无法核对选择，请刷新列表后重试",
     "editObjectUnsupported": "对象编辑尚未接入宿主服务",
     "editClipboardEmpty": "剪贴板中没有可粘贴的符号",
     "editHistoryEmpty": "没有可撤销或重做的操作",
@@ -136,11 +140,7 @@
     "editStaleTarget": "编辑目标已变化，请重试",
     "clipboardDenied": "剪贴板访问被拒绝：{{error}}",
     "undoWith": "撤销 {{action}}",
-    "redoWith": "重做 {{action}}",
-    "compactRows": "紧凑行",
-    "editResultTooLarge": "结果超过 200 项，请先缩小筛选范围",
-    "editResultsIncomplete": "当前结果尚未全部加载",
-    "selectionReadFailed": "无法核对选择，请刷新列表后重试"
+    "redoWith": "重做 {{action}}"
   },
   "importProgress": {
     "waitingProgress": "等待导入进度",
@@ -176,17 +176,17 @@
     "workspace": "工作库",
     "allWorkspaces": "全部工作库",
     "noLibraries": "该工作库下暂无符号库，请在设置中导入",
+    "filterLibraries": "过滤子库…",
+    "noMatchingLibraries": "没有匹配的子库",
+    "protectedLibrary": "受保护的库",
+    "removeLibrary": "移除子库 {{name}}",
     "newLibrary": "+ 新建库",
     "tools": "工具",
     "plugins": "插件",
     "componentTypesMenu": "元件类型",
     "settings": "设置",
     "lightMode": "浅色模式",
-    "darkMode": "深色模式",
-    "filterLibraries": "过滤子库…",
-    "noMatchingLibraries": "没有匹配的子库",
-    "protectedLibrary": "受保护的库",
-    "removeLibrary": "移除子库 {{name}}"
+    "darkMode": "深色模式"
   },
   "toolbar": {
     "label": "符号工具栏",
@@ -212,6 +212,16 @@
     "pinCount": "引脚数",
     "mpn": "型号",
     "value": "值",
+    "source": "来源",
+    "relations": "关联",
+    "attributes": "属性",
+    "dangerZone": "危险操作",
+    "defaultTab": "详情",
+    "statusOkShort": "正常",
+    "emptyTitle": "未选择元件",
+    "emptySelectionHint": "单击选择 · Ctrl 点击多选 · Shift 点击连续选择",
+    "statusLegend": "状态图例",
+    "shortcutsTitle": "常用快捷键",
     "quickActions": "快捷操作",
     "findFootprint": "查找匹配封装",
     "deleteSymbol": "删除元件",
@@ -235,17 +245,7 @@
     "searchModel": "搜索 3D 模型…",
     "multiTitle": "已选择 {{count}} 个符号",
     "multiHint": "多选时只显示只读摘要；批量命令请使用顶部编辑菜单或列表右键菜单。",
-    "multiActive": "当前对象",
-    "source": "来源",
-    "relations": "关联",
-    "attributes": "属性",
-    "dangerZone": "危险操作",
-    "defaultTab": "详情",
-    "statusOkShort": "正常",
-    "emptyTitle": "未选择元件",
-    "emptySelectionHint": "单击选择 · Ctrl 点击多选 · Shift 点击连续选择",
-    "statusLegend": "状态图例",
-    "shortcutsTitle": "常用快捷键"
+    "multiActive": "当前对象"
   },
   "footprintStatus": {
     "available": "封装正常",
@@ -365,9 +365,13 @@
     "summaryPick": "尚未选择封装",
     "import": "确认导入",
     "importing": "导入中…",
+    "checkImportResult": "核对导入结果",
+    "importResultUnknown": "暂未确认导入结果，请按原操作核对。",
+    "retrySameIntent": "重试同一导入",
     "refreshing": "正在刷新符号库、库列表与统计…",
     "retryRefresh": "重试刷新",
     "importAnother": "导入下一个",
+    "done": "完成",
     "importedRefreshFailed": "导入已成功，但刷新列表失败：{{error}}。请重试刷新（不会重复导入）。",
     "errorRefresh": "无法刷新元件库列表，已取消本次导入，请重试。",
     "errorTargetGone": "目标元件库已不存在，请返回重新选择。",
@@ -383,11 +387,7 @@
       "locked": "元件库已锁定",
       "protected": "受保护的官方库",
       "paths": "缺少符号库或封装库路径"
-    },
-    "checkImportResult": "核对导入结果",
-    "importResultUnknown": "暂未确认导入结果，请按原操作核对。",
-    "retrySameIntent": "重试同一导入",
-    "done": "完成"
+    }
   },
   "settings": {
     "title": "设置",
@@ -418,7 +418,14 @@
     "dbLocation": "数据库位置",
     "compLibHint": "元件库将符号、封装和 3D 模型路径组合在一起。添加后点击「保存并导入」重新扫描。",
     "addCompLib": "添加元件库",
+    "editCompLib": "编辑元件库",
     "libName": "库名称",
+    "namePlaceholder": "例如 My Parts",
+    "optionalPlaceholder": "可选",
+    "browse": "浏览…",
+    "browseFailed": "打开目录选择失败：{{error}}",
+    "defaultBadge": "默认",
+    "protectedBadge": "受保护",
     "symbol": "符号",
     "footprint": "封装",
     "3d": "3D 模型",
@@ -432,18 +439,13 @@
     "writeKfId": "写入 Kicad_Forge_ID",
     "writeKfIdHint": "导入时自动将 Kicad_Forge_ID 写回 .kicad_sym 文件。默认关闭以保护原始文件。",
     "writeKfIdEnable": "启用写入（会修改官方库文件）",
-    "standardLibraryGuard": "标准 KiCad 库受保护。请勿解锁；如需启用文件写入，请确认你知道这会修改官方库文件。",
-    "editCompLib": "编辑元件库",
-    "namePlaceholder": "例如 My Parts",
-    "optionalPlaceholder": "可选",
-    "browse": "浏览…",
-    "browseFailed": "打开目录选择失败：{{error}}",
-    "defaultBadge": "默认",
-    "protectedBadge": "受保护"
+    "standardLibraryGuard": "标准 KiCad 库受保护。请勿解锁；如需启用文件写入，请确认你知道这会修改官方库文件。"
   },
   "types": {
     "add": "添加",
     "componentTypes": "元件类型",
+    "search": "搜索元件类型",
+    "noSearchResults": "没有匹配的元件类型",
     "saveHint": "类型保存至用户数据目录的类型配置。修改即时生效，类型 ID 不变。",
     "edit": "编辑",
     "remove": "删除",
@@ -471,9 +473,7 @@
     "invalid": {
       "icon": "图标过长：{{bytes}} 字节，上限 {{max}} 字节",
       "color": "颜色只支持 #RRGGBB 或留空"
-    },
-    "search": "搜索元件类型",
-    "noSearchResults": "没有匹配的元件类型"
+    }
   },
   "confirm": {
     "title": "确认操作",
@@ -493,17 +493,17 @@
   "status": {
     "filtered": "{{count}} 个元件{{filter}}",
     "total": "共 {{count}} 个",
-    "loadFailed": "数据加载失败：{{error}}",
-    "tasks": "任务 {{count}}",
-    "problems": "问题 {{count}}",
-    "selected": "已选择 {{count}} / 当前结果 {{total}}",
     "result": "结果 {{count}}",
     "resultOfWorkspace": "结果 {{count}} / 工作库 {{total}}",
     "libraryTotals": "全库 {{symbols}} 符号 · {{footprints}} 封装",
-    "selectedShort": "已选 {{count}}"
+    "selectedShort": "已选 {{count}}",
+    "loadFailed": "数据加载失败：{{error}}",
+    "tasks": "任务 {{count}}",
+    "problems": "问题 {{count}}",
+    "selected": "已选择 {{count}} / 当前结果 {{total}}"
   },
   "toast": {
-    "classifying": "正在分类...",
+    "classifying": "正在分类 {{scope}}…",
     "classified": "分类完成: {{matched}}/{{total}} 已匹配",
     "noIssues": "未发现问题",
     "loadFailed": "加载失败，请重试",
@@ -525,6 +525,23 @@
     "required": "{{label}} 为必填项"
   },
   "matching": {
+    "locateEntryError": "定位有错误的条目",
+    "searchEntries": "搜索 ID、正则或精确原文",
+    "allFields": "全部来源字段",
+    "allTypes": "全部目标类型",
+    "enabledFilter": "启用状态",
+    "allStates": "全部状态",
+    "disabled": "已禁用",
+    "noSearchResults": "没有匹配的条目",
+    "previousPage": "上一页",
+    "nextPage": "下一页",
+    "page": "第 {{page}} / {{total}} 页",
+    "databaseScope": "数据库范围",
+    "packageScopes": "元件库包",
+    "libraryScopes": "符号子库",
+    "allLibraries": "全库",
+    "scopeUnavailable": "原分类范围已失效，请重新选择",
+    "reportScope": "范围 {{scope}}",
     "title": "元件类型匹配规则",
     "unclassified": "未分类",
     "selectType": "选择目标类型",
@@ -556,7 +573,9 @@
       "name": "名称",
       "value": "值",
       "model": "型号 / MPN",
-      "reference": "Reference"
+      "reference": "Reference",
+      "description": "描述",
+      "keywords": "关键词"
     },
     "priority": "优先级 {{priority}}",
     "entryId": "条目 ID：{{id}}",
@@ -581,6 +600,7 @@
       "unchanged": "保持原样",
       "source_changed": "源数据变化",
       "cas_skipped": "并发变化跳过",
+      "out_of_scope": "已移出范围",
       "deleted": "已删除",
       "rolled_back": "已回滚",
       "not_attempted": "未尝试写入"
@@ -593,6 +613,7 @@
       "not_eligible": "不满足更新条件",
       "source_changed": "源数据已变化",
       "cas_skipped": "并发变化跳过",
+      "out_of_scope": "已移出范围",
       "deleted": "已删除",
       "rolled_back": "已回滚",
       "not_attempted": "未尝试写入",
@@ -608,7 +629,7 @@
       "source_changed": "源数据已变化",
       "protected": "已分类，受保护"
     },
-    "scope": "规则适用于所有元件库，不受左侧筛选影响。应用只补充空类型 / Unknown，已分类元件保持原类型。",
+    "scope": "规则全局保存。数据库预览和应用使用下方选择的范围。",
     "orderHint": "精确特例优先 → 最高优先级正则 → Unknown。同级命中不同类型时保留未分类并报告冲突。型号字段取 MPN；Reference 只读取实际存在的字段。",
     "engineHint": "PCRE2 8-bit 按字节匹配，关闭 UTF/UCP；不区分大小写仅折叠 ASCII。模式最多 {{pattern}} 字节，源字段最多 {{source}} 字节。超出匹配工作量上限会报告超限，不属于未匹配。",
     "savedRevision": "已保存版本：{{revision}}",
@@ -686,6 +707,7 @@
     }
   },
   "classifying": {
+    "refreshDiscarded": "查询已切换，原刷新结果已失效。",
     "sources": {
       "symbols": "元件",
       "status": "统计",
@@ -712,6 +734,7 @@
       "not_eligible": "不满足更新条件",
       "source_changed": "源数据已变化",
       "cas_skipped": "并发变化跳过",
+      "out_of_scope": "已移出范围",
       "deleted": "已删除",
       "rolled_back": "已回滚",
       "not_attempted": "未尝试写入"
@@ -723,6 +746,7 @@
     "emptyPanel": "暂无内容",
     "noTasks": "暂无任务",
     "noProblems": "暂无问题",
+    "problemsTruncated": "显示前 {{shown}} / 共 {{total}} 条",
     "copyDiagnostics": "复制诊断信息",
     "diagnosticsCopied": "诊断信息已复制",
     "diagnosticsCopyFailed": "复制失败，请手动选择错误文本",
@@ -744,7 +768,6 @@
     "moveToNextGroup": "移动当前页到下一组",
     "emptyGroup": "空分组",
     "emptyGroupHint": "从工具栏或侧栏打开页面，或把页签拖到这里。",
-    "openHome": "打开全部元件",
-    "problemsTruncated": "显示前 {{shown}} / 共 {{total}} 条"
+    "openHome": "打开全部元件"
   }
 }

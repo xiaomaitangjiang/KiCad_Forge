@@ -5,6 +5,321 @@
     {
       "case_sensitive": false,
       "enabled": true,
+      "field": "description",
+      "id": "desc-simulation",
+      "pattern": "for simulation( only)?\\b|(Device|Driver) model for IBIS|0V reference potential for simulation",
+      "priority": 1100,
+      "type_id": "Simulation"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-simulation",
+      "pattern": "\\bsimulation\\b",
+      "priority": 1100,
+      "type_id": "Simulation"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-pwr",
+      "pattern": "^#(PWR|FLG)[0-9?]*$",
+      "priority": 1050,
+      "type_id": "PowerSymbol"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-power-symbol",
+      "pattern": "^Power symbol\\b",
+      "priority": 1050,
+      "type_id": "PowerSymbol"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-power-symbol",
+      "pattern": "\\bglobal power\\b",
+      "priority": 1050,
+      "type_id": "PowerSymbol"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-sym",
+      "pattern": "^#?SYM[0-9?]*$",
+      "priority": 1040,
+      "type_id": "Graphic"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-graphic",
+      "pattern": "\\b(symbol arrow|open hardware|logo)\\b",
+      "priority": 1040,
+      "type_id": "Graphic"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-j",
+      "pattern": "^J[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Connector"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-p",
+      "pattern": "^P[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Connector"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-tp",
+      "pattern": "^TP[0-9?]*$",
+      "priority": 1000,
+      "type_id": "TestPoint"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-h",
+      "pattern": "^H[0-9?]*$",
+      "priority": 1000,
+      "type_id": "MountingHole"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-mech",
+      "pattern": "^(FID|HS|DRA)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Mechanical"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-jp",
+      "pattern": "^JP[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Jumper"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-nt",
+      "pattern": "^(NT|TJ)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Jumper"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-sw",
+      "pattern": "^SW[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Switch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-bt",
+      "pattern": "^BT[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Battery"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-f",
+      "pattern": "^F[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Fuse"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-cb",
+      "pattern": "^CB[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Fuse"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-fb",
+      "pattern": "^FB[0-9?]*$",
+      "priority": 1000,
+      "type_id": "FerriteBead"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-k",
+      "pattern": "^K[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Relay"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-rl",
+      "pattern": "^RL[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Relay"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-t",
+      "pattern": "^T[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Transformer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-tr",
+      "pattern": "^TR[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Transformer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-m",
+      "pattern": "^M[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Motor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-ae",
+      "pattern": "^AE[0-9?]*$",
+      "priority": 1000,
+      "type_id": "RF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-fl",
+      "pattern": "^FL[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Filter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-av",
+      "pattern": "^(MK|LS|BZ)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-ds",
+      "pattern": "^(DS|AFF|BAR)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Display"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-rn",
+      "pattern": "^RN[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Resistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-c",
+      "pattern": "^C[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Capacitor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-cn",
+      "pattern": "^CN[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Capacitor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-ln",
+      "pattern": "^LN[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Inductor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-th",
+      "pattern": "^TH[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Thermistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-tc",
+      "pattern": "^(TC|MES)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-gd",
+      "pattern": "^GD[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Varistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
       "field": "reference",
       "id": "designator-r",
       "pattern": "^R[0-9?]*$",
@@ -15,10 +330,10 @@
       "case_sensitive": false,
       "enabled": true,
       "field": "reference",
-      "id": "designator-c",
-      "pattern": "^C[0-9?]*$",
+      "id": "designator-rv",
+      "pattern": "^RV[0-9?]*$",
       "priority": 0,
-      "type_id": "Capacitor"
+      "type_id": "Resistor"
     },
     {
       "case_sensitive": false,
@@ -51,46 +366,10 @@
       "case_sensitive": false,
       "enabled": true,
       "field": "reference",
-      "id": "designator-sw",
-      "pattern": "^SW[0-9?]*$",
+      "id": "designator-ld",
+      "pattern": "^LD[0-9?]*$",
       "priority": 0,
-      "type_id": "Switch"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-fb",
-      "pattern": "^FB[0-9?]*$",
-      "priority": 0,
-      "type_id": "FerriteBead"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-jp",
-      "pattern": "^JP[0-9?]*$",
-      "priority": 0,
-      "type_id": "Jumper"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-tp",
-      "pattern": "^TP[0-9?]*$",
-      "priority": 0,
-      "type_id": "TestPoint"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-vr",
-      "pattern": "^VR[0-9?]*$",
-      "priority": 0,
-      "type_id": "VoltageRegulator"
+      "type_id": "LED"
     },
     {
       "case_sensitive": false,
@@ -105,15 +384,6 @@
       "case_sensitive": false,
       "enabled": true,
       "field": "reference",
-      "id": "designator-j",
-      "pattern": "^J[0-9?]*$",
-      "priority": 0,
-      "type_id": "Connector"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
       "id": "designator-xy",
       "pattern": "^(X|Y)[0-9?]*$",
       "priority": 0,
@@ -123,37 +393,757 @@
       "case_sensitive": false,
       "enabled": true,
       "field": "reference",
-      "id": "designator-f",
-      "pattern": "^F[0-9?]*$",
+      "id": "designator-vr",
+      "pattern": "^VR[0-9?]*$",
       "priority": 0,
-      "type_id": "Fuse"
+      "type_id": "VoltageRegulator"
     },
     {
       "case_sensitive": false,
       "enabled": true,
-      "field": "reference",
-      "id": "designator-k",
-      "pattern": "^K[0-9?]*$",
-      "priority": 0,
+      "field": "description",
+      "id": "desc-power-supervisor",
+      "pattern": "\\b(Power[- ]?(Supply )?Supervisor|Supervisory|Microcontroller reset|Microprocessor [Rr]eset|Voltage Detector IC|Watchdog Timer|Overvoltage and Undervoltage Monitor)\\b",
+      "priority": 910,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-mechanical",
+      "pattern": "\\b(Mounting Hole|Heatsink|Fiducial Marker|DIN Rail adapter|Mouse bites|Mechanical shape)\\b|^Housing\\b",
+      "priority": 905,
+      "type_id": "Mechanical"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-power-mgmt-sw",
+      "pattern": "\\b(Load Switch(es)?|Power Switch(es)?|Powertrain Switch|Power Distribution|Hot[- ]?Swap|Inrush|Power Sequencer|Sequencer|Watchdog|Reset[- ].*Circuit|Overvoltage Protection|Current Limiter|Current Source|Power[- ]?Path|Voltage Detector|eFuse)\\b",
+      "priority": 895,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-power-mgmt-bat",
+      "pattern": "\\b(Battery Charger|Battery Protection|Charge Management|PMIC|Energy Harvester|MPPT|Capacitor Disc(?:h)?arg(?:er?|ing)|Power[- ]?Stage|X capacitor|Nonvolatile (?:Power )?Controller|Cell Monitor|Battery Monitor|Battery Stack Monitor|Battery Capacity Monitor(ing)?|Cell Balancer|Linear Charger|Fuel Gauge|Battery Pack|Charge/Discharge|Li-Ion|OR-?ing|OR Controller|Reverse Supply Protection|Start-Up IC|Push-button on/off|Load-Share Controller)\\b",
+      "priority": 895,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-power-mgmt",
+      "pattern": "\\b(Hot-Swap|Supervisor|Sequencer|Watchdog|Battery Charger|Battery Capacity Monitor|PMIC|Load Switch|Power Switch|High[- _]Side[- _]Switch|Low[- _]Side[- _]Switch|Current Source|Power Protection|Fuel Gauge|cell-balancing|battery protection|voltage detector|Discharge|or-ing|efuse|load share)\\b",
+      "priority": 895,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-fpga",
+      "pattern": "\\b(FPGAs?|CPLDs?|EPLD|EE-PLD|PAL Device|Programmable Array Logic|Programmable Logic)\\b",
+      "priority": 890,
+      "type_id": "FPGA"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-fpga",
+      "pattern": "\\b(FPGAs?|CPLDs?|EPLD|EE-PLD|GAL|PAL|PLD)\\b",
+      "priority": 890,
+      "type_id": "FPGA"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-mcu",
+      "pattern": "\\b(Microcontrollers?|Microcontroll?er|MCU|Single ?board Computer|(?:Compute|Computing|Computer) Modules?|System[- ]on[- ]Module|SoM computer)\\b|Cortex.{0,3}[- ]M[0-9]*|\\bARM M[0-9]{1,2} SoC\\b|\\bRISC.{1,3}V SoC\\b",
+      "priority": 880,
+      "type_id": "Microcontroller"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-mcu",
+      "pattern": "\\b((?:Compute|Computing|Computer) Modules?|System[- ]on[- ]Module|Single[- ]?board Computer|Microcontrollers?|Microcontroll?er|MCU)\\b|CORTEX[- ]M[0-9]*",
+      "priority": 880,
+      "type_id": "Microcontroller"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-processor",
+      "pattern": "\\b(Microprocessors?|CPU|Microprocessing unit|Digital Signal Processors?|Digital Signal Controllers?|Application Processors?|CRT Controller|Graphics Display Controller|Cryptographic Co-Processor|Trusted Platform Module|Embedded Processor|ARM Cortex-A|Math Coprocessor)\\b",
+      "priority": 870,
+      "type_id": "Processor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-processor",
+      "pattern": "\\b(Processor|Microprocessor|DSP|CPU|MPU|Cortex-A|CISC|Video-Display-Processor|Cryptographic coprocessor|FPU|TPU|TPM)\\b",
+      "priority": 870,
+      "type_id": "Processor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-driver",
+      "pattern": "\\b(Gate Driver|FET Driver|Half-Bridge Driver|Full-Bridge Driver|Low[- ]Side Driver|High[- ]Side Driver|Motor Driver|H-Bridge|Stepper Driver|LED Driver|LED Sink Driver|LED Matrix Driver|LED Lamp Driver|LED Display Driver|LED Controller|Digital tube driver|Relay Driver|Haptic Driver|Touch ?Screen Driver|Touchscreen Controller|LCD Driver|Line Drivers?|Power Driver|Source Driver|Half-H Drivers?|Four-Channel Driver|MOS Driver)\\b",
+      "priority": 860,
+      "type_id": "Driver"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-driver",
+      "pattern": "\\b(Gate Driver|Motor Driver|Stepper Driver|Relay Driver|H-bridge|LED driver|LED Display Driver|driver display|Half-H Driver|LED Matrix Driver)\\b",
+      "priority": 860,
+      "type_id": "Driver"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-relay",
+      "pattern": "\\b(Solid State Relay|Opto-?Triac|Photo MOSFET|Reed Relay|Relay)\\b",
+      "priority": 850,
       "type_id": "Relay"
     },
     {
       "case_sensitive": false,
       "enabled": true,
-      "field": "reference",
-      "id": "designator-t",
-      "pattern": "^T[0-9?]*$",
-      "priority": 0,
+      "field": "keywords",
+      "id": "kw-relay",
+      "pattern": "\\b(Opto-?Triac|Solid State Relay|Relay)\\b",
+      "priority": 850,
+      "type_id": "Relay"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-isolator",
+      "pattern": "\\b(Optocouplers?|Photocouple|Digital Isolators?|(SPI|I2C|LVDS) Isolators?|Isolation[- ]Amplifi?ers?|Isolated[- ]Amplifi?ers?|Opto-?isolators?|Photo-?couplers?|Optical Isolat|Isolated.*Receiver|Isolated Voltage Sensor|AC Line Monitor|Vactrols?)\\b",
+      "priority": 840,
+      "type_id": "Isolator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-isolator",
+      "pattern": "\\b(Optocouplers?|Photocouple|Digital Isolators?|(SPI|I2C|LVDS) Isolator|Isolation[- ]?Amplifi?ers?|optically coupled|Reinforced-Isolation|vactrol)\\b",
+      "priority": 840,
+      "type_id": "Isolator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-display",
+      "pattern": "\\b(7[- ]?segment|14[- ]?segment|16[- ]?segment|Character Display|Graphical Display|Graphics Display|Graphic Display|Character LCD|Graphical LCD|Dot Matrix LCD|LCD Module|OLED|TFT|indicator tube)\\b|^(Flash )?(Neon )?Lamp( tube)?$",
+      "priority": 830,
+      "type_id": "Display"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-display",
+      "pattern": "\\b(7-segment|display LCD|display TFT|display LED|(flash |neon )?lamp)\\b",
+      "priority": 830,
+      "type_id": "Display"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-phototransistor",
+      "pattern": "\\b(Phototransistor|Photo[- ]?transistor)\\b",
+      "priority": 820,
+      "type_id": "Phototransistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-phototransistor",
+      "pattern": "\\bphototransistor\\b",
+      "priority": 820,
+      "type_id": "Phototransistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-photodiode",
+      "pattern": "\\b(Photodiode|Photo[- ]?diode|Silicon photomultiplier|Solar cell)\\b",
+      "priority": 815,
+      "type_id": "Photodiode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-photodiode",
+      "pattern": "\\b(photodiode|SiPM|solar cell)\\b",
+      "priority": 815,
+      "type_id": "Photodiode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-led",
+      "pattern": "\\b(Light Emitting Diode|Laser Diode|Infrared LED|RGB LED|Dual LED|LEDs in series)\\b",
+      "priority": 810,
+      "type_id": "LED"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-led",
+      "pattern": "\\b(LED diode|opto laserdiode|LED RGB)\\b",
+      "priority": 810,
+      "type_id": "LED"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-opamp",
+      "pattern": "\\b(Op[- ]?Amps?|Operational[- ]Amplifiers?|Operational Transconductance Amplifiers?|Instrumentation Amplifiers?|Inst[r]?umentation Amplifier|Difference Amplifi?ers?|Differential Amplifier|Current[- ]Sense Amplifier|Current[-, ]+Shunt ?Monitor|Current Sense|Transimpedance Amplifier|Buffer Amplifier|Closed-Loop Buffer|High-Speed Buffer|Programmable Gain Amplifier|Video Amplifier|Unity Gain Follower|Logarithmic Converter|Logarithmic Difference Amplifi?er)\\b",
+      "priority": 805,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-opamp",
+      "pattern": "\\b(Opamp|Operational[- ]Amplifier|OTA|Instrumentation Amplifier|Difference Amplifier|Differential Amplifier|Current[- ]Sense Amplifier|Current shunt monitor|Buffer Amplifier|Single Buffer|PGA)\\b",
+      "priority": 805,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-triac",
+      "pattern": "\\bTriac\\b",
+      "priority": 800,
+      "type_id": "TRIAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-triac",
+      "pattern": "\\bTriac\\b",
+      "priority": 800,
+      "type_id": "TRIAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-scr",
+      "pattern": "\\b(Silicon Controlled Rectifier|Thyristor|SCR)\\b",
+      "priority": 795,
+      "type_id": "SCR"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-scr",
+      "pattern": "\\b(Thyristor|SCR)\\b",
+      "priority": 795,
+      "type_id": "SCR"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-jfet",
+      "pattern": "\\b(JFET|N-JFET|P-JFET)\\b",
+      "priority": 790,
+      "type_id": "JFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-jfet",
+      "pattern": "\\b(JFET|NJFET|PJFET|N-JFET|P-JFET)\\b",
+      "priority": 790,
+      "type_id": "JFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-mosfet",
+      "pattern": "\\b(MOSFET|N-MOSFET|P-MOSFET|Depletion-mode.*MOSFET)\\b",
+      "priority": 785,
+      "type_id": "MOSFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-mosfet",
+      "pattern": "\\b(N-?MOSFET|P-?MOSFET|MOSFET|N-MOS|P-MOS)\\b",
+      "priority": 785,
+      "type_id": "MOSFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-transistor",
+      "pattern": "\\b(IGBT|Bipolar Transistor|NPN Transistor|PNP Transistor|Darlington Transistor|Transistor Array)\\b",
+      "priority": 780,
+      "type_id": "Transistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-transistor",
+      "pattern": "\\b(BJT|IGBT|Darlington Transistor|Digital.*Transistor)\\b",
+      "priority": 780,
+      "type_id": "Transistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-varistor",
+      "pattern": "\\b(Varistor|Metal Oxide Varistor|Gas Discharge Tube|Spark Gap)\\b",
+      "priority": 775,
+      "type_id": "Varistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-varistor",
+      "pattern": "\\b(Varistor|MOV|GDT)\\b",
+      "priority": 775,
+      "type_id": "Varistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-thermistor",
+      "pattern": "\\bThermistor\\b",
+      "priority": 770,
+      "type_id": "Thermistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-thermistor",
+      "pattern": "\\b(Thermistor|NTC|PTC)\\b",
+      "priority": 770,
+      "type_id": "Thermistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-fuse",
+      "pattern": "\\b(Fuse|Circuit Breaker)\\b",
+      "priority": 765,
+      "type_id": "Fuse"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-ferrite",
+      "pattern": "\\bFerrite Bead\\b",
+      "priority": 760,
+      "type_id": "FerriteBead"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-sensor",
+      "pattern": "\\b(Sensor|Accelerometer|Gyroscope|Magnetometer|Thermometer|Thermostat|Barometer|Hygrometer|Current Monitor|Current Sensing|Shunt and Bus Voltage Monitor|Current/power/voltage monitor|Power Monitor|Power Detect(?:or|ion)|Energy Meter|Energy Metering|Inertial Measurement Unit|Spectrometer|LWIR Camera|Light to Digital|RTD-to-Digital|Opto Interrupter|ToF|Proximity|Touch|Photomultiplier|Thermocouple|Photoresistor|Light Dependent Resistor|Hall Effect|Radiation Detector|Transducer)\\b",
+      "priority": 750,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-sensor",
+      "pattern": "\\b(Sensor|Accelerometer|Gyroscope|Magnetometer|Thermocouple|LDR|Photo Resistor|Energy Metering|Power Monitor|Current Monitor|Voltage Monitor|Hall Switch|IMU|LWIR camera|spectrometer|ToF)\\b",
+      "priority": 750,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-filter",
+      "pattern": "\\b(Common[- ]?Mode Choke|Common[- ]?Mode Filter|Line Filter|EMI Filter|SAW Filter|Band ?Pass Filter|Low ?Pass Filter|High ?Pass Filter|Video Filter|Ceramic.*Filter)\\b",
+      "priority": 740,
+      "type_id": "Filter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-filter",
+      "pattern": "\\b(SAW filter|EMI filter|band pass filter|low pass filter|high pass filter|signal line filter|common mode filter)\\b",
+      "priority": 740,
+      "type_id": "Filter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-analog-switch",
+      "pattern": "\\b(Analog Switch(es)?|Analog Multiplexer|Analog Demultiplexer|Crosspoint( Switch)?|Video Multiplexer|FET Bus[- ]?(exchange )?Switch|MUX/deMUX Switch|2 to 1 Switch)\\b",
+      "priority": 730,
+      "type_id": "AnalogSwitch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-analog-switch",
+      "pattern": "\\b(Analog Switch(es)?|Analog Multiplexer|FET Bus Switch)\\b",
+      "priority": 730,
+      "type_id": "AnalogSwitch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-interface-bus",
+      "pattern": "\\b(Universal Asynchronous Receiver[ /-]+Transmitter|UART|USART|RS-?232|RS-?485|RS-?422|CAN|LIN|Ethernet (PHY|Controller|Switch|MAC|Transceiver|Physical Layer|Interface)|10BASE|100BASE|1000BASE|PHY|USB|HDMI|DVI|LVDS|LVPECL|PECL driver|PECL receiv?er|PCI|Level[- ]?Translator|Level[- ]?Shifter|Level-Translating|Voltage Translator|Translating Transceiver|Current Loop|Differential Bus|Differential Transceiver|Serializer|Deserializer|Line Receiver|Limiting Amplifier)\\b",
+      "priority": 720,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-interface-expander",
+      "pattern": "\\b(I/O Expander|IO Expander|Port Expander|SMBus I/?O port|I2C switch|I2C (Hub|SMBus Hub|Bus Buffer|to 1-Wire|to SPI bridge|Buffer)|SPI to I2C|Bus Buffer)\\b",
+      "priority": 720,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-interface-ctrl",
+      "pattern": "\\b(Parallel[- ]to[- ]Serial Data Converter|Light Detector|Photosensor|IR Receiver|Photo Module|Remote Control (Encoder|Decoder|Transmitter|Receiver)|Modem|SLIC|Subscriber Line Interface(?: Circuit)?|DTMF|Fiber Optic|Peripheral Interface|Communications Interface Adapter|Serial Communication Controller|Floppy dis[ck] controller|Direct Memory Access Controller|DMA Controller|Interrupt Controller|Bus Controller|Parallel I/O|Switch *Debouncer|SATA|PCIe|Joystick Controller)\\b",
+      "priority": 720,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-interface",
+      "pattern": "\\b(UART|RS485|RS422|RS232|CAN Transceiver|LIN Transceiver|Ethernet (PHY|Controller|Switch|MAC|Transceiver|802\\.3)|USB|HDMI|DVI|LVDS|PECL|PCI|Level-Shifter|IR receiver|Current Loop|Transceiver|Port Expander|IO Expander|I2C Expander|bus-bridge|I2C buffer|Serializer|Deserializer|Line Receiver|OneWire|ACIA|SLIC|Subscriber Line Interface|OPIC|PIO|Debouncer)\\b",
+      "priority": 720,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-rf",
+      "pattern": "\\b(RF|Bluetooth|BLE|Wi-?Fi|ZigBee|LoRa|GPS|GNSS|GSM|GPRS|NB-IoT|NFC|RFID|Contactless Identification|Antenna|Directional Coupler|RF Power Detect(?:or|ion)|(?:RMS|Log(?:arithmic)?) Power Detector|Power Splitter|Combiner|Circulator|Attenuator|Mixer|VCO|Prescaler|Frequency Multiplier|Phase Detector|FM (receiver|IF)|(?:Radio|Wireless) Receiver|(?:ASK|FSK|OOK) Receiver|Sigfox|Ultra Wideband|ASK/OOK|FSK|Sub-?GHz|2\\.4GHz|802\\.11|802\\.15\\.4|EMI RF shielding|Integrated Ceramic Passive)\\b",
+      "priority": 710,
+      "type_id": "RF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-rf",
+      "pattern": "\\b(RF|Bluetooth|BLE|WiFi|ZigBee|LoRa|GPS|GNSS|GSM|NB-IoT|NFC|RFID|UWB|VCO|Prescaler|Frequency Multiplier|Phase Detector|Sigfox|RF Power Detect(?:or|ion)|(?:RMS|Log(?:arithmic)?) Power Detector|Radio Receiver|RF attenuator|RF coupler|RF amplifier)\\b",
+      "priority": 710,
+      "type_id": "RF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-audiovideo",
+      "pattern": "\\b(Audio|Headphone|Speaker|Microphone|Buzzer|Earphone|Class[- ]?D|Voltage Controlled Amplifier|VCA|VCF|Graphic Equalizer|Volume Controller|Reverb IC|Preamplifier|Voice Record|Bucket Brigade|BBD|Video|NTSC|PAL|CVBS|Sync Separator|Envelope Generator|Voltage Controlled Filter)\\b",
+      "priority": 700,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-audiovideo",
+      "pattern": "\\b(Audio|Video|Microphone|Speaker|Buzzer|VCA|VCF|BBD|Codec|Equalizer|Preamp)\\b",
+      "priority": 700,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-timer",
+      "pattern": "\\b(Timer|RTC|Real-?Time Clock|Realtime Clock|Timekeeping|Timebase Generator|Clock Generator|Clock Converter|Programmable Clock|Configurable Clock|Delay (?:Line|Block|Module|Generator)|Elapsed Time Counter|Frequency Synthesizer|Clock Buffer|Fanout Buffer|Clock Multiplier|Clock Jitter|Direct Digital Synthesizer|DDS|PLL)\\b",
+      "priority": 695,
+      "type_id": "Timer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-timer",
+      "pattern": "\\b(Timer|RTC|PLL|DDS|Clock Buffer|Clock Generator|Clock Converter|Timebase generator|Delay (?:Line|Block|Module|Generator)|Frequency Synthesizer|Configurable clock)\\b",
+      "priority": 695,
+      "type_id": "Timer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-dataconverter",
+      "pattern": "\\b(ADC|DAC|Analog[- ]to[- ]Digital|Digital[- ]to[- ]Analog|Capacitance-to-Digital|A/D Converter|D/A Converter|Multiplying DAC)\\b",
+      "priority": 690,
+      "type_id": "DataConverter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-dataconverter",
+      "pattern": "\\b(ADC|DAC|CAD|Analog[- ]to[- ]Digital|Digital[- ]to[- ]Analog)\\b",
+      "priority": 690,
+      "type_id": "DataConverter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-memory",
+      "pattern": "\\b(EEPROM|EPROM|Flash Memory|Serial Flash|\\d+\\s*[KMG]b(?:its?)?\\s+Serial\\s+\\w*Flash|Flash ROM|Field Memory|FIFO Memory|FRAM|NVRAM|SRAMs?|DRAMs?|PSRAM|SDRAM|In-System PROM|(?:Asynchronous|Synchronous) FIFOs?|FIFO (?:Memory|Buffer)|Serial Number)\\b",
+      "priority": 680,
+      "type_id": "Memory"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-memory",
+      "pattern": "\\b(EEPROM|EPROM|FRAM|NVRAM|SRAMs?|DRAMs?|PSRAM|Nonvolatile Memory|Field Memory|FIFO Memory|PROM)\\b",
+      "priority": 680,
+      "type_id": "Memory"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-oscillator",
+      "pattern": "\\b(Crystal Clock Oscillator|MEMS Oscillator|TCXO|VCXO|OCXO|VCTCXO|Clock Oscillator|Oscillator)\\b",
+      "priority": 660,
+      "type_id": "Oscillator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-crystal",
+      "pattern": "\\b(Crystal|Resonator)\\b",
+      "priority": 650,
+      "type_id": "Crystal"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-transformer",
+      "pattern": "\\b(Transformer|Balun)\\b",
+      "priority": 640,
       "type_id": "Transformer"
     },
     {
       "case_sensitive": false,
       "enabled": true,
-      "field": "reference",
-      "id": "designator-h",
-      "pattern": "^H[0-9?]*$",
-      "priority": 0,
-      "type_id": "MountingHole"
+      "field": "description",
+      "id": "desc-vreg-linear",
+      "pattern": "\\b(LDO|Linear Regulator|Low Dropout|Voltage Regulators?|Voltage References?|Shunt Regulator|Negative Regulator|Current Regulator|Negative Bias Generator|Virtual Ground)\\b",
+      "priority": 620,
+      "type_id": "VoltageRegulator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-vreg-switch",
+      "pattern": "\\b(Switching Regulator|Switch-?Mode Regulator|Step-?Down|Step[- ]?Up|Buck|Boost|Flyback|SEPIC|Cuk[- ]topology|Cuk Converter|DC/DC|DC-DC|DC-to-DC|DCDC|AC/DC|AC-DC|AC DC|ACDC|Charge Pump|Switched[- ]Capacitor|Voltage Converter|Split-Rail Converter)\\b",
+      "priority": 620,
+      "type_id": "VoltageRegulator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-vreg-ctrl",
+      "pattern": "\\b(Power Module|PWM Controller|Phase-Shift|PFC|Power Factor Controller|PoE Controller|Synchronous Rectifi(?:er|cation)|Synchronous Converter|SMPS|Off[- ]?line Switch(?:er|ing Power Supply|ing Regulator|[- ]mode Power Supply)|Off[- ]?line (?:PWM (?:Controller|Switcher)|Regulator|Power Supply|Converter))\\b",
+      "priority": 620,
+      "type_id": "VoltageRegulator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-vreg",
+      "pattern": "\\b(LDO|Linear Regulator|Switching Regulator|DC/DC|DC-DC|DC-to-DC|DCDC|AC/DC|ac dc power supply|Step-down|Boost Converter|Split-rail|Charge Pump|Voltage References?|Shunt Regulator|Current Regulator|Virtual Ground|PFC|PoE|SMPS|Off[- ]?line (?:Switcher|Regulator|Power Supply|PWM (?:Controller|Switch(?:er)?))|Synchronous Rectifier|Bias-Supply|full-bridge converter|CV/CC Switcher|CV Switcher With CC Control)\\b",
+      "priority": 620,
+      "type_id": "VoltageRegulator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-comparator",
+      "pattern": "\\bComparator\\b",
+      "priority": 600,
+      "type_id": "Comparator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-comparator",
+      "pattern": "\\b(Comparator|cmp)\\b",
+      "priority": 600,
+      "type_id": "Comparator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-analog-ic",
+      "pattern": "\\b(Digital Pot(entiometer)?|Digital Rheostat|Trimmer Potentiometer|RMS-to-DC|Voltage-to-Frequency|Analog Multiplier|Modulator/Demodulator|Signal Conditioner|Sample and Hold|Peltier|pentode|triode|heptode)\\b",
+      "priority": 590,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-analog-ic",
+      "pattern": "\\b(digital pot(entiometer)?|digipot|rms-to-dc|v-to-f|analog multiplier|signal conditioning|Peltier|valve)\\b",
+      "priority": 590,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-logic",
+      "pattern": "\\b(Logic Gate|Inverter|NAND|NOR|AND Gate|OR Gate|XOR|XNOR|Flip-?Flop|D[- ]?Latch|Transparent Latch|Octal Latch|Hex Latch|Quad Latch|Shift Registers?|Addressable Latch|Binary Counter|Decade Counter|Up/Down Counter|Ring Counter|Asynchronous Counter|Synchronous Counter|Counter(?!-clockwise)|Multiplexer|Demultiplexer|Decoder|Encoder|Schmitt Trigger|Monostable|Multivibrator|3-State|Tri-?State|Bus Transceiver|Buffer Gate)\\b",
+      "priority": 580,
+      "type_id": "LogicGate"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-logic",
+      "pattern": "\\b(TTL|CMOS|Logic|CNT|MUX|DEMUX|DFF|Flip-Flop|Schmitt|3State|Single Gate)\\b",
+      "priority": 580,
+      "type_id": "LogicGate"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-motor",
+      "pattern": "\\b(Fan|Motor|Servo)\\b",
+      "priority": 570,
+      "type_id": "Motor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-battery",
+      "pattern": "^Battery\\b",
+      "priority": 560,
+      "type_id": "Battery"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-switch",
+      "pattern": "\\b(Rotary encoder|Push ?button|Tactile Switch|DIP Switch|Rotary Switch|Slide Switch|Toggle Switch|Rocker Switch|Microswitch|Switch,)\\b",
+      "priority": 550,
+      "type_id": "Switch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-connector",
+      "pattern": "\\b(Connector|Audio Jack|RJ connector|Terminal Block|Pin Header)\\b",
+      "priority": 540,
+      "type_id": "Connector"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-diode",
+      "pattern": "\\b(Diode|Rectifier|Schottky|Zener|TVS|ESD[- ]?(Protection|Solution|Clamp)|Surge Protection|Suppressor|DIAC|Varicap|Varactor)\\b",
+      "priority": 530,
+      "type_id": "Diode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-diode",
+      "pattern": "\\b(Bridge Rectifier|ESD[- ]Protection|TVS)\\b",
+      "priority": 530,
+      "type_id": "Diode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-memristor",
+      "pattern": "\\bMemristor\\b",
+      "priority": 500,
+      "type_id": "Resistor"
     }
   ],
   "schema_version": 1

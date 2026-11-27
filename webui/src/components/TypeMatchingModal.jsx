@@ -1,6 +1,9 @@
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Modal } from './Modals'
 import CenterPage from '../workbench/CenterPage'
+import SymbolScopeSelect from './SymbolScopeSelect'
+import { useSymbolScope } from '../hooks/useSymbolScope'
 import { useTypeMatching } from '../hooks/useTypeMatching'
 import { MATCH_FIELDS, newMatchingEntry, translateMatchingMessage } from '../lib/typeMatching'
 import { typeColorOf, typeIconOf, typeLabelOf } from '../lib/typeMetadata'
@@ -21,25 +24,86 @@ function TypeSelect({ value, types, onChange, label }) {
   </select>
 }
 
-function EntryList({ kind, entries, types, edit, disabled }) {
+const PAGE_SIZE = 30
+
+function EntryList({ kind, entries, types, edit, disabled, editing, onEdit, issueEntry }) {
   const { t } = useTranslation()
   const isRule = kind === 'rules'
   const noun = t(`matching.kind.${kind}`)
+  const [filter, setFilter] = useState({ query: '', field: '', type: '', enabled: '' })
+  const [page, setPage] = useState(0)
+  const clearFilter = () => setFilter({ query: '', field: '', type: '', enabled: '' })
+  const changeFilter = (key, value) => {
+    setFilter(previous => ({ ...previous, [key]: value }))
+    setPage(0)
+  }
+  const query = filter.query.trim().toLowerCase()
+  const filtered = entries.map((row, index) => ({ row, index })).filter(({ row }) =>
+    (!query || [row.id, isRule ? row.pattern : row.key].some(value => value.toLowerCase().includes(query)))
+    && (!filter.field || row.field === filter.field)
+    && (!filter.type || row.type_id === filter.type)
+    && (!filter.enabled || row.enabled === (filter.enabled === 'enabled')))
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
+  const visiblePage = Math.min(page, pageCount - 1)
   const change = (id, patch) => edit(kind, list => list.map(row => row.id === id ? { ...row, ...patch } : row))
+  const add = () => {
+    const row = newMatchingEntry(kind)
+    clearFilter()
+    setPage(Math.floor(entries.length / PAGE_SIZE))
+    edit(kind, list => [...list, row])
+    onEdit(row.id)
+  }
+  const invalidIndex = entries.findIndex(row => row.id === issueEntry)
   return <section className="matching-section" aria-label={noun}>
     <div className="matching-section-title"><h4>{noun}</h4>
       <button className="btn-ghost" disabled={disabled || entries.length >= 500}
-        onClick={() => edit(kind, list => [...list, newMatchingEntry(kind)])}>{t('matching.addEntry', { kind: noun })}</button></div>
+        onClick={add}>{t('matching.addEntry', { kind: noun })}</button></div>
+    {invalidIndex >= 0 && <button className="btn-ghost" disabled={disabled} onClick={() => {
+      clearFilter()
+      setPage(Math.floor(invalidIndex / PAGE_SIZE))
+      onEdit(issueEntry)
+    }}>{t('matching.locateEntryError')}</button>}
+    {entries.length > 0 && <div className="matching-rule-filters">
+      <input type="search" value={filter.query} placeholder={t('matching.searchEntries')}
+        aria-label={t('matching.searchEntries')} onChange={event => changeFilter('query', event.target.value)} />
+      <select className="kf-select" value={filter.field} aria-label={t('matching.sourceField')}
+        onChange={event => changeFilter('field', event.target.value)}>
+        <option value="">{t('matching.allFields')}</option>
+        {MATCH_FIELDS.map(field => <option key={field} value={field}>{t(`matching.field.${field}`)}</option>)}
+      </select>
+      <select className="kf-select" value={filter.type} aria-label={t('matching.targetType')}
+        onChange={event => changeFilter('type', event.target.value)}>
+        <option value="">{t('matching.allTypes')}</option>
+        {types.map(type => <option key={type.id} value={type.id}>{type.name || type.id}</option>)}
+      </select>
+      <select className="kf-select" value={filter.enabled} aria-label={t('matching.enabledFilter')}
+        onChange={event => changeFilter('enabled', event.target.value)}>
+        <option value="">{t('matching.allStates')}</option>
+        <option value="enabled">{t('matching.enabled')}</option>
+        <option value="disabled">{t('matching.disabled')}</option>
+      </select>
+    </div>}
     {!entries.length && <p className="matching-hint">{t('matching.noEntries', { kind: noun })}</p>}
-    {entries.map((row, index) => {
+    {!!entries.length && !filtered.length && <p className="matching-hint">{t('matching.noSearchResults')}</p>}
+    {filtered.slice(visiblePage * PAGE_SIZE, (visiblePage + 1) * PAGE_SIZE).map(({ row, index }) => {
       const prefix = t('matching.entry', { kind: noun, index: index + 1 })
+      if (editing !== row.id) return <button type="button" key={row.id} disabled={disabled}
+        className="btn-ghost matching-rule-summary" data-entry-id={row.id}
+        aria-label={prefix} aria-expanded="false" onClick={() => onEdit(row.id)}>
+        <code title={row.id}>{row.id}</code>
+        <span>{t(`matching.field.${row.field}`)}</span>
+        <code title={isRule ? row.pattern : row.key}>{isRule ? row.pattern : row.key}</code>
+        <span>{types.find(item => item.id === row.type_id)?.name || row.type_id}</span>
+        <span>{t(row.enabled ? 'matching.enabled' : 'matching.disabled')}</span>
+      </button>
       return <fieldset className="matching-entry" key={row.id} disabled={disabled} data-entry-id={row.id}>
-        <legend>{prefix}</legend>
+        <legend><button type="button" className="btn-ghost" aria-expanded="true"
+          onClick={() => onEdit(null)}>{prefix}</button> <code title={row.id}>{row.id}</code></legend>
         <div className="matching-entry-heading">
           <label className="matching-check"><input type="checkbox" aria-label={t('matching.entryEnabled', { entry: prefix })} checked={row.enabled}
             onChange={event => change(row.id, { enabled: event.target.checked })} />{t('matching.enabled')}</label>
           <button className="btn-ghost" aria-label={t('matching.deleteEntry', { entry: prefix })}
-            onClick={() => edit(kind, list => list.filter(entry => entry.id !== row.id))}>{t('matching.delete')}</button>
+            onClick={() => { edit(kind, list => list.filter(entry => entry.id !== row.id)); onEdit(null) }}>{t('matching.delete')}</button>
         </div>
         <div className="matching-entry-grid">
           <label>{t('matching.sourceField')}<select className="kf-select" aria-label={t('matching.entryField', { entry: prefix })} value={row.field}
@@ -60,6 +124,13 @@ function EntryList({ kind, entries, types, edit, disabled }) {
           checked={row.case_sensitive} onChange={event => change(row.id, { case_sensitive: event.target.checked })} />{t('matching.caseSensitiveHint')}</label>}
       </fieldset>
     })}
+    {pageCount > 1 && <div className="matching-rule-pages">
+      <button className="btn-ghost" disabled={visiblePage === 0}
+        onClick={() => setPage(visiblePage - 1)}>{t('matching.previousPage')}</button>
+      <span>{t('matching.page', { page: visiblePage + 1, total: pageCount })}</span>
+      <button className="btn-ghost" disabled={visiblePage + 1 === pageCount}
+        onClick={() => setPage(visiblePage + 1)}>{t('matching.nextPage')}</button>
+    </div>}
   </section>
 }
 
@@ -76,7 +147,7 @@ function Evidence({ entries, typeMap }) {
 
 const COUNT_KEYS = ['total', 'protected_count', 'matched', 'unmatched', 'conflicts', 'input_too_long',
   'evaluation_limited', 'evaluation_errors', 'would_update', 'type_updated', 'unchanged', 'source_changed',
-  'cas_skipped', 'deleted', 'rolled_back', 'not_attempted']
+  'cas_skipped', 'out_of_scope', 'deleted', 'rolled_back', 'not_attempted']
 
 function Report({ report, typeMap, title }) {
   const { t } = useTranslation()
@@ -90,8 +161,9 @@ function Report({ report, typeMap, title }) {
       <p className="matching-reason">{report.reason}</p>
       <Evidence entries={report.structured_evidence} typeMap={typeMap} />
     </> : <>
+      {report.scopeLabel && <p className="matching-hint">{t('matching.reportScope', { scope: report.scopeLabel })}</p>}
       <dl className="matching-counts">{COUNT_KEYS.map(key =>
-        <div key={key}><dt>{t(`matching.counts.${key}`)}</dt><dd>{report.summary[key]}</dd></div>)}</dl>
+        <div key={key}><dt>{t(`matching.counts.${key}`)}</dt><dd>{report.summary[key] ?? 0}</dd></div>)}</dl>
       <p className="matching-hint">{t('matching.reportHint', { revision: report.summary.revision })}</p>
       {report.error && <p role="alert">{report.error}</p>}
       {report.details.map((item, index) => <details key={`${item.symbol_id}:${index}`}>
@@ -111,9 +183,13 @@ function Report({ report, typeMap, title }) {
 // 兼容已有调用方的中文来源名；新调用方可传稳定 ID。
 const SOURCE_KEYS = { 元件: 'symbols', 统计: 'status', 元件库: 'libraries', 问题: 'issues', 类型: 'types', 界面: 'interface' }
 
-export default function TypeMatchingModal({ open, onClose, types, typeMap, onRefreshCommitted, inline = false }) {
+export default function TypeMatchingModal({ open, onClose, types, typeMap, onRefreshCommitted,
+  packages = [], libraries = [], activePackageId = '', status, beginWrite, endWrite, inline = false }) {
   const { t } = useTranslation()
-  const model = useTypeMatching({ open, typeMap, onRefreshCommitted })
+  const [editing, setEditing] = useState(null)
+  const selector = useSymbolScope(packages, libraries, activePackageId, t)
+  const { scope } = selector
+  const model = useTypeMatching({ open, typeMap, onRefreshCommitted, scope, status, beginWrite, endWrite })
   if (!open) return null
   const frozen = !!model.busy
   const close = () => { if (model.canClose()) onClose() }
@@ -136,8 +212,10 @@ export default function TypeMatchingModal({ open, onClose, types, typeMap, onRef
     {model.barrier === 'applied' && !model.busy && <p className="matching-notice">{t('matching.barrier.applied')}</p>}
     {!model.healthy && <p className="matching-hint">{t('matching.unhealthy')}</p>}
     {model.draft && <>
-      <EntryList kind="rules" entries={model.draft.rules} types={types} edit={model.edit} disabled={frozen} />
-      <EntryList kind="exceptions" entries={model.draft.exceptions} types={types} edit={model.edit} disabled={frozen} />
+      <EntryList kind="rules" entries={model.draft.rules} types={types} edit={model.edit} disabled={frozen} issueEntry={model.issueEntry} editing={editing?.kind === 'rules' ? editing.id : null}
+        onEdit={id => setEditing(id ? { kind: 'rules', id } : null)} />
+      <EntryList kind="exceptions" entries={model.draft.exceptions} types={types} edit={model.edit} disabled={frozen} issueEntry={model.issueEntry} editing={editing?.kind === 'exceptions' ? editing.id : null}
+        onEdit={id => setEditing(id ? { kind: 'exceptions', id } : null)} />
       <section className="matching-section" aria-label={t('matching.manualSample')}>
         <h4>{t('matching.manualSample')}</h4><p className="matching-hint">{t('matching.sampleHint')}</p>
         <div className="matching-sample-grid">{MATCH_FIELDS.map(field => <div key={field}>
@@ -150,9 +228,10 @@ export default function TypeMatchingModal({ open, onClose, types, typeMap, onRef
         </div>)}</div>
       </section>
     </>}
+    <SymbolScopeSelect model={selector} disabled={frozen} />
     <div className="matching-actions">
       <button className="btn-ghost" disabled={frozen || model.loading || !model.draft || !!model.validation} onClick={model.previewSample}>{t('matching.previewSample')}</button>
-      <button className="btn-ghost" disabled={frozen || model.loading || !model.healthy || !model.draft || !!model.validation} onClick={model.previewDatabase}>{t('matching.previewDatabase')}</button>
+      <button className="btn-ghost" disabled={frozen || !scope || model.loading || !model.healthy || !model.draft || !!model.validation} onClick={model.previewDatabase}>{t('matching.previewDatabase')}</button>
       <button className="btn-primary" disabled={!model.canSave} onClick={model.save}>{t(model.busy === 'save' ? 'matching.saving' : 'matching.save')}</button>
       <button className="btn-primary" disabled={!model.canApply} onClick={model.apply}>{t(model.busy === 'apply' ? 'matching.applying' : 'matching.apply')}</button>
     </div>
@@ -161,12 +240,12 @@ export default function TypeMatchingModal({ open, onClose, types, typeMap, onRef
     <Report report={model.preview} typeMap={typeMap} title={t('matching.previewResult')} />
     <Report report={model.report} typeMap={typeMap} title={t('matching.applyResult')} />
     {model.refresh && <div className="matching-notice" role="status">
-      <span>{t(model.refresh.status === 'published' ? 'matching.refresh.published' : model.refresh.status === 'pending' ? 'matching.refresh.pending' : 'matching.refresh.required')}</span>
+      <span>{t(model.refresh.discarded ? 'classifying.refreshDiscarded' : model.refresh.status === 'published' ? 'matching.refresh.published' : model.refresh.status === 'pending' ? 'matching.refresh.pending' : 'matching.refresh.required')}</span>
       {model.refresh.details?.filter(item => item.status !== 'published').map(item => <p key={item.source}>{t('classifying.refreshDetail', {
         source: t(item.source.startsWith('classifying.sources.') ? item.source : `classifying.sources.${SOURCE_KEYS[item.source] || item.source}`, { defaultValue: item.source }),
         reason: item.status === 'superseded' ? t('matching.refresh.superseded')
           : translateMatchingMessage(item.errorMessage || item.error, t) || t('matching.refresh.unpublished') })}</p>)}
-      {model.refresh.status !== 'published' && model.refresh.status !== 'pending' && <button className="btn-ghost" disabled={frozen}
+      {!model.refresh.discarded && model.refresh.status !== 'published' && model.refresh.status !== 'pending' && <button className="btn-ghost" disabled={frozen}
         onClick={model.refreshCommitted}>{t('matching.refresh.retry')}</button>}
     </div>}
   </Frame>

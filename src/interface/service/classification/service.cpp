@@ -6,10 +6,12 @@
 #include "util/logger.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -26,6 +28,7 @@ const char* ClassificationService::write_status_name(WriteStatus status)
         case WriteStatus::Updated: return "updated";
         case WriteStatus::SourceChanged: return "source_changed";
         case WriteStatus::CasSkipped: return "cas_skipped";
+        case WriteStatus::OutOfScope: return "out_of_scope";
         case WriteStatus::Deleted: return "deleted";
         case WriteStatus::RolledBack: return "rolled_back";
     }
@@ -45,6 +48,20 @@ using Kind = util::Error::Kind;
 constexpr std::size_t kBatchSize = 500;
 /// 明细默认上限（计数不受它影响，扫描永不提前停止）。
 constexpr std::size_t kDefaultDetailLimit = 100;
+
+struct SessionTiming
+{
+    using Clock = std::chrono::steady_clock;
+    std::chrono::microseconds total{};
+    std::chrono::microseconds longest{};
+
+    void record(Clock::time_point acquired)
+    {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - acquired);
+        total += elapsed;
+        longest = std::max(longest, elapsed);
+    }
+};
 
 /// 对外展示用的类型 ID：已决候选优先，其次保留已有原值（含 custom/未注册 ID），
 /// 两者都没有才算 Unknown。
@@ -71,9 +88,6 @@ std::string displayed_type_id(const std::string& raw_type_id,
     return effective_type_id(decided_type_id, raw_type_id);
 }
 
-/// 推荐库兼容输入：已知 raw ID 原样带入；未分类且配置 Matched 时带入候选；
-/// 其余未分类保留原值（空串/Unknown）。调用方必须关闭隐藏的位号推断 ——
-/// 推荐结果只是展示，绝不用它的 inferred_type_id 决定 DB 类型。
 /// 命中依据摘要（字段:条目 id -> 类型 + 规则优先级）；不带可能超长的字段原文。
 std::string evidence_text(const classifier::MatchEvidence& evidence)
 {
@@ -188,7 +202,7 @@ struct PendingTypeUpdate
     std::string symbol_id;
     std::string expected_type_id;
     std::string new_type_id;
-    /// 决策时四个真实来源字段的原值（缺失与空串是两回事）
+    /// 决策时六个真实来源字段的原值（缺失与空串是两回事）
     MatchSample expected;
     /// 进入 capped 明细的行才有：写过程状态要回写到同一条明细上
     std::optional<std::size_t> detail_index;
@@ -200,82 +214,133 @@ struct ClassificationPlan
     std::vector<PendingTypeUpdate> updates;
 };
 
-/// 四个匹配来源字段逐项相等才算「来源没变」：不改大小写、不 trim，
+/// 六个匹配来源字段逐项相等才算「来源没变」：不改大小写、不 trim，
 /// optional 的缺失与显式空串也区分开。不比较整 properties_json / data_version。
 bool same_match_inputs(const MatchSample& expected, const MatchSample& current)
 {
     return expected.name == current.name && expected.value == current.value
-           && expected.model == current.model && expected.reference == current.reference;
+           && expected.model == current.model && expected.reference == current.reference
+           && expected.description == current.description
+           && expected.keywords == current.keywords;
 }
 
-/// 读一次 DB、在给定快照上把全部行的决策算完；不写任何东西。
-/// 会话在匹配之前释放：下面的正则求值不持 DBsession，也不持配置锁。
-util::Result<ClassificationPlan> build_plan(storage::Database& db,
-                                            const classifier::MatchingSnapshot& snapshot,
-                                            std::size_t detail_limit, bool writable)
+// A stale attempt returns an empty optional. Repository failures propagate directly.
+util::Result<std::optional<ClassificationPlan>> scan_plan(
+    storage::Database& db, const classifier::MatchingSnapshot& snapshot,
+    std::size_t detail_limit, bool writable, const storage::SymbolScope& scope)
 {
-    std::vector<core::Symbol> syms;
+    ClassificationPlan plan;
+    auto& counts = plan.summary;
+    counts.revision = snapshot.revision();
+    const auto started = SessionTiming::Clock::now();
+    SessionTiming locks;
+    std::vector<storage::ClassificationRow> detail_rows;
     {
         auto session = db.session();
-        auto loaded = storage::SymbolRepository(session).find_all();
-        if (!loaded)
-        {
-            // 读失败不是「没有可分类的符号」：报错，别返回一个空摘要冒充成功
-            return std::unexpected(loaded.error());
-        }
-        syms = std::move(*loaded);
+        const auto acquired = SessionTiming::Clock::now();
+        counts.data_revision = db.data_version();
+        if (auto valid = scope.validate(session); !valid)
+            return std::unexpected(valid.error());
+        storage::SymbolRepository repo(session);
+        auto totals = repo.classification_counts(scope);
+        if (!totals) return std::unexpected(totals.error());
+        counts.total = totals->total;
+        counts.protected_count = totals->protected_count;
+        auto rows = repo.classification_rows(scope, false, detail_limit);
+        if (!rows) return std::unexpected(rows.error());
+        detail_rows = std::move(*rows);
+        locks.record(acquired);
     }
 
-    ClassificationPlan plan;
-    plan.summary.total = static_cast<int>(syms.size());
-    plan.summary.revision = snapshot.revision();
-    plan.updates.reserve(syms.size());
-
-    for (const auto& sym : syms)
-    {
-        const RowFacts facts = evaluate_row(snapshot, sym);
-        ClassificationService::Summary& counts = plan.summary;
-        if (facts.is_protected)
+    std::unordered_map<std::string, std::size_t> detail_indices;
+    counts.results.resize(detail_rows.size());
+    auto fill_detail = [&](std::size_t index, const RowFacts& facts, const core::Symbol& symbol) {
+        auto& result = counts.results[index];
+        fill_result(facts, symbol, symbol.id(), result);
+        if (writable)
         {
-            // 保护行是独立轴：既不进 eligible 六状态，也不被超限/报错牵连
-            counts.protected_count++;
+            result.write_status = planned_write_status(facts);
+            result.write_reason = planned_write_reason(facts);
         }
+    };
+    for (std::size_t i = 0; i < detail_rows.size(); ++i)
+    {
+        const auto& symbol = detail_rows[i].symbol;
+        if (is_known_type(symbol.component_type_id))
+            fill_detail(i, evaluate_row(snapshot, symbol), symbol);
         else
+            detail_indices.emplace(symbol.id(), i);
+    }
+
+    constexpr std::size_t kReadPageSize = 500;
+    std::optional<std::pair<std::string, std::string>> cursor;
+    for (;;)
+    {
+        std::vector<storage::ClassificationRow> rows;
         {
+            auto session = db.session();
+            const auto acquired = SessionTiming::Clock::now();
+            if (db.data_version() != counts.data_revision) return std::nullopt;
+            auto page = storage::SymbolRepository(session).classification_rows(
+                scope, true, kReadPageSize, cursor);
+            if (!page) return std::unexpected(page.error());
+            rows = std::move(*page);
+            locks.record(acquired);
+        }
+        for (const auto& row : rows)
+        {
+            const auto& symbol = row.symbol;
+            auto facts = evaluate_row(snapshot, symbol);
             switch (facts.decision.status)
             {
-                case MatchStatus::Matched: counts.matched++; break;
-                case MatchStatus::Unmatched: counts.unmatched++; break;
-                case MatchStatus::Conflict: counts.conflicts++; break;
-                case MatchStatus::InputTooLong: counts.input_too_long++; break;
-                case MatchStatus::EvaluationLimit: counts.evaluation_limited++; break;
-                case MatchStatus::EvaluationError: counts.evaluation_errors++; break;
+                case MatchStatus::Matched: ++counts.matched; break;
+                case MatchStatus::Unmatched: ++counts.unmatched; break;
+                case MatchStatus::Conflict: ++counts.conflicts; break;
+                case MatchStatus::InputTooLong: ++counts.input_too_long; break;
+                case MatchStatus::EvaluationLimit: ++counts.evaluation_limited; break;
+                case MatchStatus::EvaluationError: ++counts.evaluation_errors; break;
             }
-            if (facts.would_update)
-                counts.would_update++;
-            else if (facts.decision.matched())
-                counts.unchanged++;
-        }
+            if (facts.would_update) ++counts.would_update;
+            else if (facts.unchanged) ++counts.unchanged;
 
-        std::optional<std::size_t> detail_index;
-        if (counts.results.size() < detail_limit)
-        {
-            detail_index = counts.results.size();
-            ClassificationService::Result result;
-            fill_result(facts, sym, sym.id(), result);
-            if (writable)
+            std::optional<std::size_t> detail_index;
+            if (auto it = detail_indices.find(symbol.id()); it != detail_indices.end())
             {
-                result.write_status = planned_write_status(facts);
-                result.write_reason = planned_write_reason(facts);
+                detail_index = it->second;
+                fill_detail(*detail_index, facts, symbol);
             }
-            counts.results.push_back(std::move(result));
+            if (writable && facts.would_update)
+                plan.updates.push_back({symbol.id(), std::move(facts.raw_type_id),
+                    std::move(facts.candidate_type_id), std::move(facts.sample), detail_index});
         }
-        if (writable && facts.would_update)
-            plan.updates.push_back(PendingTypeUpdate{sym.id(), facts.raw_type_id,
-                                                      facts.candidate_type_id, facts.sample,
-                                                      detail_index});
+        if (rows.size() < kReadPageSize) break;
+        const auto& last = rows.back().symbol;
+        cursor.emplace(last.name(), last.id());
     }
-    return plan;
+    {
+        auto session = db.session();
+        const auto acquired = SessionTiming::Clock::now();
+        if (db.data_version() != counts.data_revision) return std::nullopt;
+        locks.record(acquired);
+    }
+    util::log_debug{}("Classification scan total={} elapsed_ms={} read_lock_total_us={} read_lock_max_us={}",
+        counts.total, std::chrono::duration_cast<std::chrono::milliseconds>(
+            SessionTiming::Clock::now() - started).count(), locks.total.count(), locks.longest.count());
+    return std::move(plan);
+}
+
+util::Result<ClassificationPlan> build_plan(
+    storage::Database& db, const classifier::MatchingSnapshot& snapshot,
+    std::size_t detail_limit, bool writable, const storage::SymbolScope& scope)
+{
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        auto result = scan_plan(db, snapshot, detail_limit, writable, scope);
+        if (!result) return std::unexpected(result.error());
+        if (*result) return std::move(**result);
+    }
+    return std::unexpected(util::Error::make<Kind::ServiceError>(
+        "Database changed during classification scan; retry the operation"));
 }
 
 /// 把上一批失败包装成旧格式的兼容错误：此前已提交多少条必须写清楚。
@@ -318,8 +383,10 @@ void mark_range(ClassificationService::Summary& summary,
 /// 返回 nullopt = 全部提交。
 std::optional<util::Error> apply_updates(storage::Database& db,
                                          ClassificationService::Summary& summary,
-                                         const std::vector<PendingTypeUpdate>& updates)
+                                         const std::vector<PendingTypeUpdate>& updates,
+                                         const storage::SymbolScope& scope)
 {
+    SessionTiming locks;
     for (std::size_t offset = 0; offset < updates.size(); offset += kBatchSize)
     {
         const std::size_t end = std::min(offset + kBatchSize, updates.size());
@@ -330,8 +397,10 @@ std::optional<util::Error> apply_updates(storage::Database& db,
         int source_changed = 0;
         int cas_skipped = 0;
         int deleted = 0;
+        int out_of_scope = 0;
         {
             storage::DbSession session = db.session();
+            const auto acquired = SessionTiming::Clock::now();
             auto begun = session.begin();
             if (!begun)
             {
@@ -348,8 +417,8 @@ std::optional<util::Error> apply_updates(storage::Database& db,
             for (std::size_t index = offset; index < end; ++index)
             {
                 const PendingTypeUpdate& item = updates[index];
-                // 批内重读当前行：只比较四个真实来源字段 + 原类型，不比较其他列
-                auto current = repo.find_by_id(item.symbol_id);
+                // 批内重读当前行：只比较六个真实来源字段 + 原类型，不比较其他列
+                auto current = repo.classification_row(item.symbol_id);
                 if (!current)
                 {
                     if (current.error().kind() == Kind::NotFound)
@@ -362,7 +431,14 @@ std::optional<util::Error> apply_updates(storage::Database& db,
                     failure = current.error();
                     break;
                 }
-                if (!same_match_inputs(item.expected, MatchSample::from_symbol(*current)))
+                if (!scope.contains(current->component_library_id, current->symbol.library_id()))
+                {
+                    ++out_of_scope;
+                    entries.push_back({item.detail_index, WriteStatus::OutOfScope,
+                                       "out of scope: symbol no longer belongs to the requested library"});
+                    continue;
+                }
+                if (!same_match_inputs(item.expected, MatchSample::from_symbol(current->symbol)))
                 {
                     source_changed++;   // 决策所依据的输入已经被改：旧结论作废
                     entries.push_back({item.detail_index, WriteStatus::SourceChanged,
@@ -397,7 +473,10 @@ std::optional<util::Error> apply_updates(storage::Database& db,
                 auto committed = session.commit();
                 if (!committed)
                     failure = committed.error();
+                else if (updated > 0)
+                    summary.data_revision = db.data_version();
             }
+            locks.record(acquired);
         }   // 未提交事务在这里真实回滚，DB 锁随即释放
 
         if (failure)
@@ -419,7 +498,11 @@ std::optional<util::Error> apply_updates(storage::Database& db,
         summary.source_changed += source_changed;
         summary.cas_skipped += cas_skipped;
         summary.deleted += deleted;
+        summary.out_of_scope += out_of_scope;
     }
+    if (!updates.empty())
+        util::log_debug{}("Classification write candidates={} write_lock_total_us={} write_lock_max_us={}",
+            updates.size(), locks.total.count(), locks.longest.count());
     return std::nullopt;
 }
 
@@ -432,7 +515,7 @@ ClassificationService::ClassificationService(storage::Database* db,
 
 util::Result<ClassificationService::Summary>
 ClassificationService::preview_all(std::shared_ptr<const classifier::MatchingSnapshot> draft,
-                                   std::size_t detail_limit)
+                                   std::size_t detail_limit, const storage::SymbolScope& scope)
 {
     // 健康判定与操作 lease 与 draft 无关：坏配置 / 未 load 的 store 在读 DB 之前拒绝。
     // 这份 lease 一直持到整次读与计算结束，draft 只替换求值快照。
@@ -442,7 +525,7 @@ ClassificationService::preview_all(std::shared_ptr<const classifier::MatchingSna
     std::shared_ptr<const classifier::MatchingSnapshot> lease = std::move(*acquired);
 
     const classifier::MatchingSnapshot& evaluation = draft ? *draft : *lease;
-    auto plan = build_plan(*db_, evaluation, detail_limit, /*writable=*/false);
+    auto plan = build_plan(*db_, evaluation, detail_limit, /*writable=*/false, scope);
     if (!plan)
         return std::unexpected(plan.error());
     // 预览不写库：type_updated 恒为 0，would_update 等计划事实照实上报
@@ -451,7 +534,8 @@ ClassificationService::preview_all(std::shared_ptr<const classifier::MatchingSna
 }
 
 util::Result<ClassificationService::ApplyReport>
-ClassificationService::apply_all(std::optional<std::uint64_t> expected_revision)
+ClassificationService::apply_all(std::optional<std::uint64_t> expected_revision,
+                                 const storage::SymbolScope& scope)
 {
     // 健康判定 + lease 登记在取得 DbSession 之前原子完成；这份 lease 一直持有到
     // 所有 commit/rollback 结束，绝不在这里换用「最后有效快照」。
@@ -465,13 +549,18 @@ ClassificationService::apply_all(std::optional<std::uint64_t> expected_revision)
             "stale matching revision: expected " + std::to_string(*expected_revision)
             + ", current " + std::to_string(lease->revision())));
 
-    auto plan = build_plan(*db_, *lease, kDefaultDetailLimit, /*writable=*/true);
+    auto plan = build_plan(*db_, *lease, kDefaultDetailLimit, /*writable=*/true, scope);
     if (!plan)
         return std::unexpected(plan.error());
 
     ApplyReport report;
     report.summary = std::move(plan->summary);
-    report.error = apply_updates(*db_, report.summary, plan->updates);
+    report.error = apply_updates(*db_, report.summary, plan->updates, scope);
+    if (report.summary.type_updated == 0)
+    {
+        auto session = db_->session();
+        report.summary.data_revision = db_->data_version();
+    }
     return report;
 }
 
@@ -505,11 +594,9 @@ ClassificationService::classify_symbol(const std::string& symbol_id)
     // 与批量同一条判定内核：known 先保护、不跑 regex；会话已释放才求值
     const RowFacts facts = evaluate_row(*lease, symbol);
 
-    std::vector<Result> results;
     Result result;
     fill_result(facts, symbol, symbol_id, result);
-    results.push_back(std::move(result));
-    return results;
+    return std::vector<Result>{std::move(result)};
 }
 
 }  // namespace kforge::services
