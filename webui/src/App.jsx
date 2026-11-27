@@ -19,6 +19,7 @@ import SymbolTable from './components/SymbolTable'
 import Inspector from './components/Inspector'
 import { SettingsModal, PluginsModal, TypeModal, CreateLibraryModal, ImportingModal, ClassifyResultModal, MatchSuggestModal, DeleteLibraryModal, ConfirmDialog } from './components/Modals'
 import TypeMatchingModal from './components/TypeMatchingModal'
+import DuplicateScanModal from './components/DuplicateScanModal'
 import { committedRefreshOutcome, isMatchingReport } from './lib/typeMatching'
 import { nextEditRefreshAttempt, planEditRefreshRetry, runEditRefreshFlow } from './lib/editRefresh'
 import { createSymbolRefresher, switchWorkspaceQuery, selectAllQuery } from './lib/symbolRefresh'
@@ -1043,6 +1044,26 @@ export default function App() {
   }, [])
 
   // Classify / check / match
+  const [showDuplicateScan, setShowDuplicateScan] = useState(false)
+  async function locateDuplicate(member, signal) {
+    const before = JSON.stringify(currentSymbolQuery())
+    const query = symbolQuery({ library: member.library_id,
+      component_library_id: member.component_library_id })
+    const { page, commit } = await symbolPages.readLocation(query, member.id, signal)
+    if (signal.aborted) return
+    if (before !== JSON.stringify(currentSymbolQuery()) || !page.items.some(row => row.id === member.id)
+        || !commit()) throw new Error(t('duplicates.locateFailed'))
+    center.ensureHomeOpen()
+    queryRef.current.workspace = member.component_library_id || ''
+    setSettings(previous => ({ ...previous, active_component_library: member.component_library_id || '' }))
+    setSearch('')
+    setTargetLib(member.library_id)
+    setFilter('')
+    setIssueFilter(false)
+    setSelection({ ids: [member.id], activeId: member.id, anchorId: member.id })
+    setScrollRequest({ id: member.id, index: page.located_index, seq: ++scrollSeqRef.current })
+  }
+
   const [classifyResult, setClassifyResult] = useState(null)
   const [classifyRefresh, setClassifyRefresh] = useState(null)
   const classifyLock = useRef(false)
@@ -1369,7 +1390,7 @@ export default function App() {
     return (
       <>
         <Toolbar {...{
-          classify, checkCorrespondence, autoMatch, workspaceId: activeLib, status, search, setSearch, loadSymbols,
+          classify, checkCorrespondence, autoMatch, showDuplicates: () => setShowDuplicateScan(true), workspaceId: activeLib, status, search, setSearch, loadSymbols,
           onSearch: (q) => loadSymbols(q, queryRef.current.targetLib),
           activeFilters, onClearAllFilters: selectAllSymbols,
         }} />
@@ -1518,6 +1539,9 @@ export default function App() {
 
       <ImportingModal onDone={() => { loadLibraries(); refreshSymbols(); loadStatus(); }} />
 
+      {showDuplicateScan && <DuplicateScanModal onClose={() => setShowDuplicateScan(false)}
+        onLocate={locateDuplicate} packages={compLibraries} libraries={libraries}
+        activePackageId={settings.active_component_library ?? activeLib} status={status} />}
       {classifyResult && <ClassifyResultModal result={classifyResult} refresh={classifyRefresh}
         onRetryRefresh={refreshClassifyViews} onClose={() => {
           if (!classifyLock.current && !classifyReadLock.current) setClassifyResult(null)

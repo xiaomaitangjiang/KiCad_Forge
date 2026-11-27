@@ -8,7 +8,7 @@ import Icon from '../ui/Icon'
  * 有无障碍名称与 title，不能只靠可见文字（ED 界面验收：可访问名称不裁剪）。
  */
 export default function Toolbar({
-  classify, checkCorrespondence, autoMatch, workspaceId, status,
+  classify, checkCorrespondence, autoMatch, showDuplicates, workspaceId, status,
   search, setSearch, loadSymbols, onSearch,
   activeFilters = [], onClearAllFilters,
 }) {
@@ -18,6 +18,7 @@ export default function Toolbar({
   const checkLabel = t('toolbar.check')
   const autoMatchLabel = t('toolbar.autoMatch')
   const searchLabel = t('toolbar.searchPlaceholder')
+  const duplicatesLabel = t('duplicates.title')
 
   return (
     <div className="toolbar" role="toolbar" aria-label={t('toolbar.label')}>
@@ -74,6 +75,11 @@ export default function Toolbar({
           <Icon name="link" size={14} />
           <span className="toolbar-action-label">{autoMatchLabel}</span>
         </button>
+        {showDuplicates && <button type="button" className="btn-ghost toolbar-action-btn"
+          aria-label={duplicatesLabel} title={duplicatesLabel} onClick={showDuplicates}>
+          <Icon name="search" size={14} />
+          <span className="toolbar-action-label">{duplicatesLabel}</span>
+        </button>}
         {pluginActions.length > 0 && <span className="sep" aria-hidden="true" />}
         <PluginSlot slot="toolbar.action" ownerProps={{ workspaceId: workspaceId || null, status }} />
       </div>

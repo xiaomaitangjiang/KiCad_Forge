@@ -269,6 +269,41 @@ async function pagedRulesAndScopedPreview() {
   assert(!Object.hasOwn(posts(`${PATH}/preview`).at(-1).body, 'library_id'), '样本预览不带数据库范围')
 }
 
+async function duplicateScanCancelScopeAndLocate() {
+  await appClassifyReady()
+  click(button('重复元件扫描')); await settle()
+  const openScan = hold('/api/duplicate-symbols/scan')
+  click(button('开始扫描')); await settle()
+  equal(openScan.call.body, {}, '全库时发送空范围')
+  click(button('取消')); await settle()
+  assert(openScan.call.signal.aborted, '取消中止在途扫描')
+  const scope = $('.duplicate-scan-modal .matching-db-scope select')
+  act(() => {
+    scope.value = 'library:fixture-library'
+    scope.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const member = { id: 'fixture-symbol', name: 'SYNTH_SYMBOL', library_id: 'fixture-library',
+    library_name: 'Synthetic', component_library_id: '', pin_count: 2, lcsc_id: 'C123' }
+  const group = { index: 0, evidence: 'lcsc_id', key: 'C123', member_count: 2,
+    member_offset: 0, member_page_size: 25, differences: ['footprint'],
+    members: [member, { ...member, id: 'fixture-other', name: 'OTHER_SYMBOL' }] }
+  const scan = { ok: true, scan_id: 2, instance_id: 'fixture', data_revision: 1,
+    symbols: 2, unchecked_count: 0, group_count: 1, offset: 0, page_size: 15, groups: [group] }
+  const second = hold('/api/duplicate-symbols/scan')
+  click(button('开始扫描')); await settle()
+  equal(second.call.body, { library_id: 'fixture-library' }, '扫描冻结符号子库 UUID')
+  openScan.resolve({ ...scan, groups: [] })
+  second.resolve(scan); await settle()
+  click($('.duplicate-scan-modal details summary'))
+  assert($('.duplicate-scan-modal').textContent.includes('封装引用不同'), '相同物料显示封装差异')
+  once('/api/duplicate-symbols', () => ({ ok: true, group }), 'GET')
+  click($('.duplicate-scan-modal .duplicate-members button')); await settle(6)
+  assert(!$('.duplicate-scan-modal'), '按 UUID 定位后关闭扫描窗口')
+  assert(calls('/api/symbols').some(call => new URLSearchParams(call.search).get('locate_id') === member.id),
+    '定位请求使用 UUID')
+  assert($('.inspector').textContent.includes(member.name), '详情定位到结果对应 UUID')
+}
+
 async function samplePresence() {
   await modal()
   click(button('样本预览')); await settle()
@@ -910,6 +945,7 @@ const cases = [
   ['分页规则与数据库范围切换', pagedRulesAndScopedPreview],
   ['心跳按提交版本恢复统计并保留库读取反馈', heartbeatRecoversOnlyStatus],
   ['新宿主连接后自动重读并核对旧回执', hostRestartReconcilesReceipt],
+  ['重复元件：取消、子库扫描和按 UUID 定位', duplicateScanCancelScopeAndLocate],
   ['样本 Reference：缺失 / 空串 / 两个空格', samplePresence],
   ['保存：双击只写一次、原文与版本、确认 GET', saveSingleWrite],
   ['保存拒绝：保草稿、屏障跨重开、显式 reload 使用新版本', rejectedSave],

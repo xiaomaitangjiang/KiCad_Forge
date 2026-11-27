@@ -75,6 +75,11 @@ export const api = {
   deleteSymbol: (id)            => request('/libraries', { method: 'POST', body: JSON.stringify({ action: 'delete_symbol', id }) }),
   plugins:      ()              => request('/plugins'),
   classify:     (scope = {})    => request('/classify', { method: 'POST', body: JSON.stringify(scope) }),
+  scanDuplicates: (scope, signal) => request('/duplicate-symbols/scan', {
+    method: 'POST', body: JSON.stringify(scope), signal, silent: true,
+  }),
+  duplicateScanPage: (params, signal) => request(`/duplicate-symbols?${new URLSearchParams(params)}`,
+    { signal, silent: true }),
   check:        ()              => request('/check', { method: 'POST' }),
   autoMatch:    ()              => request('/automatch', { method: 'POST' }),
   loadConfig:   ()              => request('/config'),

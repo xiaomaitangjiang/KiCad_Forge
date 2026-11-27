@@ -12,6 +12,7 @@
 #include "interface/api/symbol_page.h"
 #include "interface/api/status_counts.h"
 #include "interface/service/correspondence/service.h"
+#include "interface/service/classification/duplicates.h"
 #include "../support/test_environment.h"
 
 using namespace kforge;
@@ -485,6 +486,93 @@ TEST_CASE("Status count snapshots distinguish failure, zero, and revision change
     CHECK((*fresh)->data_revision == db.data_version());
     CHECK((*fresh)->symbols == 0);
     CHECK((*fresh)->footprints == 1);
+}
+
+TEST_CASE("Duplicate scan separates material evidence and verifies complete inherited symbol content")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "dup.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    const auto first = temp.path() / "first.kicad_sym";
+    const auto second = temp.path() / "second.kicad_sym";
+    const auto third = temp.path() / "third.kicad_sym";
+    const std::string header = "(kicad_symbol_lib (version 20231120) ";
+    const std::string parent = R"((symbol "Parent" (symbol "Parent_1_1" (rectangle (start 0 0) (end 2 2)))))";
+    const std::string changed_parent = R"((symbol "Parent" (symbol "Parent_1_1" (rectangle (start 0 0) (end 3 3)))))";
+    const auto fixture = [&](const std::filesystem::path& file, const std::string& base, int tag) {
+        std::ofstream(file) << header << base << "\n"
+            << "(symbol \"Shared\" (extends \"Parent\") (property \"Kicad_Forge_ID\" \"" << tag << "\")))";
+    };
+    fixture(first, parent, 1);
+    fixture(second, parent, 2);
+    fixture(third, changed_parent, 3);
+
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository packages(session);
+        for (const std::string id : {"package-a", "package-b"})
+        {
+            storage::ComponentLibraryRepository::ComponentLibrary pkg;
+            pkg.id = id;
+            pkg.name = id;
+            REQUIRE(packages.insert(pkg).has_value());
+        }
+        storage::LibraryRepository libraries(session);
+        storage::SymbolRepository symbols(session);
+        const std::array paths{first, second, third, temp.path() / "missing.kicad_sym"};
+        for (int index = 0; index < 4; ++index)
+        {
+            core::LibraryMeta lib;
+            lib.id = "library-" + std::to_string(index);
+            lib.name = "Child";
+            lib.component_library_id = index == 0 || index == 3 ? "package-a" : "package-b";
+            lib.file_path = paths[index];
+            REQUIRE(libraries.insert(lib).has_value());
+            core::Symbol symbol;
+            symbol.set_id("symbol-" + std::to_string(index));
+            symbol.set_library_id(lib.id);
+            symbol.set_name("Shared");
+            symbol.set_mpn("Model-1A");
+            if (index < 3) symbol.set_property("manufacturer", index == 2 ? "other" : " Vendor ");
+            if (index == 0) symbol.set_property("lcsc_id", " c007 ");
+            if (index == 2) symbol.set_property("lcsc_id", "007");
+            symbol.set_footprint(index == 2 ? "Pkg:B" : "Pkg:A");
+            REQUIRE(symbols.insert(symbol).has_value());
+        }
+    }
+
+    const auto before = db.data_version();
+    auto scan = services::scan_duplicate_symbols(db, {});
+    REQUIRE(scan.has_value());
+    CHECK(db.data_version() == before);
+    CHECK(scan->unchecked_count == 1);
+    const auto group = [&](std::string_view evidence) {
+        return std::find_if(scan->groups.begin(), scan->groups.end(),
+                           [&](const auto& item) { return item.evidence == evidence; });
+    };
+    const auto material = group("lcsc_id");
+    REQUIRE(material != scan->groups.end());
+    CHECK(material->members.size() == 2);
+    CHECK(material->differences.contains("footprint"));
+    const auto maker = group("manufacturer_mpn");
+    REQUIRE(maker != scan->groups.end());
+    CHECK(maker->members.size() == 2);
+    const auto content = group("symbol_content");
+    REQUIRE(content != scan->groups.end());
+    CHECK(content->members.size() == 2);
+    CHECK(services::check_duplicate_scan(db, *scan).has_value());
+
+    auto limited = services::scan_duplicate_symbols(db, {.component_library_id = "package-a"});
+    REQUIRE(limited.has_value());
+    CHECK(limited->groups.size() == 1);
+    CHECK(limited->groups.front().evidence == "unverified");
+    CHECK_FALSE(services::scan_duplicate_symbols(db, {}, [] { return true; }).has_value());
+
+    fixture(second, changed_parent, 2);
+    CHECK_FALSE(services::check_duplicate_scan(db, *scan).has_value());
+    REQUIRE(db.execute("DELETE FROM symbols WHERE id = 'symbol-3'").has_value());
+    CHECK_FALSE(services::check_duplicate_scan(db, *limited).has_value());
 }
 
 

@@ -92,6 +92,7 @@
     "historyPaste": "Paste {{count}} symbol(s)",
     "historyMove": "Move {{count}} symbol(s)",
     "redoLabel": "Redo: {{action}}",
+
     "copiedSymbols": "Copied {{count}} symbol(s)",
     "clipboardSummary": "{{count}} symbol(s) from KiCad_Forge",
     "clipboardTooLarge": "Copied content exceeds the clipboard limit",
@@ -704,6 +705,33 @@
       "partialApply": "Some updates failed",
       "network": "Network error",
       "invalidJson": "Invalid JSON response"
+    }
+  },
+  "duplicates": {
+    "pinDetails": "Pin definitions",
+    "otherPins": "{{count}} additional pins in the symbol details",
+    "title": "Duplicate symbols",
+    "scan": "Scan",
+    "rescan": "Scan again",
+    "cancel": "Cancel",
+    "reading": "Reading registered symbols and source libraries…",
+    "stale": "The database or source library changed. Run the scan again.",
+    "summary": "{{symbols}} symbols · {{groups}} groups · {{unchecked}} unverified symbols",
+    "locate": "Locate",
+    "locateFailed": "The symbol could not be located in the current library.",
+    "pinCount": "Pins {{count}}",
+    "evidence": {
+      "lcsc_id": "Same LCSC ID",
+      "manufacturer_mpn": "Same manufacturer and MPN",
+      "symbol_content": "Same symbol content",
+      "unverified": "Source definition unverified"
+    },
+    "differences": {
+      "footprint": "Different footprint references",
+      "pins": "Different pin definitions",
+      "pins_unverified": "Pin definitions incomplete",
+      "lcsc_id": "Conflicting LCSC IDs",
+      "manufacturer_mpn": "Conflicting manufacturer or MPN"
     }
   },
   "classifying": {

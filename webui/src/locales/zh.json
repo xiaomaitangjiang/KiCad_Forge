@@ -92,6 +92,7 @@
     "historyPaste": "粘贴 {{count}} 个符号",
     "historyMove": "移动 {{count}} 个符号",
     "redoLabel": "重做：{{action}}",
+
     "copiedSymbols": "已复制 {{count}} 个符号",
     "clipboardSummary": "{{count}} 个元件符号（KiCad_Forge）",
     "clipboardTooLarge": "复制内容超出剪贴板容量上限",
@@ -704,6 +705,33 @@
       "partialApply": "部分应用失败",
       "network": "网络错误",
       "invalidJson": "响应不是有效的 JSON"
+    }
+  },
+  "duplicates": {
+    "pinDetails": "引脚定义",
+    "otherPins": "另有 {{count}} 个引脚可在符号详情中查看",
+    "title": "重复元件扫描",
+    "scan": "开始扫描",
+    "rescan": "重新扫描",
+    "cancel": "取消",
+    "reading": "正在读取已登记符号和源文件…",
+    "stale": "数据库或源文件已变化，请重新扫描。",
+    "summary": "{{symbols}} 个符号 · {{groups}} 组 · {{unchecked}} 个待核对符号",
+    "locate": "定位",
+    "locateFailed": "当前库中无法定位该符号。",
+    "pinCount": "{{count}} 个引脚",
+    "evidence": {
+      "lcsc_id": "相同立创编号",
+      "manufacturer_mpn": "相同厂商和料号",
+      "symbol_content": "相同符号内容",
+      "unverified": "源文件未核对"
+    },
+    "differences": {
+      "footprint": "封装引用不同",
+      "pins": "引脚定义不同",
+      "pins_unverified": "引脚定义缺失",
+      "lcsc_id": "立创编号冲突",
+      "manufacturer_mpn": "厂商或料号冲突"
     }
   },
   "classifying": {

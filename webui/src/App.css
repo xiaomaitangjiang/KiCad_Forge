@@ -3185,3 +3185,7 @@ code {
 }
 .delete-lib-actions { margin-top: 16px; }
 
+.duplicate-members { list-style: none; padding: 0; }
+.duplicate-members li { display: flex; gap: 8px; justify-content: space-between; align-items: center; padding-block: 4px; }
+.duplicate-member-info { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.duplicate-members button { flex-shrink: 0; }

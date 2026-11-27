@@ -1,3 +1,4 @@
+#include "interface/api/duplicate_scan.h"
 #include "core/model/type_registry.h"
 #include "core/repo/repositories.h"
 #include "interface/api/api_server.h"
@@ -415,6 +416,7 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
     register_plugin_task_routes(*srv_, tasks_.get(), plugins_, *db_, config_);
     register_settings_routes(*srv_, *db_, import_manager_, config_);
     register_type_routes(*srv_, *db_, type_matching_);
+    register_duplicate_scan_routes(*srv_, *db_);
     register_status_routes(*srv_, *db_);
     register_classify_routes(*srv_, *db_, import_manager_);
     register_event_route(*srv_, events_, [this] { touch_heartbeat(); });

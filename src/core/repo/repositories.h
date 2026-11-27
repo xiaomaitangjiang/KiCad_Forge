@@ -46,6 +46,13 @@ struct ClassificationRow {
     std::string component_library_id;
 };
 
+struct DuplicateSymbolRow {
+    std::string id, name, library_id, library_name, component_library_id, component_library_name;
+    std::filesystem::path file_path;
+    std::string mpn, manufacturer, lcsc_id, footprint, pins;
+    int pin_count{};
+};
+
 struct SymbolSummaryRow {
     core::Symbol symbol;
     bool locked{};
@@ -100,6 +107,8 @@ public:
         const SymbolScope& scope, bool unclassified_only, std::size_t limit,
         const std::optional<std::pair<std::string, std::string>>& after = {});
     util::Result<ClassificationRow> classification_row(const core::Uuid& id);
+    util::Result<std::vector<DuplicateSymbolRow>> duplicate_scan_rows(
+        const SymbolScope& scope, const std::string& after_id, std::size_t limit);
     util::Result<bool> is_library_locked(const core::Uuid& id) const;
     util::Result<core::Symbol> find_by_name(const std::string& name);
     util::Result<std::vector<core::Symbol>> find_by_library(const core::Uuid& lib_id);

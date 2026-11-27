@@ -1,3 +1,4 @@
+#include "core/model/material_id.h"
 #include "interface/api/staged_import.h"
 
 #include "classifier/type_matching.h"
@@ -668,26 +669,8 @@ util::Result<std::string> choice_json_string(const nlohmann::json& choice, const
 
 util::Result<std::string> canonical_lcsc_external_id(const std::string& value)
 {
-    const auto space = [](unsigned char c) { return std::isspace(c) != 0; };
-    const auto digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
-
-    std::size_t begin = 0;
-    std::size_t end = value.size();
-    while (begin < end && space(static_cast<unsigned char>(value[begin])))
-        ++begin;
-    while (end > begin && space(static_cast<unsigned char>(value[end - 1])))
-        --end;
-    std::string text = value.substr(begin, end - begin);
-    for (char& c : text)
-        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-
-    if (!text.empty() && std::all_of(text.begin(), text.end(), digit))
-        text = "C" + text;
-    const bool canonical =
-        text.size() >= 2 && text[0] == 'C' && std::all_of(text.begin() + 1, text.end(), digit);
-    if (!canonical)
-        return std::unexpected(invalid("Invalid LCSC part number: " + value));
-    return text;
+    if (auto id = core::normalize_lcsc_id(value)) return std::move(*id);
+    return std::unexpected(invalid("Invalid LCSC part number: " + value));
 }
 
 util::Result<StagedRequestFields> parse_staged_request(const nlohmann::json& body,

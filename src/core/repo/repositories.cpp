@@ -895,6 +895,33 @@ util::Result<int64_t> SymbolRepository::count_summaries(const SymbolQueryFilter&
     return sqlite3_column_int64(*stmt, 0);
 }
 
+util::Result<std::vector<DuplicateSymbolRow>> SymbolRepository::duplicate_scan_rows(
+    const SymbolScope& scope, const std::string& after_id, std::size_t limit)
+{
+    const SymbolQueryFilter filter{.library_id = scope.library_id,
+                                   .component_library_id = scope.component_library_id};
+    auto stmt = prepare_symbol_query(db_, filter,
+        "s.id, s.name, s.library_id, l.name, l.component_library_id, c.name, "
+        "l.file_path, s.mpn, s.footprint_ref, s.pin_count, s.properties_json",
+        " AND s.id > :after ORDER BY s.id LIMIT :limit", true);
+    if (!stmt) return std::unexpected(stmt.error());
+    bind_text(*stmt, sqlite3_bind_parameter_index(*stmt, ":after"), after_id);
+    sqlite3_bind_int64(*stmt, sqlite3_bind_parameter_index(*stmt, ":limit"),
+                       static_cast<int64_t>(limit));
+    std::vector<DuplicateSymbolRow> rows;
+    int rc;
+    while ((rc = sqlite3_step(*stmt)) == SQLITE_ROW)
+    {
+        auto properties = json_to_properties(col_text(*stmt, 10), {"manufacturer", "lcsc_id", "_pins_json"});
+        rows.push_back({col_text(*stmt, 0), col_text(*stmt, 1), col_text(*stmt, 2),
+                        col_text(*stmt, 3), col_text(*stmt, 4), col_text(*stmt, 5),
+                        path_from_utf8(col_text(*stmt, 6)), col_text(*stmt, 7),
+                        std::move(properties["manufacturer"]), std::move(properties["lcsc_id"]),
+                        col_text(*stmt, 8), std::move(properties["_pins_json"]), col_int(*stmt, 9)});
+    }
+    if (rc != SQLITE_DONE) return std::unexpected(symbol_query_error(db_));
+    return rows;
+}
 
 util::Result<std::vector<SymbolSummaryRow>> SymbolRepository::page_summaries(
     const SymbolQueryFilter& filter, int64_t offset, int64_t limit) const {

@@ -463,6 +463,12 @@ def check_matching_http(request, bundle):
     rejected(request(base + "/preview", {"sample": {}, "component_library_id": "default"}),
              "Database selection was accepted for sample preview")
     require(not (bundle / "config/package_types.json").exists(), "Old package type dictionary was distributed")
+    scanned = request("/api/duplicate-symbols/scan", {"component_library_id": "default"})
+    require(scanned.get("ok") is True and scanned.get("symbols") == 0
+            and not scanned.get("groups") and scanned.get("instance_id") == health.get("instance_id"),
+            "Empty registered duplicate scan failed: " + str(scanned))
+    readback = request("/api/duplicate-symbols?scan_id=" + str(scanned["scan_id"]))
+    require(readback == scanned, "Duplicate scan page did not preserve the captured snapshot")
 
 
 def wait_for_application(process, log_path, opener, data_dir, previous_log_sizes=None):

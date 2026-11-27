@@ -1045,6 +1045,12 @@ source_changed/cas_skipped/deleted/rolled_back`；不要从 `reason` 文本反�
 
 ---
 
+## 重复符号扫描
+
+- `POST /api/duplicate-symbols/scan` 接受与批量分类相同的范围对象。返回 `scan_id`、`instance_id`、`data_revision`、扫描符号数、待核对数和第一组结果页。客户端关闭请求可以取消扫描。
+- `GET /api/duplicate-symbols?scan_id=…&offset=…` 按分组偏移读取下一页。添加 `group=…` 时，该偏移用于读取指定组内的符号。
+- 按 `lcsc_id`、完整厂商与料号、完整符号内容提供独立的证据组。源定义不可读或继承链无法核对时返回待核对组。结果携带参与符号的 UUID 和库归属。
+- 数据库版本或参与核对的源文件变化时，旧结果返回 HTTP 409。扫描和读取结果是只读操作。
 
 ## 9. 其他
 
