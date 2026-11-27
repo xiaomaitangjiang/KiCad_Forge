@@ -254,6 +254,7 @@ jobs:
           node webui/tests/browser/run-lcsc-browser.mjs --types
           node webui/tests/browser/run-lcsc-browser.mjs --type-matching
           node webui/tests/browser/run-plugin-browser.mjs
+          node webui/tests/browser/run-virtual-list-browser.mjs
 
       - name: Prepare the remaining locked dependencies and configure the native build
         run: |

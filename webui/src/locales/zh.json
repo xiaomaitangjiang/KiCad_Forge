@@ -137,7 +137,10 @@
     "clipboardDenied": "剪贴板访问被拒绝：{{error}}",
     "undoWith": "撤销 {{action}}",
     "redoWith": "重做 {{action}}",
-    "compactRows": "紧凑行"
+    "compactRows": "紧凑行",
+    "editResultTooLarge": "结果超过 200 项，请先缩小筛选范围",
+    "editResultsIncomplete": "当前结果尚未全部加载",
+    "selectionReadFailed": "无法核对选择，请刷新列表后重试"
   },
   "importProgress": {
     "waitingProgress": "等待导入进度",

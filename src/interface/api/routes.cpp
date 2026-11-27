@@ -8,6 +8,7 @@
 #include "interface/api/library_manifest.h"
 #include "interface/api/import_orchestrator.h"
 #include "interface/api/log_directory_route.h"
+#include "interface/api/symbol_page.h"
 #include "interface/api/symbol_summary_json.h"
 #include "interface/api/routes.h"
 #include "interface/api/staged_import.h"
@@ -36,6 +37,7 @@
 #include "version.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
@@ -839,11 +841,75 @@ void register_library_manifest_routes(httplib::Server& srv, storage::Database& d
              });
 }
 
+static bool parse_page_integer(const httplib::Request& req, const char* key, int64_t& out)
+{
+    if (!req.has_param(key))
+        return true;
+    const auto value = req.get_param_value(key);
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, out);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+static bool parse_page_bool(const httplib::Request& req, const char* key, bool& out)
+{
+    if (!req.has_param(key))
+        return true;
+    const auto value = req.get_param_value(key);
+    out = value == "1" || value == "true";
+    return out || value == "0" || value == "false";
+}
+
+static void send_symbol_page(httplib::Response& response, util::Result<json> result)
+{
+    if (result)
+        send_json(response, *result);
+    else
+        send_json(response, {{"error", result.error().format_message()}},
+                  result.error().kind() == util::Error::Kind::ValidationError ? 400 : 500);
+}
+
 void register_symbol_routes(httplib::Server& srv, storage::Database& db)
 {
+    const auto pages = std::make_shared<SymbolPageReader>(db);
+    srv.Post("/api/symbols/verify-selection",
+             [pages](const httplib::Request& req, httplib::Response& res)
+             {
+                 const auto body = json::parse(req.body, nullptr, false);
+                 auto request = parse_verify_symbol_selection(body);
+                 if (!request)
+                 {
+                     send_json(res, {{"error", request.error().format_message()}}, 400);
+                     return;
+                 }
+                 send_symbol_page(res, pages->verify(*request));
+             });
     srv.Get("/api/symbols",
-            [&db](const httplib::Request& req, httplib::Response& r)
+            [&db, pages](const httplib::Request& req, httplib::Response& r)
             {
+                if (req.has_param("format"))
+                {
+                    SymbolPageRequest page;
+                    const auto fields = req.get_param_value("fields");
+                    if (req.get_param_value("format") != "page" ||
+                        (req.has_param("fields") && fields != "ids") ||
+                        !parse_page_integer(req, "limit", page.limit) ||
+                        !parse_page_integer(req, "offset", page.offset) ||
+                        !parse_page_bool(req, "issue_only", page.issue_only) ||
+                        !parse_page_bool(req, "include_facets", page.include_facets))
+                    {
+                        send_json(r, {{"error", "Invalid symbol page parameters"}}, 400);
+                        return;
+                    }
+                    page.filter = {.keyword = req.get_param_value("q"),
+                                   .library_id = req.get_param_value("library"),
+                                   .component_library_id = req.get_param_value("component_library_id"),
+                                   .type_id = req.get_param_value("type_id")};
+                    page.locate_id = req.get_param_value("locate_id");
+                    page.ids_only = fields == "ids";
+                    send_symbol_page(r, pages->read(page));
+                    return;
+                }
                 std::string q = req.get_param_value("q");
                 std::string lib_id = req.get_param_value("library");
                 // 鍒嗛〉/绛涢€?locked/蹇収鍦ㄥ悓涓€涓?session 閲屽彇瀹岋紝閲婃斁浼氳瘽涔嬪悗鍐嶅仛纾佺洏妫€鏌?
@@ -851,9 +917,11 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                 std::unordered_map<std::string, bool> lib_locked;
                 std::vector<core::Symbol> page_symbols;
                 const auto request_started = std::chrono::steady_clock::now();
+                std::chrono::steady_clock::duration session_time{};
                 {
                     const auto wait_started = std::chrono::steady_clock::now();
                     auto session = db.session();
+                    const auto session_started = std::chrono::steady_clock::now();
                     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - wait_started);
                     kforge::util::log_debug{}("symbols list: db session acquired after {} ms", waited.count());
@@ -917,6 +985,7 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                         return;
                     }
                     snapshot = std::move(*loaded);
+                    session_time = std::chrono::steady_clock::now() - session_started;
                 }
                 services::FileCheckContext files;  // 鏈〉娑夊強鐨勬枃浠跺悇 stat 涓€娆?
                 json arr = json::array();
@@ -931,7 +1000,10 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                 r.set_content(arr.dump(), "application/json");
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - request_started);
-                kforge::util::log_debug{}("symbols list: {} rows in {} ms", arr.size(), elapsed.count());
+                kforge::util::log_debug{}("symbols list: rows={} total_ms={} session_us={} stat_calls={}",
+                    arr.size(), elapsed.count(),
+                    std::chrono::duration_cast<std::chrono::microseconds>(session_time).count(),
+                    files.stat_calls());
             });
 
     srv.Get("/api/symbols/([^/]+)",
@@ -3146,6 +3218,11 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                                          "DELETE FROM symbol_footprint_links",
                                          "DELETE FROM footprint_model_links",
                                          "DELETE FROM imported_files"};
+                 if (auto begun = session.begin(); !begun)
+                 {
+                     send_json(r, {{"ok", false}, {"error", begun.error().format_message()}});
+                     return;
+                 }
                  for (const char* sql : clears)
                  {
                      if (!exec(sql))
@@ -3154,6 +3231,11 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                          r.set_content(j.dump(), "application/json");
                          return;
                      }
+                 }
+                 if (auto committed = session.commit(); !committed)
+                 {
+                     send_json(r, {{"ok", false}, {"error", committed.error().format_message()}});
+                     return;
                  }
                  if (!exec("VACUUM"))
                  {

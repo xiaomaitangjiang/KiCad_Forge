@@ -721,6 +721,169 @@ util::Result<std::vector<core::Symbol>> SymbolRepository::find_summaries(
     return result;
 }
 
+namespace {
+
+util::Error symbol_query_error(sqlite3* db) {
+    return util::Error::make<Kind::DbError>("Query symbol summaries: " + std::string(sqlite3_errmsg(db)));
+}
+
+util::Result<ScopedStmt> prepare_symbol_query(sqlite3* db, const SymbolQueryFilter& filter,
+                                              std::string_view projection, std::string_view suffix = {},
+                                              bool include_lock = false) {
+    std::string sql = "SELECT ";
+    sql += projection;
+    sql += " FROM symbols s";
+    if (include_lock)
+        sql += " LEFT JOIN libraries l ON l.id = s.library_id"
+               " LEFT JOIN component_libraries c ON c.id = l.component_library_id";
+    sql += " WHERE 1=1";
+    if (!filter.keyword.empty())
+        sql += " AND (s.name LIKE :keyword OR s.description LIKE :keyword OR s.mpn LIKE :keyword)";
+    if (!filter.library_id.empty())
+        sql += " AND s.library_id = :library";
+    if (!filter.component_library_id.empty())
+        sql += " AND s.library_id IN (SELECT id FROM libraries WHERE component_library_id = :component)";
+    if (!filter.type_id.empty())
+        sql += " AND s.component_type = :type";
+    sql += suffix;
+    ScopedStmt stmt;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, stmt.ref(), nullptr) != SQLITE_OK)
+        return std::unexpected(symbol_query_error(db));
+    const auto bind_filter = [&](const char* parameter, const std::string& value) {
+        if (!value.empty())
+            bind_text(stmt, sqlite3_bind_parameter_index(stmt, parameter), value);
+    };
+    bind_filter(":keyword", filter.keyword.empty() ? "" : "%" + filter.keyword + "%");
+    bind_filter(":library", filter.library_id);
+    bind_filter(":component", filter.component_library_id);
+    bind_filter(":type", filter.type_id);
+    return stmt;
+}
+
+void bind_page(sqlite3_stmt* stmt, int64_t offset, int64_t limit) {
+    sqlite3_bind_int64(stmt, sqlite3_bind_parameter_index(stmt, ":limit"), limit);
+    sqlite3_bind_int64(stmt, sqlite3_bind_parameter_index(stmt, ":offset"), offset);
+}
+
+util::Result<std::vector<core::Uuid>> read_symbol_ids(sqlite3* db, sqlite3_stmt* stmt) {
+    std::vector<core::Uuid> ids;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+        ids.push_back(col_text(stmt, 0));
+    if (rc != SQLITE_DONE)
+        return std::unexpected(symbol_query_error(db));
+    return ids;
+}
+
+}  // namespace
+
+util::Result<int64_t> SymbolRepository::count_summaries(const SymbolQueryFilter& filter) const {
+    auto stmt = prepare_symbol_query(db_, filter, "COUNT(*)");
+    if (!stmt)
+        return std::unexpected(stmt.error());
+    if (sqlite3_step(*stmt) != SQLITE_ROW)
+        return std::unexpected(symbol_query_error(db_));
+    return sqlite3_column_int64(*stmt, 0);
+}
+
+util::Result<std::vector<SymbolSummaryRow>> SymbolRepository::page_summaries(
+    const SymbolQueryFilter& filter, int64_t offset, int64_t limit) const {
+    auto stmt = prepare_symbol_query(
+        db_, filter,
+        "s.id, s.library_id, s.name, s.default_value, s.footprint_ref, "
+        "s.pin_count, s.mpn, s.component_type, COALESCE(c.locked, 0)",
+        " ORDER BY s.name, s.id LIMIT :limit OFFSET :offset", true);
+    if (!stmt)
+        return std::unexpected(stmt.error());
+    bind_page(*stmt, offset, limit);
+
+    std::vector<SymbolSummaryRow> rows;
+    int rc;
+    while ((rc = sqlite3_step(*stmt)) == SQLITE_ROW)
+    {
+        auto& row = rows.emplace_back();
+        auto& sym = row.symbol;
+        sym.set_id(col_text(*stmt, 0));
+        sym.set_library_id(col_text(*stmt, 1));
+        sym.set_name(col_text(*stmt, 2));
+        sym.set_default_value(col_text(*stmt, 3));
+        sym.set_footprint(col_text(*stmt, 4));
+        const int pins = col_int(*stmt, 5);
+        if (pins > 0)
+            sym.set_property("_pin_count", std::to_string(pins));
+        sym.set_mpn(col_text(*stmt, 6));
+        sym.component_type_id = col_text(*stmt, 7);
+        row.locked = col_int(*stmt, 8) != 0;
+    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(symbol_query_error(db_));
+    return rows;
+}
+
+util::Result<std::vector<core::Uuid>> SymbolRepository::page_ids(
+    const SymbolQueryFilter& filter, int64_t offset, int64_t limit) const {
+    auto stmt = prepare_symbol_query(db_, filter, "s.id",
+                                     " ORDER BY s.name, s.id LIMIT :limit OFFSET :offset");
+    if (!stmt)
+        return std::unexpected(stmt.error());
+    bind_page(*stmt, offset, limit);
+    return read_symbol_ids(db_, *stmt);
+}
+
+util::Result<std::vector<SymbolMembership>> SymbolRepository::match_ids(
+    const SymbolQueryFilter& filter, const std::vector<core::Uuid>& ids) const {
+    if (ids.empty())
+        return std::vector<SymbolMembership>{};
+    auto stmt = prepare_symbol_query(db_, filter, "s.id, COALESCE(c.locked, 0)",
+        " AND s.id IN (SELECT value FROM json_each(:ids)) ORDER BY s.name, s.id", true);
+    if (!stmt)
+        return std::unexpected(stmt.error());
+    bind_text(*stmt, sqlite3_bind_parameter_index(*stmt, ":ids"), nlohmann::json(ids).dump());
+    std::vector<SymbolMembership> members;
+    int rc;
+    while ((rc = sqlite3_step(*stmt)) == SQLITE_ROW)
+        members.push_back({col_text(*stmt, 0), col_int(*stmt, 1) != 0});
+    if (rc != SQLITE_DONE)
+        return std::unexpected(symbol_query_error(db_));
+    return members;
+}
+
+util::Result<std::optional<int64_t>> SymbolRepository::locate_summary(
+    const SymbolQueryFilter& filter, const core::Uuid& id) const {
+    auto target = prepare_symbol_query(db_, filter, "s.name", " AND s.id = :target");
+    if (!target)
+        return std::unexpected(target.error());
+    bind_text(*target, sqlite3_bind_parameter_index(*target, ":target"), id);
+    int rc = sqlite3_step(*target);
+    if (rc == SQLITE_DONE)
+        return std::nullopt;
+    if (rc != SQLITE_ROW)
+        return std::unexpected(symbol_query_error(db_));
+    auto before = prepare_symbol_query(db_, filter, "COUNT(*)", " AND (s.name, s.id) < (:name, :id)");
+    if (!before)
+        return std::unexpected(before.error());
+    bind_text(*before, sqlite3_bind_parameter_index(*before, ":name"), col_text(*target, 0));
+    bind_text(*before, sqlite3_bind_parameter_index(*before, ":id"), id);
+    if (sqlite3_step(*before) != SQLITE_ROW)
+        return std::unexpected(symbol_query_error(db_));
+    return sqlite3_column_int64(*before, 0);
+}
+
+util::Result<std::vector<std::pair<std::string, int64_t>>> SymbolRepository::count_summary_types(
+    const SymbolQueryFilter& filter) const {
+    auto stmt = prepare_symbol_query(db_, filter, "COALESCE(s.component_type, ''), COUNT(*)",
+                                     " GROUP BY 1 ORDER BY 2 DESC, 1");
+    if (!stmt)
+        return std::unexpected(stmt.error());
+    std::vector<std::pair<std::string, int64_t>> counts;
+    int rc;
+    while ((rc = sqlite3_step(*stmt)) == SQLITE_ROW)
+        counts.emplace_back(col_text(*stmt, 0), sqlite3_column_int64(*stmt, 1));
+    if (rc != SQLITE_DONE)
+        return std::unexpected(symbol_query_error(db_));
+    return counts;
+}
+
 util::Result<std::vector<core::Symbol>> SymbolRepository::find_all_for_check() {
     const char* sql =
         "SELECT id, name, footprint_ref, is_power FROM symbols ORDER BY name";

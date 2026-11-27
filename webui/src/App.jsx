@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { setLoadingCallback, api } from './api'
 import { useToast } from './hooks/useToast'
 import { useDarkMode } from './hooks/useDarkMode'
-import { useStatus, useSymbols, useLibraries, usePlugins, useIssues, useMatches, useSettings, useRules, useComponentLibraries } from './hooks/useData'
+import { useStatus, useLibraries, usePlugins, useIssues, useMatches, useSettings, useRules, useComponentLibraries } from './hooks/useData'
 import { useComponentTypes } from './hooks/useComponentTypes'
 import TopBar from './components/TopBar'
 import Workbench from './workbench/Workbench'
@@ -22,6 +22,7 @@ import TypeMatchingModal from './components/TypeMatchingModal'
 import { committedRefreshOutcome, isMatchingReport } from './lib/typeMatching'
 import { nextEditRefreshAttempt, planEditRefreshRetry, runEditRefreshFlow } from './lib/editRefresh'
 import { createSymbolRefresher, switchWorkspaceQuery, selectAllQuery } from './lib/symbolRefresh'
+import { createSymbolPageModel, symbolQuery } from './models/symbol-pages'
 import { startDesktopSession } from './lib/desktopSession'
 import { formatNumber, formatStatusCount } from './lib/format'
 import { typeLabelOf } from './lib/typeMetadata'
@@ -33,10 +34,10 @@ import { reasonLabel } from './editing/reasons'
 import { ClipboardError, buildEnvelope, copyEnvelope, parseEnvelope, readClipboardText } from './editing/clipboard-model'
 import { cutSignature, envelopeMatchesCut, moveDirectItems } from './editing/move-model'
 import {
-  clearSelection, emptySelection, extendSelection, normalizeSelection,
+  clearSelection, emptySelection, normalizeSelection,
   removeFromSelection, selectAllIn, selectOnly, toggleSelection,
 } from './editing/selection-model'
-import { isProblemSymbol } from './lib/footprintStatus'
+import { MAX_CLIPBOARD_ITEMS } from './editing/limits'
 import { taskOverview } from './plugin-host/task-overview'
 import { recoverTasks } from './plugin-host/task-recovery'
 import { usePluginEntries } from './components/PluginSlot'
@@ -97,14 +98,23 @@ export default function App() {
         ? t('status.loadFailed', { error: status.error })
         : t('lcsc.refreshReason.status'))
       : '')
-  const { symbols, symbolsError, symbolsLoading, loadSymbols, loadSymbolsTracked } = useSymbols()
+  const [symbolPages] = useState(() => createSymbolPageModel({
+    read: api.symbolPage, verify: api.verifySymbolSelection,
+  }))
+  const symbolPage = useSyncExternalStore(symbolPages.subscribe, symbolPages.getSnapshot, symbolPages.getSnapshot)
+  const symbols = useMemo(() => [...symbolPage.pages.values()].flat(), [symbolPage.pages])
+  const symbolsError = symbolPage.error
+  const symbolsLoading = symbolPage.loading || (symbolPage.total === null && !symbolsError)
+  const resultTotal = symbolPage.total ?? 0
+  const workspaceTotal = symbolPage.facets?.workspace_total ?? resultTotal
+  useEffect(() => symbolPages.invalidate, [symbolPages])
   const { libraries, librariesError, loadLibraries, loadLibrariesTracked } = useLibraries()
   const { plugins, loadPlugins } = usePlugins()
   const { issues, loadIssues, loadIssuesTracked } = useIssues()
   const { matches, loadMatches } = useMatches()
   const { settings, setSettings, loadSettings, configReady } = useSettings()
   const { rules, loadRules } = useRules()
-  const { compLibraries, loadCompLibraries } = useComponentLibraries()
+  const { compLibraries, compLibrariesReady, loadCompLibraries } = useComponentLibraries()
   // 元件类型表：启动即加载，全应用共用一份快照（Sidebar / Inspector / SymbolTable / 类型管理）
   const { types: compTypes, typeMap, loading: compTypesLoading, error: compTypesError,
           stale: compTypesStale, canWrite: compTypesWritable,
@@ -139,17 +149,30 @@ export default function App() {
   const [search, setSearchState] = useState('')
   // 对象列表选择（ED-020..024）：只存 UUID；集合与详情对象分开。
   const [selection, setSelection] = useState(emptySelection)
+  const anchorRef = useRef(null)
+  const rangeReadRef = useRef(null)
+  const selectStateRef = useRef(selection)
+  selectStateRef.current = selection
+  const clearSymbolSelection = useCallback(() => {
+    markSelectionIntent()
+    rangeReadRef.current?.abort()
+    anchorRef.current = null
+    setSelection(clearSelection())
+  }, [markSelectionIntent])
   const [targetLib, setTargetLibState] = useState('')
   const [issueFilter, setIssueFilterState] = useState(false)
   // 对象粘贴/移动的目标与冲突确认（ED-031/032、ED-042）；粘贴只在前端持有
   // 待提交的剪贴板内容，移动只持有宿主 token 与直接项身份。
   const [pasteIntent, setPasteIntent] = useState(null)
+  const pasteOriginRef = useRef(null)
   // 待移动意图（ED-040/044）：宿主 token + 直接项身份，源对象在移动提交前不动。
   const [pendingCut, setPendingCut] = useState(null)
   const [editHistory, setEditHistory] = useState({ canUndo: false, canRedo: false, undo: null, redo: null, entries: [] })
   // 提交后刷新结果（R6）：只有全部必要读取都发布并真正定位到对象才算成功；
   // 失败时保留旧数据与旧查询，只允许“重试读取”，绝不重发写请求。
   const [editRefresh, setEditRefresh] = useState(null)
+  const [scrollRequest, setScrollRequest] = useState(null)
+  const scrollSeqRef = useRef(0)
   // 通知的归属以 ref 为准：所有写入都经过 editRefreshPresenter，渲染时不再
   // 用 state 回写 ref，避免异步流程刚设的 attempt 被一次旧渲染覆盖。
   const editRefreshRef = useRef(null)
@@ -160,25 +183,43 @@ export default function App() {
   // 查询状态（关键词 + 目标库）同时放在 state（渲染）和 ref（刷新读取）里。
   // 两个 setter 是唯一入口：改 UI 的同时同步 ref —— 只在 useEffect 里补 ref
   // 会漏掉“等待期间用户改了查询”的情况。
-  const queryRef = useRef({ search: '', targetLib: '' })
+  const queryRef = useRef({ search: '', targetLib: '', workspace: '', filter: '', issueOnly: false })
   const setSearch = useCallback((value) => {
     markEditIntent()
+    if (!suppressEditIntentRef.current && queryRef.current.search !== value) clearSymbolSelection()
     queryRef.current.search = value
     setSearchState(value)
-  }, [markEditIntent])
+  }, [markEditIntent, clearSymbolSelection])
   const setTargetLib = useCallback((value) => {
     markEditIntent()
+    if (!suppressEditIntentRef.current && queryRef.current.targetLib !== value) clearSymbolSelection()
     queryRef.current.targetLib = value
     setTargetLibState(value)
-  }, [markEditIntent])
+  }, [markEditIntent, clearSymbolSelection])
   const setFilter = useCallback((value) => {
     markEditIntent()
+    if (!suppressEditIntentRef.current && queryRef.current.filter !== value) clearSymbolSelection()
+    queryRef.current.filter = value
     setFilterState(value)
-  }, [markEditIntent])
+  }, [markEditIntent, clearSymbolSelection])
   const setIssueFilter = useCallback((value) => {
     markEditIntent()
-    setIssueFilterState(value)
-  }, [markEditIntent])
+    const next = typeof value === 'function' ? value(queryRef.current.issueOnly) : value
+    if (!suppressEditIntentRef.current && queryRef.current.issueOnly !== next) clearSymbolSelection()
+    queryRef.current.issueOnly = next
+    setIssueFilterState(next)
+  }, [markEditIntent, clearSymbolSelection])
+
+  const currentSymbolQuery = useCallback((q = queryRef.current.search, lib = queryRef.current.targetLib) => symbolQuery({
+    q, library: lib, component_library_id: queryRef.current.workspace,
+    type_id: queryRef.current.filter, issue_only: queryRef.current.issueOnly,
+  }), [])
+  const loadSymbolsTracked = useCallback((q, lib) => symbolPages.refresh(currentSymbolQuery(q, lib)),
+    [currentSymbolQuery, symbolPages])
+  const loadSymbols = useCallback(async (q, lib) => {
+    const result = await loadSymbolsTracked(q, lib)
+    return result.status === 'published' ? result.data : null
+  }, [loadSymbolsTracked])
 
   // ---- Unified query state: keyword + library travel together ----
   // 稳定的刷新回调：调用时才从 ref 取最新查询，所有“操作完成后刷新”都用它。
@@ -330,41 +371,58 @@ export default function App() {
   // 渲染时同步 ref，网络回调即使赶在 effect 前也能看到最新值。
   editRefreshIntentRef.current.workspaceId = activeLib
   editRefreshIntentRef.current.route = `${center.activeGroupId}:${center.active}`
+  queryRef.current.workspace = activeLib
   useEffect(() => {
     markEditIntent()
   }, [activeLib, center.activeGroupId, center.active, markEditIntent])
 
-  // Libraries of the active workspace — symbols are filtered by their library ids.
-  // A concrete workspace with no libraries shows an EMPTY list (never falls back
-  // to symbols of other workspaces).
-  const workspaceLibraryIds = useMemo(
-    () => new Set(libraries.filter(l => l.component_library_id === activeLib).map(l => l.id)),
-    [libraries, activeLib])
-  const visibleSymbols = useMemo(
-    () => (!activeLib ? symbols : symbols.filter(s => workspaceLibraryIds.has(s.library_id))),
-    [symbols, activeLib, workspaceLibraryIds])
-
-  // ---- 对象列表选择（ED-020..024）----
-  // 结果顺序取当前搜索/工作空间/库/类型/问题筛选与排序下的已加载列表：
-  // Shift 连续选择与全选都按这个顺序，与视口无关；筛选条件变化本身由
-  // 各自入口清空集合，这里只负责把刷新后消失的 UUID 剔除。
-  const resultSymbols = useMemo(() => {
-    let list = visibleSymbols
-    if (filter) list = list.filter(s => (s.type_id || s.type) === filter)
-    if (issueFilter) list = list.filter(s => isProblemSymbol(s))
-    return list
-  }, [visibleSymbols, filter, issueFilter])
-  const resultIds = useMemo(() => resultSymbols.map(s => s.id), [resultSymbols])
-  const availableIds = useMemo(() => new Set(resultIds), [resultIds])
-
   useEffect(() => {
-    setSelection(current => normalizeSelection(current, availableIds))
-  }, [availableIds])
+    if (configReady && compLibrariesReady) void symbolPages.ensure(currentSymbolQuery())
+  }, [activeLib, configReady, compLibrariesReady, currentSymbolQuery, filter, issueFilter, search, symbolPages, targetLib])
 
-  const selected = useMemo(() => {
-    if (!selection.activeId) return null
-    return symbols.find(s => s.id === selection.activeId) || null
-  }, [selection.activeId, symbols])
+  const displayedQueryKey = JSON.stringify(currentSymbolQuery())
+  const shown = symbolPage.key === displayedQueryKey
+  const allLoaded = resultTotal > 0 && resultTotal <= MAX_CLIPBOARD_ITEMS
+    && symbolPage.pages.get(0)?.length === resultTotal
+  const byId = useMemo(() => new Map(symbols.map(row => [row.id, row])), [symbols])
+  const [verifiedSelection, setVerifiedSelection] = useState(null)
+  const verifyEpoch = useRef({ key: null, epoch: 0 })
+  const hasOffPageSelection = selection.ids.some(id => !byId.has(id))
+  useEffect(() => {
+    if (!shown || symbolPage.total === null || symbolPage.loading) return undefined
+    const previous = verifyEpoch.current
+    const changed = previous.key === symbolPage.key && previous.epoch !== symbolPage.snapshotEpoch
+    verifyEpoch.current = { key: symbolPage.key, epoch: symbolPage.snapshotEpoch }
+    if (selection.ids.length === 0 || (!changed && !hasOffPageSelection &&
+        anchorRef.current?.epoch === symbolPage.snapshotEpoch)) return undefined
+    const controller = new AbortController()
+    const intent = editRefreshIntentRef.current.selectionEpoch
+    symbolPages.verifySelection(selection.ids, selection.anchorId, controller.signal).then(result => {
+      if (controller.signal.aborted || intent !== editRefreshIntentRef.current.selectionEpoch) return
+      anchorRef.current = result.anchorIndex === null ? null
+        : { id: selection.anchorId, index: result.anchorIndex, epoch: symbolPage.snapshotEpoch }
+      setVerifiedSelection({ epoch: symbolPage.snapshotEpoch, ...result })
+      setSelection(current => current === selection ? normalizeSelection(current, result.matched) : current)
+    }).catch(() => {
+      if (!controller.signal.aborted && intent === editRefreshIntentRef.current.selectionEpoch)
+        toastMsg(t('topbar.selectionReadFailed'))
+    })
+    return () => controller.abort()
+  }, [hasOffPageSelection, selection, shown, symbolPage.key, symbolPage.loading,
+    symbolPage.snapshotEpoch, symbolPage.total, symbolPages, t, toastMsg])
+
+  const cachedSelected = byId.get(selection.activeId)
+  const [readSelected, setReadSelected] = useState(null)
+  useEffect(() => {
+    if (!shown || cachedSelected || !selection.activeId) return undefined
+    let active = true
+    api.symbol(selection.activeId).then(row => {
+      if (active) setReadSelected({ row, epoch: symbolPage.snapshotEpoch })
+    }).catch(() => {})
+    return () => { active = false }
+  }, [cachedSelected, selection.activeId, shown, symbolPage.snapshotEpoch])
+  const selected = cachedSelected ?? (readSelected?.row?.id === selection.activeId
+    && readSelected.epoch === symbolPage.snapshotEpoch ? readSelected.row : null)
 
   // 粘贴/移动目标是已登记的符号库（/api/libraries），不是元件库包。
   // 只列出当前工作空间的库；无工作空间（"全部"）时退回全部已登记库。
@@ -374,35 +432,56 @@ export default function App() {
   }, [libraries, activeLib])
 
   const selectSymbol = useCallback((symbol, options = {}) => {
-    if (!symbol?.id) return
+    if (!shown || !symbol?.id) return
     markSelectionIntent()
+    rangeReadRef.current?.abort()
     const mode = options.mode || 'single'
-    setSelection(current => {
-      if (mode === 'toggle') return toggleSelection(current, symbol.id)
-      if (mode === 'range') return extendSelection(current, symbol.id, resultIds)
-      return selectOnly(symbol.id)
-    })
-  }, [markSelectionIntent, resultIds])
-
-  const clearSymbolSelection = useCallback(() => {
-    markSelectionIntent()
-    setSelection(clearSelection())
-  }, [markSelectionIntent])
+    if (mode !== 'range') {
+      anchorRef.current = { id: symbol.id, index: options.index, epoch: symbolPage.snapshotEpoch }
+      setSelection(current => mode === 'toggle' ? toggleSelection(current, symbol.id) : selectOnly(symbol.id))
+      return
+    }
+    const current = selectStateRef.current
+    const anchorId = current.anchorId || current.activeId
+    if (!anchorId) {
+      anchorRef.current = { id: symbol.id, index: options.index, epoch: symbolPage.snapshotEpoch }
+      setSelection(selectOnly(symbol.id))
+      return
+    }
+    const controller = new AbortController()
+    rangeReadRef.current = controller
+    const intent = editRefreshIntentRef.current.selectionEpoch
+    const currentIntent = () => !controller.signal.aborted
+      && intent === editRefreshIntentRef.current.selectionEpoch
+    void (async () => {
+      const anchor = anchorRef.current
+      const index = anchor?.id === anchorId && anchor.epoch === symbolPage.snapshotEpoch
+        ? anchor.index : (await symbolPages.verifySelection([], anchorId, controller.signal)).anchorIndex
+      if (!currentIntent()) return
+      if (!Number.isInteger(index) || !Number.isInteger(options.index)) throw new Error('Missing range anchor')
+      const ids = await symbolPages.readRange(Math.min(index, options.index),
+        Math.max(index, options.index), controller.signal)
+      if (currentIntent()) setSelection({ ids, activeId: symbol.id, anchorId })
+    })().catch(() => { if (currentIntent()) toastMsg(t('topbar.selectionReadFailed')) })
+  }, [markSelectionIntent, shown, symbolPage.snapshotEpoch, symbolPages, t, toastMsg])
   const selectAllLoaded = useCallback(() => {
+    if (!shown || !allLoaded) return
     markSelectionIntent()
-    setSelection(selectAllIn(resultIds))
-  }, [markSelectionIntent, resultIds])
+    rangeReadRef.current?.abort()
+    setSelection(selectAllIn(symbolPage.pages.get(0).map(row => row.id)))
+  }, [allLoaded, markSelectionIntent, shown, symbolPage.pages])
 
   // 工具栏「剪切」是否显示为可用：只按已加载对象与库锁判断；真正授权在宿主，
   // 这里不能把只读源库显示成可写（ED-013/030）。
   const selectionWritable = useMemo(() => {
-    if (selection.ids.length === 0) return false
-    const byId = new Map(symbols.map(symbol => [symbol.id, symbol]))
+    if (!shown || selection.ids.length === 0) return false
     return selection.ids.every((id) => {
-      const symbol = byId.get(id)
-      return Boolean(symbol) && symbol.locked !== true
+      const row = byId.get(id)
+      if (row) return row.locked !== true
+      return verifiedSelection?.epoch === symbolPage.snapshotEpoch
+        && verifiedSelection.matched.has(id) && !verifiedSelection.locked.has(id)
     })
-  }, [selection.ids, symbols])
+  }, [byId, selection.ids, shown, symbolPage.snapshotEpoch, verifiedSelection])
 
   // 对象菜单/快捷键的统一结果提示（ED-006）：不可用给原因，失败按类型区分，
   // 成功与 noop 不打扰用户。
@@ -516,32 +595,55 @@ export default function App() {
         suppressEditIntentRef.current = false
       }
     },
-    select(ids) {
+    select(ids, location) {
       setSelection({ ids, activeId: ids[0], anchorId: ids[0] })
+      if (ids[0]) {
+        const index = location?.id === ids[0] ? location.index : undefined
+        setScrollRequest({ id: ids[0], index, seq: ++scrollSeqRef.current })
+      }
     },
   }), [setFilter, setIssueFilter, setSearch, setTargetLib])
   const runEditRefresh = useCallback(async (request) => {
     const attempt = editRefreshAttemptRef.current = nextEditRefreshAttempt(editRefreshAttemptRef.current)
+    const query = request.locate
+      ? symbolQuery({ library: request.targetLibraryId, component_library_id: queryRef.current.workspace })
+      : currentSymbolQuery(request.query?.search, request.query?.targetLib)
+    const primaryId = request.ids[0] || ''
     return runEditRefreshFlow({
       request,
       attempt,
       readContext: readEditRefreshContext,
       getNoticeAttempt: () => editRefreshRef.current?.attempt ?? null,
       reads: {
-        // 符号列表仍通过 request model 发布，保留最新 epoch 的 latest-wins；
-        // 探测只用于判断读回是否可用，发布前后都会复核归属。
-        probe: (search, targetLib) => api.symbols(search, targetLib),
         libraries: loadLibrariesTracked,
         status: loadStatusTracked,
         history: refreshEditHistory,
-        publish: loadSymbolsTracked,
+        symbols: async () => {
+          try {
+            const { page, commit } = await symbolPages.readLocation(query, primaryId)
+            let idSet = new Set(page.items.map(row => row.id))
+            if (request.ids.some(id => !idSet.has(id))) {
+              const checked = await api.verifySymbolSelection({ query, ids: request.ids })
+              if (checked.instance_id !== page.instance_id || checked.data_revision !== page.data_revision
+                  || checked.result_signature !== page.result_signature)
+                return { status: 'superseded' }
+              idSet = new Set(checked.matched_ids)
+            }
+            const selected = request.ids.filter(id => idSet.has(id))
+            const missing = request.ids.filter(id => !idSet.has(id))
+            return { status: 'published', data: page.items, commit, selection: { selected, missing },
+              location: { id: primaryId, index: page.located_index } }
+          } catch (error) {
+            return { status: 'failed', error }
+          }
+        },
       },
       present: editRefreshPresenter,
       toast: toastMsg,
       translate: (key, params) => tRef.current(key, params),
     })
-  }, [editRefreshPresenter, loadLibrariesTracked, loadStatusTracked, loadSymbolsTracked,
-    readEditRefreshContext, refreshEditHistory, toastMsg])
+  }, [currentSymbolQuery, editRefreshPresenter, loadLibrariesTracked, loadStatusTracked,
+    readEditRefreshContext, refreshEditHistory, symbolPages, toastMsg])
   const retryEditRefresh = useCallback(() => {
     const current = editRefreshRef.current
     if (!current || current.status === 'refreshing') return
@@ -628,7 +730,8 @@ export default function App() {
   editingObjectStateRef.current = {
     domain: 'symbols',
     count: selection.ids.length,
-    total: resultSymbols.length,
+    total: shown ? resultTotal : 0,
+    resultsComplete: shown && allLoaded,
     // 首期对象命令只作用于首页符号列表：切到设置/类型/插件页或打开粘贴对话框后，
     // 不能让快捷键在不可见的列表背后执行命令（ED-001/002）。
     supported: center.active === CENTER_HOME && !pasteIntent,
@@ -821,6 +924,7 @@ export default function App() {
   async function switchWorkspace(id) {
     center.ensureHomeOpen()
     setSettings(prev => ({ ...prev, active_component_library: id }))
+    queryRef.current.workspace = id
     // Context change → reset the whole query state (selection, keyword, lib)
     clearSymbolSelection(); setFilter(''); setIssueFilter(false); loadLibraries()
     // 起始：同步清空 UI+ref 并取一次空查询；保存完成后按“最新” ref 刷新，
@@ -1014,19 +1118,9 @@ export default function App() {
     return r
   }, [mutateCompType, toastMsg, t])
 
-  // Filtered data — memoized: rebuilt only when symbols change, not per render
-  // 按类型 ID 归组（改名不影响筛选）；[id, name, count]
-  const typeList = useMemo(() => {
-    const byId = new Map()
-    symbols.forEach(s => {
-      const id = s.type_id || s.type
-      const entry = byId.get(id) || { name: s.type || id, count: 0 }
-      entry.count += 1
-      byId.set(id, entry)
-    })
-    return [...byId.entries()].map(([id, e]) => [id, e.name, e.count])
-      .sort((a, b) => b[2] - a[2])
-  }, [symbols])
+  // 侧栏统计来自搜索及子库聚合，独立于当前类型、问题和元件库包筛选。
+  const typeList = useMemo(() => (symbolPage.facets?.type_counts || [])
+    .map(({ type_id, count }) => [type_id, type_id, count]), [symbolPage.facets])
 
   // 列表用 UUID 区分同名符号；来源名从当前库快照取，不把展示名写进对象。
   const libraryNames = useMemo(() => {
@@ -1168,16 +1262,19 @@ export default function App() {
           activeFilters, onClearAllFilters: selectAllSymbols,
         }} />
         <SymbolTable {...{
-          symbols: resultSymbols, selection, onSelect: selectSymbol, onClearSelection: clearSymbolSelection,
+          symbols: shown ? symbols : [], selection, onSelect: selectSymbol, onClearSelection: clearSymbolSelection,
+          pagination: { ...symbolPage, total: shown ? resultTotal : 0,
+            rowAt: symbolPages.rowAt, loadWindow: shown ? symbolPages.loadWindow : undefined },
           filter, issueFilter, hasLibraryFilter: Boolean(targetLib), search,
           compact: Boolean(workbench.layout.compactRows),
           typeMap, workspaceId: activeLib, libraryNames,
           pendingCutIds: pendingCut ? new Set(pendingCut.ids) : null,
-          loading: symbolsLoading, error: symbolsError, onRetry: refreshSymbols,
+          loading: symbolsLoading || !shown, error: shown ? symbolsError : null, onRetry: refreshSymbols,
           onCommandResult: reportEditingResult,
           onOpenSettings: openSettings,
           onClearFilters: selectAllSymbols,
           onClearSearch: clearSearch,
+          scrollRequest,
         }} />
       </>
     )
@@ -1234,12 +1331,12 @@ export default function App() {
           statusbar={(
             <div className="statusbar">
               <span className="statusbar-results" data-testid="status-results">
-                {resultSymbols.length !== visibleSymbols.length
+                {resultTotal !== workspaceTotal
                   ? t('status.resultOfWorkspace', {
-                      count: formatNumber(resultSymbols.length, i18n.language),
-                      total: formatNumber(visibleSymbols.length, i18n.language),
+                      count: formatNumber(resultTotal, i18n.language),
+                      total: formatNumber(workspaceTotal, i18n.language),
                     })
-                  : t('status.result', { count: formatNumber(resultSymbols.length, i18n.language) })}
+                  : t('status.result', { count: formatNumber(resultTotal, i18n.language) })}
               </span>
               {selection.ids.length > 0 && (
                 <span className="statusbar-selection" data-testid="status-selection">
@@ -1321,6 +1418,7 @@ export default function App() {
           libraries={pasteTargets}
           initialTargetId={targetLib || selected?.library_id || pasteTargets[0]?.id || ''}
           onClose={() => setPasteIntent(null)}
+          onBeforeCommit={() => { pasteOriginRef.current = readEditRefreshContext() }}
           onCommitted={(result, plan) => {
             const isMove = pasteIntent?.mode === 'move'
             setPasteIntent(null)
@@ -1335,13 +1433,17 @@ export default function App() {
               : (Array.isArray(result?.created) ? result.created : [])
             const ids = rows.map(item => (typeof item === 'string' ? item : item?.uuid)).filter(Boolean)
             const targetLibraryId = plan?.target?.library_id || queryRef.current.targetLib || ''
+            const start = pasteOriginRef.current
+            const end = readEditRefreshContext()
+            const locate = start?.intentEpoch === end.intentEpoch && start?.workspaceId === end.workspaceId
+              && start?.route === end.route
             void runEditRefresh({
               kind: isMove ? 'move' : 'paste',
-              ids,
-              query: { search: '', targetLib: targetLibraryId },
-              targetLibraryId,
-              locate: true,
-              requireAll: true,
+              ids: locate ? ids : [],
+              query: locate ? { search: '', targetLib: targetLibraryId } : { ...queryRef.current },
+              targetLibraryId: locate ? targetLibraryId : '',
+              locate,
+              requireAll: locate,
               successKey: isMove ? 'topbar.moveSuccess' : 'topbar.pasteSuccess',
               successParams: { count: rows.length || ids.length },
             })

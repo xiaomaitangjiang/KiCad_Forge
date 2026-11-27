@@ -11,7 +11,7 @@ import { createCommitSession } from '../editing/paste-commit'
 // 冲突必须由用户显式改名，默认不覆盖；依赖项由宿主处理，这里只展示。
 // 移动复用同一对话框：它带 token 走 /api/editing/move，其他原因（缺父、
 // 未移动派生、已在目标）不能靠改名解决，必须阻止提交并说明。
-export default function PasteTargetDialog({ intent, libraries, initialTargetId, onClose, onCommitted }) {
+export default function PasteTargetDialog({ intent, libraries, initialTargetId, onClose, onBeforeCommit, onCommitted }) {
   const { t } = useTranslation()
   const isMove = intent?.mode === 'move'
   const items = Array.isArray(intent?.items) ? intent.items : []
@@ -89,6 +89,7 @@ export default function PasteTargetDialog({ intent, libraries, initialTargetId, 
       return result.plan || null
     },
     commit: async (body, nextPlan) => {
+      onBeforeCommit?.()
       const request = { ...body, dry_run: false }
       if (nextPlan?.target?.digest) request.target_digest = nextPlan.target.digest
       const result = isMove ? await api.moveSymbols(request) : await api.pasteSymbols(request)

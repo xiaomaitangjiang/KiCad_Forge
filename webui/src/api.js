@@ -44,6 +44,16 @@ async function request(url, opts = {}) {
 export const api = {
   status:       ()              => request('/status'),
   symbols:      (q, lib)        => request(`/symbols?${q ? 'q=' + encodeURIComponent(q) : ''}${lib ? '&library=' + encodeURIComponent(lib) : ''}`),
+  symbolPage:   (query, signal) => {
+    const params = new URLSearchParams({ format: 'page' })
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== '' && value !== undefined && value !== null) params.set(key, String(value))
+    }
+    return request(`/symbols?${params}`, { signal, silent: true })
+  },
+  verifySymbolSelection: (body, signal) => request('/symbols/verify-selection', {
+    method: 'POST', body: JSON.stringify(body), signal, silent: true,
+  }),
   symbol:       (id)            => request(`/symbols/${encodeURIComponent(id)}`),
   // 宿主只读导出：返回所选符号的完整顶层 S-expression 与来源摘要（ED-030）
   exportSymbols:(ids)            => request('/editing/export', { method: 'POST', body: JSON.stringify({ ids }) }),

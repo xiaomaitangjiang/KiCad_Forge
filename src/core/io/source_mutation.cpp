@@ -820,6 +820,7 @@ util::Result<void> SourceMutationService::apply(
 
     {
         auto session = db_->session();
+        const auto previous_revision = db_->data_version();
         if (auto begun = session.begin(); !begun)
         {
             restore_files();
@@ -855,11 +856,15 @@ util::Result<void> SourceMutationService::apply(
             unlock();
             return std::unexpected(committed.error());
         }
+        if (db_->data_version() == previous_revision &&
+            std::ranges::any_of(planned, [](const PlannedFile& file)
+            {
+                return file.old_digest != file.new_digest;
+            }))
+            db_->bump_data_version();
     }
 
     cleanup_temp_backups();
-    // 数据变了：让按版本失效的缓存（绑定索引等）跟着刷新
-    db_->bump_data_version();
     unlock();
     return {};
 }

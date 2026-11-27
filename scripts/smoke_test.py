@@ -3,11 +3,13 @@
 import argparse
 from contextlib import closing
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,148 @@ def request_json(opener, origin, path, payload=None):
         result = json.load(response)
     require(isinstance(result, dict), "Expected a JSON object from " + path)
     return result
+
+
+def check_symbol_paging_http(opener, origin, get_json):
+    path = "/api/symbols"
+    query = path + "?format=page&q=SmokeNoMatchingSymbol&include_facets=1"
+    require(get_json(path + "?q=SmokeNoMatchingSymbol") == [],
+            "Legacy symbol queries must still return an array")
+    page = get_json(query)
+    require(isinstance(page, dict) and page.get("items") == [] and page.get("total") == 0
+            and page.get("offset") == 0 and page.get("located_index", False) is None
+            and page.get("facets") == {"workspace_total": 0, "type_counts": []}
+            and isinstance(page.get("instance_id"), str) and bool(page["instance_id"])
+            and type(page.get("data_revision")) is int,
+            "Invalid empty symbol page: " + str(page))
+    ids = get_json(query + "&fields=ids&offset=500")
+    require(ids.get("ids") == [] and "items" not in ids and ids.get("offset") == 500,
+            "Invalid ID-only symbol page: " + str(ids))
+    verified = request_json(opener, origin, path + "/verify-selection", {
+        "query": {"q": "SmokeNoMatchingSymbol"},
+        "ids": ["missing-id"],
+        "anchor_id": "missing-id",
+    })
+    require(verified.get("matched_ids") == [] and verified.get("anchor_index", False) is None
+            and verified.get("instance_id") == page["instance_id"]
+            and verified.get("data_revision") == page["data_revision"],
+            "Invalid symbol selection verification: " + str(verified))
+    for bad in ("format=invalid", "format=page&limit=501", "format=page&limit=10x",
+                "format=page&offset=-1", "format=page&offset=999999999999999999999999",
+                "format=page&issue_only=perhaps", "format=page&fields=other"):
+        try:
+            with opener.open(origin + path + "?" + bad, timeout=3):
+                raise RuntimeError("Invalid pagination accepted: " + bad)
+        except urllib.error.HTTPError as error:
+            require(error.code == 400, f"Expected HTTP 400 for {bad}, got {error.code}")
+            error.close()
+    return page["instance_id"]
+
+
+def benchmark_symbol_pages(opener, origin, bundle, stdout_path, log_dir):
+    """Measure the old and new endpoints on the same disposable database."""
+    fixture = bundle / "query-benchmark"
+    fixture.mkdir()
+    footprint_count = 500
+    files = [(fixture / f"P{i}.kicad_mod", fixture / f"M{i}.step") for i in range(footprint_count)]
+    for i, (footprint, model) in enumerate(files):
+        if i % 10:
+            footprint.write_text(f"(footprint P{i})", encoding="utf-8")
+        if i % 16:
+            model.write_text("ISO-10303-21;", encoding="utf-8")
+    with closing(sqlite3.connect(bundle / "data/meta.db")) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.executemany("INSERT INTO component_libraries(id, name) VALUES (?, ?)",
+                       [(f"bench-pkg-{i}", f"Package {i}") for i in range(2)])
+        db.executemany("INSERT INTO libraries(id, name, file_path, component_library_id) VALUES (?, ?, '', ?)",
+                       [(f"bench-lib-{i}", f"Library {i}", f"bench-pkg-{i % 2}") for i in range(10)])
+        db.executemany("INSERT INTO footprints(id, name, library_path, footprint_lib_name) VALUES (?, ?, ?, 'Bench')",
+                       [(f"bench-fp-{i}", f"P{i}", str(fp)) for i, (fp, _) in enumerate(files)])
+        db.executemany("INSERT INTO models_3d(id, file_path) VALUES (?, ?)",
+                       [(f"bench-model-{i}", str(model)) for i, (_, model) in enumerate(files)])
+        db.executemany("INSERT INTO footprint_model_links(id, footprint_id, model_id) VALUES (?, ?, ?)",
+                       [(f"bench-model-link-{i}", f"bench-fp-{i}", f"bench-model-{i}") for i in range(footprint_count)])
+        db.executemany(
+            "INSERT INTO symbols(id, library_id, name, lib_id, description, footprint_ref, component_type) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [(f"bench-sym-{i:05d}", f"bench-lib-{i % 10}", f"PageBench-{i // 10:05d}",
+              f"bench-lib-{i % 10}", "Generated for the query benchmark", f"Bench:P{i % footprint_count}",
+              ("Resistor", "Capacitor", "legacy:unknown")[i % 3])
+             for i in range(20000)])
+        db.executemany("INSERT INTO symbol_footprint_links(id, symbol_id, footprint_id) VALUES (?, ?, ?)",
+                       [(f"bench-link-{i}", f"bench-sym-{i:05d}", f"bench-fp-{i % footprint_count}")
+                        for i in range(20000)])
+        where = " WHERE 1=1 AND (s.name LIKE :keyword OR s.description LIKE :keyword OR s.mpn LIKE :keyword)"
+        parameters = {"keyword": "%PageBench%", "limit": 100, "offset": 0,
+                      "name": "PageBench-00075", "id": "bench-sym-00750"}
+        queries = {
+            "page": "SELECT s.id, c.locked FROM symbols s LEFT JOIN libraries l ON l.id = s.library_id "
+                    "LEFT JOIN component_libraries c ON c.id = l.component_library_id" + where
+                    + " ORDER BY s.name, s.id LIMIT :limit OFFSET :offset",
+            "count": "SELECT COUNT(*) FROM symbols s" + where,
+            "type_counts": "SELECT COALESCE(s.component_type, ''), COUNT(*) FROM symbols s" + where
+                           + " GROUP BY 1 ORDER BY 2 DESC, 1",
+            "locate": "SELECT COUNT(*) FROM symbols s" + where + " AND (s.name, s.id) < (:name, :id)",
+        }
+        query_plans = {name: [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql, parameters)]
+                       for name, sql in queries.items()}
+
+    def stats(samples):
+        return {"p50": round(statistics.median(samples), 3),
+                "p95": round(sorted(samples)[math.ceil(len(samples) * .95) - 1], 3)}
+
+    def request(path, expected):
+        start = time.perf_counter()
+        with opener.open(origin + path, timeout=30) as response:
+            body = response.read()
+        elapsed = (time.perf_counter() - start) * 1000
+        decoded = json.loads(body)
+        total = len(decoded) if isinstance(decoded, list) else decoded["total"]
+        require(total == expected, f"Wrong total for {path}: {total}, expected {expected}")
+        return elapsed, len(body)
+
+    base = "/api/symbols?q=PageBench"
+    paged = base + "&format=page&limit=100"
+    cold_ms, _ = request(paged, 20000)
+    variants = {
+        "legacy": (base, 20000, r"symbols list: rows=20000 .*session_us=(\d+) stat_calls=(\d+)"),
+        "page": (paged, 20000, r"symbols page: issue=false facets=false session_us=(\d+) .*stat_calls=(\d+)"),
+        "facets": (paged + "&include_facets=1", 20000,
+                   r"symbols page: issue=false facets=true session_us=(\d+) .*stat_calls=(\d+)"),
+        "issues": (paged + "&issue_only=1",
+                   sum(1 for i in range(20000) if i % footprint_count % 10 == 0
+                       or i % footprint_count % 16 == 0),
+                   r"symbols page: issue=true facets=false session_us=(\d+) .*stat_calls=(\d+)"),
+    }
+    measurements = {}
+    for name, (path, expected_total, pattern) in variants.items():
+        samples = [request(path, expected_total) for _ in range(20)]
+        deadline = time.monotonic() + 2
+        while True:
+            entries = re.findall(pattern, stdout_path.read_text(encoding="utf-8", errors="replace"))[-20:]
+            if len(entries) == 20 or time.monotonic() >= deadline:
+                break
+            time.sleep(.02)
+        require(len(entries) == 20, f"Missing request metrics for {name}")
+        measurements[name] = {
+            "http_ms": stats([elapsed for elapsed, _ in samples]),
+            "session_ms": stats([int(hold) / 1000 for hold, _ in entries]),
+            "response_bytes": samples[-1][1],
+            "stat_calls": max(int(stat_calls) for _, stat_calls in entries),
+        }
+    report = {"symbols": 20000, "footprints": footprint_count, "samples_per_query": 20,
+              "cold_page_http_ms": round(cold_ms, 3), "measurements": measurements, "query_plans": query_plans}
+    output = log_dir / "symbol-page-benchmark.json"
+    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2), flush=True)
+    old, page, facets, issues = (measurements[name] for name in variants)
+    require(page["response_bytes"] < old["response_bytes"] * .02 and page["stat_calls"] <= 200
+            and page["session_ms"]["p95"] <= 50 and page["session_ms"]["p95"] < old["session_ms"]["p95"]
+            and page["http_ms"]["p95"] <= 150, f"Ordinary page gate failed: {page}")
+    require(facets["session_ms"]["p95"] <= 100 and facets["http_ms"]["p95"] <= 250,
+            f"Facet page gate failed: {facets}")
+    require(issues["session_ms"]["p95"] <= 100 and issues["http_ms"]["p95"] <= 1000,
+            f"Issue page gate failed: {issues}")
 
 
 def matching_config_payload(response):
@@ -224,7 +368,7 @@ def check_matching_http(request, bundle):
     require(config_path.read_bytes() == valid_bytes, "Recovery changed the restored configuration bytes")
 
 
-def smoke_test(binary, log_dir):
+def smoke_test(binary, log_dir, symbol_page_benchmark=False):
     binary = binary.resolve(strict=True)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_dir = log_dir.resolve()
@@ -281,6 +425,7 @@ def smoke_test(binary, log_dir):
                 require(not {"symbols", "footprints", "models", "busy", "counts_available", "counts_stale"}
                         .intersection(import_status), "Import progress still exposes database statistics")
                 require(isinstance(get_json("/api/libraries"), list), "Library query failed")
+                check_symbol_paging_http(opener, url, get_json)
                 empty_name = "Smoke_EmptySymbols"
                 empty_created = request_json(opener, url, "/api/libraries",
                                              {"action": "create", "name": empty_name})
@@ -327,6 +472,9 @@ def smoke_test(binary, log_dir):
                     with opener.open(url + asset, timeout=3) as response:
                         require(bool(response.read()), "Empty frontend asset: " + asset)
 
+                if symbol_page_benchmark:
+                    benchmark_symbol_pages(opener, url, bundle, stdout_path, log_dir)
+
                 request = urllib.request.Request(url + "/api/bye", data=b"", method="POST")
                 with opener.open(request, timeout=3) as response:
                     require(json.load(response).get("ok") is True, "Shutdown request failed")
@@ -351,10 +499,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--log-dir", type=Path, default=Path("test-results"))
+    parser.add_argument("--symbol-page-benchmark", action="store_true")
     args = parser.parse_args()
     try:
         smoke_failed_startup(args.binary, args.log_dir)
-        smoke_test(args.binary, args.log_dir)
+        smoke_test(args.binary, args.log_dir, args.symbol_page_benchmark)
     except Exception:
         for log in args.log_dir.glob("*.log"):
             print(f"--- {log.name} ---", flush=True)

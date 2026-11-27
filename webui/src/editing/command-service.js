@@ -9,6 +9,7 @@
  * - ED-005 IME 组合期间不截获；
  * - ED-006 不可用要给原因，执行失败要可见。
  */
+import { MAX_CLIPBOARD_ITEMS } from './limits.js'
 
 export const COMMANDS = Object.freeze(['copy', 'cut', 'paste', 'selectAll', 'undo', 'redo'])
 
@@ -19,6 +20,8 @@ export const REASONS = Object.freeze({
   readOnly: 'readOnly',
   noObjectSelection: 'noObjectSelection',
   noResults: 'noResults',
+  resultTooLarge: 'resultTooLarge',
+  resultsIncomplete: 'resultsIncomplete',
   objectUnsupported: 'objectUnsupported',
   clipboardEmpty: 'clipboardEmpty',
   historyEmpty: 'historyEmpty',
@@ -102,6 +105,7 @@ function normalizeObjects(raw) {
     domain: raw.domain || 'symbols',
     count: Number.isFinite(raw.count) ? raw.count : 0,
     total: Number.isFinite(raw.total) ? raw.total : 0,
+    resultsComplete: raw.resultsComplete !== false,
     supported: raw.supported !== false,
     unsupported: Array.isArray(raw.unsupported) ? raw.unsupported.filter((id) => COMMANDS.includes(id)) : [],
     writable: raw.writable !== false,
@@ -167,7 +171,9 @@ function objectState(objects, commandId, gate = null) {
     case 'paste':
       return objects.clipboard ? ENABLED : disabled(REASONS.clipboardEmpty)
     case 'selectAll':
-      return objects.total > 0 ? ENABLED : disabled(REASONS.noResults)
+      if (objects.total <= 0) return disabled(REASONS.noResults)
+      if (objects.total > MAX_CLIPBOARD_ITEMS) return disabled(REASONS.resultTooLarge)
+      return objects.resultsComplete ? ENABLED : disabled(REASONS.resultsIncomplete)
     case 'undo':
       return objects.history.undoable ? ENABLED : disabled(REASONS.historyEmpty)
     case 'redo':

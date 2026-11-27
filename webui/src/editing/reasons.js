@@ -6,6 +6,8 @@ export const REASON_KEYS = {
   readOnly: 'topbar.editReadOnly',
   noObjectSelection: 'topbar.editNoObjectSelection',
   noResults: 'topbar.editNoResults',
+  resultTooLarge: 'topbar.editResultTooLarge',
+  resultsIncomplete: 'topbar.editResultsIncomplete',
   objectUnsupported: 'topbar.editObjectUnsupported',
   clipboardEmpty: 'topbar.editClipboardEmpty',
   historyEmpty: 'topbar.editHistoryEmpty',

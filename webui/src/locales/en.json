@@ -137,7 +137,10 @@
     "clipboardDenied": "Clipboard access was denied: {{error}}",
     "undoWith": "Undo {{action}}",
     "redoWith": "Redo {{action}}",
-    "compactRows": "Compact Rows"
+    "compactRows": "Compact Rows",
+    "editResultTooLarge": "More than 200 results. Narrow the filters to select all.",
+    "editResultsIncomplete": "Some results are still loading",
+    "selectionReadFailed": "Could not verify the selection. Refresh the list and try again."
   },
   "importProgress": {
     "waitingProgress": "Waiting for import progress",

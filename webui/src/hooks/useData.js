@@ -64,12 +64,6 @@ export function useStatus() {
   return { status: snapshot, loadStatus, loadStatusTracked, beginHeartbeatStatus, publishHeartbeatStatus }
 }
 
-export function useSymbols() {
-  const { data: symbols, error, loading, load: loadSymbols, loadTracked: loadSymbolsTracked, setData: setSymbols } = useRequest(api.symbols, [], Array.isArray)
-  return { symbols: Array.isArray(symbols) ? symbols : [], symbolsError: error,
-           symbolsLoading: loading, loadSymbols, loadSymbolsTracked, setSymbols }
-}
-
 export function useLibraries() {
   const { data: libraries, error, load: loadLibraries, loadTracked: loadLibrariesTracked, setData: setLibraries } = useRequest(api.libraries, [], Array.isArray)
   return { libraries: Array.isArray(libraries) ? libraries : [], librariesError: error,
@@ -115,6 +109,7 @@ export function useRules() {
 }
 
 export function useComponentLibraries() {
-  const { data: libs, load: loadCompLibraries, setData: setCompLibraries } = useRequest(api.compLibraries)
-  return { compLibraries: Array.isArray(libs) ? libs : [], loadCompLibraries, setCompLibraries }
+  const { data: libs, error, load: loadCompLibraries, setData: setCompLibraries } = useRequest(api.compLibraries)
+  return { compLibraries: Array.isArray(libs) ? libs : [], compLibrariesReady: libs !== null || Boolean(error),
+    loadCompLibraries, setCompLibraries }
 }

@@ -168,12 +168,9 @@ export function planEditRefreshRetry(notice, { query, context } = {}) {
 /**
  * Run one post-commit refresh against a frozen ownership snapshot.
  *
- * The probe + parallel reads only classify the write's readback; the symbol
- * list itself is still published through the request model so its latest-epoch
- * rule keeps working. Ownership is re-checked before and after that second
- * publication, after every await, and before any UI side effect. A superseded
- * flow clears only its own notice (never a newer one) and returns without
- * touching the list, query, selection or toast.
+ * Stage the versioned symbol page alongside the other readbacks. The page
+ * model commits it only while both its query generation and the edit's view
+ * ownership still hold.
  */
 export async function runEditRefreshFlow({
   request,
@@ -195,12 +192,8 @@ export async function runEditRefreshFlow({
     && getNoticeAttempt() === attempt
   const release = () => present.clear(attempt)
 
-  const probe = Promise.resolve()
-    .then(() => reads.probe(query.search, query.targetLib))
-    .then(data => ({ status: Array.isArray(data) ? 'published' : 'failed', data }))
-    .catch(error => ({ status: 'failed', error }))
   const results = await Promise.allSettled([
-    probe,
+    Promise.resolve().then(() => reads.symbols(query.search, query.targetLib)),
     Promise.resolve().then(() => reads.libraries()),
     Promise.resolve().then(() => reads.status()),
     Promise.resolve().then(() => reads.history()),
@@ -219,45 +212,22 @@ export async function runEditRefreshFlow({
     return report
   }
 
-  // Second read: must still own the intent both immediately before the request
-  // model takes a new epoch and after its response arrives.
-  if (!owns()) {
-    release()
-    return { ...report, status: 'superseded', reason: 'ownership' }
+  const publish = results[0].value
+  const { selected, missing } = publish.selection
+    ?? selectable(publish.data, request.ids, request.targetLibraryId || '')
+  if (missing.length > 0 && request.requireAll) {
+    const error = translate('topbar.commitRefreshMissing', { count: missing.length })
+    present.failed({ ...request, attempt, status: 'failed', error, missingCount: missing.length, context: readContext() })
+    toast(error)
+    return { ...report, status: 'failed' }
   }
-  const publish = await reads.publish(query.search, query.targetLib)
-  if (!owns()) {
-    release()
-    return { ...report, status: 'superseded', reason: 'ownership' }
-  }
-  if (publish?.status !== 'published') {
-    const error = publish?.error?.message || publish?.error || translate('toast.failedUnknown')
-    const next = { ...request, attempt, status: publish?.status || 'failed', error, context: readContext() }
-    present.failed(next)
-    toast(translate('topbar.commitRefreshFailed', { error }))
-    return { ...report, status: next.status }
-  }
-
-  // 发布已落地，但改查询/筛选、选中和清通知仍只属于发起时的那次刷新。
-  // 到这里没有 await，复核仍是显式的：宁可留下旧值，也不覆盖后来的用户意图。
-  if (!owns()) {
+  if (publish.commit && !publish.commit()) {
     release()
     return { ...report, status: 'superseded', reason: 'ownership' }
   }
   if (request.locate) present.applyQuery(request.targetLibraryId || '')
-  const { selected, missing } = selectable(publish.data, request.ids, request.targetLibraryId || '')
-  if (missing.length > 0) {
-    const error = translate('topbar.commitRefreshMissing', { count: missing.length })
-    if (request.requireAll) {
-      present.failed({ ...request, attempt, status: 'failed', error, missingCount: missing.length, context: readContext() })
-      toast(error)
-      return { ...report, status: 'failed' }
-    }
-    release()
-    return report
-  }
   if (selected.length > 0 && readContext().selectionEpoch === ownership.selectionEpoch) {
-    present.select(selected)
+    present.select(selected, publish.location)
   }
   if (!owns()) {
     release()

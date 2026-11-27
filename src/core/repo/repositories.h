@@ -4,6 +4,7 @@
 #include <vector>
 #include <optional>
 #include <string>
+#include <utility>
 #include <unordered_map>
 
 struct sqlite3;
@@ -19,6 +20,23 @@ struct sqlite3_stmt;
 #include "util/error.h"
 
 namespace kforge::storage {
+
+struct SymbolQueryFilter {
+    std::string keyword;
+    std::string library_id;
+    std::string component_library_id;
+    std::string type_id;
+};
+
+struct SymbolSummaryRow {
+    core::Symbol symbol;
+    bool locked{};
+};
+
+struct SymbolMembership {
+    core::Uuid id;
+    bool locked{};
+};
 
 // ============================================================
 // LibraryRepository — CRUD for libraries
@@ -67,6 +85,17 @@ public:
     /// 其余字段与 find_all/search 完全一致（pin_count 由列回填）。
     util::Result<std::vector<core::Symbol>> find_summaries(const std::string& keyword,
                                                            const core::Uuid& library_id = "");
+    util::Result<int64_t> count_summaries(const SymbolQueryFilter& filter) const;
+    util::Result<std::vector<SymbolSummaryRow>> page_summaries(const SymbolQueryFilter& filter,
+                                                             int64_t offset, int64_t limit) const;
+    util::Result<std::vector<core::Uuid>> page_ids(const SymbolQueryFilter& filter,
+                                                  int64_t offset, int64_t limit) const;
+    util::Result<std::vector<SymbolMembership>> match_ids(const SymbolQueryFilter& filter,
+                                                         const std::vector<core::Uuid>& ids) const;
+    util::Result<std::optional<int64_t>> locate_summary(const SymbolQueryFilter& filter,
+                                                       const core::Uuid& id) const;
+    util::Result<std::vector<std::pair<std::string, int64_t>>> count_summary_types(
+        const SymbolQueryFilter& filter) const;
     /// 对应关系检查只读身份/名称/封装引用/电源标记，跳过属性 JSON 与引脚定义。
     util::Result<std::vector<core::Symbol>> find_all_for_check();
     /// 自动匹配候选：只读判分所需字段，并在 SQL 层截断。

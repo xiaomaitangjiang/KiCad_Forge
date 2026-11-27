@@ -24,22 +24,30 @@ const EDIT_ITEMS = [
 
 const SKELETON_ROWS = [0, 1, 2, 3, 4, 5]
 
+function escapeAttrValue(value) {
+  const str = String(value)
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(str)
+  return str.replace(/["\\]/g, '\\$&')
+}
+
 // Vertical aligned row list — one row per component (status / name / footprint / type [/ plugin relation]).
 // 圆点与问题筛选只看服务端状态：旧的 has_footprint/has_3d_model 不能把
 // 失效封装显示成正常。
 // 多选（ED-020..024）：集合按 UUID 维护；单击替换、Ctrl/Cmd 切换、Shift 按
 // 当前排序连续选择；右键菜单与顶栏共用同一命令服务与可用状态。
 export default function SymbolTable({
-  symbols = [], selection, onSelect, onClearSelection, filter, issueFilter,
+  symbols = [], pagination, selection, onSelect, onClearSelection, filter, issueFilter,
   hasLibraryFilter = false, search = '', compact = false,
   typeMap, workspaceId, libraryNames, pendingCutIds, loading, error, onRetry, onCommandResult,
-  onOpenSettings, onClearFilters, onClearSearch,
+  onOpenSettings, onClearFilters, onClearSearch, scrollRequest = null,
 }) {
   const { t } = useTranslation()
   const [menu, setMenu] = useState(null)
   const [, setBarTick] = useState(0)
   const menuRef = useRef(null)
   const contentRef = useRef(null)
+  const pendingFocusIndexRef = useRef(null)
+  const lastScrollRequest = useRef(null)
   const menuEntries = usePluginEntries('contextmenu.item')
   const accessoryEntries = usePluginEntries('card.accessory')
   const showAccessory = accessoryEntries.length > 0
@@ -47,7 +55,11 @@ export default function SymbolTable({
   // 结果顺序由 App 提供（当前搜索/筛选/工作空间/排序），这里不再二次过滤，
   // 否则 Shift 连续选择与全选会和状态栏计数不一致。
   const filtered = symbols
-  const total = filtered.length
+  const total = pagination?.total ?? filtered.length
+  const rowAt = pagination?.rowAt || ((index) => filtered[index])
+  const loadWindow = pagination?.loadWindow
+  const snapshotEpoch = pagination?.snapshotEpoch
+  const queryKey = pagination?.key
   const rowHeight = compact ? ROW_HEIGHT_COMPACT : ROW_HEIGHT_DEFAULT
 
   const {
@@ -78,27 +90,61 @@ export default function SymbolTable({
     }
   }, [menu])
 
-  function selectFromEvent(event, symbol) {
+  useEffect(() => {
+    pendingFocusIndexRef.current = null
+    if (contentRef.current) contentRef.current.scrollTop = 0
+  }, [queryKey])
+
+  useEffect(() => {
+    if (loadWindow) void loadWindow(startIndex, endIndex, selection?.activeId)
+  }, [loadWindow, snapshotEpoch, startIndex, endIndex, selection?.activeId, loading])
+
+  // 键盘索引导航到未加载行时，先滚动和补页，渲染后再落焦。
+  useEffect(() => {
+    const index = pendingFocusIndexRef.current
+    const targetId = index === null ? null : rowAt(index)?.id
+    if (!targetId || !contentRef.current) return
+    const node = contentRef.current.querySelector(`[data-symbol-id="${escapeAttrValue(targetId)}"]`)
+    if (node) {
+      pendingFocusIndexRef.current = null
+      node.focus({ preventScroll: true })
+    }
+  }, [startIndex, endIndex, filtered, rowAt])
+
+  // 外部定位请求（如提交后刷新定位到新建/移动符号）：按 UUID 找索引并滚动到可视区。
+  useEffect(() => {
+    const targetId = scrollRequest?.id
+    if (!targetId || lastScrollRequest.current === scrollRequest) return
+    const index = scrollRequest.index ?? filtered.findIndex(item => item.id === targetId)
+    if (index >= 0) {
+      lastScrollRequest.current = scrollRequest
+      scrollToIndex(index, { align: 'center' })
+    }
+  }, [scrollRequest, filtered, scrollToIndex])
+
+  function selectFromEvent(event, symbol, index) {
     const mode = event.shiftKey ? 'range' : ((event.ctrlKey || event.metaKey) ? 'toggle' : 'single')
-    onSelect?.(symbol, { mode })
+    onSelect?.(symbol, { mode, index })
   }
 
   function focusIndex(nextIndex) {
     if (total === 0) return
     const clamped = Math.max(0, Math.min(total - 1, nextIndex))
+    const target = rowAt(clamped)
+    pendingFocusIndexRef.current = clamped
     scrollToIndex(clamped, { align: 'auto' })
-    requestAnimationFrame(() => {
-      const target = filtered[clamped]
-      if (!target || !contentRef.current) return
-      const selector = `[data-symbol-id="${String(target.id).replace(/"/g, '\\"')}"]`
-      contentRef.current.querySelector(selector)?.focus({ preventScroll: true })
-    })
+    if (!target) return
+    const existing = contentRef.current?.querySelector(`[data-symbol-id="${escapeAttrValue(target.id)}"]`)
+    if (existing) {
+      pendingFocusIndexRef.current = null
+      existing.focus({ preventScroll: true })
+    }
   }
 
   function handleRowKeyDown(event, symbol, index) {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
-      selectFromEvent(event, symbol)
+      selectFromEvent(event, symbol, index)
       return
     }
     const pageStep = Math.max(1, Math.floor((contentRef.current?.clientHeight || 400) / rowHeight) - 1)
@@ -119,11 +165,11 @@ export default function SymbolTable({
     }
   }
 
-  function openContextMenu(event, symbol) {
+  function openContextMenu(event, symbol, index) {
     event.preventDefault()
     // 右键已选中的卡片保留现有多选；右键未选中的卡片先单选出它，避免命令
     // 作用在看不见的目标上。菜单打开前冻结快照（ED-002）。
-    if (!isSelected(selection, symbol.id)) onSelect?.(symbol, { mode: 'single' })
+    if (!isSelected(selection, symbol.id)) onSelect?.(symbol, { mode: 'single', index })
     const frozen = editingRuntime.freeze('objects')
     setMenu({ ...menuPosition(event), frozen, symbol })
   }
@@ -270,11 +316,14 @@ export default function SymbolTable({
     )
   }
 
-  const visibleSlice = virtualized ? filtered.slice(startIndex, endIndex) : filtered
+  const visibleSlice = pagination
+    ? Array.from({ length: endIndex - startIndex }, (_, offset) => rowAt(startIndex + offset))
+    : (virtualized ? filtered.slice(startIndex, endIndex) : filtered)
   const baseIndex = virtualized ? startIndex : 0
 
   const renderRow = (s, offset) => {
     const index = baseIndex + offset
+    if (!s) return renderSkeleton(`loading-${index}`)
     const fp = footprintView(s)
     const hasModel = modelIsUsable(s)
     const status = !fp.available
@@ -307,8 +356,8 @@ export default function SymbolTable({
         title={pendingCut ? t('topbar.movePending') : undefined}
         aria-pressed={selected}
         data-symbol-id={s.id}
-        onClick={(event) => selectFromEvent(event, s)}
-        onContextMenu={(event) => openContextMenu(event, s)}
+        onClick={(event) => selectFromEvent(event, s, index)}
+        onContextMenu={(event) => openContextMenu(event, s, index)}
         onKeyDown={(event) => handleRowKeyDown(event, s, index)}>
         <span className={`symbol-status ${status.cls === 'bad' ? 'bad' : status.cls}`}
           data-testid={`symbol-status-${s.id}`}

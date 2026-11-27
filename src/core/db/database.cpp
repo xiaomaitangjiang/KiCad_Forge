@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <fstream>
 #include <sqlite3.h>
+#include <string>
+#include <utility>
 
 namespace kforge::storage
 {
@@ -39,9 +41,35 @@ Database::~Database()
     std::lock_guard lock(mutex_);  // 等仍在跑的 session 结束再关连接
     if (db_)
     {
+        data_revision_.close();
         sqlite3_close(db_);
         db_ = nullptr;
     }
+}
+
+const std::string& Database::instance_id()
+{
+    static const auto id = [] {
+        unsigned char bytes[16];
+        sqlite3_randomness(sizeof bytes, bytes);
+        constexpr char hex[] = "0123456789abcdef";
+        std::string value;
+        value.reserve(32);
+        for (const unsigned char byte : bytes)
+        {
+            value += hex[byte >> 4];
+            value += hex[byte & 15];
+        }
+        return value;
+    }();
+    return id;
+}
+
+void Database::set_data_observer(DataRevision::Observer observer)
+{
+    std::lock_guard lock(mutex_);
+    data_revision_.observer = observer ? std::make_shared<const DataRevision::Observer>(std::move(observer))
+                                       : nullptr;
 }
 
 util::Result<std::unique_ptr<Database>> Database::open(const std::filesystem::path& path)
@@ -67,13 +95,15 @@ util::Result<std::unique_ptr<Database>> Database::open(const std::filesystem::pa
     auto mig = db->run_migrations();
     if (!mig)
         return std::unexpected(mig.error());
+    if (auto tracking = db->data_revision_.install(db->db_); !tracking)
+        return std::unexpected(tracking.error());
 
     return db;
 }
 
 util::Result<void> Database::execute(const std::string& sql)
 {
-    std::lock_guard lock(mutex_);
+    auto access = session();
     char* err = nullptr;
     int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &err);
     if (rc != SQLITE_OK)
@@ -83,6 +113,84 @@ util::Result<void> Database::execute(const std::string& sql)
         return std::unexpected(util::Error::make<Kind::DbError>("SQL: " + msg));
     }
     return {};
+}
+
+util::Result<void> DataRevision::install(sqlite3* db)
+{
+    auto fail = [db] {
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            "Initialize data revision: " + std::string(sqlite3_errmsg(db))));
+    };
+    constexpr auto init = "CREATE TEMP TABLE kforge_data_changes(value INTEGER NOT NULL);"
+                          "INSERT INTO kforge_data_changes VALUES (0);";
+    if (sqlite3_exec(db, init, nullptr, nullptr, nullptr) != SQLITE_OK)
+        return fail();
+
+    // A temporary marker participates in SAVEPOINT and transaction rollback.
+    // Only user data tables are tracked. Import bookkeeping and mutation logs do not
+    // invalidate library snapshots, and an unchanged UPDATE leaves the marker alone.
+    for (const std::string table : {"libraries", "component_libraries", "symbols", "footprints",
+                                   "models_3d", "symbol_footprint_links", "footprint_model_links"})
+    {
+        const auto columns_sql = "SELECT name FROM pragma_table_info('" + table +
+                                 "') WHERE name NOT IN ('created_at', 'updated_at')";
+        sqlite3_stmt* columns = nullptr;
+        if (sqlite3_prepare_v2(db, columns_sql.c_str(), -1, &columns, nullptr) != SQLITE_OK)
+            return fail();
+        std::string changed;
+        int rc;
+        while ((rc = sqlite3_step(columns)) == SQLITE_ROW)
+        {
+            auto name = reinterpret_cast<const char*>(sqlite3_column_text(columns, 0));
+            char* identifier = sqlite3_mprintf("\"%w\"", name);
+            if (!changed.empty())
+                changed += " OR ";
+            changed += "OLD.";
+            changed += identifier;
+            changed += " IS NOT NEW.";
+            changed += identifier;
+            sqlite3_free(identifier);
+        }
+        sqlite3_finalize(columns);
+        if (rc != SQLITE_DONE || changed.empty())
+            return fail();
+
+        for (const std::string operation : {"INSERT", "UPDATE", "DELETE"})
+        {
+            auto trigger = "CREATE TEMP TRIGGER kforge_revision_" + table + "_" + operation +
+                           " AFTER " + operation + " ON main." + table;
+            if (operation == "UPDATE")
+                trigger += " WHEN " + changed;
+            trigger += " BEGIN UPDATE kforge_data_changes SET value = value + 1; END;";
+            if (sqlite3_exec(db, trigger.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK)
+                return fail();
+        }
+    }
+    if (sqlite3_prepare_v2(db, "SELECT value FROM temp.kforge_data_changes", -1,
+                           &read_pending_, nullptr) != SQLITE_OK)
+        return fail();
+    return {};
+}
+
+void DataRevision::close() noexcept
+{
+    sqlite3_finalize(std::exchange(read_pending_, nullptr));
+}
+
+void DataRevision::publish_committed() noexcept
+{
+    if (!read_pending_)
+        return;
+    if (sqlite3_step(read_pending_) == SQLITE_ROW)
+    {
+        auto pending = sqlite3_column_int64(read_pending_, 0);
+        if (pending != last_published_)
+        {
+            last_published_ = pending;
+            bump();
+        }
+    }
+    sqlite3_reset(read_pending_);
 }
 
 util::Result<void> Database::backup_to(const std::filesystem::path& path)

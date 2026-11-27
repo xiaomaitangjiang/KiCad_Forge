@@ -1,12 +1,234 @@
 #include <doctest/doctest.h>
+#include <algorithm>
+#include <fstream>
+#include <future>
+#include <nlohmann/json.hpp>
 
 #include "core/db/database.h"
 #include "core/io/parser/footprint_parser.h"
 #include "core/repo/repositories.h"
+#include "interface/api/symbol_page.h"
 #include "interface/service/correspondence/service.h"
 #include "../support/test_environment.h"
 
 using namespace kforge;
+
+TEST_CASE("SDKQUERY pages order ties by UUID and separate the two facet scopes")
+{
+    using nlohmann::json;
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "paging.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository::ComponentLibrary package;
+        package.id = "package-a";
+        package.name = "Package A";
+        package.locked = true;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(package).has_value());
+        storage::LibraryRepository libraries(session);
+        core::LibraryMeta a, b;
+        a.id = "library-a";
+        a.name = "A";
+        a.component_library_id = package.id;
+        b.id = "library-b";
+        b.name = "B";
+        REQUIRE(libraries.insert(a).has_value());
+        REQUIRE(libraries.insert(b).has_value());
+        storage::SymbolRepository symbols(session);
+        for (const auto* id : {"first", "other"})
+        {
+            core::Symbol symbol;
+            const bool other = id == std::string_view("other");
+            symbol.set_id(id);
+            symbol.set_name(other ? "Other" : "Same");
+            symbol.set_mpn("needle");
+            symbol.set_library_id(other ? b.id : a.id);
+            symbol.component_type_id = other ? "Resistor" : "legacy:unknown";
+            REQUIRE(symbols.insert(symbol).has_value());
+        }
+        // Legacy storage allows ties across sublibraries, not inside one physical library.
+        core::LibraryMeta sibling = a;
+        sibling.id = "library-c";
+        sibling.name = "C";
+        REQUIRE(libraries.insert(sibling).has_value());
+        core::Symbol tie;
+        tie.set_id("tie");
+        tie.set_name("Same");
+        tie.set_mpn("needle");
+        tie.set_library_id(sibling.id);
+        tie.component_type_id = "legacy:unknown";
+        REQUIRE(symbols.insert(tie).has_value());
+    }
+
+    api::SymbolPageReader pages(db);
+    api::SymbolPageRequest query;
+    query.filter = {.keyword = "needle", .component_library_id = "package-a", .type_id = "legacy:unknown"};
+    query.limit = 1;
+    query.include_facets = true;
+    auto first = pages.read(query);
+    REQUIRE(first.has_value());
+    REQUIRE(first->at("items").size() == 1);
+    CHECK(first->at("items")[0]["id"] == "first");
+    CHECK(first->at("items")[0]["locked"] == true);
+    CHECK(first->at("total") == 2);
+    CHECK(first->at("facets") == json{{"workspace_total", 2},
+        {"type_counts", json::array({{{"type_id", "legacy:unknown"}, {"count", 2}},
+                                       {{"type_id", "Resistor"}, {"count", 1}}})}});
+
+    query.ids_only = true;
+    query.locate_id = "tie";
+    auto located = pages.read(query);
+    REQUIRE(located.has_value());
+    CHECK(located->at("ids") == json::array({"tie"}));
+    CHECK(located->at("offset") == 1);
+    CHECK(located->at("located_index") == 1);
+    CHECK_FALSE(located->contains("items"));
+    query.filter.library_id = "library-a";
+    query.offset = 99;
+    auto absent = pages.read(query);
+    REQUIRE(absent.has_value());
+    CHECK(absent->at("located_index").is_null());
+    CHECK(absent->at("ids").empty());
+    CHECK(absent->at("total") == 1);
+
+    auto verified = pages.verify({query.filter, {"tie", "other", "first"}, "first"});
+    REQUIRE(verified.has_value());
+    CHECK(verified->at("matched_ids") == json::array({"first"}));
+    CHECK(verified->at("anchor_index") == 0);
+    CHECK(verified->at("data_revision") == absent->at("data_revision"));
+}
+
+TEST_CASE("SDKQUERY external file changes can change issue membership without changing total or revision")
+{
+    using nlohmann::json;
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "issues.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    const auto a_file = temp.path() / "A.kicad_mod";
+    const auto b_file = temp.path() / "B.kicad_mod";
+    const auto model_a = temp.path() / "A.step";
+    const auto model_b = temp.path() / "B.step";
+    std::ofstream(a_file) << "(footprint A)";
+    std::ofstream(b_file) << "(footprint B)";
+    std::ofstream(model_a) << "STEP";
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        core::LibraryMeta lib;
+        lib.id = "library";
+        REQUIRE(storage::LibraryRepository(session).insert(lib).has_value());
+        storage::RelationshipRepository relationships(session);
+        for (const auto* name : {"A", "B"})
+        {
+            core::Symbol sym;
+            sym.set_id(name);
+            sym.set_name(name);
+            sym.set_library_id(lib.id);
+            sym.set_footprint(std::string("Pkg:") + name);
+            REQUIRE(storage::SymbolRepository(session).insert(sym).has_value());
+            core::Footprint fp;
+            fp.set_name(name);
+            fp.set_footprint_lib_name("Pkg");
+            fp.set_library_path((temp.path() / (std::string(name) + ".kicad_mod")).string());
+            auto saved = storage::FootprintRepository(session).insert(fp);
+            REQUIRE(saved.has_value());
+            REQUIRE(relationships.link_symbol_to_footprint(name, saved->id(), "explicit", 1.0).has_value());
+            core::Model3D model;
+            model.set_file_path(name == std::string_view("A") ? model_a : model_b);
+            auto saved_model = storage::Model3DRepository(session).insert(model);
+            REQUIRE(saved_model.has_value());
+            REQUIRE(relationships.link_footprint_to_model(saved->id(), saved_model->id()).has_value());
+        }
+        REQUIRE(session.commit().has_value());
+    }
+    api::SymbolPageReader pages(db);
+    const api::SymbolPageRequest query{.issue_only = true, .ids_only = true};
+    auto before = pages.read(query);
+    REQUIRE(before.has_value());
+    CHECK(before->at("ids") == json::array({"B"}));
+
+    REQUIRE(std::filesystem::remove(a_file));
+    std::ofstream(model_b) << "STEP";
+    auto missing_a = pages.read(query);
+    REQUIRE(missing_a.has_value());
+    CHECK(missing_a->at("ids") == json::array({"A"}));
+    CHECK(missing_a->at("data_revision") == before->at("data_revision"));
+    CHECK(missing_a->at("total") == before->at("total"));
+    CHECK(missing_a->at("result_signature") != before->at("result_signature"));
+    auto verified = pages.verify({{}, {"A", "B"}, "B", true});
+    REQUIRE(verified.has_value());
+    CHECK(verified->at("matched_ids") == json::array({"A"}));
+    CHECK(verified->at("anchor_index").is_null());
+    CHECK(verified->at("result_signature") == missing_a->at("result_signature"));
+}
+
+TEST_CASE("SDKQUERY publishes only committed changes before a queued reader can see them")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "revision.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    api::SymbolPageReader pages(db);
+    std::future<util::Result<nlohmann::json>> first_read;
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        core::LibraryMeta library;
+        library.id = "revision-library";
+        REQUIRE(storage::LibraryRepository(session).insert(library).has_value());
+        core::Symbol symbol;
+        symbol.set_id("revision-symbol");
+        symbol.set_name("Revision");
+        symbol.set_library_id(library.id);
+        REQUIRE(storage::SymbolRepository(session).insert(symbol).has_value());
+        first_read = std::async(std::launch::async, [&] { return pages.read({}); });
+        CHECK(db.data_version() == 0);
+        REQUIRE(session.commit().has_value());
+        CHECK(db.data_version() == 1);
+    }
+    auto committed = first_read.get();
+    REQUIRE(committed.has_value());
+    CHECK(committed->at("data_revision") == 1);
+    CHECK(committed->at("total") == 1);
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name=name", nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(session.commit().has_value());
+        REQUIRE(session.begin().has_value());
+        REQUIRE(storage::SymbolRepository(session).remove("revision-symbol").has_value());
+        REQUIRE(session.rollback().has_value());
+    }
+    auto after = pages.read({});
+    REQUIRE(after.has_value());
+    CHECK(after->at("data_revision") == 1);
+    CHECK(after->at("total") == 1);
+
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name='Changed'", nullptr, nullptr, nullptr)
+                == SQLITE_OK);
+        REQUIRE(session.commit().has_value());
+        CHECK(db.data_version() == 2);
+
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "PRAGMA defer_foreign_keys = ON", nullptr, nullptr, nullptr)
+                == SQLITE_OK);
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET library_id='missing-library'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK_FALSE(session.commit().has_value());
+        CHECK(db.data_version() == 2);
+    }
+    auto after_failed_commit = pages.read({});
+    REQUIRE(after_failed_commit.has_value());
+    CHECK(after_failed_commit->at("data_revision") == 2);
+    CHECK(after_failed_commit->at("items")[0]["library_id"] == "revision-library");
+    CHECK(after_failed_commit->at("items")[0]["name"] == "Changed");
+}
 
 TEST_CASE("SDKQUERY search combines text and library filters before returning rows")
 {

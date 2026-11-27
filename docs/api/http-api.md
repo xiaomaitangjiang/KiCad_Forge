@@ -121,6 +121,51 @@ UUID 是否非空或来源键是否非空。
 3D 状态建立在封装本身可用的前提上。DB 读失败返回 `500` + `{"error": "..."}`，
 不会退化成空数组。
 
+### GET /api/symbols?format=page
+
+分页模式返回对象，按 `name, id` 排序。省略 `format` 仍使用原有数组接口。
+
+| 参数 | 默认值 | 行为 |
+| --- | --- | --- |
+| `q` / `library` | 空 | 沿用数组接口的搜索及符号子库筛选 |
+| `component_library_id` / `type_id` | 空 | 按元件库包 UUID 和已登记类型 ID 与其他条件取交集 |
+| `issue_only` | `0` | 为真时只保留封装或 3D 模型不可用的符号，按请求检查磁盘 |
+| `limit` / `offset` | `100` / `0` | `limit` 为 1–500，`offset` 为非负整数。超出结果集时页为空，`total` 仍为真实结果数 |
+| `include_facets` | `0` | 为真时返回统计。工作区分母按 `q + library + component_library_id`，侧栏类型计数按 `q + library` |
+| `locate_id` | 空 | 返回当前筛选下从 0 开始的 `located_index`，并将偏移对齐到目标所在页。目标不可见或未提供时索引为 `null`，保留请求偏移 |
+| `fields=ids` | 省略，返回行摘要 | 返回相同次序的 `ids` 字段。未启用 `issue_only` 时跳过封装和模型检查 |
+
+布尔参数接受 `0` / `1` 和 `false` / `true`。非法分页参数返回 HTTP 400。
+
+```json
+{
+  "items": [],
+  "total": 0,
+  "limit": 100,
+  "offset": 0,
+  "located_index": null,
+  "instance_id": "32-character-process-id",
+  "data_revision": 42,
+  "facets": {"workspace_total": 0, "type_counts": []}
+}
+```
+
+`instance_id` 每次宿主进程启动重新生成。`data_revision` 随已提交的库数据更改推进。客户端只合并同查询、同宿主实例及同版本的页。启用 `issue_only` 时再比较 `result_signature`，它标识完整、有序的问题符号 UUID 集合，外部删补文件也可能使它变化。`facets` 仅在请求聚合时返回。
+
+### POST /api/symbols/verify-selection
+
+用分页接口的相同条件核验当前选择和锚点。请求示例为
+
+```json
+{
+  "query": {"q": "STM32", "component_library_id": "package-id", "issue_only": false},
+  "ids": ["symbol-a", "symbol-b"],
+  "anchor_id": "symbol-a"
+}
+```
+
+`query` 可包含 `q`、`library`、`component_library_id`、`type_id` 和布尔类型的 `issue_only`。每批最多 500 个非空 ID，非法请求返回 HTTP 400。响应包含按查询排序的 `matched_ids`、其中处于锁定库的 `locked_ids`、`anchor_index`（锚点不可见或未提供时为 `null`）、`instance_id`、`data_revision`，以及问题筛选下的 `result_signature`。端点为只读。
+
 ### GET /api/symbols/{id}
 
 按符号 UUID 获取基础摘要，返回一个对象。字段与列表的基础字段一致：
