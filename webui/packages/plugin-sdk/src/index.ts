@@ -1,12 +1,12 @@
 // KiCad Forge plugin SDK — phase 2 public surface.
 //
 // This package is the only import a community plugin needs. It deliberately
-// does not re-export Cordis, SlotCore or any DSH package type: the public
+// keeps host implementation types private. The public
 // declarations below are self-contained apart from React's ReactNode type.
 
 import type { ReactNode } from 'react'
 
-export const SDK_VERSION = '1.1.0'
+export const SDK_VERSION = '1.2.0'
 export const CONTRACT_VERSION = '1.0.0'
 
 export type SlotKind = 'single' | 'list' | 'keyed' | 'chain'
@@ -538,10 +538,10 @@ export interface Logger {
 /** The narrowed context a plugin's apply() receives. */
 export interface PluginContext {
   readonly plugin: { id: string; version: string }
-  /** Legacy Cordis service registration kept for phase-1 plugins. */
+  /** @deprecated Use contracts.provide(name, version, value). */
   provide(name: string, value: unknown): void
-  effect(disposer: () => void): void
-  on(event: 'dispose', listener: () => void): void
+  effect(setup: () => void | (() => void | Promise<void>)): () => void
+  on(event: 'dispose', listener: () => void | Promise<void>): () => void
   logger: Logger
 
   slots: SlotApi
@@ -562,8 +562,9 @@ export interface PluginContext {
 
 export interface PluginDefinition {
   name: string
+  /** @deprecated Declare versioned dependencies in manifest frontend.requires. */
   inject?: string[]
-  apply(ctx: PluginContext): void | (() => void)
+  apply(ctx: PluginContext): void | (() => void) | Promise<void | (() => void)>
 }
 
 /** Identity helper; kept as a function so the plugin shape is explicit. */

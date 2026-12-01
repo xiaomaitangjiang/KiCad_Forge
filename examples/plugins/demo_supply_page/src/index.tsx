@@ -40,7 +40,6 @@ function SupplierPanel({
 
 export default definePlugin({
   name: 'demo.supply-page',
-  inject: ['demo.supplier'],
   apply(ctx) {
     const supplier = ctx.contracts.require<SupplierService>('demo.supplier', '^1.0.0')
     const showPrices = ctx.config.get().showPrices !== false

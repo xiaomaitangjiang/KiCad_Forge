@@ -31,7 +31,6 @@ function SupplierStatus({ supplier }: { supplier: SupplierService }) {
 
 export default definePlugin({
   name: 'demo.supply-tab',
-  inject: ['demo.supplier'],
   apply(ctx) {
     const supplier = ctx.contracts.require<SupplierService>('demo.supplier', '^1.0.0')
     let tabDisposer: (() => void) | null = null

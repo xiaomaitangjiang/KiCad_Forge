@@ -4,9 +4,9 @@
 
 | 目录 | 作用 |
 | --- | --- |
-| `demo_supplier` | 前端服务提供者：`ctx.contracts.provide('demo.supplier','1.0.0', service)`，同时 `ctx.provide` 给 Cordis inject |
+| `demo_supplier` | 前端服务提供者：`ctx.contracts.provide('demo.supplier','1.0.0', service)` |
 | `demo_supply_page` | 视图提供者：注册 `demo.supply` 视图，声明子插槽 `demo.supply.tabs`，演示 config 默认值/样式 |
-| `demo_supply_tab` | 第三方扩展：`inject: ['demo.supplier']`，向 `demo.supply.tabs` 注册页签 |
+| `demo_supply_tab` | 第三方扩展：通过 `frontend.requires` 依赖 `demo.supplier`，向 `demo.supply.tabs` 注册页签 |
 
 ## 构建
 

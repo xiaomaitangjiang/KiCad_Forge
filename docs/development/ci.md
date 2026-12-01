@@ -184,7 +184,7 @@ the four Release ZIPs are published at the triggering commit. Existing tags are 
 
 ## 插件化构建与检查（Phase 6）
 
-当前 SDK 为 `1.1.0`、业务契约为 `1.0.0`；公共界面插槽已有七个。`sidebar.section` 用于工作空间内嵌分区，`sidebar.panel` 用于活动栏独占面板。类型门禁应同时覆盖两者及社区兼容入口；`TaskHandle.done/dispose` 是内部实现，不作为公共 SDK 类型要求。
+当前 SDK 为 `1.2.0`、业务契约为 `1.0.0`；公共界面插槽已有七个。`sidebar.section` 用于工作空间内嵌分区，`sidebar.panel` 用于活动栏独占面板。类型门禁应同时覆盖两者及社区兼容入口；`TaskHandle.done/dispose` 是内部实现，不作为公共 SDK 类型要求。
 
 `frontend` 作业先作为所有原生构建的门禁，按顺序执行：
 
@@ -192,7 +192,7 @@ the four Release ZIPs are published at the triggering commit. Existing tags are 
 2. `node scripts/frontend_lock.mjs --verify` 校验框架版本、integrity 与许可证记录，随后运行 lint。
 3. `node scripts/build_plugins.mjs` 构建 SDK、三个示例和两个首方插件，再构建宿主与共享运行时。
 4. `tsc -p tests/types/tsconfig.json` 检查公共 SDK 类型正负例；五个插件目录各自按 lockfile 安装依赖并执行 `npm run typecheck`。Vite 转译不能替代源码类型检查。
-5. 收集全部 `*.test.js` 和 `*.test.mjs`。`public-sdk-behavior.test.mjs` 使用公开 API 和内存夹具，验证服务等待/撤回/恢复、TaskHandle 与 imports 运行时契约；既有示例中的额外 `ctx.provide/inject` 不能代替这些检查。
+5. 收集全部 `*.test.js` 和 `*.test.mjs`。`public-sdk-behavior.test.mjs` 使用公开 API 和内存夹具，验证服务等待/撤回/恢复、TaskHandle 与 imports 运行时契约。
 
 前端门禁失败时不启动四平台、Debug/Release 共八组原生构建，也不能发布 Release。测试失败应修复实现，不将行为回归标为 skip、todo 或 `continue-on-error`。
 
