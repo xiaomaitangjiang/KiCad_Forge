@@ -94,14 +94,16 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
       return
     }
     reconciling = true
+    const activations = []
     try {
       let changed = true
       while (changed && !disposed) {
         changed = false
         for (const record of plugins) {
           if (disposed || !record.enabled || record.requestedEnabled === false) continue
-          // In-flight imports and config reads check dependencies before applying.
-          if (record.activating && !record.scope) continue
+          // loadAll owns the initial manifest order. Activations already in flight
+          // check their dependencies again after import and config loading.
+          if (record.status === 'idle' || (record.activating && !record.scope)) continue
           const inspection = inspect(record)
           if ((inspection.incompatible.length || inspection.missing.length) && record.scope) {
             const epoch = await disposeRecord(record)
@@ -137,9 +139,8 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
             }
             continue
           }
-          if (!record.scope && (record.status === 'waiting' || record.status === 'idle')) {
-            await activate(record)
-            changed = true
+          if (!record.scope && record.status === 'waiting') {
+            activations.push(activate(record))
           }
         }
       }
@@ -150,6 +151,9 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
         scheduleReconcile()
       }
     }
+    // A provider can disappear while a resumed consumer is still inside apply.
+    // Release the reconciliation lock before waiting for plugin-owned promises.
+    await Promise.all(activations)
   }
 
   function configRemote(pluginId) {

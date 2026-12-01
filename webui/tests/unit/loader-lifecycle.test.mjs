@@ -425,3 +425,21 @@ test('a dependency withdrawn during config load prevents apply', async t => {
   assert.equal(f.record().status, 'waiting')
   assert.equal(f.state.applied, 0)
 })
+
+test('withdrawing the provider can stop a resumed consumer while its async apply is pending', async t => {
+  const f = fixture(t, { definition: `{ inject: ['probe'], async apply(ctx) {
+    ctx.on('dispose', () => state.disposed++)
+    state.applied++
+    await state.applyGate.promise
+    ctx.contracts.provide('late', '1.0.0', {})
+  } }` })
+  await f.loading
+  const off = f.loader.contracts.provide({ id: 'provider' }, 'probe', '1.0.0', {})
+  await until(() => f.state.applied === 1)
+  off()
+  await until(() => f.record().status === 'waiting')
+  assert.equal(f.state.disposed, 1)
+  f.state.applyGate.resolve()
+  await until(() => f.host.diagnostics.some(item => item.code === 'plugin/inactive-context'))
+  assert.equal(f.loader.contracts.resolve('late'), null)
+})
