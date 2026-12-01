@@ -2,7 +2,7 @@
 //
 // SlotCore owns registration, declarations, ownership and disposal. This file
 // only projects its snapshots into React and renders entry components. It is
-// intentionally small: no Cordis, no store, no factory support in phase 1.
+// intentionally small: no store, no factory support in phase 1.
 
 import React from 'react'
 import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots'

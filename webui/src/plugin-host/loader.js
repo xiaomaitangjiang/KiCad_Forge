@@ -1,16 +1,9 @@
-// Cordis-backed frontend plugin loader for the phase-1 prototype.
-//
-// A plugin bundle's default export is a Cordis plugin ({ inject, apply }).
-// The loader decorates the Cordis context with the SDK's slot/view faces and
-// binds every contribution to the plugin's own fiber.
-
-import { Context } from '@deepseek-ai/cordis'
-import { useSyncExternalStore } from 'react'
-import { SDK_VERSION, createSnapshotStore } from '@kiforge/plugin-sdk'
-import { createContractApi, createDiagnosticsApi, createSlotApi, createViewApi } from './sdk-api.js'
+// Frontend plugin activations are scoped to one generation and scheduled by contract availability.
+import { SDK_VERSION } from '@kiforge/plugin-sdk'
+import { createPluginScope } from './plugin-scope.js'
+import { createPluginContext, warnDeprecated } from './plugin-context.js'
 import { createContractRegistry } from './contracts.js'
 import { createConfigApi } from './config.js'
-import { createTasksApi, createImportsApi } from './tasks-api.js'
 import {
   checkManifestCompatibility,
   inspectContractRequirements,
@@ -22,7 +15,7 @@ function moduleDefault(module) {
 }
 
 export function createPluginLoader({ host, services = {}, stateApi = null, fetchImpl = globalThis.fetch }) {
-  const root = new Context()
+  const warnedPlugins = new Set()
   let reconcileScheduled = false
   let reconciling = false
   let reconcileAgain = false
@@ -82,38 +75,14 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
 
   async function disposeRecord(record) {
     const epoch = invalidateActivation(record)
-    const fiber = record.fiber
-    record.fiber = null
-    record.cordisCtx = null
-    record.taskApis?.imports.dispose()
-    record.taskApis?.tasks.dispose()
-    record.taskApis = null
-    const listeners = record.disposeListeners
-    record.disposeListeners = null
-    if (listeners) {
-      for (const listener of [...listeners]) {
-        try {
-          listener()
-        } catch {
-          // one failing cleanup listener must not block the rest
-        }
-      }
-      listeners.clear()
-    }
-    // Remove this generation's styles before yielding to asynchronous Cordis
-    // cleanup, which may overlap a later enable request.
+    const scope = record.scope
+    record.scope = null
+    const disposal = scope?.dispose() ?? record.disposing
     removeStyles(record)
-    if (fiber) {
-      let disposal
-      try {
-        disposal = Promise.resolve(fiber.dispose())
-        record.disposing = disposal
-        await disposal
-      } catch {
-        // disposal failures are diagnostics; the record is already detached
-      } finally {
-        if (record.disposing === disposal) record.disposing = null
-      }
+    if (disposal) {
+      record.disposing = disposal
+      await disposal
+      if (record.disposing === disposal) record.disposing = null
     }
     return epoch
   }
@@ -131,12 +100,10 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
         changed = false
         for (const record of plugins) {
           if (disposed || !record.enabled || record.requestedEnabled === false) continue
-          const inspection = inspectContractRequirements({
-            descriptor: record.descriptor,
-            contracts,
-            identity: { id: record.id, version: record.version },
-          })
-          if ((inspection.incompatible.length || inspection.missing.length) && record.fiber) {
+          // In-flight imports and config reads check dependencies before applying.
+          if (record.activating && !record.scope) continue
+          const inspection = inspect(record)
+          if ((inspection.incompatible.length || inspection.missing.length) && record.scope) {
             const epoch = await disposeRecord(record)
             changed = true
             if (disposed || !record.enabled || record.requestedEnabled === false || record.activationEpoch !== epoch) continue
@@ -170,7 +137,7 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
             }
             continue
           }
-          if (!record.fiber && (record.status === 'waiting' || record.status === 'idle')) {
+          if (!record.scope && (record.status === 'waiting' || record.status === 'idle')) {
             await activate(record)
             changed = true
           }
@@ -240,8 +207,54 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
     return { pluginId: id, importAction: action.id, analyzeAction: action.analyze_action }
   }
 
+  function inspect(record) {
+    return inspectContractRequirements({
+      descriptor: record.descriptor, contracts, extraRequires: record.legacyRequires,
+    })
+  }
+
+  function requirementsReady(record) {
+    const inspection = inspect(record)
+    if (inspection.incompatible.length) {
+      const item = inspection.incompatible[0]
+      const message = `${record.id} requires ${item.contract}@${item.range}, but ${item.provider.pluginId} provides ${item.provider.version}`
+      host.diagnostics.push({
+        code: 'contract/version-incompatible',
+        severity: 'error',
+        message,
+        detail: {
+          plugin: record.id,
+          contract: item.contract,
+          range: item.range,
+          provider: item.provider.pluginId,
+          version: item.provider.version,
+        },
+      })
+      throw new Error(message)
+    }
+    const perPluginOnly = inspection.missing.find((item) => item.perPluginOnly)
+    if (perPluginOnly) {
+      const message = `${perPluginOnly.contract} is per-plugin and cannot be declared in frontend.requires`
+      host.diagnostics.push({
+        code: 'contract/per-plugin-only',
+        severity: 'error',
+        message: `${record.id}: ${message}`,
+        detail: { plugin: record.id, contract: perPluginOnly.contract },
+      })
+      throw new Error(message)
+    }
+    if (inspection.missing.length) {
+      record.status = 'waiting'
+      record.error = null
+      notify()
+      return false
+    }
+
+    return true
+  }
+
   async function activate(record) {
-    if (disposed || !record.enabled || record.requestedEnabled === false || record.fiber || record.activating) return
+    if (disposed || !record.enabled || record.requestedEnabled === false || record.scope || record.activating) return
     const epoch = (record.activationEpoch ?? 0) + 1
     record.activationEpoch = epoch
     record.activating = true
@@ -256,9 +269,12 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
       }
       const module = await importPlugin(record.descriptor)
       if (!isCurrent()) return
-      const definition = moduleDefault(module)
-      if (!definition || (typeof definition !== 'function' && typeof definition.apply !== 'function')) {
-        throw new Error('plugin bundle default export is not a Cordis plugin')
+      const exported = moduleDefault(module)
+      const definition = typeof exported === 'function'
+        ? { name: record.id, inject: exported.inject, apply: exported }
+        : exported
+      if (typeof definition?.apply !== 'function') {
+        throw new Error('plugin bundle default export is not a KiForge plugin')
       }
       const identity = { id: record.id, version: record.version }
       const compatibility = checkManifestCompatibility({
@@ -275,48 +291,9 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
         })
         throw new Error(compatibility.message)
       }
-      const inspection = inspectContractRequirements({
-        descriptor: record.descriptor,
-        contracts,
-        identity,
-      })
-      if (inspection.incompatible.length) {
-        const item = inspection.incompatible[0]
-        const message = `${record.id} requires ${item.contract}@${item.range}, but ${item.provider.pluginId} provides ${item.provider.version}`
-        host.diagnostics.push({
-          code: 'contract/version-incompatible',
-          severity: 'error',
-          message,
-          detail: {
-            plugin: record.id,
-            contract: item.contract,
-            range: item.range,
-            provider: item.provider.pluginId,
-            version: item.provider.version,
-          },
-        })
-        throw new Error(message)
-      }
-      const perPluginOnly = inspection.missing.find((item) => item.perPluginOnly)
-      if (perPluginOnly) {
-        const message = `${perPluginOnly.contract} is per-plugin and cannot be declared in frontend.requires`
-        host.diagnostics.push({
-          code: 'contract/per-plugin-only',
-          severity: 'error',
-          message: `${record.id}: ${message}`,
-          detail: { plugin: record.id, contract: perPluginOnly.contract },
-        })
-        throw new Error(message)
-      }
-      if (inspection.missing.length) {
-        record.status = 'waiting'
-        record.error = null
-        record.activating = false
-        notify()
-        return
-      }
-
-      const inject = definition.inject
+      record.legacyRequires = (definition.inject ?? []).map(contract => ({ contract, range: '*' }))
+      if (record.legacyRequires.length) warnDeprecated(host, identity, warnedPlugins)
+      if (!requirementsReady(record)) return
       const configApi =
         record.configApi ??
         (record.configApi = createConfigApi({
@@ -325,104 +302,33 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
           remote: configRemote(record.id),
         }))
       await configApi.load().catch(() => undefined)
-      if (!isCurrent()) return
+      if (!isCurrent() || !requirementsReady(record)) return
+      const scope = createPluginScope({
+        onError: error => host.diagnostics.push({
+          code: 'plugin/dispose-error', severity: 'warning', plugin: record.id,
+          message: error?.message || String(error),
+        }),
+      })
+      record.scope = scope
       insertStyles(record)
-      const wrapped = {
-        name: definition.name || record.id,
-        inject,
-        apply(cordisCtx) {
-          if (!isCurrent()) return
-          const slots = createSlotApi(host, cordisCtx, identity)
-          const views = createViewApi(host, cordisCtx, identity)
-          const contractApi = createContractApi(contracts, identity, cordisCtx)
-          const diagnostics = createDiagnosticsApi(host, identity)
-          const tasks = createTasksApi(identity.id, fetchImpl)
-          const imports = createImportsApi(tasks, fetchImpl, { resolveProvider: resolveImportProvider })
-          const apis = { tasks, imports }
-          record.taskApis = apis
-          cordisCtx.effect(() => () => {
-            imports.dispose()
-            tasks.dispose()
-            if (record.taskApis === apis) record.taskApis = null
-          })
-          const model = {
-            createStore(initial) {
-              const store = createSnapshotStore(initial)
-              cordisCtx.effect(() => () => store.dispose())
-              return store
-            },
-            useSnapshot: (store) =>
-              useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot),
-          }
-          const decorated = cordisCtx.extend({
-            plugin: identity,
-            slots,
-            views,
-            contracts: contractApi,
-            config: configApi,
-            diagnostics,
-            tasks,
-            imports,
-            model,
-          })
-          // Cordis 4 events are global; intercept `dispose` so a plugin's
-          // cleanup listener is owned by its own record, not every plugin.
-          const disposeListeners = new Set()
-          const parentOn = decorated.on.bind(decorated)
-          Object.defineProperty(decorated, 'on', {
-            configurable: true,
-            value(name, listener, options) {
-              if (name === 'dispose') {
-                disposeListeners.add(listener)
-                return () => disposeListeners.delete(listener)
-              }
-              return parentOn(name, listener, options)
-            },
-          })
-          record.disposeListeners = disposeListeners
-          // Host services are plain values, not Cordis services: define them as
-          // own properties so plugin components can capture/use them after apply.
-          for (const [name, value] of Object.entries(services)) {
-            Object.defineProperty(decorated, name, {
-              value,
-              configurable: true,
-              enumerable: true,
-            })
-          }
-          // Dependency-driven restarts create a new fiber; keep the record
-          // pointing at the live one so a later disable disposes the right one.
-          record.fiber = cordisCtx.fiber
-          record.cordisCtx = cordisCtx
-          record.status = 'active'
-          notify()
-          cordisCtx.on('dispose', () => {
-            if (record.fiber !== cordisCtx.fiber || record.activationEpoch !== epoch || disposed) return
-            record.fiber = null
-            if (record.enabled) record.status = 'waiting'
-            else record.status = 'disabled'
-            notify()
-          })
-          if (module.__reactUseState) {
-            runtimeChecks.pluginReactVersion = module.__reactVersion
-            runtimeChecks.reactSame =
-              module.__reactUseState === globalThis.__KF_RUNTIME__?.React.useState
-          }
-          return definition.apply(decorated)
-        },
+      const context = createPluginContext({
+        scope, identity, host, services, contracts, configApi, fetchImpl, resolveImportProvider, warnedPlugins,
+      })
+      if (module.__reactUseState) {
+        runtimeChecks.pluginReactVersion = module.__reactVersion
+        runtimeChecks.reactSame = module.__reactUseState === globalThis.__KF_RUNTIME__?.React.useState
       }
-      const fiber = root.plugin(wrapped)
-      if (isCurrent() && !record.fiber) record.fiber = fiber
-      await fiber
-      if (!isCurrent()) return
-      if (record.fiber === fiber) record.status = 'active'
+      record.status = 'active'
       notify()
+      if (!scope.active) return
+      const result = definition.apply(context)
+      scope.add(typeof result === 'function' ? result : await result)
     } catch (error) {
-      if (!isCurrent()) return
+      if (disposed || record.activationEpoch !== epoch) return
+      const cleanupEpoch = await disposeRecord(record)
+      if (disposed || record.activationEpoch !== cleanupEpoch) return
       record.status = 'error'
       record.error = error?.message || String(error)
-      record.fiber = null
-      record.cordisCtx = null
-      removeStyles(record)
       notify()
     } finally {
       if (record.activationEpoch === epoch) record.activating = false
@@ -478,10 +384,10 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
         revision: Number.isInteger(manifest.revision) ? manifest.revision : 0,
         status: 'idle',
         error: null,
-        fiber: null,
+        scope: null,
       }
       // Python-only providers participate in the same persisted state queue;
-      // only frontend records participate in Cordis activation/snapshots.
+      // only frontend records participate in activation/snapshots.
       availableProviders.set(manifest.id, record)
       if (!manifest.frontend?.entry_url || (filter && !filter(manifest))) continue
       plugins.push(record)
@@ -509,7 +415,7 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
     const request = (record.stateEpoch ?? 0) + 1
     record.stateEpoch = request
     record.requestedEnabled = enabled
-    if (!enabled && !record.fiber) invalidateActivation(record)
+    if (!enabled && !record.scope) invalidateActivation(record)
     const isCurrent = () => !disposed && record.stateEpoch === request
     let remote = null
     if (stateApi) {
@@ -539,8 +445,8 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
         if (error?.status !== 404) {
           record.requestedEnabled = record.enabled
           // A rejected disable may have invalidated an activation in flight;
-          // resume it using a fresh generation without replacing a live fiber.
-          if (record.descriptor.frontend?.entry_url && record.enabled && !record.fiber) await activate(record)
+          // resume it using a fresh generation without replacing a live scope.
+          if (record.descriptor.frontend?.entry_url && record.enabled && !record.scope) await activate(record)
           throw error
         }
       }
@@ -555,7 +461,7 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
     }
     if (enabled) {
       await activate(record)
-    } else if (record.fiber) {
+    } else if (record.scope) {
       await disposeRecord(record)
       if (!isCurrent()) return remote
       record.status = 'disabled'
@@ -569,9 +475,7 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
 
   async function dispose() {
     disposed = true
-    for (const record of [...plugins].reverse()) {
-      await disposeRecord(record)
-    }
+    await Promise.all([...plugins].reverse().map(disposeRecord))
     plugins.length = 0
     notify()
   }
@@ -605,6 +509,5 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
     getSnapshot: () => cachedSnapshot,
     runtimeChecks,
     contracts,
-    root,
   }
 }

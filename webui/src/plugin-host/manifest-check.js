@@ -22,11 +22,19 @@ export function checkManifestCompatibility({ descriptor, sdkVersion, identity })
  * providers mean the consumer must wait (not fail); present-but-incompatible
  * providers are hard errors for this plugin only.
  */
-export function inspectContractRequirements({ descriptor, contracts, identity }) {
+export function inspectContractRequirements({ descriptor, contracts, extraRequires = [] }) {
   const missing = []
   const incompatible = []
   const perPluginOnly = ['kiforge.tasks', 'kiforge.imports']
-  for (const requirement of descriptor?.frontend?.requires ?? []) {
+  const requirements = [...(descriptor?.frontend?.requires ?? [])]
+  const declared = new Set(requirements.map(item => item.contract))
+  for (const extra of extraRequires) {
+    if (!declared.has(extra.contract)) {
+      requirements.push(extra)
+      declared.add(extra.contract)
+    }
+  }
+  for (const requirement of requirements) {
     if (perPluginOnly.includes(requirement.contract)) {
       missing.push({ ...requirement, perPluginOnly: true })
       continue

@@ -105,3 +105,15 @@ test('contract dependency cycle is reported and does not drop plugins', () => {
   assert.equal(ordered.length, 2)
   assert.equal(reports[0].code, 'contract/dependency-cycle')
 })
+
+test('legacy requirements fill in missing names and preserve manifest version ranges', () => {
+  const { contracts } = setup()
+  const explicit = { contract: 'demo.supplier', range: '^2.0.0' }
+  const extra = { contract: 'old', range: '*' }
+  const result = inspectContractRequirements({
+    descriptor: { frontend: { requires: [explicit] } }, contracts,
+    extraRequires: [{ contract: explicit.contract, range: '*' }, extra, extra],
+  })
+  assert.deepEqual(result.missing, [extra])
+  assert.deepEqual(result.incompatible.map(item => item.range), ['^2.0.0'])
+})

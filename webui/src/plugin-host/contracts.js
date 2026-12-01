@@ -1,9 +1,4 @@
-// Host-side contract registry: versioned service metadata and duplicate
-// provider diagnostics, layered on top of Cordis service injection.
-//
-// Cordis still owns activation order through `inject`; this registry only
-// validates that a consumer's required version is actually available and that
-// two plugins cannot silently provide the same contract.
+// Versioned service registry. Provider changes trigger dependency checks in the loader.
 
 function parseVersion(value) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(value).trim())
