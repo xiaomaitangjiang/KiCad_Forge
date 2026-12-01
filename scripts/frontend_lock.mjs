@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Lock and verify the frontend framework dependencies (Cordis, SlotCore and
+// Lock and verify the frontend framework dependencies (SlotCore, its peer and
 // their runtime dependencies). Run with --generate after npm ci, --verify in CI.
 //
 //   node scripts/frontend_lock.mjs --generate
@@ -110,7 +110,6 @@ if (mode === 'generate') {
   // Exact versions are intentionally pinned in package.json for direct deps.
   for (const item of PACKAGES.filter(
     (entry) =>
-      entry.name === '@deepseek-ai/cordis' ||
       entry.name === '@deepseek-ai/dsh-client-ui-slots' ||
       entry.name === 'react-resizable-panels',
   )) {

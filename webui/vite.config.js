@@ -5,7 +5,7 @@ import { fileURLToPath, URL } from 'node:url'
 const here = (path) => fileURLToPath(new URL(path, import.meta.url))
 
 // Build the host app, the prototype page and the shared runtime entries in one
-// Rollup graph so React/Cordis/SlotCore are emitted once into shared chunks.
+// Rollup graph so React/SlotCore are emitted once into shared chunks.
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -35,7 +35,6 @@ export default defineConfig({
         assetFileNames: 'assets/[name]-[hash][extname]',
         manualChunks(id) {
           if (id.includes('packages/plugin-sdk')) return 'plugin-sdk'
-          if (id.includes('@deepseek-ai/cordis')) return 'cordis'
           if (id.includes('dsh-client-ui-slots')) return 'slot-core'
           if (id.includes('node_modules/i18next') || id.includes('node_modules/react-i18next')) return 'i18n'
           if (id.includes('node_modules/react-dom')) return 'react-dom'

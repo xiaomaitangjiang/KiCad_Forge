@@ -191,7 +191,7 @@ async function startVite() {
       include: [
         'react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime',
         'react-i18next', 'i18next',
-        '@deepseek-ai/cordis', '@deepseek-ai/dsh-client-ui-slots', '@kiforge/plugin-sdk',
+        '@deepseek-ai/dsh-client-ui-slots', '@kiforge/plugin-sdk',
       ],
     },
     server: { host: '127.0.0.1', port: 0, strictPort: false, fs: { strict: true } },
