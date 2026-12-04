@@ -75,6 +75,7 @@ CI 在明确的依赖准备/配置步骤下载并校验这些固定源码，随�
 ```sh
 cd webui
 npm ci
+npm ci --prefix packages/plugin-cli
 npm run build
 cd ..
 
@@ -188,7 +189,7 @@ the four Release ZIPs are published at the triggering commit. Existing tags are 
 
 `frontend` 作业先作为所有原生构建的门禁，按顺序执行：
 
-1. `npm ci --prefix webui` 安装锁定依赖。
+1. 在仓库根运行 `npm ci --prefix webui` 和 `npm ci --prefix webui/packages/plugin-cli`，分别准备宿主和插件 CLI 的锁定依赖。
 2. `node scripts/frontend_lock.mjs --verify` 校验框架版本、integrity 与许可证记录，随后运行 lint。
 3. `node scripts/build_plugins.mjs` 构建 SDK、三个示例和两个首方插件，再构建宿主与共享运行时。
 4. `tsc -p tests/types/tsconfig.json` 检查公共 SDK 类型正负例；五个插件目录各自按 lockfile 安装依赖并执行 `npm run typecheck`。Vite 转译不能替代源码类型检查。

@@ -96,6 +96,7 @@ jobs:
           for plugin_dir in examples/plugins/demo_* plugins/git_version/frontend plugins/lcsc_import/frontend; do
             npm ci --prefix "$plugin_dir" --no-audit --no-fund
             npm run typecheck --prefix "$plugin_dir"
+            npm run build --prefix "$plugin_dir"
           done 2>&1 | tee test-results/plugin-types.log
 
       - name: Test helpers and the public plugin runtime contracts

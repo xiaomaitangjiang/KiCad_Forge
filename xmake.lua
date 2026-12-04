@@ -127,7 +127,7 @@ target("KiCad_Forge")
         add_files("packaging/windows/app.rc")
         if is_mode("release") then add_ldflags("-mwindows") end
     end
-    -- 前端：dist 落后于源码就重建；缺依赖时按 lockfile 安装（npm ci）。
+    -- 前端依赖在构建前准备；dist 落后于源码时使用已安装的工具链。
     -- 不做这一步，发布构建会直接打包上一次留下的 dist。
     before_build(function(target)
         local root = os.projectdir()
@@ -150,10 +150,7 @@ target("KiCad_Forge")
         if stale then
             local npm = is_host("windows") and "npm.cmd" or "npm"
             if not os.isdir(path.join(webui, "node_modules")) then
-                print("  -> npm ci (webui)")
-                if not os.execv(npm, {"ci"}, {curdir = webui}) then
-                    raise("webui: npm ci failed — 前端依赖无法按 lockfile 安装")
-                end
+                raise("Missing host dependencies: npm ci --prefix webui")
             end
             print("  -> npm run build (webui)")
             if not os.execv(npm, {"run", "build"}, {curdir = webui}) then
@@ -171,6 +168,12 @@ target("KiCad_Forge")
                 if os.mtime(f) > sdk_built then plugins_stale = true break end
             end
         end
+        local cli = path.join(webui, "packages", "plugin-cli")
+        local cli_inputs = os.files(path.join(cli, "src", "**"))
+        table.join2(cli_inputs, os.files(path.join(cli, "bin", "**")))
+        for _, name in ipairs({"package.json", "package-lock.json", "tsconfig.base.json"}) do
+            table.insert(cli_inputs, path.join(cli, name))
+        end
         local examples = path.join(root, "examples", "plugins")
         if not plugins_stale and os.isdir(examples) then
             for _, manifest in ipairs(os.files(path.join(examples, "*", "manifest.json"))) do
@@ -179,6 +182,7 @@ target("KiCad_Forge")
                 if not os.isfile(out) then plugins_stale = true break end
                 local built = os.mtime(out)
                 local inputs = os.files(path.join(dir, "src", "**"))
+                table.join2(inputs, cli_inputs)
                 table.join2(inputs, {manifest, path.join(dir, "package.json"), path.join(dir, "tsconfig.json")})
                 for _, f in ipairs(inputs) do
                     if os.mtime(f) > built then plugins_stale = true break end
@@ -198,6 +202,7 @@ target("KiCad_Forge")
                 if not os.isfile(out) then plugins_stale = true break end
                 local built = os.mtime(out)
                 local inputs = os.files(path.join(frontend, "src", "**"))
+                table.join2(inputs, cli_inputs)
                 table.join2(inputs, {path.join(frontend, "package.json"), path.join(frontend, "tsconfig.json")})
                 for _, f in ipairs(inputs) do
                     if os.mtime(f) > built then plugins_stale = true break end
@@ -206,6 +211,9 @@ target("KiCad_Forge")
             end
         end
         if plugins_stale then
+            if not os.isdir(path.join(cli, "node_modules")) then
+                raise("Missing plugin CLI dependencies: npm ci --prefix webui/packages/plugin-cli")
+            end
             print("  -> build plugins (SDK + examples)")
             if not os.execv("node", {path.join(root, "scripts", "build_plugins.mjs")}, {curdir = root}) then
                 raise("plugins: SDK/example build failed — 插件产物缺失或过期")

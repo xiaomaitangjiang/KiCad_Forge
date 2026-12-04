@@ -93,7 +93,8 @@ export default definePlugin({
 
 ```sh
 npm ci
-node ../../webui/scripts/build-plugin.mjs .
+npm run typecheck
+npm run build
 ```
 
 产物为 `<plugin>/dist/index.js`（及可选 CSS）。`react`、`react-dom`、`react/jsx-runtime`、

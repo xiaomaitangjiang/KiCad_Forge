@@ -4,13 +4,15 @@
   "version": "1.0.0-rc.1",
   "type": "module",
   "scripts": {
-    "build": "node ../../../webui/scripts/build-plugin.mjs .",
-    "typecheck": "node ../../../webui/node_modules/typescript/bin/tsc --noEmit -p tsconfig.json"
+    "build": "kiforge-plugin build",
+    "typecheck": "kiforge-plugin typecheck",
+    "dev": "kiforge-plugin dev"
   },
   "dependencies": {
     "@kiforge/plugin-sdk": "file:../../../webui/packages/plugin-sdk"
   },
   "devDependencies": {
-    "@types/react": "19.2.17"
+    "@types/react": "19.2.17",
+    "@kiforge/plugin-cli": "file:../../../webui/packages/plugin-cli"
   }
 }
