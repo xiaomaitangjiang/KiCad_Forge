@@ -1,0 +1,24 @@
+{
+  "name": "@kiforge/plugin-cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "kiforge-plugin": "./bin/kiforge-plugin.mjs"
+  },
+  "exports": {
+    "./tsconfig.base.json": "./tsconfig.base.json"
+  },
+  "files": [
+    "bin",
+    "src",
+    "tsconfig.base.json"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "6.0.3",
+    "typescript": "5.9.3",
+    "vite": "8.4.1"
+  }
+}

@@ -62,6 +62,7 @@ jobs:
           cache: npm
           cache-dependency-path: |
             webui/package-lock.json
+            webui/packages/plugin-cli/package-lock.json
             examples/plugins/*/package-lock.json
             plugins/*/frontend/package-lock.json
 
@@ -76,13 +77,18 @@ jobs:
       - name: Lint the frontend
         run: npm run lint --prefix webui 2>&1 | tee test-results/frontend-lint.log
 
+      - run: npm ci --prefix webui/packages/plugin-cli --no-audit --no-fund
+
       - name: Build the SDK and every plugin before tests read their artifacts
         run: node scripts/build_plugins.mjs 2>&1 | tee test-results/plugin-build.log
 
       - name: Build the host and shared browser runtime
         run: npm run build --prefix webui 2>&1 | tee test-results/frontend-build.log
 
-      - name: Typecheck the public SDK fixtures
+      - name: Verify offline installation and building outside the repository
+        run: node scripts/test_plugin_packages.mjs
+
+      - name: Verify public SDK type contracts
         run: node webui/node_modules/typescript/bin/tsc -p tests/types/tsconfig.json 2>&1 | tee test-results/sdk-types.log
 
       - name: Typecheck example and first-party plugin sources
@@ -162,7 +168,9 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: webui/package-lock.json
+          cache-dependency-path: |
+            webui/package-lock.json
+            webui/packages/plugin-cli/package-lock.json
 
       - uses: actions/setup-python@v7
         with:
@@ -231,6 +239,8 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - run: npm ci --prefix webui/packages/plugin-cli --no-audit --no-fund
 
       - name: Build the plugin SDK and example/first-party plugin bundles
         run: node scripts/build_plugins.mjs

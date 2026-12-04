@@ -35,6 +35,8 @@ examples/plugins/*/node_modules/
 plugins/*/frontend/dist/
 plugins/*/frontend/node_modules/
 webui/packages/plugin-sdk/dist/
+webui/packages/plugin-cli/node_modules/
+.kiforge-cli-*/
 tests/types/node_modules/
 
 # Python runtime cache

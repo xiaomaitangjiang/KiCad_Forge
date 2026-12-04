@@ -38,7 +38,7 @@ def stage_bundle(binary, name, output):
     shutil.copy2(binary, bundle / binary.name)
     for directory in required:
         shutil.copytree(binary.parent / directory, bundle / directory,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", "fetched", "staging"))
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".kiforge-cli-*", "fetched", "staging"))
     (bundle / "config").mkdir()
     for config_name in CONFIG_FILES:
         shutil.copy2(binary.parent / "config" / config_name, bundle / "config" / config_name)
