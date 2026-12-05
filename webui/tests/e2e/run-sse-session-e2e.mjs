@@ -256,6 +256,9 @@ async function scenario1ExternalBrowserMultiTab(sourceRoot, edgePath, resultsDir
     }
 
     // The existing heartbeat stays active while SSE is connected during rollout.
+    // Opening the other six tabs may leave the instrumented one backgrounded.
+    // Measure the foreground cadence here; freezing that tab is tested below.
+    await tabs[0].cdp.send('Page.bringToFront')
     await sleep(1000)
     const statusBefore = await tabs[0].cdp.eval('window.__statusCalls')
     await sleep(2500)
