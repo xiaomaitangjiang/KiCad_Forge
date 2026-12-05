@@ -11,6 +11,9 @@
 ## 构建
 
 ```sh
+npm ci --prefix webui
+npm ci --prefix webui/packages/plugin-cli
+node scripts/build_plugins.mjs
 cd examples/plugins/demo_supplier
 npm ci
 npm run build          # 产出 dist/index.js
@@ -26,11 +29,11 @@ node scripts/build_plugins.mjs
 
 ## 验收时加载
 
-把插件目录复制到构建输出插件目录（不要提交这些副本）：
+启动宿主时挂载示例父目录，也可以指定单个包含 manifest.json 的插件目录：
 
 ```sh
-cp -r examples/plugins/demo_* build/<plat>/<arch>/<mode>/plugins/
+KiCad_Forge --dev-plugin-dir examples/plugins
 ```
 
-真实宿主会按 manifest 发现；阶段 1 的原型页 `/prototype/` 和阶段 5 的主窗口都可加载。
+在插件目录运行 `npm run dev`。前端发布成功后刷新工作台，清单变化后重启宿主。原 Python 入口文件的内容会在下次新动作执行时读取。
 示例依赖 SDK/契约 `1.0.0`，engines 使用 `^1.0.0`。

@@ -146,7 +146,7 @@ export async function runAppFixture(name, scenario) {
     copyRuntime(source, temp)
     report.source = source
     report.fixture = temp
-    const launch = async ({ connect = true, env = {} } = {}) => {
+    const launch = async ({ connect = true, env = {}, args = [] } = {}) => {
       checkActive()
       const port = await freePort()
       const inherited = { ...process.env }
@@ -160,7 +160,7 @@ export async function runAppFixture(name, scenario) {
       try {
         const log = openSync(logPath, 'a')
         try {
-          app = spawn(path.join(temp, 'KiCad_Forge.exe'), ['--no-auto-import'], {
+          app = spawn(path.join(temp, 'KiCad_Forge.exe'), ['--no-auto-import', ...args], {
             cwd: temp, stdio: ['ignore', log, log], windowsHide: true,
             env: {
               ...inherited, ...env,

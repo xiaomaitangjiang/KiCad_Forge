@@ -10,6 +10,8 @@
 #include "util/logger.h"
 #include "util/platform.h"
 
+#include <cstdlib>
+#include <vector>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -20,6 +22,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 // --------------- main entry point ---------------
@@ -38,7 +41,8 @@ static bool parse_heartbeat_timeout(std::string_view text, int64_t& out)
     return true;
 }
 
-static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout_ms)
+static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout_ms,
+                      const std::vector<std::filesystem::path>& dev_dirs)
 {
     (void) setvbuf(stdout, nullptr, _IONBF, 0);
 
@@ -49,7 +53,7 @@ static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout
     std::filesystem::create_directories(data_dir);
 
     util::ConfigStore cfg(data_dir + "/config.json");
-    auto plugins = plugin::PluginManager::create_default();
+    auto plugins = plugin::PluginManager::create_default(dev_dirs);
 
     // ---- Launcher 编排：声明序 build（logger→db→…→apiserver，依赖注入）。
     //      借用外部左值（cfg/*plugins/TypeRegistry）+ own/emplace 托管服务实例
@@ -146,13 +150,26 @@ static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout
 
 static int run_application(int argc, char* argv[])
 {
+    std::vector<std::filesystem::path> dev_dirs;
     bool headless = false;
     bool auto_import = true;
     int64_t heartbeat_timeout_ms = kforge::util::kHeartbeatTimeoutMs;
     for (int i = 1; i < argc; ++i)
     {
         const std::string_view arg(argv[i]);
-        if (arg == "--headless")
+        if (arg == "--dev-plugin-dir" || arg.starts_with("--dev-plugin-dir="))
+        {
+            std::string_view value;
+            if (arg != "--dev-plugin-dir") value = arg.substr(std::string_view("--dev-plugin-dir=").size());
+            else if (i + 1 < argc && !std::string_view(argv[i+1]).starts_with("--")) value = argv[++i];
+            if (value.empty())
+            {
+                std::fprintf(stderr, "Usage: --dev-plugin-dir <path>\n");
+                return 1;
+            }
+            dev_dirs.emplace_back(std::u8string(value.begin(), value.end()));
+        }
+        else if (arg == "--headless")
         {
             headless = true;
         }
@@ -180,23 +197,62 @@ static int run_application(int argc, char* argv[])
         }
     }
 #ifdef _WIN32
+    const wchar_t* paths = _wgetenv(L"KFORGE_DEV_PLUGIN_DIRS");
+    constexpr wchar_t separator = L';';
+#else
+    const char* paths = std::getenv("KFORGE_DEV_PLUGIN_DIRS");
+    constexpr char separator = ':';
+#endif
+    if (paths)
+    {
+        std::basic_string_view remaining(paths);
+        while (!remaining.empty())
+        {
+            const auto end = remaining.find(separator);
+            const auto part = remaining.substr(0, end);
+            if (!part.empty()) dev_dirs.emplace_back(part);
+            if (end == remaining.npos) break;
+            remaining.remove_prefix(end + 1);
+        }
+    }
+#ifdef _WIN32
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    int ret = run_server(headless, auto_import, heartbeat_timeout_ms);
+    int ret = run_server(headless, auto_import, heartbeat_timeout_ms, dev_dirs);
     CoUninitialize();
     return ret;
 #else
-    return run_server(headless, auto_import, heartbeat_timeout_ms);
+    return run_server(headless, auto_import, heartbeat_timeout_ms, dev_dirs);
 #endif
 }
 
+#ifdef _WIN32
+static int run_windows_application()
+{
+    int argc{};
+    auto** wide_args = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wide_args) return 1;
+    std::vector<std::string> strings;
+    strings.reserve(argc);
+    for (int i = 0; i < argc; ++i)
+    {
+        const auto utf8 = std::filesystem::path(wide_args[i]).u8string();
+        strings.emplace_back(utf8.begin(), utf8.end());
+    }
+    LocalFree(wide_args);
+    std::vector<char*> args;
+    for (auto& value : strings) args.push_back(value.data());
+    return run_application(argc, args.data());
+}
+
+int main() { return run_windows_application(); }
+
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
+{
+    return run_windows_application();
+}
+#else
 int main(int argc, char* argv[])
 {
     return run_application(argc, argv);
-}
-
-#ifdef _WIN32
-int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
-{
-    return run_application(__argc, __argv);
 }
 #endif

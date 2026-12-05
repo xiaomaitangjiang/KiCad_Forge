@@ -342,6 +342,7 @@ jobs:
           export KFORGE_BUILD_ROOT="$(cygpath -m "$PWD/dist/$PACKAGE_NAME")"
           export KFORGE_TEST_RESULTS="$(cygpath -m "$PWD/test-results/webview2")"
           node webui/tests/e2e/run-plugin-webview2.mjs 2>&1 | tee test-results/webview2/prototype.log
+          node webui/tests/e2e/run-dev-plugin.mjs 2>&1 | tee test-results/webview2/dev-plugin.log
           node webui/tests/e2e/run-editing-e2e.mjs 2>&1 | tee test-results/webview2/editing.log
           node webui/tests/e2e/run-workbench-e2e.mjs 2>&1 | tee test-results/webview2/workbench.log
           node webui/tests/e2e/run-home-tab-e2e.mjs 2>&1 | tee test-results/webview2/home-tab.log

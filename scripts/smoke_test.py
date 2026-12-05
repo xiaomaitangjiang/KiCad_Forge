@@ -562,6 +562,43 @@ def check_headless_timeout_exit(binary, env, opener, log_dir):
     print("Headless SSE/heartbeat timeout exit smoke passed")
 
 
+def check_dev_mount(binary, env, opener, log_dir):
+    bundle = binary.parent
+    plugin = bundle.parent / "external plugin"
+    dist = plugin / "dist"
+    dist.mkdir(parents=True)
+    manifest = {"manifestVersion": 2, "id": "smoke.external", "name": "External smoke",
+                "version": "1.0.0", "icon": "icon.svg",
+                "frontend": {"root": "dist", "entry": "index.js"}}
+    (plugin / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (plugin / "icon.svg").write_text("<svg/>", encoding="utf-8")
+    entry = dist / "index.js"
+    entry.write_text("export default 1", encoding="utf-8")
+    previous = {file: file.stat().st_size for file in (bundle / "data").glob("*.log")}
+    log = log_dir / "dev-mount.log"
+    with log.open("w", encoding="utf-8") as output:
+        process = subprocess.Popen([str(binary), "--headless", "--no-auto-import",
+                                    "--dev-plugin-dir=" + str(plugin)], cwd=bundle,
+                                   env=env, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            origin = wait_for_application(process, log, opener, bundle / "data", previous)
+            with opener.open(origin + "/api/plugins", timeout=5) as res:
+                descriptor = next(item for item in json.load(res) if item["id"] == manifest["id"])
+            with opener.open(origin + descriptor["icon_url"], timeout=5) as res:
+                require(res.read() == b"<svg/>", "Unexpected external icon")
+            for version in (1, 2):
+                code = f"export default {version}"
+                entry.write_text(code, encoding="utf-8")
+                with opener.open(origin + descriptor["frontend"]["entry_url"], timeout=5) as res:
+                    require(res.read().decode() == code, "Stale external asset")
+            require(all(json.loads(file.read_text(encoding="utf-8"))["id"] != manifest["id"]
+                        for file in (bundle / "plugins").glob("*/manifest.json")), "Dev plugin copied")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+
+
 def smoke_test(binary, log_dir, symbol_page_benchmark=False):
     binary = binary.resolve(strict=True)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -653,6 +690,7 @@ def smoke_test(binary, log_dir, symbol_page_benchmark=False):
                 check_event_streams_and_shutdown(opener, url, process)
                 check_instance_restart(application, env, opener, log_dir, instance_id)
                 check_headless_timeout_exit(application, env, opener, log_dir)
+                check_dev_mount(application, env, opener, log_dir)
                 database = bundle / "data/meta.db"
                 require(database.is_file(), "Portable database was not created")
                 with closing(sqlite3.connect(database)) as db:
