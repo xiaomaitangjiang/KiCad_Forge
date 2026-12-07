@@ -6,7 +6,7 @@
 
 A library manager for KiCad (symbols & footprints)
 
- [![Version](https://img.shields.io/github/v/release/xiaomaitangjiang/KiCad_Forge?style=flat-square&label=release&color=45658D)](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) [![License](https://img.shields.io/github/license/xiaomaitangjiang/KiCad_Forge?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/blob/master/LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-665A8A?style=flat-square)](#download) [![Bugs](https://img.shields.io/github/issues/xiaomaitangjiang/KiCad_Forge/bug?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/issues?q=is%3Aopen+is%3Aissue+label%3Abug)
+ [![Version](https://img.shields.io/github/v/release/xiaomaitangjiang/KiCad_Forge?style=flat-square&label=release&color=45658D)](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) [![License](https://img.shields.io/github/license/xiaomaitangjiang/KiCad_Forge?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/blob/main/LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-665A8A?style=flat-square)](#download) [![Bugs](https://img.shields.io/github/issues/xiaomaitangjiang/KiCad_Forge/bug?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/issues?q=is%3Aopen+is%3Aissue+label%3Abug)
 
 KiCad Forge is a modern graphical library manager, built to make managing multi-library files and large component collections in KiCad faster and more intuitive.
 
@@ -197,7 +197,7 @@ The [XPack configuration](../packaging/xpack.lua) generates every format listed 
 
 Building a macOS DMG requires Finder to save the drag-to-Applications layout. App bundles are signed ad hoc. ZIP packaging uses the system `ditto` tool to preserve relative links and verifies the extracted app's signature. CI also checks that an app installed from the DMG retains its signature after startup, plugin execution, and shutdown. These checks do not constitute Apple notarization.
 
-The [CI workflow](../.github/workflows/ci.yml) checks the frontend and SDK, then runs Debug and Release builds and tests across four platform/architecture combinations, for eight native jobs. Release jobs generate and upload distribution packages automatically. Ordinary pushes and pull requests do not publish releases automatically. To publish through this workflow, start a manual run with `publish_release` enabled; publishing runs only after all checks pass, using a new stable tag in `vMAJOR.MINOR.PATCH` format.
+[CI](../.github/workflows/ci.yml) runs four native Debug builds on main pushes and on PRs targeting main or release. Merging a release PR with a new VERSION into release starts the [release workflow](../.github/workflows/release.yml), which builds and publishes the packages at the triggering commit.
 
 ## Project Structure
 

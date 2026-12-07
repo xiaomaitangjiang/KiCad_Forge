@@ -6,7 +6,7 @@
 
 KiCad 元件库（符号、封装库）管理器
 
- [![Version](https://img.shields.io/github/v/release/xiaomaitangjiang/KiCad_Forge?style=flat-square&label=release&color=45658D)](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) [![License](https://img.shields.io/github/license/xiaomaitangjiang/KiCad_Forge?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/blob/master/LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-665A8A?style=flat-square)](#下载) [![Bugs](https://img.shields.io/github/issues/xiaomaitangjiang/KiCad_Forge/bug?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/issues?q=is%3Aopen+is%3Aissue+label%3Abug)
+ [![Version](https://img.shields.io/github/v/release/xiaomaitangjiang/KiCad_Forge?style=flat-square&label=release&color=45658D)](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) [![License](https://img.shields.io/github/license/xiaomaitangjiang/KiCad_Forge?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/blob/main/LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-665A8A?style=flat-square)](#下载) [![Bugs](https://img.shields.io/github/issues/xiaomaitangjiang/KiCad_Forge/bug?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/issues?q=is%3Aopen+is%3Aissue+label%3Abug)
 
 Kicad_Forge 是一个现代化的元件库图形管理工具，旨在为 KiCad 多库文件、多元器件管理提供一种更加方便、迅捷、直观的管理工具。
 
@@ -198,7 +198,7 @@ xmake pack --autobuild=n -j 1 -o dist/installers
 
 macOS DMG 打包需要可用的 Finder，以保存应用和 `Applications` 快捷方式的拖拽安装布局。应用包会执行 ad-hoc 签名；ZIP 使用系统 `ditto` 保留包内相对链接，并在解压后重新验签。CI 还会检查从 DMG 安装的应用在启动、插件调用和退出后保持签名完整；这些检查不等同于 Apple 公证。
 
-[CI 工作流](.github/workflows/ci.yml) 先检查前端与 SDK，再执行四个平台的 Debug / Release，共 8 组原生构建和测试；Release 作业自动打包并上传构建产物。普通 push 和 PR 不自动发布 Release。通过该工作流发布时，需手动启用 `publish_release`，全部检查通过后才会发布；标签格式为 `v主版本.次版本.修订号`。
+[日常 CI](.github/workflows/ci.yml) 在 main 推送和目标为 main、release 的 PR 上运行四平台 Debug 测试。将带有新 VERSION 的发布 PR 合入 release 后，[发布工作流](.github/workflows/release.yml) 构建四平台发行包并发布对应版本。
 
 ## 项目结构
 

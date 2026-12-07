@@ -2,9 +2,7 @@
 
 ## 自动检查
 
-`.github/workflows/ci.yml` 在推送到 `master`、提交或更新 PR 时运行，也可在 Actions 页面手动运行。
-
-当前配置为 **4 平台 × Debug/Release，共 8 组原生构建**；历史证据与缺口保存在 `docs/AgentDocs/PLUGIN_SYSTEM_CONTINUATION_2026-10-18.md`，该目录不随仓库提交；远程作业结果需以实际 Actions 记录为准。
+日常 CI 在 main 推送及目标为 main 或 release 的 PR 上运行四平台 Debug 构建。发布工作流在相同平台运行 Release 构建、测试与打包。
 
 | 平台 | Runner | 编译器 | 模式 |
 | --- | --- | --- | --- |
@@ -43,21 +41,24 @@ xmake 安装步骤固定使用 3.1.1，关闭 setup-xmake 内置的包缓存。�
 - `/api/bye` 能让应用以退出码 0 正常退出。
 
 Windows 冒烟测试会移除 PATH 中的构建工具链目录，避免遗漏的运行时 DLL 被 MSYS2 掩盖。
+
+Windows 上若 Git 插件回归只返回 `error launching git:`，先用 `Get-Command git` 检查命中的程序。对于安装在默认目录的 Git for Windows，可在单独的 PowerShell 会话中执行以下对照测试，并保留每轮的退出码。该设置只影响当前会话。
+
+```powershell
+$env:Path = "C:\Program Files\Git\mingw64\bin;$env:Path"
+python -B -m unittest discover -s plugins/git_version/tests -v
+```
+
 失败日志保留 7 天，通过检查的 Release ZIP 保留 14 天，均可在 Actions 运行页面下载。
 
 Edge 组件交互检查与应用内 WebView2 是两个环境。Windows Debug 在打包后另运行真实 WebView2 插件加载、状态跨重启和 Git 写按钮测试；这些脚本只启动自己的临时应用副本。原生文件夹选择器仍需人工桌面验收。
 Linux/macOS 当前使用系统浏览器，启动图形界面需要相应的桌面会话。
 
-## 明确要求后发布
+## 发布版本
 
-1. 工作流文件合入默认分支后，进入 **Actions → Cross-platform build and test → Run workflow**。
-2. 选择要发布的分支。
-3. 勾选 `publish_release`，填写尚未使用的 `release_tag`，例如 `v0.2.0`。
-4. 点击运行。八组构建和测试全部通过后，自动创建 tag、生成更新说明并发布四个平台的 Release ZIP。
+在 `main` 更新根目录 `VERSION`，以 PR 合入 `release`。紧急补丁可从同仓库的 `hotfix/*` 合入，随后同步回 `main`。合并前校验版本 Tag，合并后按该次提交构建。四个平台打包和冒烟通过后，发布安装包、源码、macOS 符号和 `SHA256SUMS.txt`。
 
-普通 push、PR，以及未勾选 `publish_release` 的手动运行都只执行检查，不发布。
-发布使用本次运行的 commit SHA；不会在构建结束后重新选择分支上的最新提交。
-已有 tag 会被拒绝，不会被覆盖。本工作流接受 `v主版本.次版本.修订号` 格式的正式版本。
+Actions 中手动运行 Release 默认启用 `dry_run`，仅构建和测试。正式发布限于 `release` 分支。已有版本 Tag 会终止新发布；上传中断时先检查草稿和附件，再补齐该次构建的文件。
 
 ## 本地构建
 
@@ -120,30 +121,19 @@ python scripts/smoke_test.py --binary dist/KiCad_Forge-linux-x64-debug/KiCad_For
 仍需发送 `/api/status` 心跳维持运行，可通过 `POST /api/bye` 正常退出。
 ZIP 包包含 `licenses/` 中的 PCRE2/sljit 许可原文和配置种子，`data/` 为空；不包含用户数据库、日志、插件下载缓存或 Python 字节码。Python 插件需要用户自行安装 Python 和对应的插件依赖。
 
-## Windows 安装包
+## 构建本机发行包
 
-安装包使用本机已有的 Inno Setup 6.6+ 或 7（现有 `modern dynamic` 向导样式要求 6.6+）；辅助脚本不会下载或安装编译器，也不会执行生成的安装程序。
-先完成 Windows 构建，再从仓库运行：
+根目录 `VERSION` 同时决定应用、CLI 和 XPack 的版本。Windows 使用 NSIS 和 ZIP，Linux 使用 DEB、tar.gz 和 ZIP，macOS 使用 DMG 和 ZIP。首次打包需要准备锁定的私有 Python，Windows 安装包还需锁定的 NSIS 编译器。
 
 ```powershell
-# 默认读取 build/mingw/x86_64/release，输出到仓库的 dist/installers/。
-# --dry-run 只校验并显示参数，不创建安装包或输出目录。
-python scripts/build_installer.py --dry-run
-python scripts/build_installer.py
-
-# 也可使用已经打包的完整 Windows 便携目录；所有路径参数均支持空格。
-python scripts/build_installer.py --source "build/ci-dist/KiCad_Forge-windows-x64-debug" --output "build/installer review" --name "KiCad Forge Debug Review"
+xmake release --download-packaging-deps --smoke
+xmake release --formats=zip --output=dist/installers
+xmake release --no-pack
 ```
 
-`--iscc` 可指定 `ISCC.exe`；未指定时先查 PATH，再查标准 Program Files 下的 Inno Setup 7/6。
-`--license`、`--icon` 分别覆盖仓库中的 LICENSE 和 resources/icons/app.ico，`--output`、`--name` 指定安装程序的目录和文件名（不含 `.exe`）。
-默认路径都依据辅助脚本所在仓库解析；显式传入的相对路径依据调用时的目录解析。直接用 ISCC 编译 `.iss` 时，默认路径同样依据 `.iss` 所在位置，可通过 `/DAppSourceDir=...`、`/DAppLicenseFile=...`、`/DAppIconFile=...`、`/DAppOutputDir=...`、`/DAppOutputName=...` 覆盖。
+任务默认在独立配置目录运行。`--keep-config` 会将当前工作区切换至 Release。安装包暂存时检查两份可执行文件的 SHA256、平台、架构、版本和构建模式。Windows 调试包需显式设置 `KFORGE_ALLOW_DEBUG_PACK=1`。已暂存的 Windows payload 可以用 `python scripts/build_installer.py --source <payload> --dry-run` 检查 NSIS 参数。
 
-脚本要求输入含主程序、运行 DLL、已构建前端、两个插件、三份配置种子和依赖许可；缺失时在调用编译器前失败。
-输入中被打包的文件不能通过符号链接或目录联接跳到输入目录外，输出也不能位于输入目录中，文件名不能包含路径。
-安装内容明确区分构建文件与运行数据：不打包 `data/`，插件排除 `fetched`、`staging`、`.git`、`__pycache__` 和 `.pyc`。
-AppId、Program Files 安装目录和卸载时保留用户数据库、插件及日志的规则保持不变；实际安装、升级、卸载仍需单独的桌面验收。
-离线输入校验与参数转发回归为 `python -B -m unittest tests.python.test_installer -v`；测试不会运行 Inno 安装程序。
+应用在数据目录写入 `crash.log`。POSIX 致命信号记录 PC 和主程序加载地址。macOS 离线查行号需使用同次发布、相同架构且 UUID 匹配的 dSYM。
 
 ## build 缓存与旧包清理
 
@@ -174,14 +164,12 @@ python scripts/clean_build.py --fingerprint build/ci-dist/old-package
 
 ## English
 
-The workflow builds and tests Debug and Release on Linux x64, Windows x64, macOS ARM64 and macOS x64.
+CI tests Debug builds and the release workflow tests Release builds on Linux x64, Windows x64, macOS ARM64 and macOS x64.
 It runs seven C++ regression executables on all platforms, plus the GNU-linker-only PCRE2 RAII fault injection executable on Linux/Windows, the offline Python regressions (including installer input/argument checks, runtime asset staging, and build-cleanup manifest/boundary checks; file-symlink tests are skipped on Windows without the required privilege), all Node test files including matching-rule regressions, Windows Edge interaction suites, and a relocated-bundle HTTP/SQLite smoke test. The smoke test disables automatic library imports and verifies matching configuration recovery only in its temporary bundle copy.
 PCRE2 10.47 archives and source checksums are committed; native static SDKs use upstream CMake. Other dependency recipes are vendored from a fixed official xmake-repo commit with source SHA256 values. Configuration explicitly prepares dependencies before the build. Linux/macOS CI has not been executed from this Windows workspace; the matrix is the verification path, not evidence that those jobs have already passed.
 Desktop rendering and native dialogs are not covered by the headless test.
 
-Pushes and pull requests never publish a release. To publish, manually run the workflow, enable
-`publish_release` and enter a new stable version such as `v0.2.0`. All eight builds must pass before
-the four Release ZIPs are published at the triggering commit. Existing tags are rejected.
+Merge a versioned PR into `release` to publish the tested packages at the triggering commit. Manual Release runs default to a dry run. Publishing requires the `release` branch and an unused tag derived from `VERSION`.
 
 ## 插件化构建与检查（Phase 6）
 
@@ -195,7 +183,7 @@ the four Release ZIPs are published at the triggering commit. Existing tags are 
 4. `tsc -p tests/types/tsconfig.json` 检查公共 SDK 类型正负例；五个插件目录各自按 lockfile 安装依赖并执行 `npm run typecheck`。Vite 转译不能替代源码类型检查。
 5. 收集全部 `*.test.js` 和 `*.test.mjs`。`public-sdk-behavior.test.mjs` 使用公开 API 和内存夹具，验证服务等待/撤回/恢复、TaskHandle 与 imports 运行时契约。
 
-前端门禁失败时不启动四平台、Debug/Release 共八组原生构建，也不能发布 Release。测试失败应修复实现，不将行为回归标为 skip、todo 或 `continue-on-error`。
+两个工作流各自以前端检查作为四平台原生构建的前置条件。发布还要求双架构 DMG 布局检查通过。
 
 Windows Debug 在打包与 headless smoke 之后，串行运行：
 
@@ -206,7 +194,7 @@ KFORGE_GIT_WRITE_E2E=1 node webui/tests/e2e/run-git-write-e2e.mjs
 KFORGE_IMPORTS_E2E=1 node webui/tests/e2e/run-import-contract-e2e.mjs
 ```
 
-工作流设置 `KFORGE_BUILD_ROOT` 指向刚打包、data 为空的应用目录，`KFORGE_TEST_RESULTS` 指向 `test-results/webview2`。脚本再创建各自的临时副本，禁止操作日常开发目录或复制用户数据库。CI 未设置 opt-in 时必须失败，不能把未执行算通过；整个集成步骤有 8 分钟上限，失败会上传 stdout/stderr 与诊断记录。
+工作流设置 `KFORGE_BUILD_ROOT` 指向刚打包、data 为空的应用目录，`KFORGE_TEST_RESULTS` 指向 `test-results/webview2`。脚本再创建各自的临时副本，禁止操作日常开发目录或复制用户数据库。CI 未设置 opt-in 时必须失败，不能把未执行算通过；整个集成步骤有 15 分钟上限，失败会上传 stdout/stderr 与诊断记录。
 
 网络 LCSC 实测仍是单独的可选验收，不进入默认 PR 门禁；默认构建和离线导入测试不依赖立创服务。
 
