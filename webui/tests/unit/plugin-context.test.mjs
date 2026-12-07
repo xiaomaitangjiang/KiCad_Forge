@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createPluginScope } from '../../src/plugin-host/plugin-scope.js'
-import { createPluginContext } from '../../src/plugin-host/plugin-context.js'
-import { createContractRegistry } from '../../src/plugin-host/contracts.js'
-import { createSlotHost } from '../../src/plugin-host/slot-host.js'
+import { createPluginScope } from '../../src/plugin-host/plugin-scope.ts'
+import { createPluginContext } from '../../src/plugin-host/plugin-context.ts'
+import { createContractRegistry } from '../../src/plugin-host/contracts.ts'
+import { createSlotHost } from '../../src/plugin-host/slot-host.ts'
 
 function fixture(t, consoleImpl) {
   const host = createSlotHost()

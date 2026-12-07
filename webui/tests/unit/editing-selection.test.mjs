@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {
   emptySelection, selectionCount, isSelected, selectOnly, toggleSelection,
   extendSelection, selectAllIn, normalizeSelection, removeFromSelection,
-} from '../../src/editing/selection-model.js'
+} from '../../src/editing/selection-model.ts'
 
 test('selectOnly replaces the whole set and moves the anchor', () => {
   const next = selectOnly('a')

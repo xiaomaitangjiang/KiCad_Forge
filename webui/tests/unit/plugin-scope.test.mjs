@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createPluginScope } from '../../src/plugin-host/plugin-scope.js'
+import { createPluginScope } from '../../src/plugin-host/plugin-scope.ts'
 
 test('effect runs setup immediately and releases once, early or at disposal', async () => {
   const scope = createPluginScope()

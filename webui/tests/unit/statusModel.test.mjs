@@ -9,7 +9,7 @@ import {
   readStatusCounts,
   startDesktopSession,
   statusCountText,
-} from '../../src/lib/desktopSession.js'
+} from '../../src/lib/desktopSession.ts'
 
 const full = (symbols, footprints) => ({ ok: true, symbols, footprints })
 const busy = Object.freeze({ ok: true, busy: true })

@@ -1,11 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createContractRegistry } from '../../src/plugin-host/contracts.js'
+import { createContractRegistry } from '../../src/plugin-host/contracts.ts'
 import {
   checkManifestCompatibility,
   inspectContractRequirements,
   orderPluginsByContracts,
-} from '../../src/plugin-host/manifest-check.js'
+} from '../../src/plugin-host/manifest-check.ts'
 
 const SDK = '1.0.0'
 

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createTaskApi, waitTask } from '../../../plugins/lcsc_import/frontend/src/task-adapter.js'
-import { parseSymbolLibraries, validateTargetLibrary } from '../../../plugins/lcsc_import/frontend/src/lcscImport.js'
+import { createTaskApi, waitTask } from '../../../plugins/lcsc_import/frontend/src/task-adapter.ts'
+import { parseSymbolLibraries, validateTargetLibrary } from '../../../plugins/lcsc_import/frontend/src/lcscImport.ts'
 
 function fakeTasks({ states = ['running', 'succeeded'], result = { ok: true }, error = '' } = {}) {
   const calls = []
@@ -206,4 +206,10 @@ test('waitTask stops at a terminal state', async () => {
   }
   const final = await waitTask(tasks, { task_id: 't', state: 'running' })
   assert.equal(final.state, 'succeeded')
+})
+
+test('task bridge retains a host rejection message from a different realm', async () => {
+  const tasks = { async run() { throw {message: 'Target library is locked', status: 409} } }
+  const reply = await createTaskApi({tasks}).executePlugin('plugin', {action: 'import'})
+  assert.deepEqual(reply, {ok: false, error: 'Target library is locked', uncertain: false})
 })

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createInspectorModel } from '../../src/models/inspector.js'
+import { createInspectorModel } from '../../src/models/inspector.ts'
 
 const deferred = () => {
   let resolve, reject

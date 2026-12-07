@@ -10,7 +10,7 @@ import { buildTypeMap } from '../../src/lib/typeMetadata'
 import { createSymbolPageModel } from '../../src/models/symbol-pages'
 import {
   clearSelection, emptySelection, selectOnly, toggleSelection,
-} from '../../src/editing/selection-model'
+} from '../../src/editing/selection-model.ts'
 
 const COUNT = 20000
 const TYPES = [
@@ -158,6 +158,30 @@ async function runSuite() {
     await fn()
     results.push({ name, ok: true })
   }
+
+  await scenario('component table keeps its frame through loading, failure, empty, and success', async () => {
+    for (const dark of [false, true]) {
+      let shell, viewport, borderColor
+      for (const phase of ['loading', 'failure', 'empty', 'success']) {
+        const symbols = phase === 'success' ? SYMBOLS.slice(0, 2) : []
+        flushSync(() => root.render(<div className={`app vlist-stage${dark ? ' dark' : ''}`} style={{ width: 420 }}>
+          <SymbolTable symbols={symbols} selection={emptySelection()} typeMap={TYPE_MAP} libraryNames={LIB_NAMES}
+            pagination={{ total: symbols.length }} loading={phase === 'loading'}
+            error={phase === 'failure' ? new Error('controlled page failure') : null} onRetry={() => {}} />
+        </div>))
+        const frame = container.querySelector('.symbol-table-shell')
+        const body = frame.querySelector('.content')
+        const style = getComputedStyle(frame)
+        assertEq(style.borderTopWidth, '1px', `${phase} frame width`)
+        if (!shell) { shell = frame; viewport = body; borderColor = style.borderTopColor }
+        assertEq(frame, shell, `${phase} keeps the same shell`)
+        assertEq(body, viewport, `${phase} keeps the same scroll container`)
+        assertEq(style.borderTopColor, borderColor, `${phase} keeps the theme border`)
+        if (phase === 'failure') assert(body.querySelector('button'), 'retry remains available')
+        if (phase === 'success') assert(body.querySelector('.symbol-card'), 'retry can display rows')
+      }
+    }
+  })
 
   // 1. Initial render of 20,000 rows: latency < 150ms & DOM cards <= 80
   await scenario('initial render 20,000 rows (<150ms, <=80 DOM nodes)', async () => {

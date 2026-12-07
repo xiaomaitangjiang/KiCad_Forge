@@ -8,7 +8,7 @@ import {
   parseWorkbenchLayout,
   resolveWorkbenchLayout,
   serializeWorkbenchLayout,
-} from '../../src/workbench/layout.js'
+} from '../../src/workbench/layout.ts'
 
 const defaultLayout = () => createDefaultWorkbenchLayout()
 

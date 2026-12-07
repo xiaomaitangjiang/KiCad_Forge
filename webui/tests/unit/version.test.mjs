@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { compareVersions, normalizeVersion } from '../../src/lib/version.js'
+import { compareVersions, normalizeVersion } from '../../src/lib/version.ts'
 
 test('normalizeVersion accepts v-prefixed and optional suffixes', () => {
   assert.deepEqual(normalizeVersion('v1.2.3'), [1, 2, 3])

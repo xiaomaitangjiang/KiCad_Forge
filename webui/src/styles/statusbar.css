@@ -1,0 +1,45 @@
+/* Status bar */
+.statusbar {
+  padding: 0 14px;
+  height: 26px;
+  flex: 0 0 auto;
+  font-size: var(--fs-xs);
+  color: var(--text2);
+  border-top: 1px solid var(--sep);
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+.statusbar-results { white-space: nowrap; color: var(--text); font-weight: 500; }
+.statusbar-selection { color: var(--text2); display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.statusbar-dot { color: var(--text3); }
+.statusbar-error { color: var(--danger-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusbar-divider { width: 1px; height: 12px; background: var(--sep); flex-shrink: 0; }
+.statusbar-item-group { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.statusbar-button {
+  border: 0;
+  border-radius: 4px;
+  padding: 2px 6px;
+  background: transparent;
+  color: var(--text2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.statusbar-button:hover { background: var(--hover); color: var(--text); }
+.statusbar-link { color: var(--accent); padding: 1px 5px; }
+.statusbar-link:hover { background: var(--accent-soft); color: var(--accent); }
+.statusbar-library-counts {
+  margin-left: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text2);
+}

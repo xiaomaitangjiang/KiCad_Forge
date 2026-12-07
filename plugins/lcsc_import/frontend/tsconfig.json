@@ -1,8 +1,10 @@
 {
   "extends": "@kiforge/plugin-cli/tsconfig.base.json",
   "compilerOptions": {
-    "allowJs": true,
-    "checkJs": false,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "allowJs": false,
     "types": [
       "react"
     ]

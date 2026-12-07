@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import {
   describeEditRefresh, selectableCommitIds, EDIT_REFRESH_SOURCES,
   nextEditRefreshAttempt, planEditRefreshRetry, runEditRefreshFlow,
-} from '../../src/lib/editRefresh.js'
-import { createSymbolPageModel, symbolQuery } from '../../src/models/symbol-pages.js'
+} from '../../src/lib/editRefresh.ts'
+import { createSymbolPageModel, symbolQuery } from '../../src/models/symbol-pages.ts'
 
 const published = (data) => ({ status: 'fulfilled', value: { status: 'published', data } })
 const failed = (message) => ({ status: 'fulfilled', value: { status: 'failed', error: message } })

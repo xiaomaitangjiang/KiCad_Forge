@@ -47,16 +47,16 @@ function statusMockPlugin() {
     name: 'kf-status-mock',
     enforce: 'pre',
     resolveId(source, importer) {
-      const fromApp = importer && importer.replace(/\\/g, '/').endsWith('/src/App.jsx')
-      const isUseData = /(^|\/)hooks\/useData$/.test(source.replace(/\\/g, '/'))
-      if (fromApp && isUseData) return '\0kf-use-data-mock'
+      const fromAppData = importer && importer.replace(/\\/g, '/').endsWith('/src/app/useAppData.ts')
+      const isUseData = /(^|\/)hooks\/useData(?:\.[jt]s)?$/.test(source.replace(/\\/g, '/'))
+      if (fromAppData && isUseData) return '\0kf-use-data-mock'
       return null
     },
     load(id) {
       if (id !== '\0kf-use-data-mock') return null
       return [
-        "import { useStatus as useRealStatus } from '/src/hooks/useData.js?actual'",
-        "export * from '/src/hooks/useData.js?actual'",
+        "import { useStatus as useRealStatus } from '/src/hooks/useData.ts?actual'",
+        "export * from '/src/hooks/useData.ts?actual'",
         'export function useStatus() {',
         '  // 始终调用真实 hook 以保持 hook 顺序一致；只有测试显式给了快照时才替换状态字段。',
         '  const real = useRealStatus()',
@@ -81,8 +81,8 @@ before(async () => {
     logLevel: 'error',
     plugins: [statusMockPlugin()],
   })
-  ;({ default: App } = await server.ssrLoadModule('/src/App.jsx'))
-  ;({ default: SidebarNavigation } = await server.ssrLoadModule('/src/components/sidebar/SidebarNavigation.jsx'))
+  ;({ default: App } = await server.ssrLoadModule('/src/App.tsx'))
+  ;({ default: SidebarNavigation } = await server.ssrLoadModule('/src/components/sidebar/SidebarNavigation.tsx'))
 })
 
 after(async () => {

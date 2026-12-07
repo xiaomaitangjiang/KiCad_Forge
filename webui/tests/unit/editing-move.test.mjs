@@ -4,7 +4,7 @@ import test from 'node:test'
 import {
   blockingMoveConflicts, cutSignature, envelopeMatchesCut,
   moveDirectItems, moveNameConflicts, moveRequest,
-} from '../../src/editing/move-model.js'
+} from '../../src/editing/move-model.ts'
 
 const item = (uuid, name, extra = {}) => ({
   uuid, name, source_digest: 'digest-' + uuid, dependency: false, sexpr: '(symbol ...)', ...extra,

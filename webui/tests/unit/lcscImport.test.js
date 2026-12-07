@@ -14,7 +14,7 @@ import {
   candidateIdentity, candidateSelectable, candidateAvailable, candidateChoice,
   buildImportBody, newOperationId, formatScore, refreshOutcome,
   parseSymbolLibraries, normalizeSymbolLibraryName, validateSymbolLibraryChoice, symbolLibraryPath,
-} from '../../../plugins/lcsc_import/frontend/src/lcscImport.js'
+} from '../../../plugins/lcsc_import/frontend/src/lcscImport.ts'
 
 // ---------- 编号规范化 ----------
 test('编号规范化：纯数字补 C、大写、去首尾空白', () => {

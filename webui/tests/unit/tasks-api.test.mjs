@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createTasksApi, createImportsApi } from '../../src/plugin-host/tasks-api.js'
+import { createTasksApi, createImportsApi } from '../../src/plugin-host/tasks-api.ts'
 
 function fakeFetch(handler) {
   const calls = []
@@ -17,6 +17,40 @@ function fakeFetch(handler) {
   }
   return { fetchImpl, calls }
 }
+
+test('a terminal short read cancel receipt fetches its result before ending the subscription', async (t) => {
+  let cancelled = false
+  const events = { isConnected: () => true, subscribe: () => () => {} }
+  const { fetchImpl } = fakeFetch(path => {
+    if (path === '/api/tasks') return { status: 201, body: {
+      task_id: 'short', state: 'queued', result_retention: 'short_read',
+    } }
+    if (path.endsWith('/cancel')) {
+      cancelled = true
+      return { status: 200, body: { task_id: 'short', status: 'terminal', state: 'succeeded', result_omitted: true } }
+    }
+    return { status: 200, body: cancelled
+      ? { task_id: 'short', state: 'succeeded', result: { ok: true } }
+      : { task_id: 'short', state: 'running' } }
+  })
+  const tasks = createTasksApi('fixture', fetchImpl, { events })
+  t.after(() => tasks.dispose())
+  const handle = await tasks.run('changed_items')
+  await handle.cancel()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual((await handle.done).result, { ok: true })
+})
+
+test('an evicted short read task settles and reports result expiry', async (t) => {
+  const { fetchImpl } = fakeFetch(path => path === '/api/tasks'
+    ? { status: 201, body: { task_id: 'short', state: 'queued', result_retention: 'short_read' } }
+    : { status: 404, body: { error_code: 'task_not_found' } })
+  const tasks = createTasksApi('fixture', fetchImpl, { events: { isConnected: () => true, subscribe: () => () => {} } })
+  t.after(() => tasks.dispose())
+  const handle = await tasks.run('item_source')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal((await handle.done).resultExpired, true)
+})
 
 test('SSE reconciles early task events and reads the complete terminal result', async (t) => {
   let listener

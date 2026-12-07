@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createTasksApi, createImportsApi } from '../../src/plugin-host/tasks-api.js'
+import { createTasksApi, createImportsApi } from '../../src/plugin-host/tasks-api.ts'
 
 function fakeRuntime(result) {
   const calls = []

@@ -173,6 +173,7 @@
     "issues": "问题",
     "match": "匹配",
     "componentTypes": "元件类型",
+    "typeCountScope": "按当前库包、符号子库和元件搜索关键词统计。",
     "libraries": "元件库",
     "workspace": "工作库",
     "allWorkspaces": "全部工作库",
@@ -205,6 +206,12 @@
     "clearSearch": "清除搜索"
   },
   "inspector": {
+    "symbolPreview": "符号预览",
+    "symbolPreviewError": "符号预览加载失败",
+    "footprintPreview": "封装预览",
+    "footprintPreviewError": "封装预览加载失败",
+    "retryPreview": "重试",
+    "expandPreview": "放大{{title}}",
     "footprint": "封装",
     "notAssigned": "未分配",
     "replaceFootprint": "更换封装",
@@ -735,6 +742,19 @@
     }
   },
   "classifying": {
+    "toolbarScope": "自动分类范围：{{scope}}",
+    "start": "开始分类",
+    "scopeHint": "分类按所选库范围扫描元件。中心列表的搜索、类型和问题筛选只影响列表显示。",
+    "searchName": "筛选元件名称",
+    "decision": "分类结果",
+    "writeState": "写入状态",
+    "allDecisions": "所有分类结果",
+    "allWriteStates": "所有写入状态",
+    "detailCount": "显示 {{visible}} / {{count}} 条明细。",
+    "truncated": "共扫描 {{total}} 个元件，报告仅返回前 {{count}} 条明细，筛选仅作用于这些明细。",
+    "noMatches": "当前筛选没有匹配的明细。",
+    "noDetails": "本次分类没有返回元件明细。",
+    "diagnostic": "查看详情",
     "refreshDiscarded": "查询已切换，原刷新结果已失效。",
     "sources": {
       "symbols": "元件",

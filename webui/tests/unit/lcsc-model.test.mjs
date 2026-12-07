@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createSnapshotStore } from '@kiforge/plugin-sdk'
-import { createLcscModel } from '../../../plugins/lcsc_import/frontend/src/model.js'
+import { createLcscModel } from '../../../plugins/lcsc_import/frontend/src/model.ts'
 
 const deferred = () => { let resolve; const promise = new Promise(yes => { resolve = yes }); return { promise, resolve } }
 const tick = () => new Promise(resolve => setImmediate(resolve))

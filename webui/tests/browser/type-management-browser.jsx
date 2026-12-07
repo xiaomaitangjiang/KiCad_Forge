@@ -24,6 +24,9 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 import i18n from '../../src/i18n'
 import '../../src/App.css'
 import App from '../../src/App'
+import { appPluginRuntime } from '../../src/plugin-host/app-host.ts'
+import { createDefaultWorkbenchLayout, WORKBENCH_LAYOUT_KEY } from '../../src/workbench/layout.ts'
+import { viewPageKey } from '../../src/workbench/useCenterNavigation.ts'
 import { ImportingModal, SettingsModal, TypeModal } from '../../src/components/Modals'
 import { setLoadingCallback } from '../../src/api'
 import { symbolPageResponse } from './symbol-page-fixture.js'
@@ -471,6 +474,45 @@ function expandSidebarTypes() {
 // 场景
 // ============================================================
 // 绿控制：真实 App 能挂载、卡片能点、Inspector 能显示选中符号（不检查配置图标）
+async function delayedPluginStartup() {
+  const layout = createDefaultWorkbenchLayout()
+  const identity = { id: 'fixture.delayed', version: '1' }
+  const view = { id: 'kept', title: 'Delayed plugin', render: () => <span data-delayed-view /> }
+  const kept = viewPageKey('view:fixture.delayed:kept')
+  const gone = viewPageKey('fixture.withdrawn')
+  layout.center.groups[0].pages = [kept, gone]
+  layout.center.groups[0].active = kept
+  stubPath('/api/config', call => ({ payload: call.method === 'GET' ? { [WORKBENCH_LAYOUT_KEY]: JSON.stringify(layout) } : { ok: true } }))
+  const tasks = '/api/plugins/fixture.delayed/tasks'
+  stubPath(tasks, () => ({ payload: { tasks: [] } }))
+  const originalStart = appPluginRuntime.start
+  const originalSnapshot = appPluginRuntime.loader.getSnapshot
+  let release, dispose
+  const ready = new Promise(resolve => { release = resolve })
+  appPluginRuntime.start = () => ready
+  appPluginRuntime.loader.getSnapshot = () => [{ id: identity.id, enabled: true }]
+  const tab = id => document.querySelector('[data-center-tab-close="' + id + '"]')
+  try {
+    await mountApp()
+    await waitUntil(() => tab(kept) && tab(gone), 3000, '布局水合后，插件发现前应保留保存的第三方页签')
+    assertEq(countCalls(tasks), 0, '启动期间不应恢复任务')
+    await act(async () => {
+      dispose = appPluginRuntime.host.registerRootView(view, identity)
+      release()
+    })
+    await waitUntil(() => tab(kept) && !tab(gone) && $('[data-delayed-view]'), 3000, '就绪后只移除已撤回的视图')
+    assertEq(countCalls(tasks), 0, '底部关闭时不应恢复任务')
+    click($('[data-testid="status-tasks"]'))
+    await waitUntil(() => countCalls(tasks) === 1, 3000, '首次打开面板读取插件任务')
+  } finally {
+    unmount()
+    release()
+    dispose?.()
+    appPluginRuntime.start = originalStart
+    appPluginRuntime.loader.getSnapshot = originalSnapshot
+  }
+}
+
 async function controlAppMounts() {
   await mountApp()
   const card = symbolCard('K_TEST')
@@ -507,6 +549,35 @@ async function inspectorShowsCheckedPageStatus() {
     footprint_reason: 'file_missing',
   })
   await waitUntil(() => $('[data-testid="fp-state-stale"]'), 4000, '绑定更新失效状态，无需再次点击')
+}
+
+async function inspectorShowsComponentGraphics() {
+  stubPath(`/api/symbols/${SYMBOL.id}/binding`, () => ({ status: 200, payload: {
+    ...BINDING, footprint_id: 'fp-type-test', footprint_name: 'Fixture', footprint_status: 'available',
+  } }))
+  await mountApp()
+  click(symbolCard('K_TEST'))
+  const loaded = path => $('.inspector img[src="' + path + '"]')?.naturalWidth > 0
+  await waitUntil(() => loaded('/api/symbols/sym-type-test/graphics?format=svg')
+    && loaded('/api/footprints/fp-type-test/graphics?format=svg'), 4000, '两张 UUID 对应的 SVG 均可显示')
+  for (const image of document.querySelectorAll('.inspector-graphic img')) {
+    const trigger = image.closest('button')
+    assert(trigger, '预览图可用键盘打开')
+    trigger.focus()
+    click(image)
+    const enlarged = () => $('[role="dialog"] img')
+    await waitUntil(() => enlarged()?.naturalWidth > 0, 4000, '点击后显示大图')
+    assertEq(enlarged().src, image.src, '放大的是点击的预览图')
+    assert(enlarged().clientHeight > image.clientHeight, '大图显示区域高于缩略图')
+    if (image.src.includes('/symbols/')) pressEscape()
+    else click($('.modal-close'))
+    await waitUntil(() => !enlarged() && document.activeElement === trigger, 4000, '关闭后焦点回到预览图')
+  }
+  click(symbolCard('K_LEGACY'))
+  await waitUntil(() => $('.inspector h4')?.textContent === 'K_LEGACY'
+    && $('.inspector').textContent.includes('符号预览加载失败'), 4000, '新符号图形读取失败时显示提示')
+  assert(!$('.inspector img[src*="fp-type-test"]'), '切换到未分配封装的元件应清除旧封装图')
+  assert(!$('.inspector img[src*="sym-type-test"]'), '新符号失败后不能保留旧符号图')
 }
 
 // 搜索浮层走统一浮层栈：Escape 只关它，并把焦点还给打开它的字段。
@@ -1413,9 +1484,10 @@ async function sidebarLargeTypeListScrolls() {
   const libs = Array.from({ length: 20 }, (_, index) => ({
     id: `library-${index + 1}`, name: `Library ${index + 1}`,
   }))
-  mount(<div className="workbench" style={{ display: 'block', width: 220, height: 300 }}>
-    <Sidebar {...sidebarProps({ types: typesGroup({ items }), libraries: libsGroup({ items: libs }) })} />
-  </div>)
+  const view = types => <div className="workbench" style={{ display: 'block', width: 220, height: 300 }}>
+    <Sidebar {...sidebarProps({ types: typesGroup(types), libraries: libsGroup({ items: libs }) })} />
+  </div>
+  mount(view({ items, scopeKey: 'fixture' }))
   const title = expandTypeFilter()
   await settle()
   assert(title.textContent.includes('53'), '标题显示类型数量')
@@ -1430,6 +1502,42 @@ async function sidebarLargeTypeListScrolls() {
   await settle()
   assertEq(search.value, '', 'Escape 清空类型搜索')
   assertEq(sidebarTypeRows().length, 53, '清空后恢复所有类型')
+  const anchor = sidebarTypeRows()[43]
+  act(() => {
+    typeList.scrollTop = anchor.offsetTop + 3
+    typeList.dispatchEvent(new Event('scroll', { bubbles: true }))
+  })
+  const offset = typeList.scrollTop - anchor.offsetTop
+  act(() => root.render(view({ items: [items[52], ...items.slice(0, 52)], scopeKey: 'fixture', selectedId: 'type-45' })))
+  assertEq(typeList.scrollTop - anchor.offsetTop, offset, '统计重新排序保持首个可见类型及其偏移')
+  act(() => root.render(view({ items, scopeKey: 'new-scope' })))
+  assertEq(typeList.scrollTop, 0, '切换统计范围从顶部开始')
+}
+
+async function sidebarKeepsScrollDuringTypeRefresh() {
+  const rows = Array.from({ length: 53 }, (_, index) => ({ ...SYMBOL, id: `sidebar-${index}`,
+    name: `Category ${index}`, type_id: `type-${String(index).padStart(2, '0')}` }))
+  stubPath('/api/symbols', () => ({ status: 200, payload: rows }))
+  await mountApp()
+  expandTypeFilter()
+  const list = $('.sidebar-type-list')
+  act(() => {
+    list.scrollTop = list.scrollHeight
+    list.dispatchEvent(new Event('scroll', { bubbles: true }))
+  })
+  const top = list.scrollTop
+  assert(top > 0, '53 项列表已滚到底部')
+  const gate = holdNext('/api/symbols', 'GET')
+  const selected = sidebarTypeRows().at(-1)
+  click(selected)
+  await waitUntil(() => gate.call, 2000, '类型筛选分页已发出')
+  assertEq(list.scrollTop, top, '等待分页期间保持滚动位置')
+  assertEq(sidebarTypeRows().length, 53, '等待分页期间保留类型和计数')
+  assertEq(selected.getAttribute('aria-pressed'), 'true', '等待期间保留选中高亮')
+  gate.resolve(rows)
+  await settle()
+  assertEq(list.scrollTop, top, '筛选结果到达后保持类型位置')
+  assertEq(sidebarTypeRows().length, 53, '类型筛选后仍可切换全部类型')
 }
 
 function sidebarLibraryRows() {
@@ -1680,7 +1788,7 @@ async function settingsLanguageAndTheme() {
   const c = makeRecorder()
   try {
     mount(<SettingsModal settings={{}} setSettings={() => {}} compLibraries={[]}
-      loadCompLibraries={() => {}} onClose={() => {}} refreshSymbols={() => {}}
+      loadCompLibraries={() => {}} onClose={c.rec('close')} onOpenTool={c.rec('tool')} refreshSymbols={() => {}}
       loadLibraries={() => {}} loadStatus={() => {}} toastMsg={() => {}} showConfirm={async () => false}
       onRequestDelete={() => {}} dark={false} onToggleTheme={c.rec('onToggleTheme')} />)
     await settle(1)
@@ -1702,6 +1810,8 @@ async function settingsLanguageAndTheme() {
     assertEq(i18n.language, 'en', '语言选择器真的切到 en')
     assert($$('.modal label').some((node) => node.textContent.includes('Dark Mode')),
       '设置界面文案跟着语言走')
+    click($('.modal .settings-util-tools button'))
+    assertEq(c.names().slice(-2).join('|'), 'close|tool', '独立设置弹窗先关闭，再打开工具')
   } finally {
     await act(async () => { await i18n.changeLanguage('zh') })
   }
@@ -2414,8 +2524,10 @@ const harness = {
     await scenario('导入进度：未知扫描总量不显示/0，只显示已处理文件数', importingUnknownTotalIsNotZeroTotal)
     await scenario('导入进度：SSE连接停用轮询、推送更新并支持断线回退轮询', importingUsesSseAndFallsBack)
     if (onlyImportProgress) return { mode: 'types', results }
+    await scenario('延迟插件启动保留已保存页签并在面板打开时恢复任务', delayedPluginStartup)
     await scenario('绿控制：真实 App 挂载并显示 K_TEST 卡片与 Inspector', controlAppMounts)
     await scenario('Inspector：单击元件就显示分页已检查的状态，并自动更新绑定结果', inspectorShowsCheckedPageStatus)
+    await scenario('Inspector：显示符号与封装图，并隔离选中元件的预览', inspectorShowsComponentGraphics)
     await scenario('Inspector：搜索浮层 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
     await scenario('红：Sidebar 类型行应使用类型配置图标', sidebarUsesConfiguredIcon)
     await scenario('红：Inspector 图标应使用类型配置图标', inspectorUsesConfiguredIcon)
@@ -2456,6 +2568,7 @@ const harness = {
     await scenario('Sidebar：类型行按稳定 ID 筛选，图标/名称/颜色取自共享配置，历史 ID 原样显示', sidebarTypeFilterUsesStableIds)
     await scenario('Sidebar：类型表更新即时生效，展开状态不被类型表/工作库切换重置', sidebarTypeMetadataUpdatesLive)
     await scenario('Sidebar：53 个类型在短窗内独立滚动和搜索', sidebarLargeTypeListScrolls)
+    await scenario('Sidebar：真实 App 延迟类型筛选时保留侧栏位置及全部类型计数', sidebarKeepsScrollDuringTypeRefresh)
     await scenario('Sidebar：库行点击选中，删除只请求删除且不触发选中', sidebarLibraryRowSelectAndDelete)
     await scenario('Sidebar：全部/问题/匹配各发一个意图，可选 onSelectAll 与徽标', sidebarNavigationIntents)
     await scenario('活动栏：设置入口只发打开意图', sidebarSettingsEntry)

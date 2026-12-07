@@ -1,0 +1,19 @@
+/* ========================================
+   Loading bar
+   ======================================== */
+
+#loading {
+  display: none;
+  position: fixed;
+  top: var(--topbar-height);
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+  animation: loadingPulse 1.2s ease-in-out infinite;
+  z-index: 999;
+}
+@keyframes loadingPulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}

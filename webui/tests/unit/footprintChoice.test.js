@@ -8,7 +8,7 @@ import {
   isChosen,
   choiceLabel,
   withFootprintChoice,
-} from '../../../plugins/lcsc_import/frontend/src/footprintChoice.js'
+} from '../../../plugins/lcsc_import/frontend/src/footprintChoice.ts'
 
 const sameNameA = { id: 'uuid-a', library: 'Pkg', name: 'SOT-23', pad_count: 3 }
 const sameNameB = { id: 'uuid-b', library: 'Pkg', name: 'SOT-23', pad_count: 6 }

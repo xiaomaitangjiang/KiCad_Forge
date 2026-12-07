@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createSymbolPageModel } from '../../src/models/symbol-pages.js'
+import { createSymbolPageModel } from '../../src/models/symbol-pages.ts'
 
 function deferred() {
   let resolve
@@ -121,4 +121,33 @@ test('an older database revision cannot replace the current results', async () =
   revision = 3
   assert.equal((await model.refresh({})).status, 'superseded')
   assert.equal(model.rowAt(0).id, '40')
+})
+
+test('sidebar counts stay visible across row filters and are isolated by library scope', async () => {
+  const requests = []
+  const model = createSymbolPageModel({ pageSize: 2, read: request => {
+    const pending = deferred()
+    requests.push({ ...pending, request })
+    return pending.promise
+  } })
+  function reply(i, id) {
+    const { request, resolve } = requests[i]
+    const result = page(request, { signature: request.issue_only ? 'issues' : undefined })
+    result.facets.workspace_type_counts = [{ type_id: id, count: 1 }]
+    resolve(result)
+  }
+  const first = model.refresh({ component_library_id: 'a', library: 'child-a' })
+  reply(0, 'Resistor')
+  await first
+  const type = model.refresh({ component_library_id: 'a', library: 'child-a', type_id: 'Resistor' })
+  assert.deepEqual(model.getSnapshot().sidebarTypeCounts, [{ type_id: 'Resistor', count: 1 }])
+  const other = model.refresh({ component_library_id: 'b', library: 'child-b' })
+  assert.equal(model.getSnapshot().sidebarTypeCounts, null)
+  const back = model.refresh({ component_library_id: 'a', library: 'child-a', issue_only: true })
+  reply(3, 'Capacitor')
+  await back
+  reply(1, 'Old')
+  reply(2, 'Other')
+  await Promise.all([type, other])
+  assert.deepEqual(model.getSnapshot().sidebarTypeCounts, [{ type_id: 'Capacitor', count: 1 }])
 })

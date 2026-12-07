@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createTaskOverview, estimateTaskBytes, MAX_TASK_OVERVIEW, MAX_TASK_OVERVIEW_BYTES, MAX_TASK_TEXT_CHARS } from '../../src/plugin-host/task-overview.js'
+import { createTaskOverview, estimateTaskBytes, MAX_TASK_OVERVIEW, MAX_TASK_OVERVIEW_BYTES, MAX_TASK_TEXT_CHARS } from '../../src/plugin-host/task-overview.ts'
 
 function fakeHandle(id, snapshot) {
   let value = snapshot

@@ -5,7 +5,7 @@ import {
   createContractRegistry,
   satisfiesRange,
   ContractError,
-} from '../../src/plugin-host/contracts.js'
+} from '../../src/plugin-host/contracts.ts'
 
 function registryWithLog() {
   const reports = []

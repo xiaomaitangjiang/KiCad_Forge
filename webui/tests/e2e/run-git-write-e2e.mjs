@@ -138,7 +138,8 @@ async function main() {
 
       // A commit needs an actual edit; unchanged content must not pass.
       writeFileSync(library, `${original.trimEnd()}\n; changed by isolated CI fixture\n`)
-      const diff = await run('diff', '差异')
+      check(await click('差异'), 'Git Diff tab is unavailable')
+      const diff = await run('diff', '文本差异')
       check(diff.result.output.includes('GitE2E.kicad_sym'), `diff did not see the synthetic edit: ${JSON.stringify(diff)}`)
       await cdp.eval(`(() => {
         const input = document.querySelector('[data-testid=git-message]')

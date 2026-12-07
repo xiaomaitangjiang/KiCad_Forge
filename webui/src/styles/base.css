@@ -1,0 +1,25 @@
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.kf-icon { flex: 0 0 auto; display: inline-block; vertical-align: middle; }
+.error-boundary-icon { color: var(--warning); }
+
+.app {
+  font: 13px/1.5 var(--font);
+  background: var(--bg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  color-scheme: light;
+}
+
+.app-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#app-modal-root { display: contents; }

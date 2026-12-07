@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createDesktopEvents, watchDesktopData } from '../../src/lib/desktopEvents.js'
-import { createStatusModel } from '../../src/lib/desktopSession.js'
+import { createDesktopEvents, watchDesktopData } from '../../src/lib/desktopEvents.ts'
+import { createStatusModel } from '../../src/lib/desktopSession.ts'
 
 function fakeWorkerFactory() {
   const created = []

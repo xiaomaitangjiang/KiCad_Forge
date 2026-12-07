@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createResourceModel, createSnapshotStore } from '../../src/plugin-host/model.js'
+import { createSnapshotStore } from '../../src/plugin-host/model.ts'
+import { createResourceModel } from '../../src/models/resource.ts'
 
 function deferred() {
   let resolve

@@ -8,7 +8,7 @@ import {
   hasSelection,
   isEditSnapshotUnchanged,
   supportsTextSelection,
-} from '../../src/lib/editingContext.js'
+} from '../../src/lib/editingContext.ts'
 import {
   COMMANDS,
   commandState,
@@ -17,8 +17,8 @@ import {
   matchShortcut,
   normalizeSnapshot,
   shortcutLabel,
-} from '../../src/editing/command-service.js'
-import { MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_ITEMS, checkCapacity } from '../../src/editing/limits.js'
+} from '../../src/editing/command-service.ts'
+import { MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_ITEMS, checkCapacity } from '../../src/editing/limits.ts'
 
 function fakeInput(overrides = {}) {
   const element = {

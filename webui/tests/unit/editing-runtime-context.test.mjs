@@ -3,7 +3,7 @@
 // run with the rest of webui/tests instead of only as ad-hoc evidence.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createEditingRuntime } from '../../src/editing/runtime.js'
+import { createEditingRuntime } from '../../src/editing/runtime.ts'
 
 function fixture(t) {
   const savedDocument = globalThis.document

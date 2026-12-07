@@ -14,7 +14,7 @@
 
 不存在与 SDK 方法同名的 `/api/imports/analyze`、`/api/imports/commit`、`/api/imports/cancel` 路由。当前旧 execute 路由与上一轮删除决定的差异见 [索引](README.md#当前源码与既有决定的差异)；新增客户端不依赖该路由。
 
-实现：[SDK 类型](../../webui/packages/plugin-sdk/src/index.ts)、[tasks-api](../../webui/src/plugin-host/tasks-api.js)、[loader 提供者解析](../../webui/src/plugin-host/loader.js)、[HTTP 路由](../../src/interface/api/routes.cpp)。
+实现：[SDK 类型](../../webui/packages/plugin-sdk/src/index.ts)、[tasks-api](../../webui/src/plugin-host/tasks-api.ts)、[loader 提供者解析](../../webui/src/plugin-host/loader.ts)、[HTTP 路由](../../src/interface/api/routes.cpp)。
 
 ## 一次明确导入的请求
 

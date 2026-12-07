@@ -4,7 +4,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createStatusModel, startDesktopSession, statusConfirmsReceipt } from '../../src/lib/desktopSession.js'
+import { createStatusModel, startDesktopSession, statusConfirmsReceipt } from '../../src/lib/desktopSession.ts'
 
 function fakeTimers() {
   let nextId = 1

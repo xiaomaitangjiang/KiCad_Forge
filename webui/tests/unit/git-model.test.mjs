@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createSnapshotStore } from '@kiforge/plugin-sdk'
-import { createTasksApi } from '../../src/plugin-host/tasks-api.js'
+import { createTasksApi } from '../../src/plugin-host/tasks-api.ts'
 import { createGitModel, componentBase, HISTORY_MAX_COMMITS } from '../../../plugins/git_version/frontend/src/model.ts'
 
 const tick = () => new Promise((resolve) => setImmediate(resolve))
@@ -512,7 +512,6 @@ test('Git commit detail and merge-parent file diffs follow the active selection'
   assert.equal(f.model.getSnapshot().file, null)
   assert.equal(f.model.getSnapshot().fileDiff.phase, 'idle')
 
-  const calls = f.calls.length
   f.model.selectCommit('p1')
   await tick()
   const rootDetail = f.calls[f.calls.length - 1]

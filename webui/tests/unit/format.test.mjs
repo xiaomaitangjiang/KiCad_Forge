@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { formatNumber, formatStatusCount } from '../../src/lib/format.js'
+import { formatNumber, formatStatusCount } from '../../src/lib/format.ts'
 
 test('formatNumber formats integers with grouping and preserves placeholders', () => {
   assert.equal(formatNumber(0, 'zh'), '0')

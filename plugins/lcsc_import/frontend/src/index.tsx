@@ -3,10 +3,10 @@
 // complete lookup → target → symbol → footprint flow lives here.
 import { useEffect, useSyncExternalStore } from 'react'
 import { definePlugin, sidebarPanel } from '@kiforge/plugin-sdk'
-import LcscImportModal from './LcscImportModal.jsx'
-import { createTaskApi } from './task-adapter.js'
-import { createLcscModel } from './model.js'
-import type { LcscModel } from './model.js'
+import LcscImportModal from './LcscImportModal.tsx'
+import { createTaskApi } from './task-adapter.ts'
+import { createLcscModel } from './model.ts'
+import type { LcscModel } from './model.ts'
 import './style.css'
 
 const STEPS = [

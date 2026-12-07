@@ -338,7 +338,7 @@ async function setup(mode, { formData = {}, libraries = [], activeWorkspace = nu
     },
   }
   if (!LcscImportModal) {
-    LcscImportModal = (await import('../../../plugins/lcsc_import/frontend/src/LcscImportModal.jsx')).default
+    LcscImportModal = (await import('../../../plugins/lcsc_import/frontend/src/LcscImportModal.tsx')).default
   }
   root = createRoot($('#root'))
   rerender()
@@ -1745,8 +1745,8 @@ async function newScenarios() {
   // 服务端状态是唯一判据：C++ 的真实临时文件测试负责「存在性」证据，
   // 这里负责「界面拿到状态后怎么显示」，两者不互相冒充。
   await scenario('model: inline 导入跨面板完成后，可明确开始第二个编号且不重发旧意图', async () => {
-    const { createLcscModel } = await import('../../../plugins/lcsc_import/frontend/src/model.js')
-    const View = (await import('../../../plugins/lcsc_import/frontend/src/LcscImportModal.jsx')).default
+    const { createLcscModel } = await import('../../../plugins/lcsc_import/frontend/src/model.ts')
+    const View = (await import('../../../plugins/lcsc_import/frontend/src/LcscImportModal.tsx')).default
     let refreshes = 0
     const model = createLcscModel({ api: lcscApi, pluginAction: PLUGIN_ACTION,
       compLibraries: WORKSPACES.slice(), onRefresh: async () => { refreshes++ } })
@@ -1786,8 +1786,8 @@ async function newScenarios() {
   })
 
   await scenario('model: inline 完成入口在刷新失败时也可收尾（finishIntent）', async () => {
-    const { createLcscModel } = await import('../../../plugins/lcsc_import/frontend/src/model.js')
-    const View = (await import('../../../plugins/lcsc_import/frontend/src/LcscImportModal.jsx')).default
+    const { createLcscModel } = await import('../../../plugins/lcsc_import/frontend/src/model.ts')
+    const View = (await import('../../../plugins/lcsc_import/frontend/src/LcscImportModal.tsx')).default
     let refreshes = 0
     const model = createLcscModel({ api: lcscApi, pluginAction: PLUGIN_ACTION,
       compLibraries: WORKSPACES.slice(),
@@ -1813,7 +1813,7 @@ async function newScenarios() {
   })
 
   await scenario('status: 列表圆点与问题筛选只看服务端状态（旧字段为 true 也照样算问题）', async () => {
-    const { default: SymbolTable } = await import('../../src/components/SymbolTable.jsx')
+    const { default: SymbolTable } = await import('../../src/components/SymbolTable.tsx')
     const ghostRef = 'My_Library:SW-SMD_SS-0323PG-5N5WW'
     const symbols = [
       { id: 'sym-good', name: 'GOOD', footprint: 'main:GOOD', footprint_status: 'available', model_status: 'available', has_footprint: true, has_3d_model: true },
@@ -1843,7 +1843,7 @@ async function newScenarios() {
   })
 
   await scenario('status: Inspector 用绑定状态显示未找到/加载中/失败，并给更换入口', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const ghostRef = 'My_Library:SW-SMD_SS-0323PG-5N5WW'
     const symbol = { id: 'sym-ghost', name: 'SS-0323PG', footprint: ghostRef, type: 'Connector' }
     const field = () => $('[data-testid^="fp-state-"]')
@@ -1887,7 +1887,7 @@ async function newScenarios() {
   })
 
   await scenario('status: Inspector 更换入口不提交失效/未检查候选，失败保留弹窗并报出原因', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const deadId = 'dddddddd-4444-4444-8444-444444444444'
     const toasts = []
     let refreshes = 0
@@ -1969,7 +1969,7 @@ async function newScenarios() {
   })
 
   await scenario('status: 候选搜索失败时显示真实错误，不伪装成没有候选', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const symbol = {
       id: 'sym-search-fail', name: 'U4', footprint: 'main:OLD', type: 'Connector',
       footprint_status: 'stale', footprint_reason: 'missing_file',
@@ -1994,7 +1994,7 @@ async function newScenarios() {
   })
 
   await scenario('status: 绑定请求未完成或失败时，设置弹窗不显示封装/模型正常', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     // 列表里的选中项还是 available 的旧快照：设置弹窗不能拿它当结论
     const symbol = {
       id: 'sym-settings', name: 'U3', footprint: 'main:OK', type: 'Connector',
@@ -2062,7 +2062,7 @@ async function newScenarios() {
   })
 
   await scenario('status: 迟到的绑定响应不覆盖另一个选中符号', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const gateA = deferred()
     const symA = { id: 'sym-order-a', name: 'A', footprint: 'A:REF', type: 'Connector' }
     const symB = { id: 'sym-order-b', name: 'B', footprint: 'B:REF', type: 'Connector' }
@@ -2128,7 +2128,7 @@ async function newScenarios() {
   }
 
   await scenario('status: A 的迟到成功不能关掉 B 的候选弹窗，也不能释放 B 的提交锁', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-late-a', B = 'sym-late-b'
     const symA = lateSymbol(A, 'A', 'main:OLD-A')
     const symB = lateSymbol(B, 'B', 'main:OLD-B')
@@ -2187,7 +2187,7 @@ async function newScenarios() {
   })
 
   await scenario('status: A 的迟到业务失败不能给 B 报错，也不能释放 B 的提交锁', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-reject-a', B = 'sym-reject-b'
     const symA = lateSymbol(A, 'A', 'main:OLD-A')
     const symB = lateSymbol(B, 'B', 'main:OLD-B')
@@ -2240,7 +2240,7 @@ async function newScenarios() {
   })
 
   await scenario('status: A 的迟到 HTTP 失败不能给 B 报错，也不能释放 B 的提交锁', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-http-a', B = 'sym-http-b'
     const symA = lateSymbol(A, 'A', 'main:OLD-A')
     const symB = lateSymbol(B, 'B', 'main:OLD-B')
@@ -2295,7 +2295,7 @@ async function newScenarios() {
   // 换符号后的界面隔离拆成两条：一条只管「切走就清」（不发新查询），
   // 一条只管「旧会话挂起的搜索晚回」（不要求挂起期间旧结果还在，清不清都由实现决定）。
   await scenario('status: 换符号后旧候选弹窗/候选立即清掉，不让新符号看到旧列表', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-clear-a', B = 'sym-clear-b'
     const symA = lateSymbol(A, 'A', 'main:OLD-A')
     const symB = lateSymbol(B, 'B', 'main:OLD-B')
@@ -2326,7 +2326,7 @@ async function newScenarios() {
   })
 
   await scenario('status: 旧会话挂起的候选搜索迟到返回时不混进新符号', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-sess-a', B = 'sym-sess-b'
     const symA = lateSymbol(A, 'A', 'main:OLD-A')
     const symB = lateSymbol(B, 'B', 'main:OLD-B')
@@ -2374,7 +2374,7 @@ async function newScenarios() {
   })
 
   await scenario('status: A→B→A 之后，旧 A 的迟到成功不能作用于新 A 的弹窗与提交锁', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-round-a', B = 'sym-round-b'
     const symA = lateSymbol(A, 'A', 'main:OLD-A')
     const symB = lateSymbol(B, 'B', 'main:OLD-B')
@@ -2438,7 +2438,7 @@ async function newScenarios() {
   // 「关闭重开候选弹窗」= 新的一次交互：旧会话在飞的写入迟到成功时，
   // 不能关掉用户刚重新打开的弹窗，也不能触发刷新。
   await scenario('status: 关闭重开候选弹窗后，旧写入的迟到成功不能关掉新弹窗', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-reopen-a'
     const symA = lateSymbol(A, 'A', 'main:OLD-A')
     net.overrides[`/api/symbols/${A}/binding`] = () => staleBinding('main:OLD-A')
@@ -2477,7 +2477,7 @@ async function newScenarios() {
   // 「同 id 重选」（列表刷新后重新点同一个符号 = 新的对象实例）也是新会话：
   // 旧会话的迟到成功不能关新会话的弹窗、不能刷新 —— 只比较 id 是不够的。
   await scenario('status: 同 id 重选（新对象）也是新会话，旧写入的迟到成功不能作用于它', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-sameid-a'
     const symA1 = lateSymbol(A, 'A', 'main:OLD-A')
     const symA2 = { ...lateSymbol(A, 'A', 'main:OLD-A') }  // 同 id 的另一个对象实例
@@ -2522,7 +2522,7 @@ async function newScenarios() {
   })
 
   await scenario('inspector model: StrictMode 重放只保留当前选择，关闭后搜索不能复活', async () => {
-    const { default: Inspector } = await import('../../src/components/Inspector.jsx')
+    const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const id = 'sym-model-strict'
     const selected = lateSymbol(id, 'STRICT', 'main:OLD')
     net.overrides[`/api/symbols/${id}/binding`] = () => staleBinding('main:OLD')
@@ -2547,7 +2547,7 @@ async function newScenarios() {
   })
 
   await scenario('settings: 迟到的旧搜索成功和失败都不能覆盖当前关键词的候选', async () => {
-    const { default: SymbolSettings } = await import('../../src/components/SymbolSettings.jsx')
+    const { default: SymbolSettings } = await import('../../src/components/SymbolSettings.tsx')
     const footprints = gatedWrites('/api/footprints/search')
     const models = gatedWrites('/api/models/search')
     try {
@@ -2583,7 +2583,7 @@ async function newScenarios() {
   })
 
   await scenario('settings: A→B→A和关闭重开之后，旧会话搜索不得混进新会话', async () => {
-    const { default: SymbolSettings } = await import('../../src/components/SymbolSettings.jsx')
+    const { default: SymbolSettings } = await import('../../src/components/SymbolSettings.tsx')
     const footprints = gatedWrites('/api/footprints/search')
     net.overrides['/api/models/search'] = () => []
     function Host() {
@@ -2628,7 +2628,7 @@ async function newScenarios() {
   })
 
   await scenario('settings: 绑定详情更新near不清草稿，后续搜索使用新near', async () => {
-    const { default: SymbolSettings } = await import('../../src/components/SymbolSettings.jsx')
+    const { default: SymbolSettings } = await import('../../src/components/SymbolSettings.tsx')
     net.overrides['/api/footprints/search'] = () => [live({ id: uuids.B, name: 'PENDING-FP' })]
     net.overrides['/api/models/search'] = () => [{ id: 'pending-model', name: 'PENDING-MODEL' }]
     function Host() {
@@ -2676,7 +2676,7 @@ async function newScenarios() {
   })
 
   await scenario('status(DOM): 元件设置里失效候选禁用、正常候选点选后提交 UUID（脚本事件，非原生点击）', async () => {
-    const { default: SymbolSettings } = await import('../../src/components/SymbolSettings.jsx')
+    const { default: SymbolSettings } = await import('../../src/components/SymbolSettings.tsx')
     const deadId = 'cccccccc-3333-4333-8333-333333333333'
     const binding = {
       footprint_id: uuids.A, footprint_name: 'SOT-223',

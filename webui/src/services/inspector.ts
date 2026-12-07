@@ -1,0 +1,12 @@
+// Transport adapter used by the React-free Inspector model.
+import { api } from '../api.ts'
+import { bindingResponse, candidates, matches, writeReceipt } from '../models/binding-response.ts'
+
+export const inspectorService = {
+  getBinding: (symbolId: string, options?: { signal?: AbortSignal }) => api.getBinding(symbolId, options).then(bindingResponse),
+  getMatches: (symbolId: string, options?: { signal?: AbortSignal }) => api.symbolMatches(symbolId, options).then(matches),
+  searchFootprints: (query: string, near: string, options?: { signal?: AbortSignal }) => api.searchFootprints(query, near, options).then(candidates),
+  searchModels: (query: string, near: string, options?: { signal?: AbortSignal }) => api.searchModels(query, near, options).then(candidates),
+  bindFootprint: (symbolId: string, footprintId: string) => api.bindFootprint(symbolId, footprintId).then(writeReceipt),
+  bindModel: (footprintId: string, modelId: string) => api.bindModel(footprintId, modelId).then(writeReceipt),
+}

@@ -1,0 +1,46 @@
+/* DeleteLibraryModal */
+.delete-lib-hint {
+  font-size: var(--fs-sm);
+  color: var(--text2);
+  margin: 0 0 12px;
+  white-space: pre-line;
+  line-height: 1.5;
+}
+.delete-lib-file-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  padding: 8px 10px;
+  border: 1px solid var(--sep);
+  border-radius: var(--radius);
+  background: transparent;
+}
+.delete-lib-file-option.is-checked {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+.delete-lib-file-option input { margin-top: 2px; }
+.delete-lib-file-path {
+  display: block;
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  color: var(--text3);
+  word-break: break-all;
+  margin-top: 2px;
+}
+.delete-lib-warning {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--danger-fg);
+  margin: 8px 0 0;
+}
+.delete-lib-actions { margin-top: 16px; }
+
+.duplicate-members { list-style: none; padding: 0; }
+.duplicate-members li { display: flex; gap: 8px; justify-content: space-between; align-items: center; padding-block: 4px; }
+.duplicate-member-info { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.duplicate-members button { flex-shrink: 0; }

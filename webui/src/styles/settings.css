@@ -1,0 +1,234 @@
+/* 类型匹配配置：两类条目和提交状态独立于 Sidebar。 */
+.matching-modal { width: min(1000px, calc(100vw - 32px)); max-height: 90vh; }
+.matching-modal h4 { margin: 0; font-size: 14px; }
+.matching-scope { font-size: 13px; line-height: 1.6; margin: 0 0 8px; }
+.matching-hint { font-size: 12px; line-height: 1.6; color: var(--text2); margin: 8px 0; }
+.matching-toolbar, .matching-actions, .matching-section-title, .matching-entry-heading {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.matching-toolbar { padding: 12px 0; font-size: 12px; }
+.matching-toolbar > span { margin-right: auto; }
+.matching-actions { position: sticky; bottom: -24px; background: var(--card); padding: 12px 0; z-index: 1; border-top: 1px solid var(--sep); }
+.matching-actions button, .matching-toolbar button, .matching-section-title button,
+.matching-entry-heading button, .matching-notice button { font-size: 12px; padding: 7px 10px; }
+.matching-section { border-top: 1px solid var(--sep); padding-top: 14px; margin-top: 14px; }
+.matching-section-title, .matching-entry-heading { justify-content: space-between; }
+.matching-entry { border: 1px solid var(--sep); border-radius: 8px; margin: 12px 0; min-width: 0; padding: 10px 12px; }
+.matching-entry legend { font-size: 12px; color: var(--text2); padding: 0 4px; }
+.matching-entry-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 8px 0; }
+.matching-entry-grid > label, .matching-text-label { display: block; font-size: 12px; line-height: 1.8; }
+.matching-modal textarea, .matching-modal input:not([type="checkbox"]) {
+  box-sizing: border-box; width: 100%; min-width: 0; background: var(--bg); color: var(--text);
+  border: 1px solid var(--sep); border-radius: 5px; padding: 7px 8px; font: inherit;
+}
+.matching-modal select { width: 100%; }
+.matching-modal textarea { resize: vertical; white-space: pre-wrap; font-family: monospace; }
+.matching-modal input[type="checkbox"] { width: 15px; height: 15px; flex: 0 0 15px; margin: 0; }
+.matching-check { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; line-height: 1.5; }
+.matching-modal button:disabled, .matching-modal input:disabled, .matching-modal textarea:disabled { opacity: .55; cursor: default; }
+.matching-sample-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
+.matching-sample-grid input:not([type="checkbox"]) { margin-top: 5px; }
+.matching-alert, .matching-notice { border-radius: 6px; padding: 10px 12px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.matching-alert { color: var(--red); border: 1px solid var(--red); }
+.matching-notice { background: var(--bg); border: 1px solid var(--sep); }
+.matching-report { margin-top: 16px; border-top: 1px solid var(--sep); padding-top: 14px; font-size: 12px; }
+.classification-modal { width: min(760px, calc(100vw - 32px)); }
+.classification-note { margin: 8px 0; color: var(--text2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.classification-counts { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0; font-size: var(--fs-sm); }
+.classification-counts > div { display: flex; gap: 5px; }
+.classification-counts dd { margin: 0; font-weight: 600; }
+.classification-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.classification-filters > * { min-width: 0; flex: 1 1 140px; }
+.classification-table-scroll { max-height: 42vh; overflow: auto; border: 1px solid var(--sep); border-radius: var(--radius); }
+.classification-table { width: 100%; table-layout: fixed; border-spacing: 0; font-size: var(--fs-sm); }
+.classification-table :is(th, td) { padding: 8px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.classification-table thead { position: sticky; top: 0; background: var(--content); }
+.classification-table thead th:first-child { width: 36%; }
+.classification-table tbody :is(th, td) { border-top: 1px solid var(--sep); }
+.classification-table tbody th { font-weight: 500; }
+.classification-table details { margin-top: 4px; color: var(--text2); white-space: pre-wrap; }
+.classification-table details summary { cursor: pointer; }
+
+@media (max-width: 480px) {
+  .classification-modal { padding: 16px; }
+  .classification-table :is(th, td) { padding: 5px; }
+}
+.matching-report details { padding: 10px 0; border-bottom: 1px solid var(--sep); }
+.matching-report summary { cursor: pointer; overflow-wrap: anywhere; line-height: 1.7; }
+.matching-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.matching-counts > div { background: var(--bg); border-radius: 5px; padding: 8px; }
+.matching-counts dt { color: var(--text2); }
+.matching-counts dd { font-size: 18px; margin: 4px 0 0; }
+.matching-raw { margin: 10px 0; }
+.matching-raw dd { margin-left: 0; }
+.matching-reason, .matching-evidence code, .matching-raw code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.matching-evidence { padding-left: 20px; line-height: 1.7; }
+.matching-evidence code, .matching-evidence small { display: block; }
+.matching-evidence small { color: var(--text2); }
+@media (max-width: 640px) {
+  .matching-modal { padding: 16px; }
+  .matching-entry-grid, .matching-sample-grid { grid-template-columns: minmax(0, 1fr); }
+  .matching-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .matching-actions { bottom: -16px; }
+}
+
+/* Form */
+.form-group { margin-bottom: 14px; }
+.form-group label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+/* 文本输入才吃这套通用样式：radio/checkbox 是选择控件，width:100% + 内边距会把
+   它们撑成整行宽，候选行因此被拆成「整行宽的 radio + 换行的名称」 */
+.form-group input:not([type="radio"]):not([type="checkbox"]) {
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--sep);
+  border-radius: 7px;
+  font-size: 12.5px;
+  background: var(--bg);
+  color: var(--text);
+  outline: none;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.form-group input:not([type="radio"]):not([type="checkbox"]):focus {
+  border-color: var(--text3);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.form-group input:not([type="radio"]):not([type="checkbox"])::placeholder { color: var(--text3); }
+/* Ordinary selects use the shared .kf-select control; keep no element-wide
+   reset here, otherwise unrelated/third-party selects lose their platform UI. */
+.settings-select.kf-select { min-width: 120px; }
+.form-hint {
+  display: block;
+  font-size: 11px;
+  color: var(--text3);
+  margin-top: 4px;
+}
+.btn-row {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+.btn-row button {
+  padding: 7px 18px;
+  border-radius: 7px;
+  font: 12.5px var(--font);
+  cursor: pointer;
+  font-weight: 500;
+  transition: all 0.15s;
+}
+.btn-row .btn-ghost {
+  border: 1px solid var(--sep);
+  background: transparent;
+  color: var(--text);
+}
+
+/* Rules list */
+.rules-list { max-height: 350px; overflow: auto; }
+.center-page-surface.types-page { display: flex; flex-direction: column; }
+.types-page .rules-list { flex: 1; min-height: 0; max-height: none; }
+.types-search { width: min(100%, 320px); margin: 0 0 10px; }
+.matching-entry-grid > label { min-width: 0; }
+.matching-rule-summary { display: flex; gap: 8px; align-items: center; width: 100%; text-align: left; }
+.matching-rule-summary code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.matching-rule-filters, .matching-rule-pages { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.matching-rule-filters input { min-width: 120px; flex: 1; }
+.matching-rule-pages { justify-content: center; align-items: center; }
+.matching-db-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 8px; }
+.matching-db-scope select { min-width: 0; max-width: 100%; }
+.rule-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  margin: 2px 0;
+  transition: background 0.12s;
+}
+.rule-item:hover { background: var(--bg); }
+.rule-name { font-weight: 600; flex: 1; }
+/* 类型编辑表单 / 类型表状态提示 */
+.type-form { display: flex; flex-direction: column; gap: 14px; }
+.type-field { display: flex; flex-direction: column; gap: 6px; }
+.type-field-label { font-size: 11.5px; color: var(--text2); font-weight: 500; }
+.type-input {
+  padding: 6px 10px;
+  border: 1px solid var(--sep);
+  border-radius: 6px;
+  font-size: 12px;
+  background: var(--bg);
+  color: var(--text);
+}
+.type-icon-row { display: flex; align-items: center; gap: 10px; }
+.type-hint { font-size: var(--fs-xs); color: var(--text3); }
+.type-icon-preview {
+  font-size: 20px;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--sep);
+  border-radius: 8px;
+  background: var(--bg);
+  flex-shrink: 0;
+}
+.type-color-row { display: flex; align-items: center; gap: 10px; }
+.type-color-input { width: 42px; height: 30px; padding: 0; border: 1px solid var(--sep); border-radius: 6px; background: var(--bg); }
+.type-color-value { font-size: 11.5px; color: var(--text2); flex: 1; }
+.type-error {
+  font-size: 11.5px;
+  color: var(--red);
+  border: 1px solid var(--red);
+  border-radius: 6px;
+  padding: 6px 10px;
+  white-space: pre-line;
+}
+.type-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  border: 1px solid var(--orange);
+  color: var(--orange);
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin-bottom: 10px;
+}
+.type-notice span { flex: 1; }
+.type-notice.error { border-color: var(--red); color: var(--red); }
+.type-edit:disabled, .type-remove:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Plugin cards */
+.plugin-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px;
+  border: 1px solid var(--sep);
+  border-radius: 10px;
+  margin: 6px 0;
+  transition: background 0.12s;
+}
+.plugin-card:hover { background: var(--bg); }
+.plugin-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text2);
+  flex-shrink: 0;
+}
+.plugin-name { font-weight: 600; font-size: 13px; }
+.plugin-meta { font-size: 11px; color: var(--text2); margin-top: 2px; }
+.status-loaded { color: var(--green); font-weight: 500; }
+.status-available { color: var(--text3); }

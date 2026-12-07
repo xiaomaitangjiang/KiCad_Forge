@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createPluginLoader } from '../../src/plugin-host/loader.js'
-import { createSlotHost } from '../../src/plugin-host/slot-host.js'
+import { createPluginLoader } from '../../src/plugin-host/loader.ts'
+import { createSlotHost } from '../../src/plugin-host/slot-host.ts'
 
 let fixtureSequence = 0
 

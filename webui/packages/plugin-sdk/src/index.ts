@@ -4,7 +4,7 @@
 // keeps host implementation types private. The public
 // declarations below are self-contained apart from React's ReactNode type.
 
-import type { ReactNode } from 'react'
+import type { ComponentType, ReactNode } from 'react'
 
 export const SDK_VERSION = '1.2.0'
 export const CONTRACT_VERSION = '1.0.0'
@@ -336,8 +336,88 @@ export interface TaskSnapshot<T = unknown> {
   phase?: string
   cancelable: boolean
   result?: T
+  resultExpired?: boolean
   error?: string
   uncertain?: boolean
+}
+
+export type GraphicsSymbolSource =
+  | { mode: 'content'; content: string; symbolName: string }
+  | { mode: 'lookup'; symbolId: string; name?: never; libraryId?: never; libraryName?: never; componentLibraryId?: never }
+  | { mode: 'lookup'; symbolId?: never; name: string; libraryId?: string; libraryName?: string; componentLibraryId?: string }
+
+export type GraphicsFootprintSource =
+  | { mode: 'content'; content: string }
+  | { mode: 'lookup'; footprintId: string; name?: never; library?: never; componentLibraryId?: never }
+  | { mode: 'lookup'; footprintId?: never; name: string; library?: string; componentLibraryId?: string }
+
+export type GraphicBox = [number, number, number, number]
+export interface GraphicView { unit: number; bodyStyle: number }
+export interface GraphicLayer { id: string; group: string }
+export interface GraphicIdentity {
+  mode: 'content' | 'lookup'
+  name: string
+  id?: string
+  libraryId?: string
+  library?: string
+  componentLibraryId?: string
+}
+export interface GraphicResult {
+  svg: string
+  viewBox: GraphicBox
+  bbox: GraphicBox | null
+  resolved: GraphicIdentity
+  primitiveCount: number
+  warnings: string[]
+}
+export interface GraphicSymbolViews {
+  units: number[]
+  bodyStyles: { id: number; name: string }[]
+  activeUnit: number
+  activeBodyStyle: number
+}
+export interface GraphicAttributeDiff { name: string; before: string | null; after: string | null }
+export interface GraphicDiffSummary {
+  graphicsChanged: boolean
+  pinsChanged: number
+  padsChanged: number
+  propertiesChanged: number
+  properties: GraphicAttributeDiff[]
+  metadata: GraphicAttributeDiff[]
+  shapesChanged: number
+  textsChanged: number
+}
+export interface GraphicDiffResult {
+  changeKind: 'added' | 'removed' | 'modified' | 'unchanged'
+  beforeSvg: string | null
+  afterSvg: string | null
+  overlaySvg: string
+  viewBox: GraphicBox
+  unionBbox: GraphicBox | null
+  summary: GraphicDiffSummary
+  resolvedBefore: GraphicIdentity | null
+  resolvedAfter: GraphicIdentity | null
+  warnings: string[]
+}
+export type SymbolGraphicResult = GraphicResult & GraphicSymbolViews
+export type FootprintGraphicResult = GraphicResult & { layers: GraphicLayer[]; padCount: number }
+export type SymbolGraphicDiffResult = GraphicDiffResult & GraphicSymbolViews & {
+  changedViews: GraphicView[]; changedUnits: number[]
+}
+export type FootprintGraphicDiffResult = GraphicDiffResult & { layers: GraphicLayer[] }
+
+export interface GraphicsContract {
+  renderSymbol(input: { source: GraphicsSymbolSource; unit?: number; bodyStyle?: number }, signal?: AbortSignal): Promise<SymbolGraphicResult>
+  renderFootprint(input: { source: GraphicsFootprintSource; showPadNumbers?: boolean }, signal?: AbortSignal): Promise<FootprintGraphicResult>
+  diffSymbol(input: { before: GraphicsSymbolSource | null; after: GraphicsSymbolSource | null; unit?: number; bodyStyle?: number }, signal?: AbortSignal): Promise<SymbolGraphicDiffResult>
+  diffFootprint(input: { before: GraphicsFootprintSource | null; after: GraphicsFootprintSource | null; showPadNumbers?: boolean }, signal?: AbortSignal): Promise<FootprintGraphicDiffResult>
+}
+
+export interface PluginModalProps {
+  title: string
+  children: ReactNode
+  onClose: () => void
+  className?: string
 }
 
 export interface TaskHandle<T = unknown> extends SnapshotStore<TaskSnapshot<T>> {
@@ -556,6 +636,8 @@ export interface PluginContext {
   footprints: FootprintsContract
   imports: ImportsContract
   tasks: TasksContract
+  graphics?: GraphicsContract
+  overlays?: { Modal?: ComponentType<PluginModalProps> }
   commands: CommandsContract
   workspace: WorkspaceContract
 }

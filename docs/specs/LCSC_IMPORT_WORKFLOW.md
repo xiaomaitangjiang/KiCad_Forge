@@ -36,7 +36,7 @@ flowchart LR
 | LW-008 | 子库读取中阻止继续；损坏响应与真正空列表区分，失败不能沿用旧列表。切换子库清除封装意图。 |
 | LW-009 | 封装复用必须明确选中可用候选 UUID；不默认复用 top1，也不默认新建。同名不同 UUID 保持独立行。无效或未经检查的候选不能提交。手动搜索旧结果不能覆盖新查询。 |
 
-实现：[model.js](../../plugins/lcsc_import/frontend/src/model.js)、[校验和请求构造](../../plugins/lcsc_import/frontend/src/lcscImport.js)、[界面](../../plugins/lcsc_import/frontend/src/LcscImportModal.jsx)、[Python 分析](../../plugins/lcsc_import/plugin.py)。
+实现：[model.ts](../../plugins/lcsc_import/frontend/src/model.ts)、[校验和请求构造](../../plugins/lcsc_import/frontend/src/lcscImport.ts)、[界面](../../plugins/lcsc_import/frontend/src/LcscImportModal.tsx)、[Python 分析](../../plugins/lcsc_import/plugin.py)。
 
 ## 提交与重试
 
@@ -62,7 +62,7 @@ flowchart LR
 | LW-023 | 取消按钮只对当前 handle 且快照 cancelable 时发请求；取消与提交由宿主裁决，not_cancelable 不得显示为取消成功。不把“取消”用作撤销已经写入的导入。 |
 | LW-024 | 模型复用公共快照 store 和 SDK 任务客户端；等值 patch 不发布新快照，面板不新增任务轮询或积累浏览历史缓存。dispose 后不再发新请求。 |
 
-实现：[插件入口](../../plugins/lcsc_import/frontend/src/index.tsx)、[模型](../../plugins/lcsc_import/frontend/src/model.js)、[任务适配器](../../plugins/lcsc_import/frontend/src/task-adapter.js)、[SDK 任务客户端](../../webui/src/plugin-host/tasks-api.js)。适配器内部方法仍叫 executePlugin，但正常路径调用 `tasks.run`，不说明它访问旧 execute HTTP。
+实现：[插件入口](../../plugins/lcsc_import/frontend/src/index.tsx)、[模型](../../plugins/lcsc_import/frontend/src/model.ts)、[任务适配器](../../plugins/lcsc_import/frontend/src/task-adapter.ts)、[SDK 任务客户端](../../webui/src/plugin-host/tasks-api.ts)。适配器内部方法仍叫 executePlugin，但正常路径调用 `tasks.run`，不说明它访问旧 execute HTTP。
 
 ## 验收场景
 

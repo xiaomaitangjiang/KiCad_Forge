@@ -1,9 +1,11 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   CENTER_HOME, CENTER_SETTINGS, MAX_CENTER_GROUPS, MAX_CENTER_HISTORY, MAX_CENTER_TABS, centerNavigationReducer,
-  createCenterNavigation, pageViewId, parseCenterState, serializeCenterState, viewPageKey,
-} from '../../src/workbench/useCenterNavigation.js'
+  useCenterNavigation, createCenterNavigation, pageViewId, parseCenterState, serializeCenterState, viewPageKey,
+} from '../../src/workbench/useCenterNavigation.ts'
 
 const select = (state, key) => centerNavigationReducer(state, { type: 'select', key })
 const close = (state, key) => centerNavigationReducer(state, { type: 'close', key })
@@ -279,4 +281,14 @@ test('resizing groups updates the tree so reload keeps the split sizes', () => {
   assert.equal(parsed.recovered, false)
   assert.equal(parsed.state.groups[1].size, 70)
   assert.equal(parsed.state.tree.children[1].size, 70)
+})
+
+test('the navigation hook exposes the complete persisted center snapshot', () => {
+  let snapshot
+  function Probe() {
+    snapshot = serializeCenterState(useCenterNavigation())
+    return null
+  }
+  renderToStaticMarkup(createElement(Probe))
+  assert.deepEqual(snapshot, serializeCenterState(createCenterNavigation()))
 })

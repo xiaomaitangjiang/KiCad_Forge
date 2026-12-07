@@ -173,6 +173,7 @@
     "issues": "Issues",
     "match": "Match",
     "componentTypes": "Component Types",
+    "typeCountScope": "Counts use the current library package, symbol library, and component search term.",
     "libraries": "Libraries",
     "workspace": "Workspace",
     "allWorkspaces": "All workspaces",
@@ -205,6 +206,12 @@
     "clearSearch": "Clear search"
   },
   "inspector": {
+    "symbolPreview": "Symbol preview",
+    "symbolPreviewError": "Couldn’t load the symbol preview",
+    "footprintPreview": "Footprint preview",
+    "footprintPreviewError": "Couldn’t load the footprint preview",
+    "retryPreview": "Retry",
+    "expandPreview": "Enlarge {{title}}",
     "footprint": "Footprint",
     "notAssigned": "Not assigned",
     "replaceFootprint": "Replace footprint",
@@ -735,6 +742,19 @@
     }
   },
   "classifying": {
+    "toolbarScope": "Auto-classification scope: {{scope}}",
+    "start": "Start classification",
+    "scopeHint": "Classification scans the selected library scope. Search, type, and issue filters apply to the component list.",
+    "searchName": "Filter by component name",
+    "decision": "Classification result",
+    "writeState": "Write status",
+    "allDecisions": "All classification results",
+    "allWriteStates": "All write statuses",
+    "detailCount": "Showing {{visible}} of {{count}} details.",
+    "truncated": "Scanned {{total}} components. The report includes the first {{count}} details, and filters apply to those details.",
+    "noMatches": "No details match the current filters.",
+    "noDetails": "This classification returned no component details.",
+    "diagnostic": "View details",
     "refreshDiscarded": "The query changed while refreshing.",
     "sources": {
       "symbols": "Components",

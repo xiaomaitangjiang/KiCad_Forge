@@ -22,11 +22,11 @@ export default defineConfig({
       input: {
         main: here('./index.html'),
         prototype: here('./prototype/index.html'),
-        'runtime/react': here('./src/runtime/react.js'),
-        'runtime/react-dom': here('./src/runtime/react-dom.js'),
-        'runtime/jsx-runtime': here('./src/runtime/jsx-runtime.js'),
-        'runtime/i18n': here('./src/runtime/i18n.js'),
-        'runtime/sdk': here('./src/runtime/sdk.js'),
+        'runtime/react': here('./src/runtime/react.ts'),
+        'runtime/react-dom': here('./src/runtime/react-dom.ts'),
+        'runtime/jsx-runtime': here('./src/runtime/jsx-runtime.ts'),
+        'runtime/i18n': here('./src/runtime/i18n.ts'),
+        'runtime/sdk': here('./src/runtime/sdk.ts'),
       },
       output: {
         entryFileNames: (chunk) =>

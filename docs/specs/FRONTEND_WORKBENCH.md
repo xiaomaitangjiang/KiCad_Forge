@@ -113,8 +113,8 @@
 
 ## 实现定位
 
-- 主题及容器样式：`webui/src/App.css`；页面与查询衔接：`webui/src/App.jsx`。
-- 工作台及恢复：`webui/src/workbench/Workbench.jsx`、`layout.js`、`useWorkbenchLayout.js`、`useCenterNavigation.js`、`CenterWorkspace.jsx`、`CenterGroups.jsx`。
-- 计数与列表：`webui/src/lib/desktopSession.js`、`hooks/useData.js`、`components/sidebar/SidebarNavigation.jsx`、`components/SymbolTable.jsx`。
-- 提交后读取与通用反馈：`webui/src/lib/editRefresh.js`、`lib/task-diagnostics.js`、`plugin-host/task-overview.js`、`workbench/BottomPanel.jsx`。
+- 主题及容器样式：`webui/src/App.css`；页面与查询衔接：`webui/src/App.tsx`。
+- 工作台及恢复：`webui/src/workbench/Workbench.tsx`、`layout.ts`、`useWorkbenchLayout.ts`、`useCenterNavigation.ts`、`CenterWorkspace.tsx`、`CenterGroups.tsx`。
+- 计数与列表：`webui/src/lib/desktopSession.ts`、`hooks/useData.ts`、`components/sidebar/SidebarNavigation.tsx`、`components/SymbolTable.tsx`。
+- 提交后读取与通用反馈：`webui/src/lib/editRefresh.ts`、`lib/task-diagnostics.ts`、`plugin-host/task-overview.ts`、`workbench/BottomPanel.tsx`。
 - 插件完整界面：`plugins/git_version/frontend/src/`、`plugins/lcsc_import/frontend/src/`；内置插件位置继续引用 WP，不在宿主中复制业务实现。

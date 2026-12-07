@@ -2,10 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import i18next from 'i18next'
-import { api, setLoadingCallback } from '../../src/api.js'
+import { api, setLoadingCallback } from '../../src/api.ts'
 import { committedRefreshOutcome, configFrom, emptySample, isMatchingReport, isMatchingSamplePreview, newMatchingEntry,
   parseMatchingRead, sameMatchingContent, sampleBody, validateMatchingDraft, matchingErrorMessage,
-  matchingMessage, translateMatchingMessage } from '../../src/lib/typeMatching.js'
+  matchingMessage, translateMatchingMessage } from '../../src/lib/typeMatching.ts'
 import { resolveMode, validateOutcome } from '../browser/run-lcsc-browser.mjs'
 
 const rule = { id: 'r1', field: 'reference', pattern: '^R', priority: 2147483647,

@@ -7,7 +7,7 @@ import {
   VIRTUAL_ROW_THRESHOLD,
   computeScrollOffsetForIndex,
   computeVirtualRange,
-} from '../../src/components/useVirtualRows.js'
+} from '../../src/components/useVirtualRows.ts'
 
 test('lists at or below threshold render all rows without virtualization', () => {
   for (const totalCount of [0, 1, 50, VIRTUAL_ROW_THRESHOLD]) {

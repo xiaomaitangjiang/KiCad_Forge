@@ -11,7 +11,7 @@ import {
   footprintIsAvailable, modelIsUsable, footprintView, modelView,
   footprintReasonKey, canReplaceFootprint, isProblemSymbol,
   FOOTPRINT_STATUSES, MODEL_STATUSES,
-} from '../../src/lib/footprintStatus.js'
+} from '../../src/lib/footprintStatus.ts'
 
 test('LCSC candidates and the host agree on availability and status labels', () => {
   for (const status of [...FOOTPRINT_STATUSES, 'unexpected', undefined]) {
