@@ -59,8 +59,9 @@ public:
     void load_component_types_json(const std::string& json);
 
     /// Ensure all current built-in component types exist in the loaded registry,
-    /// inserting missing built-ins before "Unknown" and persisting if bound.
-    /// Returns true if any missing built-in types were added.
+    /// inserting missing built-ins before "Unknown", retiring removed built-ins,
+    /// and persisting changes if bound.
+    /// Returns true if the registry was upgraded.
     bool ensure_builtin_component_types();
 
     // --- Component types ---

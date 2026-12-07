@@ -113,7 +113,8 @@ struct RowFacts
     bool unchanged = false;
 };
 
-RowFacts evaluate_row(const classifier::MatchingSnapshot& snapshot, const core::Symbol& symbol)
+RowFacts evaluate_row(const classifier::MatchingSnapshot& snapshot, const core::Symbol& symbol,
+                      classifier::RegexSession& regex)
 {
     RowFacts facts;
     facts.raw_type_id = symbol.component_type_id;
@@ -123,7 +124,7 @@ RowFacts evaluate_row(const classifier::MatchingSnapshot& snapshot, const core::
         facts.is_protected = true;
         return facts;   // 已知身份：跳过 regex，不伪造候选与依据
     }
-    facts.decision = snapshot.evaluate(facts.sample);
+    facts.decision = snapshot.evaluate(facts.sample, regex);
     if (facts.decision.matched())
     {
         facts.candidate_type_id = facts.decision.type_id;
@@ -263,11 +264,12 @@ util::Result<std::optional<ClassificationPlan>> scan_plan(
             result.write_reason = planned_write_reason(facts);
         }
     };
+    classifier::RegexSession regex;
     for (std::size_t i = 0; i < detail_rows.size(); ++i)
     {
         const auto& symbol = detail_rows[i].symbol;
         if (is_known_type(symbol.component_type_id))
-            fill_detail(i, evaluate_row(snapshot, symbol), symbol);
+            fill_detail(i, evaluate_row(snapshot, symbol, regex), symbol);
         else
             detail_indices.emplace(symbol.id(), i);
     }
@@ -290,7 +292,7 @@ util::Result<std::optional<ClassificationPlan>> scan_plan(
         for (const auto& row : rows)
         {
             const auto& symbol = row.symbol;
-            auto facts = evaluate_row(snapshot, symbol);
+            auto facts = evaluate_row(snapshot, symbol, regex);
             switch (facts.decision.status)
             {
                 case MatchStatus::Matched: ++counts.matched; break;
@@ -592,7 +594,8 @@ ClassificationService::classify_symbol(const std::string& symbol_id)
     }
 
     // 与批量同一条判定内核：known 先保护、不跑 regex；会话已释放才求值
-    const RowFacts facts = evaluate_row(*lease, symbol);
+    classifier::RegexSession regex;
+    const RowFacts facts = evaluate_row(*lease, symbol, regex);
 
     Result result;
     fill_result(facts, symbol, symbol_id, result);

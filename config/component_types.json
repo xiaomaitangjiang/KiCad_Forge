@@ -49,12 +49,6 @@
       "name": "JFET"
     },
     {
-      "color": "#5856D6",
-      "icon": "▦",
-      "id": "VoltageRegulator",
-      "name": "VoltageRegulator"
-    },
-    {
       "color": "#FF9500",
       "icon": "▷",
       "id": "OpAmp",
@@ -223,12 +217,6 @@
       "name": "Driver"
     },
     {
-      "color": "#007AFF",
-      "icon": "≍",
-      "id": "DataConverter",
-      "name": "DataConverter"
-    },
-    {
       "color": "#5856D6",
       "icon": "⏣",
       "id": "AnalogSwitch",
@@ -311,6 +299,78 @@
       "icon": "∑",
       "id": "Simulation",
       "name": "Simulation"
+    },
+    {
+      "color": "#AF52DE",
+      "icon": "⫼",
+      "id": "OPTO",
+      "name": "OPTO"
+    },
+    {
+      "color": "#FF9500",
+      "icon": "⚡",
+      "id": "ESD",
+      "name": "ESD"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "▦",
+      "id": "PWRMOD",
+      "name": "PWRMOD"
+    },
+    {
+      "color": "#34C759",
+      "icon": "◉",
+      "id": "POT",
+      "name": "POT"
+    },
+    {
+      "color": "#007AFF",
+      "icon": "⇢",
+      "id": "ADC",
+      "name": "ADC"
+    },
+    {
+      "color": "#007AFF",
+      "icon": "⇠",
+      "id": "DAC",
+      "name": "DAC"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↔",
+      "id": "LINREG",
+      "name": "LINREG"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↓",
+      "id": "LDO",
+      "name": "LDO"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↓",
+      "id": "BUCK",
+      "name": "BUCK"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↑",
+      "id": "BOOST",
+      "name": "BOOST"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↕",
+      "id": "BUCKBOOST",
+      "name": "BUCKBOOST"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "◇",
+      "id": "VREF",
+      "name": "VREF"
     },
     {
       "color": "#8E8E93",

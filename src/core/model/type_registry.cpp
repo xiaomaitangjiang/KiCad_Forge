@@ -16,14 +16,15 @@ namespace kforge::core {
 
 constexpr const char* kBuiltinComponentIds[] = {
     "Resistor", "Capacitor", "Inductor", "Diode", "LED", "Transistor", "MOSFET", "JFET",
-    "VoltageRegulator", "OpAmp", "Comparator", "LogicGate", "Microcontroller", "FPGA",
+    "OpAmp", "Comparator", "LogicGate", "Microcontroller", "FPGA",
     "Memory", "Connector", "Switch", "Fuse", "Crystal", "Oscillator", "Transformer",
     "Relay", "Jumper", "TestPoint", "MountingHole", "FerriteBead", "Varistor",
     "Thermistor", "Photodiode", "Phototransistor", "TRIAC", "SCR",
-    "PowerManagement", "Sensor", "Interface", "Isolator", "Driver", "DataConverter",
+    "PowerManagement", "Sensor", "Interface", "Isolator", "Driver",
     "AnalogSwitch", "AnalogIC", "RF", "Filter", "AudioVideo", "Display", "Timer",
     "Processor", "Motor", "Battery", "PowerSymbol", "Mechanical", "Graphic",
-    "Simulation", "Unknown",
+    "Simulation", "OPTO", "ESD", "PWRMOD", "POT", "ADC", "DAC", "LINREG", "LDO",
+    "BUCK", "BOOST", "BUCKBOOST", "VREF", "Unknown",
 };
 static_assert(std::size(kBuiltinComponentIds) ==
               static_cast<std::size_t>(ComponentType::Unknown) + 1);
@@ -60,7 +61,6 @@ static const char* DEFAULT_COMPONENT_TYPES = R"JSON({
     {"name":"Transistor","icon":"△","color":"#FF3B30"},
     {"name":"MOSFET","icon":"△","color":"#FF3B30"},
     {"name":"JFET","icon":"△","color":"#FF3B30"},
-    {"name":"VoltageRegulator","icon":"▦","color":"#5856D6"},
     {"name":"OpAmp","icon":"▷","color":"#FF9500"},
     {"name":"Comparator","icon":"≽","color":"#FF9500"},
     {"name":"LogicGate","icon":"⊡","color":"#5856D6"},
@@ -89,7 +89,6 @@ static const char* DEFAULT_COMPONENT_TYPES = R"JSON({
     {"id":"Interface","name":"Interface","icon":"⇄","color":"#5856D6"},
     {"id":"Isolator","name":"Isolator","icon":"⫼","color":"#AF52DE"},
     {"id":"Driver","name":"Driver","icon":"▶","color":"#FF9500"},
-    {"id":"DataConverter","name":"DataConverter","icon":"≍","color":"#007AFF"},
     {"id":"AnalogSwitch","name":"AnalogSwitch","icon":"⏣","color":"#5856D6"},
     {"id":"AnalogIC","name":"AnalogIC","icon":"∿","color":"#FF9500"},
     {"id":"RF","name":"RF","icon":"◈","color":"#AF52DE"},
@@ -104,6 +103,18 @@ static const char* DEFAULT_COMPONENT_TYPES = R"JSON({
     {"id":"Mechanical","name":"Mechanical","icon":"⬚","color":"#8E8E93"},
     {"id":"Graphic","name":"Graphic","icon":"✦","color":"#8E8E93"},
     {"id":"Simulation","name":"Simulation","icon":"∑","color":"#30B0C7"},
+    {"id":"OPTO","name":"OPTO","icon":"⫼","color":"#AF52DE"},
+    {"id":"ESD","name":"ESD","icon":"⚡","color":"#FF9500"},
+    {"id":"PWRMOD","name":"PWRMOD","icon":"▦","color":"#5856D6"},
+    {"id":"POT","name":"POT","icon":"◉","color":"#34C759"},
+    {"id":"ADC","name":"ADC","icon":"⇢","color":"#007AFF"},
+    {"id":"DAC","name":"DAC","icon":"⇠","color":"#007AFF"},
+    {"id":"LINREG","name":"LINREG","icon":"↔","color":"#5856D6"},
+    {"id":"LDO","name":"LDO","icon":"↓","color":"#5856D6"},
+    {"id":"BUCK","name":"BUCK","icon":"↓","color":"#5856D6"},
+    {"id":"BOOST","name":"BOOST","icon":"↑","color":"#5856D6"},
+    {"id":"BUCKBOOST","name":"BUCKBOOST","icon":"↕","color":"#5856D6"},
+    {"id":"VREF","name":"VREF","icon":"◇","color":"#5856D6"},
     {"id":"Unknown","name":"Unknown","icon":"○","color":"#8E8E93"}
   ]}
 )JSON";
@@ -410,10 +421,19 @@ bool TypeRegistry::ensure_builtin_component_types() {
         if (!comp_id_map_.contains(entry.id))
             missing.push_back(entry);
     }
-    if (missing.empty())
+    TypeStore candidate{component_types_, comp_id_map_, comp_name_map_};
+    const auto is_retired_type = [](std::string_view id) {
+        return id == "DataConverter" || id == "VoltageRegulator";
+    };
+    const auto previous_size = candidate.entries.size();
+    std::erase_if(candidate.entries, [&](const TypeEntry& entry) {
+        return is_retired_type(entry.id);
+    });
+    const bool changed = !missing.empty() || candidate.entries.size() != previous_size;
+
+    if (!changed)
         return false;
 
-    TypeStore candidate{component_types_, comp_id_map_, comp_name_map_};
     const std::string unknown_id = builtin_component_id(ComponentType::Unknown);
     auto insert_pos = std::find_if(candidate.entries.begin(), candidate.entries.end(),
                                    [&](const TypeEntry& e) { return e.id == unknown_id; });

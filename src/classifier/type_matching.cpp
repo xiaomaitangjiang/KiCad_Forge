@@ -25,6 +25,17 @@ util::Error invalid(std::string message)
     return util::Error::make<util::Error::Kind::ValidationError>(std::move(message));
 }
 
+/// 已移除的旧类别仍可能出现在用户编辑过的匹配配置里；载入时归并到现有的
+/// 通用类别，后续保存自然会写成新 ID。
+std::string current_type_id(std::string type_id)
+{
+    if (type_id == "DataConverter")
+        return "AnalogIC";
+    if (type_id == "VoltageRegulator")
+        return "PowerManagement";
+    return type_id;
+}
+
 // ---------------- 发布代次的两种固定拒绝 ----------------
 // 两者都是「这次请求失败」，不是「仓储状态变坏」：current/path/load_error 都不因此改变。
 
@@ -440,6 +451,12 @@ MatchingSnapshot::MatchingSnapshot(MatchingConfig config, std::vector<detail::Co
 
 Decision MatchingSnapshot::evaluate(const MatchSample& sample) const
 {
+    RegexSession session;
+    return evaluate(sample, session);
+}
+
+Decision MatchingSnapshot::evaluate(const MatchSample& sample, RegexSession& session) const
+{
     Decision decision;
 
     // 容量保护：任一个待匹配字段超长就整体拒绝，绝不截断后去匹配。
@@ -483,9 +500,8 @@ Decision MatchingSnapshot::evaluate(const MatchSample& sample) const
         return resolve_hits(std::move(exception_hits));
 
     // 2) enabled 正则：PCRE2 regex_search（用户要全文自己写 ^$），取最高数值 priority。
-    //    一次 evaluate 一个会话：callout 预算跨全部规则与全部起点累计；并发 evaluate
-    //    各自持有自己的会话，不共享计数、match context 或 match data。
-    RegexSession session;
+    // 同一样本的所有正则共享预算。跨样本仅复用当前线程的存储。
+    session.reset_budget();
     bool found = false;
     std::int32_t best_priority = kMinRulePriority;
     std::vector<MatchEvidence> rule_hits;
@@ -497,16 +513,7 @@ Decision MatchingSnapshot::evaluate(const MatchSample& sample) const
         const std::string* text = sample.field(rule.field);
         if (text == nullptr)
             continue;
-        RegexMatchResult result;
-        if (!session.valid())
-        {
-            result.outcome = RegexOutcome::EngineError;
-            result.error_message = "the PCRE2 match context is not available";
-        }
-        else
-        {
-            result = session.search(compiled.program, *text);
-        }
+        const auto result = session.search(compiled.program, *text);
         if (result.outcome == RegexOutcome::LimitExceeded)
             return evaluation_limit_decision(rule, result);
         if (result.outcome == RegexOutcome::EngineError)
@@ -617,7 +624,7 @@ util::Result<MatchingConfig> parse_matching_config_json(std::string_view json_te
         const auto type_id = require_string(item, "type_id", at + ".type_id");
         if (!type_id)
             return std::unexpected(type_id.error());
-        rule.type_id = *type_id;
+        rule.type_id = current_type_id(*type_id);
         config.rules.push_back(std::move(rule));
     }
 
@@ -652,7 +659,7 @@ util::Result<MatchingConfig> parse_matching_config_json(std::string_view json_te
         const auto type_id = require_string(item, "type_id", at + ".type_id");
         if (!type_id)
             return std::unexpected(type_id.error());
-        entry.type_id = *type_id;
+        entry.type_id = current_type_id(*type_id);
         config.exceptions.push_back(std::move(entry));
     }
 

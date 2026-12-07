@@ -201,6 +201,7 @@ public:
     /// 匹配一次。顺序固定：先精确特例（区分大小写，任一命中就不再评估正则），
     /// 再看 enabled 正则（regex_search，取最高数值 priority）。
     Decision evaluate(const MatchSample& sample) const;
+    Decision evaluate(const MatchSample& sample, RegexSession& session) const;
 
     /// 配置里引用到的全部 type_id（含 disabled 条目），升序去重 —— 类型删除前查询用。
     const std::vector<std::string>& referenced_type_ids() const { return referenced_type_ids_; }
