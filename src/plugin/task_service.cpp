@@ -1,6 +1,8 @@
 // Phase 4 task service implementation. See task_service.h and
 // docs/PLUGINIZATION_PLAN.md §4 for the cancellation / commit arbitration rules.
 #include "plugin/task_service.h"
+#include "util/stacktrace.h"
+#include <cpptrace/from_current.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -60,6 +62,8 @@ std::string plugin_enabled_key(const std::string& plugin_id)
 struct TaskService::Task
 {
     TaskRecord record;
+    std::optional<nlohmann::json> result;
+    std::size_t result_bytes{};
     std::atomic<bool> cancel_flag{false};
     std::atomic<bool> uncertain_hint{false};
     std::atomic<int> revision{0};
@@ -255,7 +259,7 @@ bool TaskService::persist_enabled(const std::string& plugin_id, bool enabled)
 
 SubmitReply TaskService::submit(const std::string& plugin_id, const std::string& action,
                                 bool cancelable, Runner runner,
-                                std::optional<std::string> client_request_id)
+                                std::optional<std::string> client_request_id, bool short_read_result)
 {
     SubmitReply reply;
     if (!runner)
@@ -315,6 +319,7 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
         task->record.state = TaskState::Queued;
         task->record.phase = TaskPhase::Queued;
         task->record.cancelable = cancelable;
+        task->record.short_read_result = short_read_result;
         task->record.revision = state.revision;
         task->revision.store(state.revision, std::memory_order_relaxed);
         task->record.created_at_ms = now_ms();
@@ -349,6 +354,9 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
         {
             auto body = [this, task, runner = std::move(runner)]() mutable
             {
+#ifndef _WIN32
+                util::install_thread_altstack();
+#endif
                 run_task(task, std::move(runner));
                 // Publish only after run_task and its runner captures have been
                 // destroyed; a reaper can now join without blocking task logic.
@@ -427,20 +435,17 @@ void TaskService::run_task(std::shared_ptr<Task> task, Runner runner)
     Context context(this, task);
     util::Result<nlohmann::json> result =
         std::unexpected(util::Error::make<util::Error::Kind::PluginError>("Task did not run"));
-    try
-    {
+    cpptrace::try_catch([&] {
         result = runner(context);
-    }
-    catch (const std::exception& error)
-    {
+    }, [&](const std::exception& error) {
+        util::report_current_exception();
         result = std::unexpected(util::Error::make<util::Error::Kind::PluginError>(
             std::string("Task runner threw: ") + error.what()));
-    }
-    catch (...)
-    {
+    }, [&] {
+        util::report_current_exception();
         result = std::unexpected(util::Error::make<util::Error::Kind::PluginError>(
             "Task runner threw an unknown exception"));
-    }
+    });
 
     if (result)
     {
@@ -470,6 +475,8 @@ void TaskService::run_task(std::shared_ptr<Task> task, Runner runner)
 void TaskService::finish(const std::shared_ptr<Task>& task, TaskState outcome,
                          std::optional<nlohmann::json> result, std::string error, bool uncertain)
 {
+    const auto bytes = task->record.short_read_result && result ?
+        result->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).size() : 0;
     TaskUpdate update;
     {
         std::lock_guard lock(mutex_);
@@ -479,7 +486,9 @@ void TaskService::finish(const std::shared_ptr<Task>& task, TaskState outcome,
         // cancelled terminal is published only here, after the runner stopped.
         task->record.state =
             task->record.cancel_requested ? TaskState::Cancelled : outcome;
-        task->record.result = std::move(result);
+        task->result = std::move(result);
+        task->result_bytes = bytes;
+        short_result_bytes_ += bytes;
         task->record.error = std::move(error);
         task->record.uncertain = task->record.state == TaskState::Failed && uncertain;
         task->record.finished_at_ms = now_ms();
@@ -497,6 +506,7 @@ void TaskService::finish(const std::shared_ptr<Task>& task, TaskState outcome,
         }
         ++terminal_count_;
         evict_terminal_locked();
+        evict_short_results_locked();
     }
     finished_cv_.notify_all();
     notify_update(update);
@@ -521,8 +531,29 @@ void TaskService::evict_terminal_locked()
         }
         if (oldest == tasks_.end())
             break;  // only running tasks left — never evict them
+        short_result_bytes_ -= oldest->second->result_bytes;
         tasks_.erase(oldest);
         --terminal_count_;
+    }
+}
+
+void TaskService::evict_short_results_locked()
+{
+    while (short_result_bytes_ > limits_.max_short_result_bytes)
+    {
+        Task* oldest = nullptr;
+        for (const auto& [id, task] : tasks_)
+        {
+            if (!task->result_bytes) continue;
+            if (!oldest || std::pair(task->record.finished_at_ms, task->sequence) <
+                           std::pair(oldest->record.finished_at_ms, oldest->sequence))
+                oldest = task.get();
+        }
+        if (!oldest) break;
+        short_result_bytes_ -= oldest->result_bytes;
+        oldest->result_bytes = 0;
+        oldest->result.reset();
+        oldest->record.result_expired = true;
     }
 }
 
@@ -564,9 +595,13 @@ void TaskService::set_task_uncertain(const std::shared_ptr<Task>& task, bool unc
     task->record.uncertain = uncertain;
 }
 
-TaskRecord TaskService::snapshot_locked(const Task& task) const
+TaskRecord TaskService::snapshot_locked(const Task& task, bool summary) const
 {
     TaskRecord record = task.record;
+    if (summary && record.short_read_result)
+        record.result_omitted = task.result.has_value();
+    else
+        record.result = task.result;
     return record;
 }
 
@@ -587,7 +622,7 @@ std::vector<TaskRecord> TaskService::list_for_plugin(const std::string& plugin_i
     {
         if (task->record.plugin_id != plugin_id)
             continue;
-        found.emplace_back(task->sequence, snapshot_locked(*task));
+        found.emplace_back(task->sequence, snapshot_locked(*task, true));
     }
     std::sort(found.begin(), found.end(),
               [](const auto& left, const auto& right) { return left.first > right.first; });
@@ -609,7 +644,7 @@ CancelReply TaskService::cancel(const std::string& task_id)
         return reply;
     }
     auto& task = *it->second;
-    reply.task = snapshot_locked(task);
+    reply.task = snapshot_locked(task, true);
     if (task_state_is_terminal(task.record.state))
     {
         reply.status = CancelStatus::Terminal;

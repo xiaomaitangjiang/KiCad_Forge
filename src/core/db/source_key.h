@@ -6,9 +6,19 @@
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace kforge::storage
 {
+
+/// 按 UTF-8 字节构造路径，避免 Windows 上窄串 std::filesystem::path 按 ANSI 代码页误解码。
+inline std::filesystem::path path_from_utf8(std::string_view utf8)
+{
+    if (utf8.empty())
+        return {};
+    const auto* bytes = reinterpret_cast<const char8_t*>(utf8.data());
+    return std::filesystem::path(std::u8string_view(bytes, utf8.size()));
+}
 
 /// 规范路径。Windows 上按 ASCII 折叠大小写：逐字节对 UTF-8 调 tolower 会破坏
 /// 非 ASCII 字节，这里只折 A-Z，其余字节原样保留。
@@ -21,7 +31,8 @@ inline std::string source_key(const std::filesystem::path& path)
     auto canonical = std::filesystem::weakly_canonical(path, error);
     if (error)
         return {};
-    auto text = canonical.generic_string();
+    const auto u8 = canonical.generic_u8string();
+    std::string text(reinterpret_cast<const char*>(u8.data()), u8.size());
 #ifdef _WIN32
     for (char& c : text)
     {
@@ -30,6 +41,43 @@ inline std::string source_key(const std::filesystem::path& path)
     }
 #endif
     return text;
+}
+
+/// 判定路径是否位于官方 KiCad 目录（<任意>/share/kicad/...）：
+/// 先走 weakly_canonical，若路径尚未挂载或失败则退回 lexically_normal()，再按连续路径组件 share + kicad 匹配。
+inline bool is_official_kicad_path(const std::filesystem::path& path)
+{
+    if (path.empty())
+        return false;
+    std::string norm = source_key(path);
+    if (norm.empty())
+    {
+        const auto u8 = path.lexically_normal().generic_u8string();
+        norm.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+#ifdef _WIN32
+        for (char& c : norm)
+        {
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        }
+#endif
+    }
+    bool prev_share = false;
+    for (const auto& component : path_from_utf8(norm))
+    {
+        const auto u8 = component.generic_u8string();
+        const std::string comp(reinterpret_cast<const char*>(u8.data()), u8.size());
+        if (prev_share && comp == "kicad")
+            return true;
+        prev_share = (comp == "share");
+    }
+    return false;
+}
+
+/// is_official_kicad_path 的 UTF-8 字符串便捷入口。
+inline bool is_official_kicad_utf8(std::string_view utf8_path)
+{
+    return !utf8_path.empty() && is_official_kicad_path(path_from_utf8(utf8_path));
 }
 
 /// 已落盘来源的身份键；文件不存在则返回空串 —— 未落盘的虚拟记录保持 NULL，

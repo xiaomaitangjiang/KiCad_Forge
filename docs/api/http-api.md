@@ -152,7 +152,7 @@ UUID 是否非空或来源键是否非空。
 | `component_library_id` / `type_id` | 空 | 按元件库包 UUID 和已登记类型 ID 与其他条件取交集 |
 | `issue_only` | `0` | 为真时只保留封装或 3D 模型不可用的符号，按请求检查磁盘 |
 | `limit` / `offset` | `100` / `0` | `limit` 为 1–500，`offset` 为非负整数。超出结果集时页为空，`total` 仍为真实结果数 |
-| `include_facets` | `0` | 为真时返回统计。工作区分母按 `q + library + component_library_id`，侧栏类型计数按 `q + library` |
+| `include_facets` | `0` | 为真时返回统计。工作区分母按 `q + library + component_library_id`，`type_counts` 按 `q + library`，`workspace_type_counts` 按 `q + library + component_library_id` |
 | `locate_id` | 空 | 返回当前筛选下从 0 开始的 `located_index`，并将偏移对齐到目标所在页。目标不可见或未提供时索引为 `null`，保留请求偏移 |
 | `fields=ids` | 省略，返回行摘要 | 返回相同次序的 `ids` 字段。未启用 `issue_only` 时跳过封装和模型检查 |
 
@@ -167,7 +167,7 @@ UUID 是否非空或来源键是否非空。
   "located_index": null,
   "instance_id": "32-character-process-id",
   "data_revision": 42,
-  "facets": {"workspace_total": 0, "type_counts": []}
+  "facets": {"workspace_total": 0, "type_counts": [], "workspace_type_counts": []}
 }
 ```
 

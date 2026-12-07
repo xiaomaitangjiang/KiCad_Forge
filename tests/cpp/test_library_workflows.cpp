@@ -642,6 +642,87 @@ TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE unchanged correct imported relationsh
     CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
 }
 
+TEST_CASE_FIXTURE(LibraryFixture, "clean link reconciliation skips relationship reads and retries after direct changes")
+{
+    const auto sym = symbol();
+    const auto fp = footprint_in("Pkg.pretty", "Old", true, true);
+    auto run = [&](bool force = false) {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store, force);
+        return pipe | services::execute;
+    };
+    REQUIRE(run().ok());
+    REQUIRE(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+    auto deny_link_reads = [&] {
+        auto session = db->session();
+        sqlite3_set_authorizer(session.handle(),
+            [](void*, int action, const char* table, const char*, const char*, const char*) {
+                return action == SQLITE_READ && table && std::string_view(table) == "symbol_footprint_links"
+                           ? SQLITE_DENY : SQLITE_OK;
+            }, nullptr);
+    };
+    auto allow_reads = [&] {
+        auto session = db->session();
+        sqlite3_set_authorizer(session.handle(), nullptr, nullptr);
+    };
+    deny_link_reads();
+    auto clean = run();
+    allow_reads();
+    CHECK(clean.ok());
+
+    deny_link_reads();
+    auto forced = run(true);
+    allow_reads();
+    REQUIRE_FALSE(forced.ok());
+    CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state") == 1);
+    REQUIRE(run().ok());
+    CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state") == 0);
+
+    REQUIRE(db->execute("DELETE FROM symbol_footprint_links").has_value());
+    deny_link_reads();
+    auto failed = run();
+    allow_reads();
+    CHECK_FALSE(failed.ok());
+    db.reset();
+    auto reopened = storage::Database::open(temp.path() / "test.db");
+    REQUIRE(reopened.has_value());
+    db = std::move(*reopened);
+    REQUIRE(run().ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "reconciliation notices a returning legacy file and late candidate writes")
+{
+    symbol();
+    auto candidate = footprint_in("Pkg.pretty", "Old", true, false);
+    auto run = [&] {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::execute;
+    };
+    REQUIRE(run().ok());
+    const auto path = fs::path(candidate.library_path());
+    const auto bytes = read(path);
+    fs::remove(path);
+    REQUIRE(run().ok());
+    REQUIRE(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 0);
+    write(path, bytes);
+    REQUIRE(run().ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+
+    auto writer = storage::Database::open(temp.path() / "test.db");
+    REQUIRE(writer.has_value());
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    bool changed = false;
+    pipe | services::progress{[&](const std::string& phase, int, int) {
+        if (phase == "linking")
+            changed = (*writer)->execute("UPDATE footprints SET name='Renamed'").has_value();
+    }};
+    auto result = pipe | services::execute;
+    REQUIRE(changed);
+    REQUIRE(result.ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 0);
+    CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state") == 0);
+}
+
 TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE cancelled footprint parse does not start every source")
 {
     const auto directory = temp.path() / "Bounded.pretty";
@@ -1018,17 +1099,102 @@ TEST_CASE_FIXTURE(LibraryFixture, "source mutation rolls the file back when the 
     CHECK(read(target) == "original");           // 文件回到原状
     CHECK(count_rows(*db, "file_mutations") == 0);  // 日志不留残渣
 
-    // 业务成功：文件替换 + 日志转 applied
-    auto ok = [](storage::DbSession&) -> util::Result<void> { return {}; };
-    REQUIRE(mutations.apply({io::FileChange{.path = target,
-                                            .content = "changed",
-                                            .expected_digest = io::content_digest("original")}},
-                            ok)
-                .has_value());
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "committed source mutations finalize or leave a retryable applied record")
+{
+    const auto target = temp.path() / "symbols" / "finalize.kicad_sym";
+    write(target, "original");
+    {
+        auto session = db->session();
+        core::LibraryMeta meta;
+        meta.name = "finalize";
+        meta.file_path = target;
+        REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+    }
+
+    io::SourceMutationService mutations(*db);
+    bool deferred = false;
+    bool block_artifact_cleanup = false;
+    SUBCASE("clean success cannot conflict with later edits") {}
+    SUBCASE("failed log deletion can be retried after artifacts are gone")
+    {
+        REQUIRE(db->execute("CREATE TRIGGER block_finalize BEFORE DELETE ON file_mutations "
+            "WHEN OLD.state='applied' BEGIN SELECT RAISE(ABORT, 'blocked finalize'); END;").has_value());
+        deferred = true;
+    }
+    SUBCASE("artifact cleanup failure leaves a committed change and journal")
+    {
+        deferred = true;
+        block_artifact_cleanup = true;
+    }
+    SUBCASE("failure to mark the journal applied rolls back business data and the file")
+    {
+        REQUIRE(db->execute("CREATE TRIGGER block_applied BEFORE UPDATE OF state ON file_mutations "
+            "WHEN NEW.state='applied' BEGIN SELECT RAISE(ABORT, 'blocked applied transition'); END;").has_value());
+        auto failed = mutations.apply({io::FileChange{.path = target, .content = "changed",
+            .expected_digest = io::content_digest("original")}}, [&](storage::DbSession& session) -> util::Result<void> {
+            core::LibraryMeta written;
+            written.name = "rolled-back-business-library";
+            written.file_path = target.parent_path() / "rolled-back.kicad_sym";
+            auto result = storage::LibraryRepository(session).insert(written);
+            if (!result) return std::unexpected(result.error());
+            return {};
+        });
+        CHECK_FALSE(failed.has_value());
+        CHECK(read(target) == "original");
+        CHECK(count_rows(*db, "libraries") == 1);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        return;
+    }
+    fs::path blocked;
+    REQUIRE(mutations.apply({io::FileChange{.path = target, .content = "changed",
+        .expected_digest = io::content_digest("original")}},
+        [&](storage::DbSession&) -> util::Result<void> {
+            if (block_artifact_cleanup)
+            {
+                for (const auto& entry : fs::directory_iterator(target.parent_path()))
+                {
+                    if (entry.path().extension() == ".bak")
+                    {
+                        blocked = entry.path();
+                        break;
+                    }
+                }
+                REQUIRE_FALSE(blocked.empty());
+                REQUIRE(fs::remove(blocked));
+                REQUIRE(fs::create_directory(blocked));
+            }
+            return {};
+        }).has_value());
     CHECK(read(target) == "changed");
-    CHECK(count_rows(*db, "file_mutations") == 1);
-    // 备份/临时文件都清理干净
-    CHECK_FALSE(fs::exists(fs::path(target.string() + ".bak")));
+    CHECK(count_rows(*db, "file_mutations") == (deferred ? 1 : 0));
+    for (const auto& entry : fs::directory_iterator(target.parent_path()))
+    {
+        CHECK((entry.path().extension() != ".bak" || entry.path() == blocked));
+        CHECK(entry.path().extension() != ".tmp");
+    }
+    if (deferred)
+    {
+        if (block_artifact_cleanup)
+        {
+            CHECK(mutations.recover().conflicts == 1);
+            CHECK(count_rows(*db, "file_mutations") == 1);
+            REQUIRE(fs::remove(blocked));
+        }
+        else
+        {
+            REQUIRE(db->execute("DROP TRIGGER block_finalize").has_value());
+        }
+        CHECK(mutations.recover().finalized == 1);
+    }
+    write(target, "later user edit");
+    for (int restart = 0; restart < 2; ++restart)
+    {
+        CHECK(mutations.recover().conflicts == 0);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        CHECK(read(target) == "later user edit");
+    }
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "source mutation refuses to overwrite an externally edited file")
@@ -7062,10 +7228,8 @@ TEST_CASE_FIXTURE(LibraryFixture, "LCSC01 a failed commit restores the file and 
     CHECK(count_rows(*db, "symbols") == 1);
     CHECK(count_rows(*db, "import_sources") == 1);
     CHECK(count_rows(*db, "import_operations") == 1);
-    // 失败那次变更自己的日志必须撤掉；剩下的 1 条是首次成功导入留下的 applied
-    // 记录（既有语义：applied 行由 recover() 收尾，见 source mutation 回归）。
-    // 关键断言：不能留下任何 prepared（未决）行。
-    CHECK(count_rows(*db, "file_mutations") == 1);
+    // 首次导入已结案，失败的操作也已移除 prepared 记录。
+    CHECK(count_rows(*db, "file_mutations") == 0);
     CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM file_mutations WHERE state='prepared'") ==
           0);
     CHECK_FALSE(fs::exists(sym_dir / "LCSC.pretty"));
@@ -7115,8 +7279,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "LCSC01 component library mode propagates sour
     CHECK(count_rows(*db, "symbols") == 1);
     CHECK(count_rows(*db, "import_sources") == 1);
     CHECK(count_rows(*db, "import_operations") == 1);
-    // 同 -F：只剩首次成功导入的 applied 行，不能留 prepared 未决行
-    CHECK(count_rows(*db, "file_mutations") == 1);
+    CHECK(count_rows(*db, "file_mutations") == 0);
     CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM file_mutations WHERE state='prepared'") ==
           0);
     CHECK(fs::exists(fp_dir / "LCSC.pretty" / "STUBFP.kicad_mod"));
@@ -11556,19 +11719,22 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable see
 
     // 种子就是分发的那份可编辑分类规则：没有任何私有隐藏映射
     const std::vector<std::string> expected_types = {
-        "AnalogIC",        "AnalogSwitch",  "AudioVideo",      "Battery",
-        "Capacitor",       "Comparator",    "Connector",       "Crystal",
-        "DataConverter",   "Diode",         "Display",         "Driver",
-        "FPGA",            "FerriteBead",   "Filter",          "Fuse",
-        "Graphic",         "Inductor",      "Interface",       "Isolator",
-        "JFET",            "Jumper",        "LED",             "LogicGate",
-        "MOSFET",          "Mechanical",    "Memory",          "Microcontroller",
-        "Motor",           "MountingHole",  "OpAmp",           "Oscillator",
-        "Photodiode",      "Phototransistor","PowerManagement","PowerSymbol",
-        "Processor",       "RF",            "Relay",           "Resistor",
-        "SCR",             "Sensor",        "Simulation",      "Switch",
-        "TRIAC",           "TestPoint",     "Thermistor",      "Timer",
-        "Transformer",     "Transistor",    "Varistor",        "VoltageRegulator"};
+        "ADC",             "AnalogIC",       "AnalogSwitch",   "AudioVideo",
+        "BOOST",           "BUCK",           "BUCKBOOST",      "Battery",
+        "Capacitor",       "Comparator",     "Connector",      "Crystal",
+        "DAC",             "Diode",          "Display",
+        "Driver",          "ESD",            "FPGA",           "FerriteBead",
+        "Filter",          "Fuse",           "Graphic",       "Inductor",
+        "Interface",       "Isolator",       "JFET",           "Jumper",
+        "LDO",             "LED",            "LINREG",        "LogicGate",
+        "MOSFET",          "Mechanical",     "Memory",        "Microcontroller",
+        "Motor",           "MountingHole",   "OPTO",          "OpAmp",
+        "Oscillator",      "POT",            "PWRMOD",        "Photodiode",
+        "Phototransistor", "PowerManagement","PowerSymbol",    "Processor",
+        "RF",              "Relay",          "Resistor",      "SCR",
+        "Sensor",          "Simulation",     "Switch",        "TRIAC",
+        "TestPoint",       "Thermistor",     "Timer",         "Transformer",
+        "Transistor",      "VREF",           "Varistor"};
     CHECK(snapshot->referenced_type_ids() == expected_types);
 
     auto classify = [&](const std::string& reference)
@@ -11588,7 +11754,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable see
     CHECK(classify("FB1").type_id == "FerriteBead");
     CHECK(classify("JP1").type_id == "Jumper");
     CHECK(classify("TP1").type_id == "TestPoint");
-    CHECK(classify("VR3").type_id == "VoltageRegulator");
+    CHECK(classify("VR3").type_id == "PowerManagement");
     CHECK(classify("Q1").type_id == "Transistor");
     CHECK(classify("J1").type_id == "Connector");
     CHECK(classify("X1").type_id == "Crystal");
@@ -12500,6 +12666,27 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A the work budget cuts off a catastrophic pa
     CHECK(snapshot->evaluate(plain).type_id == "Resistor");
     // 重复求值互不影响：计数按次重置，再一次同样的恶例仍然确定地超限
     CHECK(snapshot->evaluate(heavy).status == MatchStatus::EvaluationLimit);
+    classifier::RegexSession reused;
+    for (const auto* sample : {&heavy, &light, &normal, &plain, &heavy})
+    {
+        const auto expected = snapshot->evaluate(*sample);
+        const auto actual = snapshot->evaluate(*sample, reused);
+        CHECK(actual.status == expected.status);
+        CHECK(actual.type_id == expected.type_id);
+        CHECK(actual.reason == expected.reason);
+        REQUIRE(actual.evidence.size() == expected.evidence.size());
+        for (std::size_t i = 0; i < actual.evidence.size(); ++i)
+        {
+            const auto& got = actual.evidence[i];
+            const auto& want = expected.evidence[i];
+            CHECK(got.source == want.source);
+            CHECK(got.id == want.id);
+            CHECK(got.field == want.field);
+            CHECK(got.text == want.text);
+            CHECK(got.priority == want.priority);
+            CHECK(got.type_id == want.type_id);
+        }
+    }
 }
 
 TEST_CASE_FIXTURE(U04AFixture, "U04-A the work budget accumulates over start positions and rules")
@@ -12776,7 +12963,9 @@ TEST_CASE_FIXTURE(U04AFixture, "Distributed matching seed loads through the stor
         CAPTURE(rule.id);
         CHECK((rule.field == classifier::MatchField::Reference ||
                rule.field == classifier::MatchField::Description ||
-               rule.field == classifier::MatchField::Keywords));
+               rule.field == classifier::MatchField::Keywords ||
+               rule.field == classifier::MatchField::Name ||
+               rule.field == classifier::MatchField::Model));
     }
     MatchSample sample;
     sample.reference = "R?";
@@ -20005,6 +20194,84 @@ TEST_CASE_FIXTURE(LibraryFixture, "import progress cancellation stops before sou
     CHECK(u04b1_imported_files(*db) == 0);
 }
 
+TEST_CASE_FIXTURE(LibraryFixture, "import retries sources removed after parsing without consuming a snapshot")
+{
+    fs::path source;
+    std::string phase;
+    SUBCASE("symbol library")
+    {
+        source = file;
+        phase = "symbols_parse";
+    }
+    SUBCASE("footprint")
+    {
+        source = temp.path() / "Pkg.pretty" / "X.kicad_mod";
+        write(source, "(footprint X)");
+        phase = "footprints_parse";
+    }
+    const auto bytes = read(source);
+    auto run = [&](bool remove) {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        pipe | services::progress{[&](const std::string& current, int completed, int) {
+            if (remove && current == phase && completed == 1) fs::remove(source);
+        }};
+        if (phase == "symbols_parse") pipe | services::symbols_from{source.string(), ""};
+        else pipe | services::footprints_from{source.parent_path().string()};
+        return pipe | services::execute;
+    };
+    auto failed = run(true);
+    CHECK_FALSE(failed.ok());
+    CHECK(u04b1_imported_files(*db) == 0);
+    CHECK(count_rows(*db, "symbols") == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+    write(source, bytes);
+    REQUIRE(run(false).ok());
+    CHECK(u04b1_imported_files(*db) == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "changed footprint bytes cannot consume the replacement file timestamp")
+{
+    const auto dir = temp.path() / "Replaced.pretty";
+    const auto path = dir / "One.kicad_mod";
+    write(path, "(footprint One)");
+    const auto stamp = fs::last_write_time(path);
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int completed, int) {
+        if (phase == "footprints_parse" && completed == 1)
+        {
+            std::ofstream replacement(path, std::ios::binary);
+            replacement << "(footprint Two)";
+            replacement.close();
+            fs::last_write_time(path, stamp + std::chrono::seconds(2));
+        }
+    }};
+    auto stale = pipe | services::footprints_from{dir.string()} | services::execute;
+    CHECK_FALSE(stale.ok());
+    CHECK(stale.failed_files == 1);
+    CHECK(u04b1_imported_files(*db) == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+    services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+    REQUIRE((retry | services::footprints_from{dir.string()} | services::execute).ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='Two'") == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "cancelling after the first footprint write rolls back the uncommitted batch")
+{
+    auto dir = temp.path() / "Cancel.pretty";
+    write(dir / "One.kicad_mod", "(footprint One)");
+    write(dir / "Two.kicad_mod", "(footprint Two)");
+    std::atomic<bool> cancel = false;
+    services::ImportPipeline pipe(*db, &cancel, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int completed, int) {
+        if (phase == "footprints" && completed == 1) cancel = true;
+    }};
+    auto result = pipe | services::footprints_from{dir.string()} | services::execute;
+    REQUIRE(cancel.load());
+    CHECK(result.footprints == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+    CHECK(u04b1_imported_files(*db) == 0);
+}
+
 TEST_CASE_FIXTURE(LibraryFixture, "import progress synchronous snapshots remain readable while database is busy")
 {
     group();
@@ -20301,13 +20568,13 @@ TEST_CASE_FIXTURE(U04AFixture,
     CHECK_FALSE(api::type_matching_detail::sample({{"keywords", nullptr}}).has_value());
 }
 
-TEST_CASE("U04 TypeRegistry::ensure_builtin_component_types upgrades legacy 33-type files while load remains strict")
+TEST_CASE("U04 TypeRegistry::ensure_builtin_component_types adds the current built-ins while load remains strict")
 {
     RegistrySnapshot registry_restore;
     test_support::TempDirectory temp;
     const fs::path types_file = temp.path() / "component_types.json";
 
-    // Legacy 32 built-ins up to SCR + one user custom type + Unknown (missing the 20 new built-ins)
+    // Legacy built-ins through SCR + one user custom type + Unknown.
     nlohmann::json legacy_types = nlohmann::json::array();
     for (int idx = 0; idx <= static_cast<int>(core::ComponentType::SCR); ++idx)
     {
@@ -20321,23 +20588,87 @@ TEST_CASE("U04 TypeRegistry::ensure_builtin_component_types upgrades legacy 33-t
 
     auto& reg = core::TypeRegistry::instance();
     REQUIRE(reg.load_component_types(types_file.string()));
-    CHECK(reg.component_types().size() == 34);
+    CHECK(reg.component_types().size() == 33);
     CHECK(reg.find_component("Microcontroller").has_value());
     CHECK_FALSE(reg.find_component("PowerManagement").has_value());
 
     CHECK(reg.ensure_builtin_component_types());
     CHECK_FALSE(reg.ensure_builtin_component_types());
-    CHECK(reg.component_types().size() == 54);  // 53 built-ins + custom:legacy
+    CHECK(reg.component_types().size() == 64);  // 63 current built-ins + custom:legacy
     CHECK(reg.find_component("PowerManagement").has_value());
     CHECK(reg.find_component("Simulation").has_value());
+    CHECK(reg.find_component("OPTO").has_value());
+    CHECK(reg.find_component("ADC").has_value());
+    CHECK(reg.find_component("BUCKBOOST").has_value());
     CHECK(reg.find_component("custom:legacy").has_value());
     CHECK(reg.component_types().back().id == "Unknown");
 
     // Reload persisted file directly to confirm ensure_builtin_component_types wrote it out
     core::TypeRegistry::instance().load_component_types_json(R"({"types":[]})");
     REQUIRE(reg.load_component_types(types_file.string()));
-    CHECK(reg.component_types().size() == 54);
+    CHECK(reg.component_types().size() == 64);
     CHECK(reg.find_component("PowerManagement").has_value());
+}
+
+TEST_CASE("TypeRegistry retires DataConverter and VoltageRegulator entries during builtin upgrade")
+{
+    RegistrySnapshot registry_restore;
+    struct WorkspaceTempDirectory
+    {
+        fs::path path;
+        ~WorkspaceTempDirectory()
+        {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    };
+    const fs::path temp_root = fs::path(KFORGE_TEST_PROJECT_ROOT) / "build" / "type-registry-migration-tests";
+    fs::create_directories(temp_root);
+    WorkspaceTempDirectory temp{temp_root / std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count())};
+    REQUIRE(fs::create_directory(temp.path));
+    const fs::path types_file = temp.path / "component_types.json";
+    nlohmann::json types = nlohmann::json::array();
+    for (int idx = 0; idx <= static_cast<int>(core::ComponentType::Simulation); ++idx)
+    {
+        const std::string id = core::builtin_component_id(static_cast<core::ComponentType>(idx));
+        types.push_back({{"id", id}, {"name", id}, {"icon", "o"}, {"color", "#8E8E93"}});
+    }
+    // Historical built-in IDs are accepted from the old file so the upgrade can remove them.
+    types.push_back({{"id", "DataConverter"}, {"name", "CONV"}, {"icon", "d"}, {"color", "#112233"}});
+    types.push_back({{"id", "VoltageRegulator"}, {"name", "VREG"}, {"icon", "v"}, {"color", "#445566"}});
+    types.push_back({{"id", "custom:legacy"}, {"name", "Legacy Custom"},
+                     {"icon", "*"}, {"color", "#123456"}});
+    types.push_back({{"id", "Unknown"}, {"name", "Unknown"}, {"icon", "○"},
+                     {"color", "#8E8E93"}});
+    write(types_file, nlohmann::json{{"types", types}}.dump(2));
+
+    auto& registry = core::TypeRegistry::instance();
+    REQUIRE(registry.load_component_types(types_file.string()));
+    REQUIRE(registry.ensure_builtin_component_types());
+    const auto custom = registry.find_component("custom:legacy");
+    REQUIRE(custom.has_value());
+    CHECK_FALSE(registry.find_component("DataConverter").has_value());
+    CHECK_FALSE(registry.find_component("VoltageRegulator").has_value());
+    CHECK_FALSE(core::is_builtin_component_id("DataConverter"));
+    CHECK_FALSE(core::is_builtin_component_id("VoltageRegulator"));
+    CHECK(registry.component_types().size() == 64);
+    CHECK(registry.find_component("AnalogIC").has_value());
+    CHECK(registry.find_component("PowerManagement").has_value());
+    CHECK(custom->name == "Legacy Custom");
+
+    const auto persisted = nlohmann::json::parse(read(types_file));
+    const auto has_id = [&](std::string_view id) {
+        for (const auto& entry : persisted.at("types"))
+            if (entry.at("id") == id) return true;
+        return false;
+    };
+    CHECK_FALSE(has_id("DataConverter"));
+    CHECK_FALSE(has_id("VoltageRegulator"));
+    CHECK(has_id("AnalogIC"));
+    CHECK(has_id("PowerManagement"));
+    CHECK(has_id("custom:legacy"));
+    CHECK_FALSE(registry.ensure_builtin_component_types());
 }
 
 TEST_CASE_FIXTURE(LibraryFixture,
@@ -20358,7 +20689,18 @@ TEST_CASE_FIXTURE(LibraryFixture,
     const SampleExpectation cases[] = {
         {"STM32F405RGTx", "U", "ARM Cortex-M4 MCU, 1MB Flash, 192KB RAM, LQFP-64", "ARM Cortex-M4 STM32F4 STM32", "Microcontroller"},
         {"NE555P", "U", "Precision Timers, 555 compatible, PDIP-8", "single timer 555", "Timer"},
-        {"ADS1115IDGS", "U", "Ultra-Small, Low-Power, I2C-Compatible, 860-SPS, 16-Bit ADC, VSSOP-10", "ADC 16bit I2C", "DataConverter"},
+        {"ADS1115IDGS", "U", "Ultra-Small, Low-Power, I2C-Compatible, 860-SPS, 16-Bit ADC, VSSOP-10", "ADC 16bit I2C", "ADC"},
+        {"DAC81416RHAR", "U", "16-Bit, Quad-Channel, SPI-Interface DAC", "DAC, voltage output", "DAC"},
+        {"PC817A", "U", "Photocoupler, transistor output", "Optocoupler", "OPTO"},
+        {"TPD4E05U06DQAR", "D", "4-Channel ESD Protection Array", "ESD, TVS", "ESD"},
+        {"LMZ31710RVQR", "U", "10-A Power Module", "DC/DC power module", "PWRMOD"},
+        {"TPL0102-100PWR", "U", "Dual Digital Potentiometer", "Digital Potentiometer", "POT"},
+        {"TLV1117-33CDCYR", "U", "Low-Dropout Linear Regulator", "LDO", "LDO"},
+        {"L7805CV", "U", "5V Linear Regulator", "Linear Regulator", "LINREG"},
+        {"TPS56A37RPAR", "U", "Synchronous Buck Converter", "Buck regulator", "BUCK"},
+        {"MT3608", "U", "Boost Converter", "Step-up regulator", "BOOST"},
+        {"TPS63070RNMR", "U", "Buck-Boost Converter", "Buck-boost regulator", "BUCKBOOST"},
+        {"REF5025AIDR", "U", "Precision Voltage Reference", "Voltage reference", "VREF"},
         {"W25Q128JVS", "U", "128Mb Serial Flash Memory, Standard/Dual/Quad SPI, SOIC-8", "SPI Flash", "Memory"},
         {"MAX485E", "U", "Half-Duplex RS-485/RS-422, 2.5Mbps, Slew-Rate-Limited Transceiver, SOIC-8", "RS485 RS422", "Interface"},
         {"ADuM1201ARZ", "U", "Dual-Channel Digital Isolator, 2500 Vrms, SOIC-8", "Digital Isolator", "Isolator"},
@@ -20439,8 +20781,8 @@ TEST_CASE_FIXTURE(U04AFixture, "Distributed generic rules classify engineering t
     REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const auto snapshot = store.current();
     for (const auto& [text, expected] : std::vector<std::pair<std::string, std::string>>{
-             {"Three-terminal Off-line PWM Switch", "VoltageRegulator"},
-             {"Energy-Efficient, Accurate CV/CC Switcher for Adapters and Chargers", "VoltageRegulator"},
+             {"Three-terminal Off-line PWM Switch", "PowerManagement"},
+             {"Energy-Efficient, Accurate CV/CC Switcher for Adapters and Chargers", "PowerManagement"},
              {"Automatic Capacitor Discarger", "PowerManagement"},
              {"2048x9 CMOS Asynchronous FIFO, DIP-28", "Memory"},
              {"Full Speed Quad Channel USB UART/FIFO", "Interface"},
@@ -20463,7 +20805,383 @@ TEST_CASE_FIXTURE(U04AFixture, "Distributed generic rules classify engineering t
     MatchSample name_only;
     name_only.name = "MAX9031AU";
     name_only.reference = "U";
-    CHECK(snapshot->evaluate(name_only).status == MatchStatus::Unmatched);
+    CHECK(snapshot->evaluate(name_only).type_id == "Comparator");
+
+    // Comprehensive manufacturer coverage across TI, ADI, ST, HPM, WCH, 3PEAK, GM (共模半导体)
+    struct VendorPartCase
+    {
+        const char* vendor;
+        const char* part;
+        const char* expected_type;
+    };
+    const VendorPartCase vendor_cases[] = {
+        // TI (Texas Instruments)
+        {"TI", "OPA180IDBVR", "OpAmp"},
+        {"TI", "OPA2188AIDR", "OpAmp"},
+        {"TI", "THS3491IRGTR", "OpAmp"},
+        {"TI", "INA240A1PW", "OpAmp"},
+        {"TI", "LMH6644MTX/NOPB", "OpAmp"},
+        {"TI", "TLV7034RTER", "Comparator"},
+        {"TI", "TLV3501AIDBVR", "Comparator"},
+        {"TI", "LM393DR", "Comparator"},
+        {"TI", "TPS56A37RPAR", "BUCK"},
+        {"TI", "TPS63710DRR", "BUCKBOOST"},
+        {"TI", "TPS7A2033PDBVR", "LDO"},
+        {"TI", "TLV1117-33CDCYR", "LDO"},
+        {"TI", "UCC256404BDDBR", "PowerManagement"},
+        {"TI", "REF5025AIDR", "VREF"},
+        {"TI", "LMZ31710RVQR", "PWRMOD"},
+        {"TI", "BQ25792RQMR", "PowerManagement"},
+        {"TI", "TPS259260DRCR", "PowerManagement"},
+        {"TI", "TPS22919DCKR", "PowerManagement"},
+        {"TI", "TPS3823-33DBVR", "PowerManagement"},
+        {"TI", "TPS65987DDHRSHR", "PowerManagement"},
+        {"TI", "LM74700QDBVRQ1", "PowerManagement"},
+        {"TI", "ADS1115IDGSR", "ADC"},
+        {"TI", "ADS41B49IRGZR", "ADC"},
+        {"TI", "DAC81416RHAR", "DAC"},
+        {"TI", "DAC904E/2K5", "DAC"},
+        {"TI", "TMUX7212RUMR", "AnalogSwitch"},
+        {"TI", "TMUX9616PTR", "AnalogSwitch"},
+        {"TI", "TS5A3159ADBVR", "AnalogSwitch"},
+        {"TI", "HD3SS3220IRNHR", "AnalogSwitch"},
+        {"TI", "TXS0108ERKSR", "Interface"},
+        {"TI", "SN74LVC1T45DBVR", "Interface"},
+        {"TI", "TCAN1042HGVDR", "Interface"},
+        {"TI", "THVD1450DR", "Interface"},
+        {"TI", "TUSB8041RGCR", "Interface"},
+        {"TI", "DP83867IRRGZR", "Interface"},
+        {"TI", "TCA9548APWR", "Interface"},
+        {"TI", "ISO7721FDR", "Isolator"},
+        {"TI", "ISOW7841FDWER", "Isolator"},
+        {"TI", "AMC1301DWVR", "Isolator"},
+        {"TI", "UCC27511ADBVR", "Driver"},
+        {"TI", "UCC21520ADWR", "Driver"},
+        {"TI", "DRV8301DCAR", "Driver"},
+        {"TI", "TPS92515HVQDGQRQ1", "Driver"},
+        {"TI", "ULN2003ADR", "Driver"},
+        {"TI", "TMP117AIDRVR", "Sensor"},
+        {"TI", "INA226AIDGSR", "Sensor"},
+        {"TI", "HDC2080DMBR", "Sensor"},
+        {"TI", "OPT3001DNPR", "Sensor"},
+        {"TI", "DRV5055A1QDBZR", "Sensor"},
+        {"TI", "IWR6843ISK", "Sensor"},
+        {"TI", "CDCM61002RHBR", "Timer"},
+        {"TI", "LMK04828BISQE", "Timer"},
+        {"TI", "TPL5010DDCR", "Timer"},
+        {"TI", "NE555DR", "Timer"},
+        {"TI", "MSP430FR5994IPNR", "Microcontroller"},
+        {"TI", "MSPM0G3507SPTR", "Microcontroller"},
+        {"TI", "TMS320F28379DZWTT", "Microcontroller"},
+        {"TI", "TM4C1294NCPDTI3", "Microcontroller"},
+        {"TI", "CC2652R1FRGZ", "Microcontroller"},
+        {"TI", "AM3358BZCZ100", "Processor"},
+        {"TI", "AM6442BSFFHAALV", "Processor"},
+        {"TI", "TDA4VM88T5BALF", "Processor"},
+        {"TI", "TMS320C6678ACYP25", "Processor"},
+        {"TI", "CC1101RGPR", "RF"},
+        {"TI", "TRF7970ARHBR", "RF"},
+        {"TI", "TPA3116D2DAD", "AudioVideo"},
+        {"TI", "PCM5102APWR", "AudioVideo"},
+        {"TI", "TLV320AIC3104IRHBR", "AudioVideo"},
+        {"TI", "TPL0102-100PWR", "POT"},
+        {"TI", "XTR111AIDGQR", "AnalogIC"},
+        {"TI", "SN74LVC1G08DCKR", "LogicGate"},
+        {"TI", "CD4011BE", "LogicGate"},
+        {"TI", "CSD18540Q5B", "MOSFET"},
+        {"TI", "LMG3410R050", "MOSFET"},
+        {"TI", "TPD4E05U06DQAR", "ESD"},
+        {"TI", "TVS3300DRVR", "ESD"},
+
+        // ADI (Analog Devices, incl. LT/LTC/LTM, Maxim MAX/DS, Hittite HMC, Trinamic TMC)
+        {"ADI", "ADA4870ACPZ", "OpAmp"},
+        {"ADI", "AD8605ARTZ-REEL7", "OpAmp"},
+        {"ADI", "OP37GSZ", "OpAmp"},
+        {"ADI", "AD620ARZ", "OpAmp"},
+        {"ADI", "LT6231CS8", "OpAmp"},
+        {"ADI", "LTC2057HVIMS8", "OpAmp"},
+        {"ADI", "MAX44248ASA+", "OpAmp"},
+        {"ADI", "ADCMP601BRJZ", "Comparator"},
+        {"ADI", "LT1719CS8", "Comparator"},
+        {"ADI", "MAX9031AUK+T", "Comparator"},
+        {"ADI", "AD7616BSTZ", "ADC"},
+        {"ADI", "AD5542ARZ", "DAC"},
+        {"ADI", "AD9783BCPZ", "DAC"},
+        {"ADI", "HMCAD1520", "ADC"},
+        {"ADI", "LTC2378IMS-20", "ADC"},
+        {"ADI", "MAX11100EUB+", "ADC"},
+        {"ADI", "ADP7118AUJZ-5.0-R7", "LDO"},
+        {"ADI", "ADM7150ARDZ-3.3", "LDO"},
+        {"ADI", "ADR4525BRZ", "VREF"},
+        {"ADI", "LT3045EDD", "LDO"},
+        {"ADI", "LT3081ER#PBF", "LDO"},
+        {"ADI", "LTM4644IY", "PWRMOD"},
+        {"ADI", "MAX17504ATP+", "BUCK"},
+        {"ADI", "ADM809LARTZ", "PowerManagement"},
+        {"ADI", "LTC4282IUFD", "PowerManagement"},
+        {"ADI", "LTC6811IG-1", "PowerManagement"},
+        {"ADI", "ADBMS6830B", "PowerManagement"},
+        {"ADI", "MAX17048G+T10", "PowerManagement"},
+        {"ADI", "ADG1219BRJZ-REEL7", "AnalogSwitch"},
+        {"ADI", "MAX4617CUE+", "AnalogSwitch"},
+        {"ADI", "ADuM1201ARZ", "Isolator"},
+        {"ADI", "ADM2587EBRWZ", "Isolator"},
+        {"ADI", "LTM2881IV-3", "Isolator"},
+        {"ADI", "MAX14483AAP+", "Isolator"},
+        {"ADI", "ADM3485EARZ", "Interface"},
+        {"ADI", "LTC2875HS8", "Interface"},
+        {"ADI", "MAX3232ESE+", "Interface"},
+        {"ADI", "MAX485ESA+", "Interface"},
+        {"ADI", "ADXL345BCCZ", "Sensor"},
+        {"ADI", "ADT7420UCPZ", "Sensor"},
+        {"ADI", "AD5940BCBZ", "Sensor"},
+        {"ADI", "ADE7953ACPZ", "Sensor"},
+        {"ADI", "MAX30102EFD+", "Sensor"},
+        {"ADI", "DS18B20+", "Sensor"},
+        {"ADI", "ADF4351BCPZ", "RF"},
+        {"ADI", "ADL5511ACPZ", "RF"},
+        {"ADI", "AD9361BBCZ", "RF"},
+        {"ADI", "HMC8410LP2FE", "RF"},
+        {"ADI", "AD9528BCPZ", "Timer"},
+        {"ADI", "AD9833BRMZ", "Timer"},
+        {"ADI", "LTC6992CS6-1", "Timer"},
+        {"ADI", "DS3231SN#", "Timer"},
+        {"ADI", "AD5272BRMZ-20", "POT"},
+        {"ADI", "AD637ARZ", "AnalogIC"},
+        {"ADI", "ADAU1701JSTZ", "AudioVideo"},
+        {"ADI", "ADV7611BSWZ", "AudioVideo"},
+        {"ADI", "MAX98357AETE+", "AudioVideo"},
+        {"ADI", "TMC2209-LA", "Driver"},
+        {"ADI", "ADuM4135BRWZ", "Driver"},
+        {"ADI", "MAX7219CWG+", "Driver"},
+        {"ADI", "ADuCM360BCPZ128", "Microcontroller"},
+        {"ADI", "MAX32660GTP+", "Microcontroller"},
+        {"ADI", "ADSP-BF533SKBC600", "Processor"},
+        {"ADI", "ADSP-21489KSWZ-4B", "Processor"},
+        {"ADI", "LTC1563-2CGN", "Filter"},
+        {"ADI", "DS2431+T&R", "Memory"},
+
+        // ST (STMicroelectronics)
+        {"ST", "STM32F405RGT6", "Microcontroller"},
+        {"ST", "STM32H743VIT6", "Microcontroller"},
+        {"ST", "STM32G474RET6", "Microcontroller"},
+        {"ST", "STM32U575ZIT6Q", "Microcontroller"},
+        {"ST", "STM8S103F3P6", "Microcontroller"},
+        {"ST", "SPC560B50L5", "Microcontroller"},
+        {"ST", "STM32MP157AAC3", "Processor"},
+        {"ST", "STSAFE-A110", "Processor"},
+        {"ST", "TSV912AIDT", "OpAmp"},
+        {"ST", "TSZ122IST", "OpAmp"},
+        {"ST", "TSC2011IST", "OpAmp"},
+        {"ST", "TS391ILT", "Comparator"},
+        {"ST", "TS3021ILT", "Comparator"},
+        {"ST", "TS881ILT", "Comparator"},
+        {"ST", "LD1117S33TR", "LDO"},
+        {"ST", "LD39200DPUR", "LDO"},
+        {"ST", "L7805CV", "LINREG"},
+        {"ST", "L6981C33DR", "BUCK"},
+        {"ST", "ST1S10PHR", "BUCK"},
+        {"ST", "VIPER26LD", "PowerManagement"},
+        {"ST", "TS431AILT", "VREF"},
+        {"ST", "STM809LTR", "PowerManagement"},
+        {"ST", "STEF01FTR", "PowerManagement"},
+        {"ST", "STUSB4500QTR", "PowerManagement"},
+        {"ST", "STPMIC1APQR", "PowerManagement"},
+        {"ST", "VND5050AJTR-E", "PowerManagement"},
+        {"ST", "STSPIN220", "Driver"},
+        {"ST", "STDRIVE101", "Driver"},
+        {"ST", "STGAP2S", "Driver"},
+        {"ST", "L6234PD", "Driver"},
+        {"ST", "L298N", "Driver"},
+        {"ST", "VNH5019ATR-E", "Driver"},
+        {"ST", "STP16CP05MTR", "Driver"},
+        {"ST", "ST3485EBDR", "Interface"},
+        {"ST", "ST3232EBDR", "Interface"},
+        {"ST", "ST2378ETTR", "Interface"},
+        {"ST", "STISO621W", "Isolator"},
+        {"ST", "STG3157CTR", "AnalogSwitch"},
+        {"ST", "LIS2DH12TR", "Sensor"},
+        {"ST", "LSM6DSOXTR", "Sensor"},
+        {"ST", "LPS22HBTR", "Sensor"},
+        {"ST", "VL53L1CXV0FY/1", "Sensor"},
+        {"ST", "MP34DT05TR-A", "Sensor"},
+        {"ST", "M24C64-WMN6TP", "Memory"},
+        {"ST", "M95256-WMN6TP", "Memory"},
+        {"ST", "M41T62LC6F", "Timer"},
+        {"ST", "ST25R3916-AQWT", "RF"},
+        {"ST", "BLUENRG-M2SP", "RF"},
+        {"ST", "BALF-NRG-02D3", "RF"},
+        {"ST", "TDA7297", "AudioVideo"},
+        {"ST", "TS4990IST", "AudioVideo"},
+        {"ST", "EMIF02-USB03F2", "Filter"},
+        {"ST", "STP55NF06L", "MOSFET"},
+        {"ST", "SCT040N65G2V", "MOSFET"},
+        {"ST", "MASTERGAN1", "MOSFET"},
+        {"ST", "STGW40H65DFB", "Transistor"},
+        {"ST", "STPS20H100CT", "Diode"},
+        {"ST", "USBLC6-2SC6", "ESD"},
+        {"ST", "SMBJ33A-TR", "ESD"},
+        {"ST", "BTA16-600BWRG", "TRIAC"},
+        {"ST", "TYN612TRG", "SCR"},
+
+        // HPM (HPMicro / 先楫半导体)
+        {"HPM", "HPM6750IVM1", "Microcontroller"},
+        {"HPM", "HPM6360IPA1", "Microcontroller"},
+        {"HPM", "HPM6280IPA1", "Microcontroller"},
+        {"HPM", "HPM5361ICY1", "Microcontroller"},
+        {"HPM", "HPM6880IVM1", "Microcontroller"},
+        {"HPM", "HPM6E80IVM1", "Microcontroller"},
+
+        // WCH (沁恒微电子)
+        {"WCH", "CH32V003F4P6", "Microcontroller"},
+        {"WCH", "CH32V203C8T6", "Microcontroller"},
+        {"WCH", "CH32V307VCT6", "Microcontroller"},
+        {"WCH", "CH32F103C8T6", "Microcontroller"},
+        {"WCH", "CH32X035G8U6", "Microcontroller"},
+        {"WCH", "CH32L103C8T6", "Microcontroller"},
+        {"WCH", "CH573F", "Microcontroller"},
+        {"WCH", "CH582M", "Microcontroller"},
+        {"WCH", "CH592F", "Microcontroller"},
+        {"WCH", "CH552G", "Microcontroller"},
+        {"WCH", "CH569W", "Microcontroller"},
+        {"WCH", "CH641P", "Microcontroller"},
+        {"WCH", "CH340G", "Interface"},
+        {"WCH", "CH341A", "Interface"},
+        {"WCH", "CH343P", "Interface"},
+        {"WCH", "CH347T", "Interface"},
+        {"WCH", "CH9102F", "Interface"},
+        {"WCH", "CH9121", "Interface"},
+        {"WCH", "CH9141K", "Interface"},
+        {"WCH", "CH9344L", "Interface"},
+        {"WCH", "CH334R", "Interface"},
+        {"WCH", "CH376S", "Interface"},
+        {"WCH", "CH395Q", "Interface"},
+        {"WCH", "CH182H", "Interface"},
+        {"WCH", "CH382L", "Interface"},
+        {"WCH", "CH438Q", "Interface"},
+        {"WCH", "CH442E", "AnalogSwitch"},
+        {"WCH", "CH446Q", "AnalogSwitch"},
+        {"WCH", "CH483M", "AnalogSwitch"},
+        {"WCH", "CH224K", "PowerManagement"},
+        {"WCH", "CH217K", "PowerManagement"},
+        {"WCH", "CH455G", "Driver"},
+        {"WCH", "CH423S", "Driver"},
+
+        // 3PEAK (思瑞浦)
+        {"3PEAK", "TPA1864", "OpAmp"},
+        {"3PEAK", "TPH2504-TR", "OpAmp"},
+        {"3PEAK", "TP27-SR", "OpAmp"},
+        {"3PEAK", "TP5552-VR", "OpAmp"},
+        {"3PEAK", "TP181A1-CR", "OpAmp"},
+        {"3PEAK", "TPA132Q-SR", "OpAmp"},
+        {"3PEAK", "TPA5562Q", "OpAmp"},
+        {"3PEAK", "TPA9361", "OpAmp"},
+        {"3PEAK", "TPCMP231Q", "Comparator"},
+        {"3PEAK", "TP1941-TR", "Comparator"},
+        {"3PEAK", "TP2021A", "Comparator"},
+        {"3PEAK", "TPA2031Q", "Comparator"},
+        {"3PEAK", "TPC5120Q", "AnalogIC"},
+        {"3PEAK", "TPC6160SQ", "AnalogIC"},
+        {"3PEAK", "TPAFE51760", "AnalogIC"},
+        {"3PEAK", "3PD5651E", "AnalogIC"},
+        {"3PEAK", "3PA1030", "AnalogIC"},
+        {"3PEAK", "TPL8031Q-S", "PowerManagement"},
+        {"3PEAK", "TPL51200-S", "PowerManagement"},
+        {"3PEAK", "TPL910A", "PowerManagement"},
+        {"3PEAK", "TPR33-SO1R", "PowerManagement"},
+        {"3PEAK", "TPR7025", "PowerManagement"},
+        {"3PEAK", "TPP362070Q", "PowerManagement"},
+        {"3PEAK", "TPQ50551Q", "PowerManagement"},
+        {"3PEAK", "TPE15017", "PowerManagement"},
+        {"3PEAK", "TPM6501Q", "PowerManagement"},
+        {"3PEAK", "TPV809-L", "PowerManagement"},
+        {"3PEAK", "TPV6823Q", "PowerManagement"},
+        {"3PEAK", "TPK1031", "PowerManagement"},
+        {"3PEAK", "TPS42S40Q", "PowerManagement"},
+        {"3PEAK", "TPS14P50", "PowerManagement"},
+        {"3PEAK", "TPS65R01Q", "PowerManagement"},
+        {"3PEAK", "TPW20400QQ", "PowerManagement"},
+        {"3PEAK", "TPB4056B", "PowerManagement"},
+        {"3PEAK", "TPB76116-QP5R", "PowerManagement"},
+        {"3PEAK", "TPB79818Q", "PowerManagement"},
+        {"3PEAK", "TPW4053-SR", "AnalogSwitch"},
+        {"3PEAK", "TPW3157A", "AnalogSwitch"},
+        {"3PEAK", "TPT1051H", "Interface"},
+        {"3PEAK", "TPT1042VQ", "Interface"},
+        {"3PEAK", "TPT1021Q", "Interface"},
+        {"3PEAK", "TPT485E", "Interface"},
+        {"3PEAK", "TPT75176H", "Interface"},
+        {"3PEAK", "TPT29606", "Interface"},
+        {"3PEAK", "TPT7660F-SOFR", "Isolator"},
+        {"3PEAK", "TPT7720-SOBR", "Isolator"},
+        {"3PEAK", "TPA8001", "Isolator"},
+        {"3PEAK", "TPA8101", "Isolator"},
+        {"3PEAK", "TPM27524Q", "Driver"},
+        {"3PEAK", "TPM8837C", "Driver"},
+        {"3PEAK", "TPM2003C", "Driver"},
+        {"3PEAK", "TPTMP75-SO1R", "Sensor"},
+        {"3PEAK", "TPA626", "Sensor"},
+        {"3PEAK", "TPAFE411", "Sensor"},
+        {"3PEAK", "TPF632", "Filter"},
+        {"3PEAK", "TPAEF0040", "Filter"},
+        {"3PEAK", "TPL0401A", "POT"},
+        {"3PEAK", "T74L1G08Q", "LogicGate"},
+        {"3PEAK", "TPR8200", "Resistor"},
+        {"3PEAK", "TPZS012N10S-TO1R", "MOSFET"},
+        {"3PEAK", "TPZT3400", "MOSFET"},
+
+        // GM (共模半导体 / GONGMOSEMI)
+        {"GM", "GM1200ACPZ", "LDO"},
+        {"GM", "GM1203AACPZ-1-R7", "LDO"},
+        {"GM", "GM1206AUJZ-R7", "LDO"},
+        {"GM", "GM1301ACPZ-R7", "LDO"},
+        {"GM", "GM1402AUJZ-R7", "LDO"},
+        {"GM", "GM1415ACPZ-R7", "LDO"},
+        {"GM", "GM1501ACPZ", "LDO"},
+        {"GM", "GM2400ACPZ-R7", "BUCK"},
+        {"GM", "GM24061WBACP-1-R7", "BUCK"},
+        {"GM", "GM2500ACPZ-R7", "BUCK"},
+        {"GM", "GM2506ACPZ", "BUCK"},
+        {"GM", "GM62002", "PWRMOD"},
+        {"GM", "GM6403A", "PWRMOD"},
+        {"GM", "GM6503L", "PWRMOD"},
+        {"GM", "GM7210", "VREF"},
+        {"GM", "GM7400", "VREF"},
+        {"GM", "GM7401", "VREF"},
+        {"GM", "GM3501", "ADC"},
+        {"GM", "GM5201", "DAC"},
+        {"GM", "GM4500", "OpAmp"},
+        {"GM", "GM45002", "OpAmp"},
+        {"GM", "GM45012", "OpAmp"},
+        {"GM", "GM358", "OpAmp"},
+        {"GM", "GM393", "Comparator"},
+        {"GM", "GM809", "PowerManagement"},
+    };
+    for (const auto& vc : vendor_cases)
+    {
+        const std::string captured_vendor = vc.vendor;
+        const std::string captured_part = vc.part;
+        const std::string captured_expected_type = vc.expected_type;
+        CAPTURE(captured_vendor);
+        CAPTURE(captured_part);
+        CAPTURE(captured_expected_type);
+        MatchSample by_name;
+        by_name.name = vc.part;
+        by_name.reference = "U";
+        const auto name_decision = snapshot->evaluate(by_name);
+        CAPTURE(name_decision.type_id);
+        CHECK(name_decision.status == MatchStatus::Matched);
+        CHECK(name_decision.type_id == vc.expected_type);
+
+        MatchSample by_model;
+        by_model.name = "CustomSymbolName";
+        by_model.model = vc.part;
+        by_model.reference = "U";
+        const auto model_decision = snapshot->evaluate(by_model);
+        CAPTURE(model_decision.type_id);
+        CHECK(model_decision.status == MatchStatus::Matched);
+        CHECK(model_decision.type_id == vc.expected_type);
+    }
     for (const auto& rule : snapshot->config().rules)
     {
         auto pattern = rule.pattern;
@@ -20479,6 +21197,37 @@ TEST_CASE_FIXTURE(U04AFixture, "Distributed generic rules classify engineering t
             CHECK(pattern.find(term) == std::string::npos);
         }
     }
+}
+
+TEST_CASE_FIXTURE(U04AFixture, "U04-A retired matching target IDs map to current fallback categories")
+{
+    const std::string legacy = u04a_config(
+        nlohmann::json::array({u04a_rule("legacy-converter", "name", "^MIXED$", "DataConverter"),
+                               u04a_rule("legacy-regulator", "name", "^REG$", "VoltageRegulator")}),
+        nlohmann::json::array({u04a_exception("legacy-converter-ex", "name", "OLD_CONV", "DataConverter"),
+                               u04a_exception("legacy-regulator-ex", "name", "OLD_VREG", "VoltageRegulator")}),
+        0);
+
+    auto parsed = classifier::parse_matching_config_json(legacy);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->rules.size() == 2);
+    REQUIRE(parsed->exceptions.size() == 2);
+    CHECK(parsed->rules[0].type_id == "AnalogIC");
+    CHECK(parsed->rules[1].type_id == "PowerManagement");
+    CHECK(parsed->exceptions[0].type_id == "AnalogIC");
+    CHECK(parsed->exceptions[1].type_id == "PowerManagement");
+
+    const std::string saved = classifier::matching_config_to_json(*parsed);
+    CHECK(saved.find("DataConverter") == std::string::npos);
+    CHECK(saved.find("VoltageRegulator") == std::string::npos);
+    auto compiled = classifier::compile_matching_config(*parsed, classifier::registry_has_component_type);
+    REQUIRE(compiled.has_value());
+
+    MatchSample sample;
+    sample.name = "OLD_CONV";
+    CHECK((*compiled)->evaluate(sample).type_id == "AnalogIC");
+    sample.name = "OLD_VREG";
+    CHECK((*compiled)->evaluate(sample).type_id == "PowerManagement");
 }
 
 TEST_CASE("KICAD official symbol library full audit meets generic rule coverage with zero conflicts and zero PCRE2 limits")

@@ -17,7 +17,10 @@ public:
 
     static util::Result<core::Footprint> parse_buffer(std::string_view buffer);
 
+    static util::Result<core::Footprint> parse_import(const std::filesystem::path& path);
+
 private:
+    static util::Result<core::Footprint> decode(std::string_view buffer, bool import_only);
     static void parse_pad(core::Footprint& fp, const sexpr::DomNode& node);
     static void parse_model_3d(core::Footprint& fp, const sexpr::DomNode& node);
 };

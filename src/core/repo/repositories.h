@@ -112,6 +112,11 @@ public:
     util::Result<bool> is_library_locked(const core::Uuid& id) const;
     util::Result<core::Symbol> find_by_name(const std::string& name);
     util::Result<std::vector<core::Symbol>> find_by_library(const core::Uuid& lib_id);
+    struct ImportIdentity {
+        std::string id, component_type_id, package_type_id, kf_id, pre_kf_id;
+    };
+    util::Result<std::unordered_map<std::string, ImportIdentity>> import_identities_by_name(
+        const core::Uuid& library_id);
     util::Result<std::vector<core::Symbol>> find_all();
     /// 列表页只读显示字段：跳过 properties_json（80MB 级）与描述/KF ID，
     /// 其余字段与 find_all/search 完全一致（pin_count 由列回填）。

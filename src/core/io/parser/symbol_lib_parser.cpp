@@ -1,10 +1,10 @@
 #include "core/io/parser/symbol_lib_parser.h"
+#include "core/io/parser/import_file.h"
 #include "core/io/sexpr/dom/dom.h"
 #include "core/io/sexpr/dom/dom_builder.h"
 
 #include <cctype>
 #include <fstream>
-#include <functional>
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
@@ -45,11 +45,24 @@ util::Result<core::Library<core::Symbol>> SymbolLibParser::parse(const std::file
     return parse_buffer(buffer.str(), std::string(stem.begin(), stem.end()));
 }
 
+util::Result<core::Library<core::Symbol>> SymbolLibParser::parse_import(const std::filesystem::path& path)
+{
+    auto input = read_import_file(path);
+    if (!input) return std::unexpected(input.error());
+    const auto stem = path.stem().u8string();
+    return decode(*input, std::string(stem.begin(), stem.end()), true);
+}
+
 util::Result<core::Library<core::Symbol>> SymbolLibParser::parse_buffer(std::string_view buffer,
                                                                         const std::string& lib_name)
 {
+    return decode(buffer, lib_name, false);
+}
+
+util::Result<core::Library<core::Symbol>> SymbolLibParser::decode(std::string_view buffer, const std::string& lib_name, bool import_only)
+{
     sexpr::DomBuilder builder;
-    auto root_result = builder.parse_one(buffer);
+    auto root_result = import_only ? builder.parse_import(buffer) : builder.parse_one(buffer);
     if (!root_result)
         return std::unexpected(root_result.error());
 
@@ -110,28 +123,6 @@ util::Result<core::Library<core::Symbol>> SymbolLibParser::parse_buffer(std::str
     return lib;
 }
 
-// ---- Node dispatcher for symbol children ----
-
-using NodeHandler = std::function<void(core::Symbol&, const sexpr::DomNode&)>;
-using HandlerMap = std::unordered_map<std::string_view, NodeHandler>;
-
-static void dispatch_children(core::Symbol& sym, const sexpr::DomNode& node,
-                              const HandlerMap& handlers)
-{
-    for (const auto& child : node.children())
-    {
-        auto it = handlers.find(child->type());
-        if (it != handlers.end())
-            it->second(sym, *child);
-    }
-}
-
-static void handle_extends(core::Symbol& sym, const sexpr::DomNode& node)
-{
-    if (node.is_atom())
-        sym.set_property("extends", std::string(node.atom_value()));
-}
-
 util::Result<core::Symbol> SymbolLibParser::parse_symbol(const sexpr::DomNode& node,
                                                         std::uint8_t& declared_fields)
 {
@@ -139,25 +130,18 @@ util::Result<core::Symbol> SymbolLibParser::parse_symbol(const sexpr::DomNode& n
     if (node.is_atom())
         sym.set_name(std::string(node.atom_value()));
 
-    // Build handler registry — add new node types here
-    HandlerMap handlers;
-    handlers["property"] = [&declared_fields](core::Symbol& s, const sexpr::DomNode& n)
-    {
-        parse_property(s, n, declared_fields);
+    auto visit = [&](auto&& self, const sexpr::DomNode& parent) -> void {
+        for (const auto& child : parent.children())
+        {
+            const auto type = child->type();
+            if (type == "property") parse_property(sym, *child, declared_fields);
+            else if (type == "pin") parse_pin(sym, *child);
+            else if (type == "symbol") self(self, *child);
+            else if (type == "extends" && child->is_atom())
+                sym.set_property("extends", std::string(child->atom_value()));
+        }
     };
-    handlers["pin"] = [](core::Symbol& s, const sexpr::DomNode& n)
-    {
-        parse_pin(s, n);
-    };
-    handlers["extends"] = handle_extends;
-
-    // Recursive dispatch — nested (symbol ...) re-enters
-    handlers["symbol"] = [&handlers](core::Symbol& s, const sexpr::DomNode& n)
-    {
-        dispatch_children(s, n, handlers);
-    };
-
-    dispatch_children(sym, node, handlers);
+    visit(visit, node);
     return sym;
 }
 

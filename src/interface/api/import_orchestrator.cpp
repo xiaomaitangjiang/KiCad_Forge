@@ -5,6 +5,8 @@
 #include "interface/service/import/source_path.h"
 #include "util/config_store.h"
 #include "util/logger.h"
+#include "util/stacktrace.h"
+#include <cpptrace/from_current.hpp>
 #include "util/result.h"
 
 #include <chrono>
@@ -168,8 +170,10 @@ void ImportOrchestrator::start()
         import_thread_ = std::thread(
             [this]()
             {
-                try
-                {
+#ifndef _WIN32
+                util::install_thread_altstack();
+#endif
+                cpptrace::try_catch([&] {
                     auto result = run_import(*db_, config_, &cancel_, matching_store_, /*force=*/false,
                         services::progress{[this](const auto& phase, int completed, int total)
                         {
@@ -198,19 +202,17 @@ void ImportOrchestrator::start()
                     }
                     finish_progress(result);
                     running_.store(false, std::memory_order_release);
-                }
-                catch (const std::exception& e)
-                {
+                }, [&](const std::exception& e) {
+                    util::report_current_exception();
                     update_progress("failed", 0, 0);
                     running_.store(false, std::memory_order_release);
                     kforge::util::log_error{}("Auto-import exception: {}", e.what());
-                }
-                catch (...)
-                {
+                }, [&] {
+                    util::report_current_exception();
                     update_progress("failed", 0, 0);
                     running_.store(false, std::memory_order_release);
                     kforge::util::log_error{}("Auto-import unknown exception");
-                }
+                });
             });
     }
     catch (...)

@@ -1,4 +1,5 @@
 #include "core/db/database.h"
+#include "core/db/source_key.h"
 #include "core/db/source_key_migration.h"
 #include "platform/kicad_detect.h"
 #include "util/logger.h"
@@ -33,6 +34,41 @@ void write_conflict_report(const std::filesystem::path& db_path,
         << report.footprints_unresolved << " unresolved\n";
     for (const auto& line : report.conflicts)
         out << line << "\n";
+}
+// Persistent invalidation follows the rows used by import reconciliation, including
+// direct relationship edits and changes committed by another connection.
+util::Result<void> install_link_tracking(sqlite3* db)
+{
+    std::string sql =
+        "CREATE TABLE IF NOT EXISTS import_link_state("
+        "id INTEGER PRIMARY KEY CHECK(id=1), dirty INTEGER NOT NULL CHECK(dirty IN (0,1)));"
+        "INSERT OR IGNORE INTO import_link_state VALUES(1,1);";
+    auto track = [&](const std::string& table, std::initializer_list<const char*> fields)
+    {
+        for (const std::string op : {"INSERT", "DELETE", "UPDATE"})
+        {
+            sql += "CREATE TRIGGER IF NOT EXISTS import_link_" + table + "_" + op
+                 + " AFTER " + op + " ON " + table;
+            if (op == "UPDATE")
+            {
+                std::string condition;
+                for (const std::string field : fields)
+                {
+                    if (!condition.empty()) condition += " OR ";
+                    condition += "OLD." + field + " IS NOT NEW." + field;
+                }
+                sql += " WHEN " + condition;
+            }
+            sql += " BEGIN UPDATE import_link_state SET dirty=1 WHERE id=1 AND dirty=0; END;";
+        }
+    };
+    track("symbols", {"id", "footprint_ref"});
+    track("footprints", {"id", "name", "footprint_lib_name", "source_key", "library_path"});
+    track("symbol_footprint_links", {"symbol_id", "footprint_id", "link_type", "confidence"});
+    if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK)
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            std::string("Install import link tracking: ") + sqlite3_errmsg(db)));
+    return {};
 }
 }  // namespace
 
@@ -72,7 +108,9 @@ void Database::set_data_observer(DataRevision::Observer observer)
                                        : nullptr;
 }
 
-util::Result<std::unique_ptr<Database>> Database::open(const std::filesystem::path& path)
+util::Result<std::unique_ptr<Database>> Database::open(
+    const std::filesystem::path& path,
+    std::optional<std::string> kicad_share_override)
 {
     auto db = std::unique_ptr<Database>(new Database());
     db->path_ = path;
@@ -92,7 +130,7 @@ util::Result<std::unique_ptr<Database>> Database::open(const std::filesystem::pa
     sqlite3_exec(db->db_, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
     sqlite3_exec(db->db_, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr);
 
-    auto mig = db->run_migrations();
+    auto mig = db->run_migrations(kicad_share_override);
     if (!mig)
         return std::unexpected(mig.error());
     if (auto tracking = db->data_revision_.install(db->db_); !tracking)
@@ -231,7 +269,8 @@ util::Result<void> Database::backup_to(const std::filesystem::path& path)
     return {};
 }
 
-util::Result<void> Database::run_migrations()
+util::Result<void> Database::run_migrations(
+    const std::optional<std::string>& kicad_share_override)
 {
     // Schema — one string per table, executed in dependency order
     const char* migrations[] = {
@@ -265,6 +304,8 @@ util::Result<void> Database::run_migrations()
         ))SQL",
         R"SQL(CREATE INDEX IF NOT EXISTS idx_symbols_library ON symbols(library_id))SQL",
         R"SQL(CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name))SQL",
+        R"SQL(CREATE INDEX IF NOT EXISTS idx_symbols_name_id ON symbols(name,id))SQL",
+        R"SQL(CREATE INDEX IF NOT EXISTS idx_symbols_component_type ON symbols(component_type))SQL",
 
         // Footprints
         R"SQL(CREATE TABLE IF NOT EXISTS footprints (
@@ -460,8 +501,12 @@ util::Result<void> Database::run_migrations()
         // Mark existing official KiCad libraries as locked & protected
         sqlite3_exec(db_,
                      "UPDATE component_libraries SET protected=1, locked=1 WHERE "
-                     "symbol_path LIKE '%share/kicad%' OR footprint_path LIKE '%share/kicad%' "
-                     "OR model_3d_path LIKE '%share/kicad%'",
+                     "('/' || REPLACE(symbol_path, char(92), '/')) LIKE '%/share/kicad/%' OR "
+                     "('/' || REPLACE(symbol_path, char(92), '/')) LIKE '%/share/kicad' OR "
+                     "('/' || REPLACE(footprint_path, char(92), '/')) LIKE '%/share/kicad/%' OR "
+                     "('/' || REPLACE(footprint_path, char(92), '/')) LIKE '%/share/kicad' OR "
+                     "('/' || REPLACE(model_3d_path, char(92), '/')) LIKE '%/share/kicad/%' OR "
+                     "('/' || REPLACE(model_3d_path, char(92), '/')) LIKE '%/share/kicad'",
                      nullptr, nullptr, nullptr);
 
         // ---- A03：来源身份（source_key / footprint_lib_name）----
@@ -560,44 +605,82 @@ util::Result<void> Database::run_migrations()
 
     // 插入默认元件库 — 跨平台检测 KiCad 安装路径 (CRTP)
     {
-        auto share = kforge::platform::NativeKicadDetector::find_share_path();
-        if (!share.empty())
-            kforge::util::log_info{}("KiCad detected at {}", share);
-        else
-            kforge::util::log_info{}("KiCad not found — skipping auto-import");
-        std::string sym_path = share.empty() ? "" : share + "/symbols";
-        std::string fp_path = share.empty() ? "" : share + "/footprints";
-        std::string m3d_path = share.empty() ? "" : share + "/3dmodels";
-
-        // The default library keeps its stable id 'default'. Never DELETE it —
-        // imported libraries reference component_library_id='default', and a
-        // delete would orphan them (or trip foreign keys). Upsert instead:
-        // refresh the paths each start so a moved KiCad install is picked up.
-        if (!sym_path.empty())
+        std::string share = kicad_share_override
+            ? *kicad_share_override
+            : kforge::platform::NativeKicadDetector::find_share_path();
+        while (share.size() > 1 && (share.back() == '/' || share.back() == '\\'))
         {
+            if (share.size() == 3 && share[1] == ':')
+                break;
+            share.pop_back();
+        }
+
+        // 仅记录实际存在的库子目录：用户未安装 3D 模型等可选项时留空，
+        // 避免 ImportPipeline 启动前校验到不存在的路径而中止整次自动导入。
+        std::string sym_path;
+        std::string fp_path;
+        std::string m3d_path;
+        if (!share.empty())
+        {
+            const std::filesystem::path share_dir = path_from_utf8(share);
+            const std::string base = kforge::platform::detail::path_to_utf8_generic(share_dir);
+            auto check_subdir = [&](const char* sub) -> std::string
+            {
+                std::error_code ec;
+                if (std::filesystem::is_directory(share_dir / sub, ec) && !ec)
+                    return (base.back() == '/' ? base : base + "/") + sub;
+                return "";
+            };
+            sym_path = check_subdir("symbols");
+            fp_path = check_subdir("footprints");
+            m3d_path = check_subdir("3dmodels");
+        }
+
+        const bool has_valid_kicad = !sym_path.empty() || !fp_path.empty() || !m3d_path.empty();
+        if (has_valid_kicad)
+        {
+            kforge::util::log_info{}("KiCad detected at {}", share);
+            // The default library keeps its stable id 'default'. Never DELETE it —
+            // imported libraries reference component_library_id='default', and a
+            // delete would orphan them (or trip foreign keys). Upsert instead:
+            // refresh the paths each start so a moved KiCad install is picked up.
+            // 同步写回 locked=1, protected=1，确保空默认库后续检测到官方 KiCad 时立即受保护，
+            // 同时不覆盖用户已调整的 enabled 与 name。
             char* sql = sqlite3_mprintf(
                 "INSERT INTO component_libraries(id,name,symbol_path,footprint_path,"
                 "model_3d_path,locked,protected) "
                 "VALUES('default','KiCad Libraries',%Q,%Q,%Q,1,1) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 "symbol_path=excluded.symbol_path, footprint_path=excluded.footprint_path, "
-                "model_3d_path=excluded.model_3d_path",
+                "model_3d_path=excluded.model_3d_path, locked=1, protected=1",
                 sym_path.c_str(), fp_path.c_str(), m3d_path.c_str());
             sqlite3_exec(db_, sql, nullptr, nullptr, nullptr);
             sqlite3_free(sql);
+            kforge::util::log_info{}("DB: default component library -> {}", share);
         }
         else
         {
-            // KiCad not found: keep an empty default only when nothing exists
+            if (!share.empty())
+                kforge::util::log_warn{}("KiCad share path {} has no library subdirectories — skipping auto-import", share);
+            else
+                kforge::util::log_info{}("KiCad not found — skipping auto-import");
+
+            // 解锁旧版本在未找到 KiCad 时锁死的空默认库，不改动已有非空路径
+            sqlite3_exec(db_,
+                         "UPDATE component_libraries SET locked=0, protected=0 "
+                         "WHERE id='default' "
+                         "AND COALESCE(symbol_path,'')='' "
+                         "AND COALESCE(footprint_path,'')='' "
+                         "AND COALESCE(model_3d_path,'')='' "
+                         "AND (locked != 0 OR protected != 0);",
+                         nullptr, nullptr, nullptr);
+            // KiCad not found: keep an editable empty default only when nothing exists
             sqlite3_exec(db_,
                          "INSERT OR IGNORE INTO component_libraries(id,name,locked,protected) "
-                         "SELECT 'default','KiCad Libraries',1,1 "
+                         "SELECT 'default','KiCad Libraries',0,0 "
                          "WHERE NOT EXISTS (SELECT 1 FROM component_libraries);",
                          nullptr, nullptr, nullptr);
         }
-
-        if (!sym_path.empty())
-            kforge::util::log_info{}("DB: default component library -> {}", share);
     }
 
     // Mark migrations as applied
@@ -610,6 +693,7 @@ util::Result<void> Database::run_migrations()
         "VALUES(4,'004_component_libraries.sql');",
         nullptr, nullptr, nullptr);
 
+    if (auto tracking = install_link_tracking(db_); !tracking) return tracking;
     kforge::util::log_info{}("DB: schema initialized successfully");
     return {};
 }

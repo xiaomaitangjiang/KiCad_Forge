@@ -3,6 +3,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 #include "interface/api/event_hub.h"
+#include "interface/api/import_progress_throttle.h"
 
 #include "../src/plugin/plugin_manager.h"
 #include "../src/plugin/task_service.h"
@@ -31,6 +32,23 @@ using kforge::plugin::TaskLimits;
 using kforge::plugin::TaskPhase;
 using kforge::plugin::TaskService;
 using kforge::plugin::TaskState;
+
+TEST_CASE("Import progress throttles repeated updates and publishes phase changes and terminals")
+{
+    kforge::api::ImportProgressThrottle throttle;
+    const auto start = kforge::api::ImportProgressThrottle::Clock::time_point{};
+    CHECK(throttle.should_publish("scanning", 0, 0, true, start));
+    CHECK_FALSE(throttle.should_publish("scanning", 0, 0, true, start + 1ms));
+    CHECK_FALSE(throttle.should_publish("scanning", 5, 0, true, start + 99ms));
+    CHECK(throttle.should_publish("scanning", 6, 0, true, start + 100ms));
+    CHECK(throttle.should_publish("models", 0, 2, true, start + 101ms));
+    CHECK_FALSE(throttle.should_publish("models", 1, 2, true, start + 102ms));
+    CHECK(throttle.should_publish("models", 2, 2, true, start + 103ms));
+    for (const auto phase : {"done", "failed", "cancelled"}) {
+        CHECK(throttle.should_publish(phase, 0, 0, false, start + 104ms));
+        CHECK(throttle.should_publish("scanning", 0, 0, true, start + 104ms));
+    }
+}
 
 TEST_CASE("SSE subscriptions are bounded and close without waiting for the heartbeat")
 {
@@ -412,6 +430,31 @@ TEST_CASE_FIXTURE(Fixture, "T4.6 retention keeps 256 terminal records and never 
 
     release.store(true);
     CHECK(tasks.wait_terminal(running.task_id).has_value());
+}
+
+TEST_CASE("short read tasks retain their terminal state after the result budget is exhausted")
+{
+    TaskService tasks(nullptr, {.max_short_result_bytes = 96});
+    const auto runner = [](const auto&) -> kforge::util::Result<nlohmann::json> {
+        return nlohmann::json{{"ok", true}, {"content", std::string(40, 'x')}};
+    };
+    const auto first = tasks.submit("fixture", "read", true, runner, std::nullopt, true);
+    REQUIRE(first.ok);
+    REQUIRE(tasks.wait_terminal(first.task_id)->result.has_value());
+    auto list = tasks.list_for_plugin("fixture");
+    REQUIRE(list.size() == 1);
+    CHECK_FALSE(list.front().result.has_value());
+    CHECK(list.front().result_omitted);
+    CHECK(tasks.cancel(first.task_id).task.result_omitted);
+
+    const auto second = tasks.submit("fixture", "read", true, runner, std::nullopt, true);
+    REQUIRE(second.ok);
+    REQUIRE(tasks.wait_terminal(second.task_id)->result.has_value());
+    auto old = tasks.get(first.task_id);
+    REQUIRE(old);
+    CHECK(old->state == TaskState::Succeeded);
+    CHECK(old->result_expired);
+    CHECK_FALSE(old->result.has_value());
 }
 
 TEST_CASE_FIXTURE(Fixture, "T4.5 failed write action can publish uncertain; cancelable read action does not")

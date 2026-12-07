@@ -1,5 +1,6 @@
 #include "core/repo/repositories.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <random>
 
@@ -407,8 +408,11 @@ void SymbolRepository::bind_symbol_params(sqlite3_stmt* stmt,
 
 util::Result<core::Symbol> SymbolRepository::insert(const core::Symbol& sym) {
     // Ensure default library exists for foreign key
-    sqlite3_exec(db_, "INSERT OR IGNORE INTO libraries(id,name,file_path) VALUES('default','Default Library','')",
-                 nullptr, nullptr, nullptr);
+    if (sym.library_id() == "default" &&
+        sqlite3_exec(db_, "INSERT OR IGNORE INTO libraries(id,name,file_path,component_library_id) "
+                         "VALUES('default','Default Library','',NULL)",
+                     nullptr, nullptr, nullptr) != SQLITE_OK)
+        return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
     const char* sql =
         "INSERT OR IGNORE INTO symbols (id, library_id, name, lib_id, default_value, "
         "footprint_ref, datasheet, description, mpn, reference_prefix, "
@@ -578,6 +582,24 @@ util::Result<core::Symbol> SymbolRepository::find_by_id(const core::Uuid& id) {
     }
     return std::unexpected(util::Error::make<Kind::DbError>(
         "Find symbol by id step: " + std::string(sqlite3_errmsg(db_))));
+}
+
+util::Result<std::unordered_map<std::string, SymbolRepository::ImportIdentity>>
+SymbolRepository::import_identities_by_name(const core::Uuid& library_id) {
+    ScopedStmt stmt;
+    constexpr auto sql = "SELECT name,id,component_type,package_type,Kicad_Forge_ID,Pre_Kicad_Forge_ID "
+                         "FROM symbols WHERE library_id=?1";
+    if (sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr) != SQLITE_OK)
+        return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
+    bind_text(stmt, 1, library_id);
+    std::unordered_map<std::string, ImportIdentity> identities;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+        identities.emplace(col_text(stmt, 0), ImportIdentity{col_text(stmt, 1), col_text(stmt, 2),
+                           col_text(stmt, 3), col_text(stmt, 4), col_text(stmt, 5)});
+    if (rc != SQLITE_DONE)
+        return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
+    return identities;
 }
 
 util::Result<std::vector<core::Symbol>> SymbolRepository::find_by_library(
@@ -1008,16 +1030,25 @@ util::Result<std::optional<int64_t>> SymbolRepository::locate_summary(
 
 util::Result<std::vector<std::pair<std::string, int64_t>>> SymbolRepository::count_summary_types(
     const SymbolQueryFilter& filter) const {
-    auto stmt = prepare_symbol_query(db_, filter, "COALESCE(s.component_type, ''), COUNT(*)",
-                                     " GROUP BY 1 ORDER BY 2 DESC, 1");
+    auto stmt = prepare_symbol_query(db_, filter, "s.component_type, COUNT(*)", " GROUP BY s.component_type");
     if (!stmt)
         return std::unexpected(stmt.error());
     std::vector<std::pair<std::string, int64_t>> counts;
     int rc;
-    while ((rc = sqlite3_step(*stmt)) == SQLITE_ROW)
-        counts.emplace_back(col_text(*stmt, 0), sqlite3_column_int64(*stmt, 1));
+    int64_t empty_count = 0;
+    while ((rc = sqlite3_step(*stmt)) == SQLITE_ROW) {
+        auto type = col_text(*stmt, 0);
+        auto count = sqlite3_column_int64(*stmt, 1);
+        if (type.empty()) empty_count += count;
+        else counts.emplace_back(std::move(type), count);
+    }
     if (rc != SQLITE_DONE)
         return std::unexpected(symbol_query_error(db_));
+    if (empty_count) counts.emplace_back("", empty_count);
+    std::sort(counts.begin(), counts.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
     return counts;
 }
 
@@ -2216,14 +2247,7 @@ namespace
 // KiCad official libraries live under <install>/share/kicad
 bool is_kicad_official(const std::string& p)
 {
-    auto lower = p;
-    std::ranges::transform(lower, lower.begin(),
-                           [](unsigned char c)
-                           {
-                               return std::tolower(c);
-                           });
-    return lower.find("share/kicad") != std::string::npos ||
-           lower.find("share\\kicad") != std::string::npos;
+    return is_official_kicad_utf8(p);
 }
 }  // namespace
 
@@ -2393,15 +2417,9 @@ int ComponentLibraryRepository::count() const {
 // ImportedFilesRepository
 // ============================================================
 
-static constexpr char kImportedFilesSchema[] =
-    "CREATE TABLE IF NOT EXISTS imported_files("
-    "file_path TEXT PRIMARY KEY, mtime INTEGER NOT NULL,"
-    "imported_at TEXT DEFAULT (datetime('now')))";
-
 util::Result<std::optional<int64_t>> ImportedFilesRepository::find_mtime(
     const std::string& path)
 {
-    sqlite3_exec(db_, kImportedFilesSchema, nullptr, nullptr, nullptr);
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,
         "SELECT mtime FROM imported_files WHERE file_path=?", -1, stmt.ref(), nullptr);
@@ -2416,7 +2434,6 @@ util::Result<std::optional<int64_t>> ImportedFilesRepository::find_mtime(
 
 util::Result<void> ImportedFilesRepository::upsert(const std::string& path, int64_t mtime)
 {
-    sqlite3_exec(db_, kImportedFilesSchema, nullptr, nullptr, nullptr);
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,
         "INSERT INTO imported_files(file_path, mtime) VALUES(?,?) "
@@ -2432,7 +2449,6 @@ util::Result<void> ImportedFilesRepository::upsert(const std::string& path, int6
 
 util::Result<std::unordered_map<std::string, int64_t>> ImportedFilesRepository::all()
 {
-    sqlite3_exec(db_, kImportedFilesSchema, nullptr, nullptr, nullptr);
     std::unordered_map<std::string, int64_t> map;
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,

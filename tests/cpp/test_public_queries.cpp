@@ -17,6 +17,77 @@
 
 using namespace kforge;
 
+TEST_CASE("Import repositories use migrated tables and read only identity fields on reimport")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "identities.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    REQUIRE(db.execute("INSERT INTO libraries(id,name,file_path,component_library_id) "
+                       "VALUES('user-lib','User','',NULL)").has_value());
+    int denied = 0;
+    auto session = db.session();
+    storage::SymbolRepository symbols(session);
+    core::Symbol symbol;
+    symbol.set_name("Part");
+    REQUIRE(symbols.insert(symbol).has_value());  // Fresh database, default library.
+    sqlite3_set_authorizer(session.handle(), [](void* denied_count, int action, const char* table,
+                                                const char* column, const char*, const char*) {
+        const std::string_view name = table ? table : "";
+        if (action == SQLITE_CREATE_TABLE || (action == SQLITE_INSERT && name == "libraries")
+            || (action == SQLITE_READ && name == "symbols" && column && std::string_view(column) == "properties_json")) {
+            ++*static_cast<int*>(denied_count);
+            return SQLITE_DENY;
+        }
+        return SQLITE_OK;
+    }, &denied);
+    symbol.set_library_id("user-lib");
+    symbol.set_id("original");
+    symbol.set_Kicad_Forge_ID("kf");
+    symbol.set_Pre_Kicad_Forge_ID("previous");
+    symbol.component_type_id = "legacy:unknown";
+    symbol.package_type_id = "package:unknown";
+    REQUIRE(symbols.insert(symbol).has_value());
+    auto rows = symbols.import_identities_by_name("user-lib");
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    const auto& row = rows->at("Part");
+    CHECK(row.id == "original");
+    CHECK(row.component_type_id == symbol.component_type_id);
+    CHECK(row.package_type_id == symbol.package_type_id);
+    CHECK(row.kf_id == "kf");
+    CHECK(row.pre_kf_id == "previous");
+    storage::ImportedFilesRepository snapshots(session);
+    REQUIRE(snapshots.upsert("source", 42).has_value());
+    auto single = snapshots.find_mtime("source");
+    REQUIRE(single.has_value());
+    CHECK(*single == 42);
+    auto all = snapshots.all();
+    REQUIRE(all.has_value());
+    CHECK(all->at("source") == 42);
+    sqlite3_set_authorizer(session.handle(), nullptr, nullptr);
+    CHECK(denied == 0);
+}
+
+TEST_CASE("SDKQUERY type facets merge NULL and empty before ordering counts")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "facet-types.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    REQUIRE(db.execute("INSERT INTO libraries(id,name,file_path,component_library_id) "
+                       "VALUES('facet-library','Facets','',NULL)").has_value());
+    REQUIRE(db.execute(
+        "WITH fixture(id,t) AS (VALUES('1',NULL),('2',''),('3','B'),('4','B'),('5','A')) "
+        "INSERT INTO symbols(id,library_id,name,lib_id,component_type) "
+        "SELECT id,'facet-library',id,id,t FROM fixture").has_value());
+    auto session = db.session();
+    auto counts = storage::SymbolRepository(session).count_summary_types({});
+    REQUIRE(counts.has_value());
+    const std::vector<std::pair<std::string, int64_t>> expected{{"", 2}, {"B", 2}, {"A", 1}};
+    CHECK(*counts == expected);
+}
+
 TEST_CASE("SDKQUERY pages order ties by UUID and separate the two facet scopes")
 {
     using nlohmann::json;
@@ -37,7 +108,7 @@ TEST_CASE("SDKQUERY pages order ties by UUID and separate the two facet scopes")
         a.name = "A";
         a.component_library_id = package.id;
         b.id = "library-b";
-        b.name = "B";
+        b.name = "A";
         REQUIRE(libraries.insert(a).has_value());
         REQUIRE(libraries.insert(b).has_value());
         storage::SymbolRepository symbols(session);
@@ -79,7 +150,15 @@ TEST_CASE("SDKQUERY pages order ties by UUID and separate the two facet scopes")
     CHECK(first->at("total") == 2);
     CHECK(first->at("facets") == json{{"workspace_total", 2},
         {"type_counts", json::array({{{"type_id", "legacy:unknown"}, {"count", 2}},
-                                       {{"type_id", "Resistor"}, {"count", 1}}})}});
+                                       {{"type_id", "Resistor"}, {"count", 1}}})},
+        {"workspace_type_counts", json::array({{{"type_id", "legacy:unknown"}, {"count", 2}}})}});
+
+    query.filter.library_id = "library-a";
+    auto scoped = pages.read(query);
+    REQUIRE(scoped.has_value());
+    CHECK(scoped->at("facets").at("workspace_type_counts") ==
+        json::array({{{"type_id", "legacy:unknown"}, {"count", 1}}}));
+    query.filter.library_id.clear();
 
     query.ids_only = true;
     query.locate_id = "tie";

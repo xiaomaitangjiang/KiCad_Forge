@@ -228,6 +228,12 @@ json task_record_json(const plugin::TaskRecord& record)
         out["finished_at"] = record.finished_at_ms;
     if (record.result)
         out["result"] = *record.result;
+    if (record.short_read_result)
+        out["result_retention"] = "short_read";
+    if (record.result_expired)
+        out["result_expired"] = true;
+    if (record.result_omitted)
+        out["result_omitted"] = true;
     if (!record.error.empty())
         out["error"] = record.error;
     out["uncertain"] = record.uncertain;
@@ -257,6 +263,7 @@ struct PreparedTaskRequest
     std::string plugin_id;
     std::string action;
     bool cancelable{false};
+    bool short_read_result{false};
     bool staged{false};
     std::string generic_args{"{}"};
     std::optional<StagedImporter::Request> staged_request;
@@ -324,6 +331,7 @@ std::optional<TaskRequestProblem> prepare_task_request(plugin::PluginManager* pl
         return TaskRequestProblem{"invalid_request", "Invalid action: " + action};
     }
     prepared.cancelable = declared->cancelable;
+    prepared.short_read_result = declared->short_read_result;
 
     if (declared->protocol == "staged-import-v1")
     {
@@ -603,6 +611,12 @@ void register_library_routes(httplib::Server& srv, storage::Database& db)
                 storage::SymbolRepository sr(session);
                 storage::LibraryRepository lr(session);
                 auto libs = lr.find_all();
+                if (!libs)
+                {
+                    send_json(r, {{"ok", false},
+                                  {"error", libs.error().format_message()}}, 500);
+                    return;
+                }
                 auto symbol_counts = sr.count_by_library();
                 if (!symbol_counts)
                 {
@@ -616,6 +630,12 @@ void register_library_routes(httplib::Server& srv, storage::Database& db)
                 std::unordered_map<std::string, std::string> group_name;
                 std::unordered_map<std::string, bool> cl_locked;
                 auto comp_libs = cl_repo.find_all();
+                if (!comp_libs)
+                {
+                    send_json(r, {{"ok", false},
+                                  {"error", comp_libs.error().format_message()}}, 500);
+                    return;
+                }
                 if (comp_libs)
                 {
                     for (auto& cl : *comp_libs)
@@ -995,6 +1015,34 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                     files.stat_calls());
             });
 
+    srv.Get("/api/symbols/search",
+            [](const httplib::Request& req, httplib::Response& r)
+            {
+                auto q = req.get_param_value("q");
+                auto anchor = req.get_param_value("near");  // "near" is a Windows macro
+                int limit = param_limit(req, 20);
+                auto mgr = g_binding_mgr.get();
+                auto result = mgr->search_symbols(q.empty() ? "" : q, limit, anchor);
+                if (!result)
+                {
+                    r.status = 500;
+                    json j;
+                    j["error"] = result.error().format_message();
+                    r.set_content(j.dump(), "application/json");
+                    return;
+                }
+                json arr = json::array();
+                for (auto& s : *result)
+                {
+                    json j;
+                    j["id"] = s.id;
+                    j["name"] = s.name;
+                    j["score"] = s.score;
+                    arr.push_back(j);
+                }
+                r.set_content(arr.dump(), "application/json");
+            });
+
     srv.Get("/api/symbols/([^/]+)",
             [&db](const httplib::Request& req, httplib::Response& response)
             {
@@ -1232,34 +1280,6 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                     j["name"] = m.name;
                     j["format"] = m.format;
                     j["score"] = m.score;
-                    arr.push_back(j);
-                }
-                r.set_content(arr.dump(), "application/json");
-            });
-
-    srv.Get("/api/symbols/search",
-            [](const httplib::Request& req, httplib::Response& r)
-            {
-                auto q = req.get_param_value("q");
-                auto anchor = req.get_param_value("near");  // "near" is a Windows macro
-                int limit = param_limit(req, 20);
-                auto mgr = g_binding_mgr.get();
-                auto result = mgr->search_symbols(q.empty() ? "" : q, limit, anchor);
-                if (!result)
-                {
-                    r.status = 500;
-                    json j;
-                    j["error"] = result.error().format_message();
-                    r.set_content(j.dump(), "application/json");
-                    return;
-                }
-                json arr = json::array();
-                for (auto& s : *result)
-                {
-                    json j;
-                    j["id"] = s.id;
-                    j["name"] = s.name;
-                    j["score"] = s.score;
                     arr.push_back(j);
                 }
                 r.set_content(arr.dump(), "application/json");
@@ -2170,7 +2190,8 @@ void register_plugin_routes(httplib::Server& srv, plugin::PluginManager* plugins
                          {
                              auto submitted = deps.tasks->submit(
                                  plugin_id, action, prepared.cancelable,
-                                 make_task_runner(prepared, deps.plugins, deps.db));
+                                 make_task_runner(prepared, deps.plugins, deps.db), std::nullopt,
+                                 prepared.short_read_result);
                              if (!submitted.ok)
                              {
                                  j["ok"] = false;
@@ -2408,7 +2429,8 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                  }
                  auto reply = deps.tasks->submit(
                      plugin_id, action, prepared.cancelable,
-                     make_task_runner(prepared, deps.plugins, deps.db), client_request_id);
+                     make_task_runner(prepared, deps.plugins, deps.db), client_request_id,
+                     prepared.short_read_result);
                  if (!reply.ok)
                  {
                      int status = 400;
@@ -2431,9 +2453,11 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                                status);
                      return;
                  }
-                 send_json(r, {{"ok", true},
-                               {"task_id", reply.task_id},
-                               {"state", plugin::task_state_name(reply.state)}});
+                 json created = {{"ok", true}, {"task_id", reply.task_id},
+                                 {"state", plugin::task_state_name(reply.state)}};
+                 if (prepared.short_read_result)
+                     created["result_retention"] = "short_read";
+                 send_json(r, created);
              });
 
     // GET /api/tasks/{task_id}
@@ -2856,6 +2880,12 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                 auto session = db.session();
                 storage::ComponentLibraryRepository repo(session);
                 auto libs = repo.find_all();
+                if (!libs)
+                {
+                    send_json(r, {{"ok", false},
+                                  {"error", libs.error().format_message()}}, 500);
+                    return;
+                }
                 json arr = json::array();
                 if (libs)
                     for (auto& l : *libs)
@@ -3001,19 +3031,9 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                                      // silently bypassed for a "user" library.
                                      if (!toggling_lock)
                                      {
-                                         auto is_official = [](const std::string& p) -> bool
-                                         {
-                                             if (p.empty())
-                                             {
-                                                 return false;
-                                             }
-                                             auto norm = services::normalized_source_path(p)
-                                                             .generic_string();
-                                             return norm.contains("/share/kicad");
-                                         };
-                                         lib.is_protected = is_official(lib.symbol_path) ||
-                                                            is_official(lib.footprint_path) ||
-                                                            is_official(lib.model_3d_path);
+                                         lib.is_protected = storage::is_official_kicad_utf8(lib.symbol_path) ||
+                                                            storage::is_official_kicad_utf8(lib.footprint_path) ||
+                                                            storage::is_official_kicad_utf8(lib.model_3d_path);
                                          if (lib.is_protected)
                                          {
                                              lib.locked = true;

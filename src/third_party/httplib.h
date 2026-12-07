@@ -6514,7 +6514,9 @@ inline bool Server::write_response_core(Stream &strm, bool close_connection,
   if (need_apply_ranges) { apply_ranges(req, res, content_type, boundary); }
 
   // Prepare additional headers
-  if (close_connection || req.get_header_value("Connection") == "close") {
+  if (close_connection || req.get_header_value("Connection") == "close" ||
+      res.get_header_value("Connection") == "close") {
+    res.headers.erase("Connection");
     res.set_header("Connection", "close");
   } else {
     std::string s = "timeout=";
@@ -7259,6 +7261,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     }
   }
 #endif
+  // A content-reader handler may reject a body before consuming it.
+  if (res.get_header_value("Connection") == "close") { connection_closed = true; }
   if (routed) {
     if (res.status == -1) {
       res.status = req.ranges.empty() ? StatusCode::OK_200

@@ -1657,6 +1657,13 @@ util::Result<std::vector<PluginAction>> parse_actions(const nlohmann::json& doc,
             }
             action.cancelable = item["cancelable"].get<bool>();
         }
+        if (item.contains("result_retention"))
+        {
+            if (item["result_retention"] != "short_read" || !action.cancelable || !action.protocol.empty())
+                return std::unexpected(manifest_error(
+                    "manifest.json " + field + " entries: short_read retention requires a generic cancelable action"));
+            action.short_read_result = true;
+        }
         if (item.contains("schema"))
         {
             action.schema = item["schema"];

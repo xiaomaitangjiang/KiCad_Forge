@@ -3,6 +3,8 @@
 #include "core/repo/repositories.h"
 #include "interface/api/api_server.h"
 #include "interface/api/event_hub.h"
+#include "interface/api/import_progress_throttle.h"
+#include "interface/api/graphics_routes.h"
 #include "interface/api/routes.h"
 #include "interface/api/type_matching.h"
 #include "interface/service/classification/service.h"
@@ -12,6 +14,7 @@
 #include "plugin/plugin_manager.h"
 #include "plugin/task_service.h"
 #include "util/logger.h"
+#include "util/stacktrace.h"
 #include "util/platform.h"
 #include "util/result.h"
 
@@ -85,7 +88,8 @@ std::string find_webui_dir()
         return pkg.string();
     }
 
-    kforge::util::log_error{}("FATAL: webui/index.html not found next to exe at {}", exe_dir.string());
+    kforge::util::log_error_trace("FATAL: webui/index.html not found next to exe at " + exe_dir.string());
+    kforge::util::shutdown_logger();
     std::abort();
 }
 
@@ -165,8 +169,11 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
                                              {"data_revision", revision}}, "data.changed");
     });
     if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
-        orchestrator->set_progress_observer([hub](const auto& progress, bool importing)
+        orchestrator->set_progress_observer([hub, throttle = std::make_shared<ImportProgressThrottle>()](
+                                                const auto& progress, bool importing)
         {
+            if (!throttle->should_publish(progress.phase, progress.completed, progress.total, importing))
+                return;
             if (auto events = hub.lock())
                 events->publish("import.progress", {{"importing", importing}, {"phase", progress.phase},
                                  {"completed", progress.completed}, {"total", progress.total}},
@@ -174,6 +181,17 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
         });
 
     setup_routes();
+    srv_->set_exception_handler([](const httplib::Request& req, httplib::Response& res,
+                                   std::exception_ptr exception) {
+        try { if (exception) std::rethrow_exception(exception); }
+        catch (const std::exception& e)
+        {
+            util::log_error{}("{} {}: {}: {}", req.method, req.path, typeid(e).name(), e.what());
+        }
+        catch (...) { util::log_error{}("{} {}: unknown exception", req.method, req.path); }
+        res.status = 500;
+        res.set_content(R"({"ok":false,"error":"Internal server error"})", "application/json");
+    });
     srv_->set_mount_point("/", find_webui_dir());
 
     // CORS: 仅对本机 origin 回显响应头；外来 Origin/Host 请求直接拒绝。
@@ -412,6 +430,7 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
     register_library_routes(*srv_, *db_);
     register_symbol_routes(*srv_, *db_);
     register_library_manifest_routes(*srv_, *db_);
+    register_graphics_routes(*srv_, *db_);
     register_plugin_routes(*srv_, plugins_, *db_);
     register_plugin_task_routes(*srv_, tasks_.get(), plugins_, *db_, config_);
     register_settings_routes(*srv_, *db_, import_manager_, config_);
@@ -428,6 +447,7 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
                  touch_heartbeat();
                  json j;
                  j["ok"] = true;
+                 j["instance_id"] = storage::Database::instance_id();
                  const auto counts = status_counts_.read(*db_);
                  if (!counts)
                  {
@@ -437,7 +457,6 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
                  else if (*counts)
                  {
                      const auto& snapshot = **counts;
-                     j["instance_id"] = snapshot.instance_id;
                      j["data_revision"] = snapshot.data_revision;
                      j["symbols"] = snapshot.symbols;
                      j["footprints"] = snapshot.footprints;
@@ -497,15 +516,16 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
                   services::CorrespondenceService svc(db_);
                   auto issues = svc.check_all();
                   json arr = json::array();
-                  if (issues)
-                      for (auto& iss : *issues)
-                      {
-                          json o;
-                          o["symbol"] = iss.entity_name;
-                          o["issue"] = iss.message;
-                          o["severity"] = issue_severity_to_string(iss.severity);
-                          arr.push_back(o);
-                      }
+                  if (!issues)
+                  {
+                      r.status = 500;
+                      r.set_content(json{{"error", issues.error().format_message()}}.dump(),
+                                    "application/json");
+                      return;
+                  }
+                  for (const auto& issue : *issues)
+                      arr.push_back({{"symbol", issue.entity_name}, {"issue", issue.message},
+                                     {"severity", issue_severity_to_string(issue.severity)}});
                   r.set_content(arr.dump(), "application/json");
               });
 
@@ -515,17 +535,19 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
                   services::CorrespondenceService svc(db_);
                   auto sug = svc.suggest_matches();
                   json arr = json::array();
-                  if (sug)
+                  if (!sug)
                   {
-                      int n = std::min(50, (int) sug->size());
-                      for (int i = 0; i < n; i++)
-                      {
-                          json m;
-                          m["symbol"] = sug->at(i).symbol_name;
-                          m["footprint"] = sug->at(i).footprint_name;
-                          m["score"] = (int) (sug->at(i).score * 100);
-                          arr.push_back(m);
-                      }
+                      r.status = 500;
+                      r.set_content(json{{"error", sug.error().format_message()}}.dump(),
+                                    "application/json");
+                      return;
+                  }
+                  const auto count = std::min<std::size_t>(50, sug->size());
+                  for (std::size_t i = 0; i < count; ++i)
+                  {
+                      const auto& match = (*sug)[i];
+                      arr.push_back({{"symbol", match.symbol_name}, {"footprint", match.footprint_name},
+                                     {"score", static_cast<int>(match.score * 100)}});
                   }
                   r.set_content(arr.dump(), "application/json");
               });

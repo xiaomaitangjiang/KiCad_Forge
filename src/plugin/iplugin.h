@@ -36,6 +36,7 @@ struct PluginAction {
     // v2 manifest: the action may be cancelled by the user (default false).
     // Read-only actions can set this; write actions stay false in phase 1.
     bool cancelable{false};
+    bool short_read_result{false};
     std::vector<std::string> auto_args;  // args the host fills in automatically (e.g. "target_library")
     bool button_show{true};      // show button in toolbar
     std::string button_style;    // "icon" | "text" | "both" (default "both")

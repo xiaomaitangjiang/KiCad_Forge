@@ -89,14 +89,25 @@ util::Result<json> read_facets(const storage::SymbolRepository& repo, storage::S
     auto workspace_total = repo.count_summaries(filter);
     if (!workspace_total)
         return std::unexpected(workspace_total.error());
+    auto workspace_types = repo.count_summary_types(filter);
+    if (!workspace_types)
+        return std::unexpected(workspace_types.error());
+    auto encode = [](const auto& counts) {
+        auto types = json::array();
+        for (const auto& [type, count] : counts)
+            types.push_back({{"type_id", type}, {"count", count}});
+        return types;
+    };
+    auto scoped = encode(*workspace_types);
+    if (filter.component_library_id.empty())
+        return json{{"workspace_total", *workspace_total}, {"type_counts", scoped},
+                    {"workspace_type_counts", std::move(scoped)}};
     filter.component_library_id.clear();
     auto type_counts = repo.count_summary_types(filter);
     if (!type_counts)
         return std::unexpected(type_counts.error());
-    auto types = json::array();
-    for (const auto& [type, count] : *type_counts)
-        types.push_back({{"type_id", type}, {"count", count}});
-    return json{{"workspace_total", *workspace_total}, {"type_counts", std::move(types)}};
+    return json{{"workspace_total", *workspace_total}, {"type_counts", encode(*type_counts)},
+                {"workspace_type_counts", std::move(scoped)}};
 }
 
 json item_json(const storage::SymbolSummaryRow& row, const Resolution& resolution)

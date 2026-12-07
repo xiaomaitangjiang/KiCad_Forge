@@ -24,8 +24,11 @@ class Database {
 public:
     ~Database();
 
+    /// 打开或新建数据库并执行迁移。kicad_share_override 为 nullopt 时自动探测系统 KiCad 路径；
+    /// 传入显式路径或空串用于测试隔离。
     static util::Result<std::unique_ptr<Database>> open(
-        const std::filesystem::path& path);
+        const std::filesystem::path& path,
+        std::optional<std::string> kicad_share_override = std::nullopt);
 
     /// 取一次独占数据库操作（不可重入：同一线程不可嵌套两个 session）
     [[nodiscard]] DbSession session() { return DbSession(db_, mutex_, data_revision_); }
@@ -59,7 +62,7 @@ public:
 
 private:
     Database() = default;
-    util::Result<void> run_migrations();
+    util::Result<void> run_migrations(const std::optional<std::string>& kicad_share_override);
 
     sqlite3* db_{nullptr};
     std::timed_mutex mutex_;

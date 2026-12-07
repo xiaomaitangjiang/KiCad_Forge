@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from scripts.stage_distribution import REQUIRED_LICENSES
 import zipfile
 from unittest import mock
 from io import BytesIO
@@ -96,9 +97,10 @@ class BundleTests(unittest.TestCase):
         self.build.mkdir()
         self.binary = self.build / "KiCad_Forge"
         self.binary.write_bytes(b"test application")
+        (self.build / "kiforge-cli").write_bytes(b"test CLI")
         for name in ("webui", "plugins", "config", "licenses", "data"):
             (self.build / name).mkdir()
-        for name in ("pcre2-LICENCE.md", "sljit-LICENSE.txt"):
+        for name in REQUIRED_LICENSES:
             (self.build / "licenses" / name).write_text(name, encoding="utf-8")
         (self.build / "webui/index.html").write_text("built frontend", encoding="utf-8")
         (self.build / "config/component_types.json").write_text("{}", encoding="utf-8")
@@ -118,6 +120,7 @@ class BundleTests(unittest.TestCase):
         with zipfile.ZipFile(archive) as bundle:
             names = set(bundle.namelist())
         self.assertIn("portable/KiCad_Forge", names)
+        self.assertIn("portable/kiforge-cli", names)
         self.assertIn("portable/licenses/pcre2-LICENCE.md", names)
         self.assertIn("portable/licenses/sljit-LICENSE.txt", names)
         self.assertIn("portable/webui/index.html", names)

@@ -74,8 +74,8 @@ util::Result<void> authorize_source_write(const storage::DbSession& session,
 struct RecoveryReport
 {
     int restored = 0;    // prepared 且已还原
-    int finalized = 0;   // applied 且校验通过、清理备份
-    int conflicts = 0;   // 摘要对不上：隔离并报告，不覆盖外部修改
+    int finalized = 0;   // applied 已校验，临时产物和日志已清理
+    int conflicts = 0;   // 未能恢复或收尾，保留日志并报告原因
     std::vector<std::string> messages;
 };
 
@@ -94,12 +94,14 @@ public:
     ///   2. 写同目录唯一临时文件 + 备份，短事务落 prepared 日志
     ///   3. 已存在文件按平台替换；新文件原子排他发布，不覆盖预检后出现的目标
     ///   4. 业务事务（调用方在给定 session 里写 DB）+ 标记 applied，同一事务提交
+    ///   5. 锁内复核提交结果，清理临时产物，再移除 applied 日志
     /// 业务事务失败：回滚 DB，并按备份还原已被替换的文件。
+    /// 提交后收尾失败：返回业务成功，保留日志供启动恢复重试并记录告警。
     util::Result<void> apply(const std::vector<FileChange>& changes,
                              const std::function<util::Result<void>(storage::DbSession&)>& business);
 
     /// 启动恢复：在开放 HTTP 与导入之前调用。
-    /// prepared → 还原原状；applied → 校验新摘要后清理备份；对不上则隔离并报告。
+    /// prepared → 还原原状；applied → 校验新摘要。成功后先清理临时产物，再移除日志。
     RecoveryReport recover();
 
 private:

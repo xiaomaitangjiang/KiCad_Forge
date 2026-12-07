@@ -68,6 +68,9 @@ struct TaskRecord
     bool uncertain{false};
     std::optional<std::string> client_request_id;
     std::uint64_t event_revision{};
+    bool short_read_result{};
+    bool result_expired{};
+    bool result_omitted{};
 };
 
 struct TaskUpdate
@@ -112,6 +115,7 @@ struct TaskLimits
     std::size_t max_retained{256};          // terminal records kept (oldest evicted first)
     std::size_t max_global_concurrent{16};  // owned workers across all plugins, including finalization
     std::size_t max_per_plugin_concurrent{4};
+    std::size_t max_short_result_bytes{16u * 1024u * 1024u};
 };
 
 struct PluginState
@@ -182,7 +186,8 @@ public:
     /// concurrency caps are reached, or the service was shut down.
     SubmitReply submit(const std::string& plugin_id, const std::string& action,
                        bool cancelable, Runner runner,
-                       std::optional<std::string> client_request_id = std::nullopt);
+                       std::optional<std::string> client_request_id = std::nullopt,
+                       bool short_read_result = false);
 
     std::optional<TaskRecord> get(const std::string& task_id) const;
     std::vector<TaskRecord> list_for_plugin(const std::string& plugin_id) const;
@@ -234,6 +239,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<Task>> tasks_;
     mutable std::unordered_map<std::string, PluginStateEntry> plugin_states_;
     std::size_t terminal_count_{0};
+    std::size_t short_result_bytes_{0};
     std::size_t active_global_{0};
     std::unordered_map<std::string, std::size_t> active_per_plugin_;
     std::uint64_t next_sequence_{0};
@@ -259,8 +265,9 @@ private:
     void set_task_phase(const std::shared_ptr<Task>& task, TaskPhase phase);
     void set_task_uncertain(const std::shared_ptr<Task>& task, bool uncertain);
     void evict_terminal_locked();
+    void evict_short_results_locked();
     bool persist_enabled(const std::string& plugin_id, bool enabled);
-    TaskRecord snapshot_locked(const Task& task) const;
+    TaskRecord snapshot_locked(const Task& task, bool summary = false) const;
     void notify_update(const TaskUpdate& update) const noexcept;
 };
 
