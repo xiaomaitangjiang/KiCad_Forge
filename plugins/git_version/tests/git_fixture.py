@@ -1,6 +1,7 @@
 """Small throw-away Git repositories for the read-only graph tests."""
 import datetime
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,8 +51,8 @@ class GitFixture:
             encoding="utf-8", errors="replace", env=environment)
         if check and completed.returncode != 0:
             raise AssertionError(
-                "git %r failed (%s)\nstdout: %s\nstderr: %s"
-                % (args, completed.returncode, completed.stdout, completed.stderr))
+                "%s %r failed (%s)\nstdout: %s\nstderr: %s"
+                % (shutil.which("git"), args, completed.returncode, completed.stdout, completed.stderr))
         return completed
 
     def out(self, *args):

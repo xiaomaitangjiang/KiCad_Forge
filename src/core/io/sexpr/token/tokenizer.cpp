@@ -163,6 +163,34 @@ util::Result<Token> Tokenizer::next()
     return read_atom();
 }
 
+util::Result<void> Tokenizer::skip_list(unsigned depth)
+{
+    if (depth == 0 || depth > max_import_depth)
+        return std::unexpected(util::Error::make<Kind::ParseError>("invalid import nesting depth"));
+    const unsigned initial = depth;
+    do
+    {
+        auto token = next();
+        if (!token) return std::unexpected(token.error());
+        if (token->type == TokenType::LParen)
+        {
+            if (++depth > max_import_depth)
+                return std::unexpected(util::Error::make<Kind::ParseError>("import nesting limit exceeded"));
+            auto type = next();
+            if (!type) return std::unexpected(type.error());
+            if (type->type != TokenType::Atom && type->type != TokenType::String)
+                return std::unexpected(util::Error::make<Kind::ParseError>(
+                    "expected type name after '('", type->line, type->column));
+        }
+        else if (token->type == TokenType::Eof)
+            return std::unexpected(util::Error::make<Kind::ParseError>(
+                "unexpected end of input, missing ')'", token->line, token->column));
+        else if (token->type == TokenType::RParen)
+            --depth;
+    } while (depth >= initial);
+    return {};
+}
+
 util::Result<std::vector<Token>> Tokenizer::tokenize_all()
 {
     std::vector<Token> tokens;

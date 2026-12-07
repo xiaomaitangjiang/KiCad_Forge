@@ -94,10 +94,29 @@ util::Result<std::unique_ptr<DomNode>> DomBuilder::parse_one(std::string_view in
                                                                    tok_result->column));
     }
 
-    return parse_node(tz);
+    return parse_node(tz, 1);
 }
 
-util::Result<std::unique_ptr<DomNode>> DomBuilder::parse_node(Tokenizer& tz)
+util::Result<std::unique_ptr<DomNode>> DomBuilder::parse_import(std::string_view input)
+{
+    DomBuilder projected;
+    projected.import_fields_only_ = true;
+    return projected.parse_one(input);
+}
+
+// Keep the first footprint child: legacy module names may live in its atom.
+static bool unused_import_child(const DomNode& parent, std::string_view type)
+{
+    if (parent.type() == "symbol")
+        return type != "property" && type != "symbol" && type != "pin" && type != "extends";
+    if (parent.type() == "property")
+        return true;
+    if ((parent.type() == "footprint" || parent.type() == "module") && !parent.children().empty())
+        return type != "pad" && type != "model" && type != "model_3d" && type != "attr";
+    return false;
+}
+
+util::Result<std::unique_ptr<DomNode>> DomBuilder::parse_node(Tokenizer& tz, unsigned depth, const DomNode* parent)
 {
     // Read the type name (first atom after '(') — zero-copy into source
     auto type_tok = tz.next();
@@ -111,6 +130,17 @@ util::Result<std::unique_ptr<DomNode>> DomBuilder::parse_node(Tokenizer& tz)
             "expected type name after '('", type_tok->line, type_tok->column));
     }
 
+    if (import_fields_only_)
+    {
+        if (depth > Tokenizer::max_import_depth)
+            return std::unexpected(util::Error::make<Kind::ParseError>("import nesting limit exceeded"));
+        if (parent && unused_import_child(*parent, type_tok->text))
+        {
+            if (auto skipped = tz.skip_list(depth); !skipped)
+                return std::unexpected(skipped.error());
+            return nullptr;
+        }
+    }
     auto node = std::make_unique<DomNode>(type_tok->text);
 
     // KiCad: these node types have a name/number as the first atom after the type.
@@ -135,12 +165,12 @@ util::Result<std::unique_ptr<DomNode>> DomBuilder::parse_node(Tokenizer& tz)
         else if (name_tok->type == TokenType::LParen)
         {
             // No name atom — parse as child
-            auto child = parse_node(tz);
+            auto child = parse_node(tz, depth + 1, node.get());
             if (!child)
             {
                 return std::unexpected(child.error());
             }
-            node->add_child(std::move(*child));
+            if (*child) node->add_child(std::move(*child));
         }
         else if (name_tok->type == TokenType::RParen)
         {
@@ -149,7 +179,7 @@ util::Result<std::unique_ptr<DomNode>> DomBuilder::parse_node(Tokenizer& tz)
     }
 
     // Parse remaining children
-    auto result = parse_children(tz, *node);
+    auto result = parse_children(tz, *node, depth);
     if (!result)
     {
         return std::unexpected(result.error());
@@ -158,7 +188,7 @@ util::Result<std::unique_ptr<DomNode>> DomBuilder::parse_node(Tokenizer& tz)
     return node;
 }
 
-util::Result<void> DomBuilder::parse_children(Tokenizer& tz, DomNode& node)
+util::Result<void> DomBuilder::parse_children(Tokenizer& tz, DomNode& node, unsigned depth)
 {
     std::string_view pending_key{};
 
@@ -193,10 +223,15 @@ util::Result<void> DomBuilder::parse_children(Tokenizer& tz, DomNode& node)
 
             case TokenType::LParen:
             {
-                auto child = parse_node(tz);
+                auto child = parse_node(tz, depth + 1, &node);
                 if (!child)
                 {
                     return std::unexpected(child.error());
+                }
+                if (!*child)
+                {
+                    pending_key = {};
+                    break;
                 }
                 if (!pending_key.empty())
                 {

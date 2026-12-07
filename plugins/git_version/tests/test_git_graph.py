@@ -17,6 +17,20 @@ def same_path(left, right):
     return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
 
 
+class GitLaunchDiagnosticsTest(unittest.TestCase):
+    def test_wrapper_launch_failure_identifies_the_program_and_exit_code(self):
+        with mock.patch.object(plugin, "GIT_EXECUTABLE", "fixture-git.exe"), \
+                mock.patch.object(plugin.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            run.return_value.stdout = b""
+            run.return_value.stderr = b"error launching git:\n"
+            code, out, error = plugin._git_bytes(["version"])
+            self.assertEqual((code, out), (1, b""))
+            self.assertIn("fixture-git.exe", error)
+            self.assertIn("exit 1", error)
+            self.assertIn("error launching git:", error)
+
+
 class GraphHistoryTest(unittest.TestCase):
     def setUp(self):
         self.repo = GitFixture()

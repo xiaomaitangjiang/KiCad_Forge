@@ -25,9 +25,13 @@ public:
     /// The returned node's type is the first atom of the form.
     util::Result<std::unique_ptr<DomNode>> parse_one(std::string_view input);
 
+    // Build only the nodes consumed by the import field mappers.
+    util::Result<std::unique_ptr<DomNode>> parse_import(std::string_view input);
+
 private:
-    util::Result<std::unique_ptr<DomNode>> parse_node(Tokenizer& tz);
-    util::Result<void> parse_children(Tokenizer& tz, DomNode& node);
+    bool import_fields_only_{false};
+    util::Result<std::unique_ptr<DomNode>> parse_node(Tokenizer& tz, unsigned depth, const DomNode* parent = nullptr);
+    util::Result<void> parse_children(Tokenizer& tz, DomNode& node, unsigned depth);
 };
 
 }  // namespace kforge::sexpr

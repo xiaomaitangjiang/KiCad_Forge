@@ -4,6 +4,10 @@ Git version-control plugin — init, commit, history, diff per component library
 Raw git output is returned as-is for the frontend to display.
 """
 import base64, hashlib, json, os, re, subprocess, sys, tempfile, threading
+import ntpath
+import shutil
+import stat
+import time
 import urllib.error
 import urllib.request
 
@@ -13,14 +17,23 @@ TIMEOUT = 30  # seconds — plenty for a local git operation
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 MANIFEST_PATH = os.path.join(".kforge", "manifest.json")
+GIT_EXECUTABLE = "git"
+
+
+def launch_error(returncode, stdout, stderr):
+    # Git for Windows may only report that its launcher failed to start git.
+    if returncode and stderr.strip() == "error launching git:":
+        executable = shutil.which(GIT_EXECUTABLE) or GIT_EXECUTABLE
+        return f"{stderr.strip()} {executable} (exit {returncode}, stdout={stdout!r})"
+    return stderr
 
 
 def git(args, cwd=None):
     """Run a git command and return (ok, stdout, stderr)."""
     r = subprocess.run(
-        ["git"] + args,
-        capture_output=True, text=True, timeout=TIMEOUT, cwd=cwd)
-    return r.returncode == 0, r.stdout.strip(), r.stderr.strip()
+        [GIT_EXECUTABLE] + args,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT, cwd=cwd)
+    return r.returncode == 0, r.stdout.strip(), launch_error(r.returncode, r.stdout, r.stderr.strip())
 
 
 def library_dir(lib_path):
@@ -167,19 +180,29 @@ def do_status(lib_path):
                 "branch": "", "last_commit": "", "changes": ""}
     ok_b, branch, _ = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=root)
     ok_l, last, _ = git(["log", "-1", "--oneline", "--decorate"], cwd=root)
-    ok_s, status, _ = git(["status", "--porcelain"], cwd=root)
     files = []
-    if ok_s:
-        for line in status.splitlines():
-            if not line.strip():
+    rc, raw, _, truncated = _git_bytes_limited(
+        ["--no-optional-locks", "status", "--porcelain=v1", "-z"],
+        cwd=root, limit=MAX_FILELIST_BYTES)
+    if rc == 0 or truncated:
+        fields = iter(_drop_incomplete_tail(_nul_fields(raw), truncated))
+        for entry in fields:
+            if len(entry) < 4:
                 continue
-            code = line[:2].strip() or "?"
-            path = line[3:].strip() if len(line) > 3 else ""
-            files.append({"status": code, "path": path})
+            code = entry[:2].decode("ascii").strip() or "?"
+            record = {"status": code, "path": entry[3:].decode("utf-8", "replace")}
+            if "R" in code or "C" in code:
+                old = next(fields, None)
+                if old is None:
+                    break
+                record["old_path"] = old.decode("utf-8", "replace")
+            files.append(record)
+    head, _, _ = _read_head(root)
     changed = len(files)
     _, ahead, _ = git(["rev-list", "--count", "@{upstream}..HEAD"], cwd=root)
     return {"ok": True, "initialized": True, "root": root,
             "branch": branch if ok_b else "(detached)",
+            "head_oid": head,
             "last_commit": last if ok_l else "(no commits yet)",
             "changes": f"{changed} file(s)" if changed else "clean",
             "files": files,
@@ -203,8 +226,12 @@ def do_diff(lib_path):
         return {"ok": False, "error": "No Git repository found."}
     semantic = _semantic_diff(root, lib_path)
     # Show unstaged + staged changes; semantic output is the primary view.
-    ok, out, err = git(["diff", "--stat"], cwd=root)
-    ok2, out2, err2 = git(["diff", "--cached", "--stat"], cwd=root)
+    diff = ["--no-optional-locks", "-c", "diff.autoRefreshIndex=false",
+            "diff", "--no-ext-diff", "--no-textconv", "--stat"]
+    ok, out, err = git(diff, cwd=root)
+    ok2, out2, err2 = git([*diff, "--cached"], cwd=root)
+    if not ok or not ok2:
+        return {"ok": False, "error": err or err2 or "git diff failed"}
     result = []
     if semantic is not None:
         result.append(semantic)
@@ -223,7 +250,6 @@ def do_diff(lib_path):
 # Unicode paths and commit messages survive unchanged.
 
 GRAPH_SCHEMA = "graph_v1"
-GIT_EXECUTABLE = "git"
 DEFAULT_PAGE_LIMIT = 50
 MAX_PAGE_LIMIT = 500
 MAX_GRAPH_COMMITS = 500
@@ -288,8 +314,8 @@ def _git_bytes(args, cwd=None, input_bytes=None):
         return -2, b"", "git timed out"
     except OSError as error:
         return -3, b"", str(error)
-    return (process.returncode, process.stdout,
-            process.stderr.decode("utf-8", "replace").strip())
+    stderr = process.stderr.decode("utf-8", "replace").strip()
+    return process.returncode, process.stdout, launch_error(process.returncode, process.stdout, stderr)
 
 
 def _run_git(args, cwd=None, input_bytes=None, failure_code="git_failed"):
@@ -371,7 +397,7 @@ def _git_bytes_limited(args, cwd=None, limit=None):
                 pass
     if expired.is_set():
         return -2, b"", "git timed out", truncated
-    return process.returncode, stdout, stderr, truncated
+    return process.returncode, stdout, launch_error(process.returncode, stdout, stderr), truncated
 
 
 def _run_git_limited(args, cwd=None, limit=None, failure_code="git_failed"):
@@ -662,7 +688,7 @@ def _read_commit_meta(root, oid):
     }
 
 
-def _parse_name_status(payload, truncated):
+def _parse_name_status(payload, truncated, encoding_errors="replace"):
     fields = _drop_incomplete_tail(_nul_fields(payload), truncated)
     entries = []
     index = 0
@@ -675,14 +701,14 @@ def _parse_name_status(payload, truncated):
         if code in ("R", "C"):
             if index + 1 >= len(fields):
                 break
-            old_path = fields[index].decode("utf-8", "replace")
-            new_path = fields[index + 1].decode("utf-8", "replace")
+            old_path = fields[index].decode("utf-8", encoding_errors)
+            new_path = fields[index + 1].decode("utf-8", encoding_errors)
             index += 2
         else:
             if index >= len(fields):
                 break
             old_path = None
-            new_path = fields[index].decode("utf-8", "replace")
+            new_path = fields[index].decode("utf-8", encoding_errors)
             index += 1
         entries.append({"path": new_path, "old_path": old_path, "status": code})
     return entries
@@ -975,6 +1001,443 @@ def action_commit_file(args):
     return _graph_result(_do_commit_file, args)
 
 
+# ---- Graphic diffs ----
+
+GRAPHIC_SCHEMA = "graphic_diff_v1"
+GRAPHIC_RESULT_LIMIT = 3 * 1024 * 1024
+GRAPHIC_LIBRARY_LIMIT = 16 * 1024 * 1024
+GRAPHIC_SOURCE_LIMIT = 2 * 1024 * 1024
+GRAPHIC_LIST_LIMIT = 500
+_GRAPHIC_EXTENSIONS = {".kicad_sym": "symbol", ".kicad_mod": "footprint"}
+
+
+def _encode_graphic(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _graphic_result(handler, args):
+    try:
+        if not isinstance(args, dict):
+            raise GitFailure("invalid_request", "需要 JSON 对象参数")
+        result = {"ok": True, "schema_version": GRAPHIC_SCHEMA, **handler(args)}
+        if len(_encode_graphic(result)) + 1 > GRAPHIC_RESULT_LIMIT:
+            raise GitFailure("payload_too_large", "图形 Diff 任务结果超过传输上限")
+        return result
+    except GitFailure as failure:
+        return {"ok": False, "schema_version": GRAPHIC_SCHEMA,
+                "code": failure.code, "error": failure.message[:2000]}
+    except UnicodeError:
+        return {"ok": False, "schema_version": GRAPHIC_SCHEMA,
+                "code": "parse_error",
+                "error": "KiCad 源码或 Git 路径包含非法 UTF-8"}
+    except OSError as error:
+        return {"ok": False, "schema_version": GRAPHIC_SCHEMA,
+                "code": "read_failed", "error": str(error)[:2000]}
+
+
+def _graphic_root(args):
+    target = args.get("target_library")
+    if not isinstance(target, str) or not target or "\x00" in target:
+        raise GitFailure("invalid_request", "需要目标库路径")
+    return os.path.realpath(_repo_context(target))
+
+
+def _graphic_kind(path):
+    return _GRAPHIC_EXTENSIONS.get(os.path.splitext(path)[1].lower()) if isinstance(path, str) else None
+
+
+def _relative_graphic_path(path):
+    if (not _graphic_kind(path) or len(path) > 4096 or "\x00" in path or "\\" in path
+            or ntpath.splitdrive(path)[0] or any(part in ("", ".", "..") for part in path.split("/"))):
+        raise GitFailure("invalid_request", "无效的 KiCad 文件相对路径")
+    if os.name == "nt" and (":" in path or any(part.endswith((" ", ".")) for part in path.split("/"))):
+        raise GitFailure("invalid_request", "无效的 Windows KiCad 文件相对路径")
+    path.encode("utf-8")
+    return path
+
+
+def _disk_source(root, path, limit):
+    absolute = os.path.join(root, *path.split("/"))
+    resolved = os.path.realpath(absolute)
+    try:
+        common = os.path.commonpath([root, resolved])
+    except ValueError:
+        common = ""
+    if os.path.normcase(common) != os.path.normcase(root):
+        raise GitFailure("invalid_request", "文件路径超出 Git 仓库")
+    try:
+        info = os.lstat(absolute)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(
+            stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        raise GitFailure("unsupported_file", "文件不是普通 KiCad 源码文件")
+    if info.st_size > limit:
+        raise GitFailure("payload_too_large", "KiCad 文件超过读取限制")
+    with open(resolved, "rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise GitFailure("payload_too_large", "KiCad 文件超过读取限制")
+    return data
+
+
+def _blob_source(root, oid, path, limit):
+    _relative_graphic_path(path)
+    if oid is None:
+        return None
+    raw, truncated = _run_git_limited(
+        ["--literal-pathspecs", "ls-tree", "-z", oid, "--", path], cwd=root, limit=64 * 1024)
+    if not raw:
+        return None
+    records = _nul_fields(raw)
+    if truncated or len(records) != 1:
+        raise GitFailure("unsupported_file", "Git 文件身份不明确")
+    header, _, actual = records[0].partition(b"\t")
+    fields = header.split()
+    if (len(fields) != 3 or fields[0] not in (b"100644", b"100755")
+            or fields[1] != b"blob" or actual.decode("utf-8") != path):
+        raise GitFailure("unsupported_file", "Git 条目不是普通 KiCad 文件")
+    data, truncated = _run_git_limited(["cat-file", "blob", fields[2].decode("ascii")],
+                                        cwd=root, limit=limit)
+    if truncated:
+        raise GitFailure("payload_too_large", "Git 文件超过读取限制")
+    return data
+
+
+def _digest(value):
+    return None if value is None else hashlib.sha256(value).hexdigest()
+
+
+def _snapshot(root, comparison, path, old_path=None):
+    kind = _graphic_kind(_relative_graphic_path(path))
+    if old_path is not None and _graphic_kind(_relative_graphic_path(old_path)) != kind:
+        raise GitFailure("invalid_request", "重命名的前后文件类型不一致")
+    limit = GRAPHIC_LIBRARY_LIMIT if kind == "symbol" else GRAPHIC_SOURCE_LIMIT
+    before = _blob_source(root, comparison["diff_base"], old_path or path, limit)
+    if comparison["scope"] == "worktree":
+        after = _disk_source(root, path, limit)
+    else:
+        after = _blob_source(root, comparison["oid"], path, limit)
+    return before, after
+
+
+def _graphic_manifest(root, oid, *, worktree=False):
+    try:
+        if worktree:
+            data = _disk_source(root, MANIFEST_PATH, GRAPHIC_SOURCE_LIMIT)
+        elif oid:
+            code, data, _, truncated = _git_bytes_limited(
+                ["cat-file", "blob", oid + ":" + MANIFEST_PATH], cwd=root, limit=GRAPHIC_SOURCE_LIMIT)
+            if code != 0 or truncated:
+                return {}
+        else:
+            return {}
+        manifest = json.loads(data) if data else {}
+        if not isinstance(manifest, dict) or manifest.get("manifest_version") != 1:
+            return {}
+        indexed = {}
+        for kind, name, path_key in (("symbol", "symbols", "library_source_key"),
+                                     ("footprint", "footprints", "source_key")):
+            rows = manifest.get(name, [])
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("uuid"), str):
+                    continue
+                source, object_name = row.get(path_key), row.get("name")
+                if not isinstance(source, str) or not source or not isinstance(object_name, str):
+                    continue
+                location = os.path.normcase(os.path.abspath(os.path.join(root, source)))
+                key = (kind, location, object_name)
+                indexed[key] = None if key in indexed else row["uuid"]
+        return indexed
+    except (OSError, GitFailure, ValueError):
+        return {}
+
+
+def _comparison(root, args):
+    scope = args.get("scope")
+    if scope == "worktree":
+        oid, base = None, _read_head(root)[0]
+    elif scope == "commit":
+        oid = _resolve_commit(root, args.get("oid"))
+        base = _select_parent(_read_commit_meta(root, oid)["parents"], args)
+    else:
+        raise GitFailure("invalid_request", "无效的图形 Diff 范围")
+    return {"repository_identity": root, "scope": scope, "oid": oid, "diff_base": base}
+
+
+def _ensure_head(root, comparison):
+    if comparison["scope"] == "worktree" and _read_head(root)[0] != comparison["diff_base"]:
+        raise GitFailure("stale_source", "HEAD 已变化，请刷新变更列表")
+
+
+def _graphic_candidates(root, comparison):
+    scope, base, oid = (comparison[key] for key in ("scope", "diff_base", "oid"))
+    extras = {}
+    if scope == "commit":
+        args = ["diff-tree", "-r", "--no-commit-id", "-z", "-M", "--name-status"]
+        args += [base, oid] if base else ["--root", oid]
+    elif base:
+        args = ["--no-optional-locks", "-c", "diff.autoRefreshIndex=false", "diff",
+                "-z", "-M", "--name-status", "--no-ext-diff", "--no-textconv", base, "--"]
+    else:
+        args = None
+    if args:
+        raw, truncated = _run_git_limited(args, cwd=root, limit=MAX_FILELIST_BYTES)
+        entries = _parse_name_status(raw, truncated, encoding_errors="surrogateescape")
+    else:
+        entries, truncated = [], False
+
+    if scope == "worktree":
+        flags = ["ls-files", "--others", "--exclude-standard", "-z"]
+        if base is None:
+            flags.append("--cached")
+        raw, extra_truncated = _run_git_limited(flags, cwd=root, limit=MAX_FILELIST_BYTES)
+        for path in _drop_incomplete_tail(_nul_fields(raw), extra_truncated):
+            extras[path.decode("utf-8", "surrogateescape")] = None
+        truncated |= extra_truncated
+        if base:
+            raw, extra_truncated = _run_git_limited(["ls-files", "-v", "-z"], cwd=root,
+                                                    limit=MAX_FILELIST_BYTES)
+            for field in _drop_incomplete_tail(_nul_fields(raw), extra_truncated):
+                if field.startswith(b"h "):
+                    extras[field[2:].decode("utf-8", "surrogateescape")] = None
+            truncated |= extra_truncated
+    known = {entry["path"] for entry in entries}
+    return entries + [{"path": path, "old_path": None, "status": "?"}
+                      for path in extras if path not in known], truncated
+
+
+def _graphic_http(endpoint, payload, deadline):
+    base = os.environ.get("KFORGE_API_URL", "").rstrip("/")
+    if not base:
+        raise GitFailure("graphics_unavailable", "宿主图形 API 不可用")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise GitFailure("timeout", "图形 Diff 读取超时")
+    request = urllib.request.Request(base + "/api/graphics/" + endpoint,
+        data=_encode_graphic(payload), method="POST", headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        try:
+            response = opener.open(request, timeout=min(10, remaining))
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            data = response.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            raise GitFailure("payload_too_large", "宿主图形响应超过读取限制")
+        result = json.loads(data)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+        raise GitFailure("graphics_unavailable", "读取宿主图形服务失败") from error
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        failure = result if isinstance(result, dict) else {}
+        raise GitFailure(failure.get("code", "graphics_failed"),
+                         failure.get("error", "宿主图形服务未返回有效结果"))
+    return result
+
+
+def _source_text(data):
+    return None if data is None else data.decode("utf-8-sig")
+
+
+def _item_id(kind, path, old_path, name):
+    return _encode_graphic([kind, path, old_path, name]).decode("utf-8")
+
+
+def _entries_for_file(root, comparison, entry, deadline):
+    path, old_path = entry["path"], entry["old_path"]
+    kind = _graphic_kind(path)
+    if entry["status"] == "U":
+        raise GitFailure("unmerged", "文件有未解决的 Git 冲突")
+    if entry["status"] != "R":
+        old_path = None
+    if old_path and _graphic_kind(old_path) != kind:
+        if _graphic_kind(old_path):
+            yield from _entries_for_file(root, comparison, dict(path=old_path, old_path=None, status="D"), deadline)
+        old_path = None
+    if kind is None:
+        return
+    if old_path and comparison["scope"] == "worktree":
+        if _disk_source(root, _relative_graphic_path(old_path), GRAPHIC_LIBRARY_LIMIT) is not None:
+            yield from _entries_for_file(root, comparison, dict(path=old_path, old_path=None, status="M"), deadline)
+            old_path = None
+    before, after = _snapshot(root, comparison, path, old_path)
+    if not old_path and before == after:
+        return
+    if old_path and after is None:
+        yield from _entries_for_file(root, comparison, dict(path=old_path, old_path=None, status="D"), deadline)
+        return
+    file = {"path": path, "old_path": old_path, "before_sha256": _digest(before),
+            "after_sha256": _digest(after)}
+    filename = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    library = filename if kind == "symbol" else folder.rsplit("/", 1)[-1].removesuffix(".pretty")
+    if kind == "symbol":
+        result = _graphic_http("diff/symbol-lib", {
+            "before_content": _source_text(before), "after_content": _source_text(after),
+            "include_unchanged": bool(old_path),
+        }, deadline)
+        if result.get("truncated"):
+            yield None
+        objects = result["items"]
+    else:
+        status = "added" if before is None else "removed" if after is None else (
+            "unchanged" if before == after else "modified")
+        objects = [{"name": filename, "status": status}]
+    for change in objects:
+        name = change["name"]
+        status = {"added": "A", "removed": "D", "modified": "M", "unchanged": "M"}[change["status"]]
+        if old_path and status == "M":
+            status = "R"
+        item = {"id": _item_id(kind, path, old_path, name), "kind": kind,
+                "name": name, "library": library, "status": status, "file": file,
+                "summary": change.get("summary"), "content_changed": change["status"] != "unchanged"}
+        if change.get("inherited_change"):
+            item["inherited_from"] = change.get("extends_parent")
+        yield item
+
+
+def _changed_items(args):
+    root = _graphic_root(args)
+    comparison = _comparison(root, args)
+    candidates, truncated = _graphic_candidates(root, comparison)
+    items, warnings = {}, []
+    bytes_used = 0
+    deadline = time.monotonic() + 90
+    for entry in candidates:
+        if not _graphic_kind(entry["path"]) and not _graphic_kind(entry["old_path"]):
+            continue
+        if time.monotonic() >= deadline or len(items) >= GRAPHIC_LIST_LIMIT or len(warnings) >= 100:
+            truncated = True
+            break
+        try:
+            for item in _entries_for_file(root, comparison, entry, deadline):
+                if item is None:
+                    truncated = True
+                    continue
+                if item["id"] in items:
+                    continue
+                cost = len(_encode_graphic(item)) + 1
+                if bytes_used + cost > GRAPHIC_RESULT_LIMIT - 256 * 1024 or len(items) >= GRAPHIC_LIST_LIMIT:
+                    truncated = True
+                    break
+                bytes_used += cost
+                items[item["id"]] = item
+        except (GitFailure, OSError, UnicodeError) as error:
+            path = entry["path"].encode("utf-8", "replace").decode("utf-8")
+            warnings.append({"path": path, "code": getattr(error, "code", "read_failed"),
+                             "error": str(error)[:500]})
+    _ensure_head(root, comparison)
+    if items:
+        previous = _graphic_manifest(root, comparison["diff_base"])
+        current = _graphic_manifest(root, comparison["oid"], worktree=comparison["scope"] == "worktree")
+        if previous and current:
+            for item in items.values():
+                deleted = item["status"] == "D"
+                file = item["file"]
+                path = (file["old_path"] or file["path"]) if deleted else file["path"]
+                location = os.path.normcase(os.path.abspath(os.path.join(root, path)))
+                uuid = (previous if deleted else current).get((item["kind"], location, item["name"]))
+                if uuid and len(uuid) <= 64:
+                    item["uuid"] = uuid
+    return {"comparison": comparison, "items": list(items.values()),
+            "file_warnings": warnings, "truncated": truncated}
+
+
+def _verified_snapshot(args):
+    root = _graphic_root(args)
+    expected, file = args.get("comparison"), args.get("file")
+    if not isinstance(expected, dict) or not isinstance(file, dict):
+        raise GitFailure("invalid_request", "缺少待比较文件的身份")
+    if expected.get("repository_identity") != root:
+        raise GitFailure("stale_source", "Git 仓库已切换，请刷新差异")
+    comparison = _comparison(root, {"scope": expected.get("scope"), "oid": expected.get("oid"),
+                                     "parent": expected.get("diff_base")})
+    if comparison != expected:
+        raise GitFailure("stale_source", "比较基线已变化，请刷新差异")
+    path, old_path = file.get("path"), file.get("old_path")
+    before, after = _snapshot(root, comparison, path, old_path)
+    _ensure_head(root, comparison)
+    if _digest(before) != file.get("before_sha256") or _digest(after) != file.get("after_sha256"):
+        raise GitFailure("stale_source", "文件内容已变化，请刷新变更列表")
+    return root, comparison, file, before, after
+
+
+def _item_source(args):
+    _, comparison, file, before, after = _verified_snapshot(args)
+    kind, name = args.get("kind"), args.get("name")
+    if (kind != _graphic_kind(file["path"]) or not isinstance(name, str) or not name
+            or len(name) > 4096 or args.get("status") not in ("A", "D", "M", "R")
+            or args.get("id") != _item_id(kind, file["path"], file.get("old_path"), name)):
+        raise GitFailure("invalid_request", "无效的图形 Diff 对象")
+    deadline = time.monotonic() + 30
+    if kind == "symbol":
+        def extract(data, absent):
+            return (None if absent or data is None else
+                    _graphic_http("extract-symbol", {"content": _source_text(data), "symbol_name": name},
+                                  deadline)["content"])
+        before = extract(before, args["status"] == "A")
+        after = extract(after, args["status"] == "D")
+    else:
+        before, after = _source_text(before), _source_text(after)
+    if before is None and after is None:
+        raise GitFailure("not_found", "当前比较两侧均缺少该对象")
+    return {"comparison": comparison, "item_id": args["id"],
+            "before_content": before, "after_content": after}
+
+
+def _worktree_patch(args):
+    _, comparison, file, before, after = _verified_snapshot(args)
+    with tempfile.TemporaryDirectory(prefix="kforge_patch_") as directory:
+        def stage(name, data):
+            if data is None:
+                return "/dev/null"
+            with open(os.path.join(directory, name), "wb") as handle:
+                handle.write(data)
+            return name
+        old = stage("before", before)
+        new = stage("after", after)
+        code, raw, error, truncated = _git_bytes_limited(
+            ["--no-optional-locks", "diff", "--no-index", "--no-color", "--no-ext-diff",
+             "--no-textconv", "--", old, new], cwd=directory, limit=MAX_PATCH_BYTES)
+    if code not in (0, 1) and not truncated:
+        raise GitFailure("git_failed", error or "生成文件差异失败")
+    patch = raw.decode("utf-8", "replace")
+    path = file["path"]
+    old_path = file["old_path"] or path
+    lines = patch.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.startswith("@@"):
+            break
+        if line.startswith("diff --git "):
+            lines[index] = f"diff --git a/{old_path} b/{path}\n"
+        elif line.startswith("--- a/before"):
+            lines[index] = f"--- a/{old_path}\n"
+        elif line.startswith("+++ b/after"):
+            lines[index] = f"+++ b/{path}\n"
+    patch = "".join(lines)
+    if truncated:
+        patch += PATCH_TRUNCATED_MARKER.format(limit=MAX_PATCH_BYTES)
+    return {"comparison": comparison, "file": file, "patch": patch, "truncated": truncated,
+            "binary": "Binary files " in patch}
+
+
+def action_changed_items(args):
+    return _graphic_result(_changed_items, args)
+
+
+def action_item_source(args):
+    return _graphic_result(_item_source, args)
+
+
+def action_diff(args):
+    if args.get("format") == "file_patch_v1":
+        return _graphic_result(_worktree_patch, args)
+    return do_diff(args.get("target_library", ""))
+
+
 # ---- CLI entry ----
 
 ACTIONS = {
@@ -986,7 +1449,9 @@ ACTIONS = {
     "history": action_history,
     "commit_detail": action_commit_detail,
     "commit_file": action_commit_file,
-    "diff": lambda args: do_diff(args.get("target_library", "")),
+    "diff": action_diff,
+    "changed_items": action_changed_items,
+    "item_source": action_item_source,
 }
 
 
@@ -1020,4 +1485,7 @@ if __name__ == "__main__":
                           "error": f"git command timed out after {TIMEOUT} seconds"}),
               file=sys.stderr)
         sys.exit(2)
-    print(json.dumps(result))
+    if result.get("schema_version") == GRAPHIC_SCHEMA:
+        sys.stdout.buffer.write(_encode_graphic(result) + b"\n")
+    else:
+        print(json.dumps(result))

@@ -23,6 +23,10 @@ public:
     /// Returns Error on syntax errors (unterminated string, etc.).
     util::Result<Token> next();
 
+    static constexpr unsigned max_import_depth = 128;
+    /// Consume the rest of a list whose type was already read.
+    util::Result<void> skip_list(unsigned depth);
+
     /// Tokenize all at once (convenience, may allocate).
     util::Result<std::vector<Token>> tokenize_all();
 

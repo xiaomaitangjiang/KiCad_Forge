@@ -74,6 +74,24 @@
         "button": { "show": false }
       },
       {
+        "id": "changed_items",
+        "name": "Changed KiCad objects",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": true,
+        "result_retention": "short_read",
+        "button": { "show": false }
+      },
+      {
+        "id": "item_source",
+        "name": "Read KiCad object source",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": true,
+        "result_retention": "short_read",
+        "button": { "show": false }
+      },
+      {
         "id": "diff",
         "name": "Git Diff",
         "description": "Show unstaged changes in the working tree.",

@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { definePlugin, sidebarPanel } from '@kiforge/plugin-sdk'
-import type { TaskSnapshot } from '@kiforge/plugin-sdk'
+import type { PluginModalProps, TaskSnapshot } from '@kiforge/plugin-sdk'
 import { createGitModel, componentBase, HISTORY_MAX_COMMITS } from './model'
 import type {
   GitCommitFile, GitFileSelection, GitModel, GitResource, GitSnapshot, GitStatusResult,
@@ -10,10 +10,15 @@ import { useLanguage, useT } from './i18n'
 import { describeTaskOutcome } from './task-outcome'
 import type { TaskVerificationActionId } from './task-outcome'
 import type { GraphRow } from './graph'
+import { ChangedItemsList } from './ChangedItemsList'
+import { isGraphicPath } from './graphic-model'
 import './style.css'
 
 const LANE_COLORS = [0, 1, 2, 3, 4, 5].map((lane) => `var(--gf-lane-${lane})`)
 const laneColor = (lane: number) => LANE_COLORS[Math.abs(lane) % LANE_COLORS.length]
+const GraphicModal = React.createContext<React.ComponentType<PluginModalProps> | undefined>(undefined)
+const noGraphicSubscription = () => () => {}
+const noGraphicSnapshot = () => null
 
 const shortOid = (oid: string) => oid.slice(0, 7)
 
@@ -193,7 +198,14 @@ function ChangesPane({ model, snapshot }: { model: GitModel; snapshot: GitSnapsh
               <span className={`gf-git-file-status status-${statusToken(file.status)}`}>
                 {statusGlyph(file.status)}
               </span>
-              <span className="gf-git-file-path" title={file.path}>{file.path}</span>
+              {model.graphic && (isGraphicPath(file.path) || isGraphicPath(file.old_path ?? ''))
+                ? <button type="button" className="gf-git-file-path gf-git-link-button" title={file.path}
+                    onClick={() => {
+                      model.graphic?.setWorktreeMode('items')
+                      model.selectTab('diff')
+                      model.graphic?.setFilter(isGraphicPath(file.path) ? file.path : file.old_path ?? '')
+                    }}>{file.path}</button>
+                : <span className="gf-git-file-path" title={file.path}>{file.path}</span>}
             </li>
           ))}
         </ul>
@@ -255,6 +267,10 @@ function FilePatch({ model, snapshot }: { model: GitModel; snapshot: GitSnapshot
 
 function CommitDetail({ model, snapshot }: { model: GitModel; snapshot: GitSnapshot }) {
   const t = useT()
+  const Modal = React.useContext(GraphicModal)
+  const graphic = model.graphic
+  const graphicState = React.useSyncExternalStore(graphic?.subscribe ?? noGraphicSubscription,
+    graphic?.getSnapshot ?? noGraphicSnapshot)
   const oid = snapshot.selectedOid
   if (!oid) return null
   const detail = snapshot.detail
@@ -344,7 +360,19 @@ function CommitDetail({ model, snapshot }: { model: GitModel; snapshot: GitSnaps
           ))}
         </div>
       )}
-      <div className="gf-git-detail-files">
+      {graphic && graphicState && <div className="gf-graphic-tools">
+        <button type="button" aria-pressed={graphicState.historyMode === 'items'}
+          onClick={() => graphic.setHistoryMode('items')}>{t('变更对象', 'Changed objects')}</button>
+        <button type="button" aria-pressed={graphicState.historyMode === 'files'}
+          onClick={() => graphic.setHistoryMode('files')}>{t('文件', 'Files')}</button>
+      </div>}
+      {graphic && graphicState?.historyMode === 'items'
+        ? <ChangedItemsList model={graphic} Modal={Modal} onSummary={() => graphic.setHistoryMode('files')}
+            onText={item => {
+              graphic.setHistoryMode('files')
+              model.openFile({ oid, path: item.file.path, parentIndex: snapshot.parentIndex })
+            }} />
+        : <div className="gf-git-detail-files">
         <div className="gf-git-section-title">
           <span>{t('文件', 'Files')} <span className="gf-git-count">{files.length}</span></span>
           <span className="gf-git-muted">{comparison}</span>
@@ -378,6 +406,11 @@ function CommitDetail({ model, snapshot }: { model: GitModel; snapshot: GitSnaps
                       )}
                       {entry.binary && <span className="gf-git-tag">{t('二进制', 'Binary')}</span>}
                     </button>
+                    {graphic && (isGraphicPath(entry.path) || isGraphicPath(entry.old_path ?? '')) &&
+                      <button type="button" className="gf-git-link-button" onClick={() => {
+                        graphic.setHistoryMode('items')
+                        graphic.setFilter(isGraphicPath(entry.path) ? entry.path : entry.old_path ?? '')
+                      }}>{t('图形', 'Graphics')}</button>}
                     {open && <FilePatch model={model} snapshot={snapshot} />}
                   </li>
                 )
@@ -387,7 +420,7 @@ function CommitDetail({ model, snapshot }: { model: GitModel; snapshot: GitSnaps
         {data.filesTruncated && (
           <div className="gf-git-muted">{t('文件列表过长，已截断；请缩小提交或刷新范围', 'File list is too long and was truncated; narrow the commit or refresh')}</div>
         )}
-      </div>
+      </div>}
     </section>
   )
 }
@@ -650,7 +683,7 @@ function HistoryPane({ model, snapshot }: { model: GitModel; snapshot: GitSnapsh
   )
 }
 
-function DiffPane({ model, snapshot }: { model: GitModel; snapshot: GitSnapshot }) {
+function TextDiffPane({ model, snapshot }: { model: GitModel; snapshot: GitSnapshot }) {
   const t = useT()
   const diff = snapshot.diff
   return (
@@ -679,6 +712,30 @@ function DiffPane({ model, snapshot }: { model: GitModel; snapshot: GitSnapshot 
       )}
     </div>
   )
+}
+
+function DiffPane({ model, snapshot }: { model: GitModel; snapshot: GitSnapshot }) {
+  const t = useT()
+  const Modal = React.useContext(GraphicModal)
+  const graphic = model.graphic
+  const state = React.useSyncExternalStore(graphic?.subscribe ?? noGraphicSubscription,
+    graphic?.getSnapshot ?? noGraphicSnapshot)
+  if (!graphic || !state) return <TextDiffPane model={model} snapshot={snapshot} />
+  const showText = () => {
+    graphic.setWorktreeMode('text')
+    model.refreshDiff()
+  }
+  return <div className="gf-git-diff-pane">
+    <div className="gf-graphic-tools">
+      <button type="button" aria-pressed={state.worktreeMode === 'items'}
+        onClick={() => graphic.setWorktreeMode('items')}>{t('图形变更', 'Graphic changes')}</button>
+      <button type="button" aria-pressed={state.worktreeMode === 'text'}
+        onClick={showText}>{t('文本差异', 'Text diff')}</button>
+    </div>
+    {state.worktreeMode === 'items'
+      ? <ChangedItemsList model={graphic} Modal={Modal} onSummary={showText} onText={showText} />
+      : <TextDiffPane model={model} snapshot={snapshot} />}
+  </div>
 }
 
 /** The whole Git flow lives in the primary sidebar (WP-001/002/005). */
@@ -809,6 +866,7 @@ export default definePlugin({
       createStore: ctx.model.createStore,
       librariesApi: ctx.libraries,
       tasks: ctx.tasks,
+      graphics: ctx.graphics,
     })
     ctx.on('dispose', model.dispose)
     ctx.slots.register(sidebarPanel, {
@@ -816,7 +874,9 @@ export default definePlugin({
       title: 'Git',
       // The manifest declares icon.svg; the host resolves it to an asset URL.
       // Do not inline a second copy of the icon here.
-      render: () => <GitSidebarPanel model={model} />,
+      render: () => <GraphicModal.Provider value={ctx.overlays?.Modal}>
+        <GitSidebarPanel model={model} />
+      </GraphicModal.Provider>,
     })
   },
 })
