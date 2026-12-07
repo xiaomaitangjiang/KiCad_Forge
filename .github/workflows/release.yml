@@ -72,7 +72,11 @@ jobs:
       - name: Lint the frontend
         run: npm run lint --prefix webui 2>&1 | tee test-results/frontend-lint.log
 
-      - run: npm ci --prefix webui/packages/plugin-cli --no-audit --no-fund
+      - name: Install locked plugin toolchains before building bundles
+        run: |
+          for project in webui/packages/plugin-cli examples/plugins/demo_* plugins/git_version/frontend plugins/lcsc_import/frontend; do
+            npm ci --prefix "$project" --no-audit --no-fund || exit 1
+          done
 
       - name: Build the SDK and every plugin before tests read their artifacts
         run: node scripts/build_plugins.mjs 2>&1 | tee test-results/plugin-build.log
@@ -92,7 +96,6 @@ jobs:
       - name: Typecheck example and first-party plugin sources
         run: |
           for plugin_dir in examples/plugins/demo_* plugins/git_version/frontend plugins/lcsc_import/frontend; do
-            npm ci --prefix "$plugin_dir" --no-audit --no-fund
             npm run typecheck --prefix "$plugin_dir"
             npm run build --prefix "$plugin_dir"
           done 2>&1 | tee test-results/plugin-types.log
@@ -235,7 +238,11 @@ jobs:
           npm ci
           npm run build
 
-      - run: npm ci --prefix webui/packages/plugin-cli --no-audit --no-fund
+      - name: Install locked plugin toolchains before building bundles
+        run: |
+          for project in webui/packages/plugin-cli examples/plugins/demo_* plugins/git_version/frontend plugins/lcsc_import/frontend; do
+            npm ci --prefix "$project" --no-audit --no-fund || exit 1
+          done
 
       - name: Build the plugin SDK and example/first-party plugin bundles
         run: node scripts/build_plugins.mjs

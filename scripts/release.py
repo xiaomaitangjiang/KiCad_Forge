@@ -63,7 +63,8 @@ def main():
             download = ["--download"] if args.download_packaging_deps else []
             script("prepare_packaging.py", "--platform", host, "--arch", args.arch, *download)
         npm = shutil.which("npm.cmd" if host == "mingw" else "npm") or "npm"
-        for project in ("webui", "webui/packages/plugin-cli"):
+        for project in ("webui", "webui/packages/plugin-cli", *sorted(ROOT.glob("examples/plugins/demo_*")),
+                        "plugins/git_version/frontend", "plugins/lcsc_import/frontend"):
             run(npm, "ci", "--prefix", project, "--no-audit", "--no-fund")
         run("xmake", "f", "-y", "-p", host, "-a", args.arch, "-m", "release", "-o", build_dir,
             "--portable_deps=" + args.portable_deps)
