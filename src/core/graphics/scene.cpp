@@ -308,7 +308,11 @@ void apply_stroke(const AstNode& node, Ink& ink, double default_width) {
     const auto width = stroke ? parameter(*stroke, "width", default_width)
                               : parameter(node, "width", default_width);
     ink.stroke = width == 0 ? default_width : width;
-    if (ink.stroke < 0) invalid_geometry("Stroke width must be non-negative");
+    if (ink.stroke < 0) {
+        if (!node.head().starts_with("fp_") && !node.head().starts_with("gr_"))
+            ink.stroke = 0; // KiCad symbols use negative width for an un-stroked outline.
+        else invalid_geometry("Stroke width must be non-negative");
+    }
     if (stroke) {
         if (auto type = stroke->find("type")) ink.line_type = type->value(1);
         if (ink.line_type == "default" || ink.line_type == "solid") ink.line_type.clear();

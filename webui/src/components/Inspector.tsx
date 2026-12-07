@@ -3,10 +3,11 @@ import { Modal } from './Dialog.tsx'
 import type { SymbolRow } from '../models/symbol-response.ts'
 import type { Candidate, Match } from '../models/binding-response.ts'
 import type { TypeMap } from '../lib/typeMetadata.ts'
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { PluginTabs } from './PluginSlot.tsx'
 import { inspectorService } from '../services/inspector.ts'
+import { loadGraphicPreview } from '../services/graphicPreview.ts'
 import { createInspectorModel } from '../models/inspector.ts'
 import SymbolSettings from './SymbolSettings.tsx'
 import { SymbolMatchModal } from './Modals.ts'
@@ -34,28 +35,47 @@ interface InspectorProps {
 }
 function GraphicPreview({ src, title, error }: { src: string; title: string; error: string }) {
   const { t } = useTranslation()
-  const [failed, setFailed] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
+  const [image, setImage] = useState('')
+  const [attempt, setAttempt] = useState(0)
   const [expanded, setExpanded] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const expandLabel = t('inspector.expandPreview', { title })
-  const onImageError = () => { setExpanded(false); setFailed(true) }
+  useEffect(() => {
+    const controller = new AbortController()
+    let url = ''
+    setImage('')
+    setFailure(null)
+    loadGraphicPreview(src, controller.signal).then(blob => {
+      if (controller.signal.aborted) return
+      url = URL.createObjectURL(blob)
+      setImage(url)
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) setFailure(cause instanceof Error ? cause.message : '')
+    })
+    return () => {
+      controller.abort()
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [src, attempt])
+  const onImageError = () => { setExpanded(false); setFailure('') }
   return (
     <figure className="inspector-graphic">
       <figcaption>{title}</figcaption>
-      {failed ? (
+      {failure !== null ? (
         <div className="inspector-graphic-error" role="status">
-          {error}
-          <button type="button" onClick={() => setFailed(false)}>{t('inspector.retryPreview')}</button>
+          {error} {failure}
+          <button type="button" onClick={() => setAttempt(value => value + 1)}>{t('inspector.retryPreview')}</button>
         </div>
       ) : (
-        <button type="button" ref={trigger} className="inspector-graphic-trigger"
+        <button type="button" ref={trigger} disabled={!image} aria-busy={!image} className="inspector-graphic-trigger"
           aria-label={expandLabel} title={expandLabel} aria-haspopup="dialog" onClick={() => setExpanded(true)}>
-          <img src={src} alt={title} onError={onImageError} />
+          {image && <img src={image} alt={title} onError={onImageError} />}
         </button>
       )}
       {expanded && createPortal(
         <Modal title={title} className="inspector-graphic-dialog" onClose={() => setExpanded(false)}>
-          <img src={src} alt={title} onError={onImageError} />
+          {image && <img src={image} alt={title} onError={onImageError} />}
         </Modal>, trigger.current?.closest('.app') ?? document.body)}
     </figure>
   )

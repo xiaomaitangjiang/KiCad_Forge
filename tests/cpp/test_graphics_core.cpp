@@ -53,6 +53,17 @@ TEST_CASE("forward symbol inheritance preserves views and explicit empty overrid
         graphics::Error);
 }
 
+TEST_CASE("lookup renders inherited geometry when unrelated symbols exceed the AST budget") {
+    std::string source = "(kicad_symbol_lib (symbol \"Other\" (property ";
+    for (int i = 0; i < 500'000; ++i) source += "x ";
+    source += R"()) (symbol "Child" (extends "Gate"))
+        (symbol "Gate" (circle (center 0 0) (radius 1)
+            (stroke (width -0.0001)) (fill (type background))))))";
+    const auto scene = graphics::lookup_symbol_scene(source, "Child", false, {});
+    REQUIRE(scene.items.size() == 1);
+    CHECK(scene.items.front().marks.front().stroke == 0);
+}
+
 TEST_CASE("a parent edit affects descendants and focuses the changed view") {
     std::string changed(symbols);
     changed.replace(changed.find("(at -4 1 0)"), 11, "(at -5 1 0)");

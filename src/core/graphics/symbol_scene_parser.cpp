@@ -1,4 +1,5 @@
 #include "core/graphics/symbol_scene_parser.h"
+#include "core/io/sexpr/token/tokenizer.h"
 
 #include <array>
 #include <charconv>
@@ -142,6 +143,77 @@ bool metadata(std::string_view head) {
     };
     return std::ranges::find(fields, head) != fields.end();
 }
+}
+
+Scene lookup_symbol_scene(std::string_view source, std::string_view name,
+                          bool show_hidden, const Checkpoint& check) {
+    // Index only top-level spans. Materializing every pin in a multi-MB
+    // library exhausts the per-document AST budget for a single preview.
+    if (source.size() > library_bytes) over_budget("KiCad library exceeds its size limit");
+    if (source.starts_with("\xef\xbb\xbf")) source.remove_prefix(3);
+    using sexpr::TokenType;
+    sexpr::Tokenizer reader(source);
+    size_t tokens{};
+    auto next = [&] {
+        if (++tokens % 1024 == 0 && check) check();
+        auto token = reader.next();
+        if (!token) invalid_geometry(token.error().format_message());
+        return *token;
+    };
+    if (next().type != TokenType::LParen || next().text != "kicad_symbol_lib")
+        invalid_geometry("Expected kicad_symbol_lib");
+    std::map<std::string, std::string_view, std::less<>> spans;
+    for (auto open = next(); open.type != TokenType::RParen; open = next()) {
+        if (open.type != TokenType::LParen) invalid_geometry("Expected a library child");
+        auto head = next();
+        if (head.type != TokenType::Atom) invalid_geometry("Expected a library child type");
+        std::string key;
+        if (head.text == "symbol") {
+            const auto token = next();
+            if (token.type != TokenType::String && token.type != TokenType::Atom)
+                invalid_geometry("Expected a symbol name");
+            AstNode header{};
+            header.children.push_back({token.type == TokenType::String ? AstNode::Kind::String :
+                                       AstNode::Kind::Atom, token.text, 0, 0, {}});
+            key = header.value(0);
+            if (key.empty()) invalid_geometry("Empty symbol name");
+        }
+        unsigned depth = 1;
+        while (depth) {
+            auto token = next();
+            if (token.type == TokenType::Eof) invalid_geometry("Unterminated library child");
+            if (token.type == TokenType::LParen && ++depth > 64)
+                over_budget("KiCad library exceeds its nesting limit");
+            if (token.type == TokenType::RParen) --depth;
+        }
+        if (!key.empty()) {
+            const auto start = static_cast<size_t>(open.text.data() - source.data());
+            const auto end = source.size() - reader.remaining().size();
+            if (!spans.emplace(std::move(key), source.substr(start, end - start)).second)
+                invalid_geometry("Duplicate symbol name");
+        }
+    }
+    if (next().type != TokenType::Eof) invalid_geometry("Unexpected trailing library content");
+    constexpr std::string_view prefix = "(kicad_symbol_lib ";
+    std::string selected(prefix);
+    std::set<std::string> visited;
+    std::string current(name);
+    while (!current.empty()) {
+        if (!visited.insert(current).second) invalid_geometry("Symbol inheritance cycle");
+        auto entry = spans.find(current);
+        if (entry == spans.end()) {
+            if (visited.size() == 1) throw Error(404, "not_found", "Symbol was not found in the library");
+            invalid_geometry("Missing parent for symbol " + current);
+        }
+        if (selected.size() - prefix.size() + entry->second.size() > object_bytes)
+            over_budget("Symbol and its inheritance chain exceed the source limit");
+        selected += entry->second;
+        const auto node = parse_document(entry->second, object_bytes, check);
+        const auto* parent = node.find("extends");
+        current = parent ? parent->value(1) : std::string{};
+    }
+    selected += ')';
+    return SymbolLibrary(selected, check).scene(name, show_hidden, check);
 }
 
 SymbolLibrary::SymbolLibrary(std::string_view source, const Checkpoint& check)

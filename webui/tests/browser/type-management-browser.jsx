@@ -216,6 +216,11 @@ function installFetch() {
     call.symbolRevision = symbolRevision
     const pageResponse = (payload, status) => makeResponse(symbolPageResponse(payload, url, call.symbolRevision), status)
     net.calls.push(call)
+    if (path.endsWith('/graphics')) {
+      if (path === '/api/symbols/sym-type-test/graphics' && countCalls(path) === 1)
+        return Promise.resolve(Response.json({ error: 'Renderer busy' }, { status: 429 }))
+      return realFetch(input, init)
+    }
 
     const queue = net.handlers.get(path)
     if (queue && queue.length) {
@@ -557,9 +562,11 @@ async function inspectorShowsComponentGraphics() {
   } }))
   await mountApp()
   click(symbolCard('K_TEST'))
-  const loaded = path => $('.inspector img[src="' + path + '"]')?.naturalWidth > 0
-  await waitUntil(() => loaded('/api/symbols/sym-type-test/graphics?format=svg')
-    && loaded('/api/footprints/fp-type-test/graphics?format=svg'), 4000, '两张 UUID 对应的 SVG 均可显示')
+  const images = () => [...document.querySelectorAll('.inspector-graphic img')]
+  await waitUntil(() => images().length === 2 && images().every(img => img.naturalWidth > 0),
+    4000, '两张 UUID 对应的 SVG 均可显示')
+  assert(countCalls('/api/symbols/sym-type-test/graphics') >= 2, '繁忙响应后重新获取符号')
+  assert(countCalls('/api/footprints/fp-type-test/graphics') >= 1, '按封装 UUID 获取图形')
   for (const image of document.querySelectorAll('.inspector-graphic img')) {
     const trigger = image.closest('button')
     assert(trigger, '预览图可用键盘打开')
@@ -569,15 +576,14 @@ async function inspectorShowsComponentGraphics() {
     await waitUntil(() => enlarged()?.naturalWidth > 0, 4000, '点击后显示大图')
     assertEq(enlarged().src, image.src, '放大的是点击的预览图')
     assert(enlarged().clientHeight > image.clientHeight, '大图显示区域高于缩略图')
-    if (image.src.includes('/symbols/')) pressEscape()
+    if (image === images()[0]) pressEscape()
     else click($('.modal-close'))
     await waitUntil(() => !enlarged() && document.activeElement === trigger, 4000, '关闭后焦点回到预览图')
   }
   click(symbolCard('K_LEGACY'))
   await waitUntil(() => $('.inspector h4')?.textContent === 'K_LEGACY'
     && $('.inspector').textContent.includes('符号预览加载失败'), 4000, '新符号图形读取失败时显示提示')
-  assert(!$('.inspector img[src*="fp-type-test"]'), '切换到未分配封装的元件应清除旧封装图')
-  assert(!$('.inspector img[src*="sym-type-test"]'), '新符号失败后不能保留旧符号图')
+  assertEq(images().length, 0, '新符号失败后清除旧符号和封装图')
 }
 
 // 搜索浮层走统一浮层栈：Escape 只关它，并把焦点还给打开它的字段。

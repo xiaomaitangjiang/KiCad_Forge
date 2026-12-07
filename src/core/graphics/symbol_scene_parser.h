@@ -4,6 +4,9 @@
 
 namespace kforge::graphics {
 
+Scene lookup_symbol_scene(std::string_view source, std::string_view name,
+                          bool show_hidden, const Checkpoint& check);
+
 class SymbolLibrary {
 public:
     explicit SymbolLibrary(std::string_view source, const Checkpoint& check = {});

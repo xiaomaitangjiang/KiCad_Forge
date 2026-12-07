@@ -201,7 +201,8 @@ Resolved resolve(storage::Database& database, const json& source, bool symbol,
     }
 
     if (symbol && name.empty()) bad_request("symbol_name is required");
-    auto scene = symbol ? SymbolLibrary(bytes, check).scene(name, show_hidden, check) :
+    auto scene = symbol && mode == "lookup" ? lookup_symbol_scene(bytes, name, show_hidden, check) :
+                 symbol ? SymbolLibrary(bytes, check).scene(name, show_hidden, check) :
                           footprint_scene(bytes, check);
     if (!description.contains("name")) description["name"] = scene.name;
     return {std::move(scene), std::move(description)};

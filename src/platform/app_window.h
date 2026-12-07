@@ -200,13 +200,24 @@ public:
     /// grips in WM_NCHITTEST.
     static LRESULT CALLBACK frameless_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     {
-        if (msg == WM_NCCALCSIZE && wparam != 0) return 0;
+        if (msg == WM_NCCALCSIZE && wparam != 0)
+        {
+            if (IsZoomed(hwnd))
+            {
+                auto& client = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam)->rgrc[0];
+                MONITORINFO monitor{};
+                monitor.cbSize = sizeof(monitor);
+                if (GetMonitorInfoW(MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST), &monitor))
+                    client = monitor.rcWork;
+            }
+            return 0;
+        }
         if (msg == WM_NCHITTEST)
         {
             const LRESULT hit = original_proc_
                 ? CallWindowProcW(original_proc_, hwnd, msg, wparam, lparam)
                 : DefWindowProcW(hwnd, msg, wparam, lparam);
-            if (hit != HTCLIENT) return hit;
+            if (hit != HTCLIENT || IsZoomed(hwnd)) return hit;
             POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             ScreenToClient(hwnd, &pt);
             RECT rc{};
