@@ -5,8 +5,11 @@
 
 #define SPDLOG_HEADER_ONLY
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <source_location>
+#include <string_view>
+#include <spdlog/async.h>
 #include <spdlog/sinks/daily_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
@@ -17,8 +20,18 @@
 namespace kforge::util
 {
 
+inline thread_local bool on_log_worker = false;
+
+inline void shutdown_logger()
+{
+    if (on_log_worker) return;
+    if (auto logger = spdlog::default_logger()) logger->flush();
+    spdlog::shutdown();
+}
+
 inline void init_logger(const std::string& log_path)
 {
+    shutdown_logger();
     try
     {
         // Cleanup: delete log files older than 7 days
@@ -28,7 +41,7 @@ inline void init_logger(const std::string& log_path)
             auto now = std::filesystem::file_time_type::clock::now();
             for (auto& entry : std::filesystem::directory_iterator(log_dir))
             {
-                if (entry.path().extension() == ".log")
+                if (entry.path().extension() == ".log" && entry.path().filename() != "crash.log")
                 {
                     auto ftime = std::filesystem::last_write_time(entry);
                     if (now - ftime > std::chrono::hours(24 * 7))
@@ -41,9 +54,14 @@ inline void init_logger(const std::string& log_path)
         auto file_sink =
             std::make_shared<spdlog::sinks::daily_file_sink_mt>(log_path, 0, 0);  // rotate at midnight
         auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-        auto logger = std::make_shared<spdlog::logger>(
-            "forge", spdlog::sinks_init_list{file_sink, console_sink});
-        logger->set_level(spdlog::level::debug);
+        spdlog::init_thread_pool(8192, 1, [] { on_log_worker = true; },
+                                 [] { on_log_worker = false; });
+        auto logger = std::make_shared<spdlog::async_logger>(
+            "forge", spdlog::sinks_init_list{file_sink, console_sink}, spdlog::thread_pool(),
+            spdlog::async_overflow_policy::block);
+        const char* detail = std::getenv("KFORGE_IMPORT_FILE_LOG");
+        logger->set_level(detail && std::string_view(detail) == "1"
+                              ? spdlog::level::trace : spdlog::level::debug);
         logger->flush_on(spdlog::level::info);
         spdlog::set_default_logger(logger);
     }
@@ -52,11 +70,6 @@ inline void init_logger(const std::string& log_path)
         spdlog::set_default_logger(spdlog::stdout_color_mt("forge"));
         spdlog::set_level(spdlog::level::debug);
     }
-}
-
-inline void shutdown_logger()
-{
-    spdlog::drop_all();
 }
 
 // ---- Unified struct-based log — generic base + tag-driven specialization ----
@@ -76,7 +89,10 @@ struct log_fn
     template <typename... Args>
     void operator()(fmt::format_string<Args...> fmt, Args&&... args)
     {
-        spdlog::log(Lvel, fmt, std::forward<Args>(args)...);
+        if (auto logger = spdlog::default_logger())
+            logger->log(Lvel, fmt, std::forward<Args>(args)...);
+        else if constexpr (Lvel >= spdlog::level::warn)
+            fmt::println(stderr, fmt, std::forward<Args>(args)...);
     }
 };
 
@@ -93,9 +109,12 @@ struct log_fn<Lvel, with_location>
     template <typename... Args>
     void operator()(fmt::format_string<Args...> fmt, Args&&... args)
     {
-        spdlog::log(spdlog::source_loc{loc.file_name(), static_cast<int>(loc.line()),
+        if (auto logger = spdlog::default_logger())
+            logger->log(spdlog::source_loc{loc.file_name(), static_cast<int>(loc.line()),
                                        loc.function_name()},
                     Lvel, fmt, std::forward<Args>(args)...);
+        else if constexpr (Lvel >= spdlog::level::warn)
+            fmt::println(stderr, fmt, std::forward<Args>(args)...);
     }
 };
 

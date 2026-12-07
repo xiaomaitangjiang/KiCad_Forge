@@ -18,6 +18,12 @@ import urllib.error
 import urllib.request
 
 
+if __package__:
+    from .stage_distribution import REQUIRED_LICENSES
+else:
+    from stage_distribution import REQUIRED_LICENSES
+
+
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
@@ -135,6 +141,8 @@ def check_event_streams_and_shutdown(opener, origin, process):
 
 
 def check_symbol_paging_http(opener, origin, get_json):
+    require(isinstance(get_json("/api/symbols/search?q=cli_route_probe"), list),
+            "The symbol search route must return a list rather than resolve search as an ID")
     path = "/api/symbols"
     query = path + "?format=page&q=SmokeNoMatchingSymbol&include_facets=1"
     require(get_json(path + "?q=SmokeNoMatchingSymbol") == [],
@@ -142,7 +150,7 @@ def check_symbol_paging_http(opener, origin, get_json):
     page = get_json(query)
     require(isinstance(page, dict) and page.get("items") == [] and page.get("total") == 0
             and page.get("offset") == 0 and page.get("located_index", False) is None
-            and page.get("facets") == {"workspace_total": 0, "type_counts": []}
+            and page.get("facets") == {"workspace_total": 0, "type_counts": [], "workspace_type_counts": []}
             and isinstance(page.get("instance_id"), str) and bool(page["instance_id"])
             and type(page.get("data_revision")) is int,
             "Invalid empty symbol page: " + str(page))
@@ -610,7 +618,7 @@ def smoke_test(binary, log_dir, symbol_page_benchmark=False):
         bundle = Path(temp).resolve(strict=True) / "relocated application"
         shutil.copytree(binary.parent, bundle)
         application = bundle / binary.name
-        for name in ("pcre2-LICENCE.md", "sljit-LICENSE.txt"):
+        for name in REQUIRED_LICENSES:
             require((bundle / "licenses" / name).is_file(), "Missing bundled dependency license: " + name)
         env = os.environ.copy()
         if os.name == "nt":

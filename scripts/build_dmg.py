@@ -64,6 +64,8 @@ def build_dmg(source, output, name, version):
         raise ValueError("Application bundle identity or version does not match the DMG")
     if not (app / "Contents/MacOS/KiCad_Forge").is_file():
         raise FileNotFoundError("Application bundle executable is missing")
+    if not (app / "Contents/MacOS/kiforge-cli").is_file():
+        raise FileNotFoundError("Application bundle CLI is missing")
     output = validate_output(output, source.resolve())
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".dmg-", dir=output) as temporary:

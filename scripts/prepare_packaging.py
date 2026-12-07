@@ -70,7 +70,7 @@ def archive_path(name):
     return path
 
 
-def extract_zip(archive, output):
+def extract_zip(archive, output, *, preserve_permissions=False):
     output = Path(output)
     check_directory_chain(output)
     with zipfile.ZipFile(archive) as stream:
@@ -85,6 +85,9 @@ def extract_zip(archive, output):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with stream.open(info) as source, path.open("wb") as destination:
                     shutil.copyfileobj(source, destination)
+                mode = (info.external_attr >> 16) & 0o777
+                if preserve_permissions and os.name != "nt" and mode:
+                    path.chmod(mode)
 
 
 def extract_python(archive, output):

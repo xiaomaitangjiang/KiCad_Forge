@@ -3,6 +3,16 @@
 #include <filesystem>
 #include <fstream>
 #include <string_view>
+#include <system_error>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace kforge::util
 {
@@ -21,7 +31,17 @@ inline void replace_file(const std::filesystem::path& path, std::string_view con
     {
         out.write(content.data(), static_cast<std::streamsize>(content.size()));
         out.close();
+#ifdef _WIN32
+        if (!::MoveFileExW(temporary.c_str(), path.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            const auto error = std::error_code(static_cast<int>(::GetLastError()),
+                                               std::system_category());
+            throw std::filesystem::filesystem_error("cannot replace file", temporary, path, error);
+        }
+#else
         std::filesystem::rename(temporary, path);
+#endif
     }
     catch (...)
     {

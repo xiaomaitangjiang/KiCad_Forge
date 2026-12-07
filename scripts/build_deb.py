@@ -94,6 +94,8 @@ def build_deb(source, output, name, version, arch):
            (("platform", "linux"), ("arch", arch), ("version", version))):
         raise ValueError("Distribution metadata does not match the Debian package")
     validate_elf(source / executable)
+    cli = "kiforge-cli"
+    validate_elf(source / cli)
     validate_elf(runtime / "bin/python3")
     output = validate_output(output, source)
     compiler, scanner = shutil.which("dpkg-deb"), shutil.which("dpkg-shlibdeps")
@@ -105,7 +107,7 @@ def build_deb(source, output, name, version, arch):
         root = work / "package"
         app = root / "opt/kicad-forge"
         app.mkdir(parents=True)
-        for name_in in (*ASSETS, "runtime", executable, "LICENSE", "README.md", "kforge-distribution.json"):
+        for name_in in (*ASSETS, "runtime", executable, cli, "LICENSE", "README.md", "kforge-distribution.json"):
             src, dst = source / name_in, app / name_in
             if src.is_dir():
                 shutil.copytree(src, dst, symlinks=True, ignore=CACHE_IGNORE)
@@ -116,6 +118,7 @@ def build_deb(source, output, name, version, arch):
             shutil.copy2(source / "config" / config_name, app / "config" / config_name)
         for src, relative, mode in (
             (TEMPLATES / "kicad-forge", "usr/bin/kicad-forge", 0o755),
+            (TEMPLATES / cli, "usr/bin/" + cli, 0o755),
             (TEMPLATES / "kicad-forge.desktop", "usr/share/applications/kicad-forge.desktop", 0o644),
             (source / "LICENSE", "usr/share/doc/kicad-forge/copyright", 0o644),
         ):
@@ -131,6 +134,7 @@ def build_deb(source, output, name, version, arch):
         for path in (root, *root.rglob("*")):
             path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)
         (app / executable).chmod(0o755)
+        (app / cli).chmod(0o755)
         (app / "runtime/python/bin/python3").chmod(0o755)
         staged = work / "installer.deb"
         subprocess.run([compiler, "--root-owner-group", "--uniform-compression", "-Zxz",

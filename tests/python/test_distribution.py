@@ -1,11 +1,13 @@
 """Distribution contents and macOS installation behavior, without native SDKs."""
 
 import json
+import hashlib
 from pathlib import Path
 import plistlib
 import struct
 import tempfile
 import unittest
+from scripts.stage_distribution import REQUIRED_LICENSES
 from unittest import mock
 
 from scripts import stage_distribution as distribution
@@ -19,12 +21,12 @@ class DistributionTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.source = self.root / "编译结果"
         self.output = self.root / "payload"
-        for name in ("KiCad_Forge", "KiCad_Forge.exe", "runtime.dll",
+        for name in ("KiCad_Forge", "KiCad_Forge.exe", "kiforge-cli", "kiforge-cli.exe", "runtime.dll",
                      "webui/dist/index.html", "config/component_types.json",
                      "config/component_type_matching.json",
                      "plugins/git_version/manifest.json", "plugins/git_version/plugin.py",
                      "plugins/lcsc_import/manifest.json", "plugins/lcsc_import/plugin.py",
-                     "licenses/pcre2-LICENCE.md", "licenses/sljit-LICENSE.txt"):
+                     *(f"licenses/{name}" for name in REQUIRED_LICENSES)):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("build asset", encoding="utf-8")
@@ -37,10 +39,25 @@ class DistributionTests(unittest.TestCase):
         macho = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x100000C, 0, 2, 1, 24, 0, 0)
         macho += struct.pack("<IIIIII", 0x32, 24, 1, 0x000B0000, 0x000F0000, 0)
         (self.source / "KiCad_Forge").write_bytes(macho)
+        (self.source / "kiforge-cli").write_bytes(macho)
         (self.runtime / "bin/python3").write_bytes(macho)
         write_manifest(self.runtime, "arm64", platform="macosx")
+        self.version_patch = mock.patch.object(distribution, "read_version", return_value="0.2.0")
+        self.version_patch.start()
+        self.addCleanup(self.version_patch.stop)
+
+    def write_build_meta(self, platform):
+        suffix = ".exe" if platform == "mingw" else ""
+        meta = dict(schema_version=1, plat=platform, arch="arm64" if platform == "macosx" else "x86_64",
+                    mode="release", version="0.2.0")
+        for name, key in (("KiCad_Forge", "binary_sha256"), ("kiforge-cli", "cli_sha256")):
+            path = self.source / (name + suffix)
+            if path.exists():
+                meta[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (self.source / "kforge-build-meta.json").write_text(json.dumps(meta))
 
     def runtime_for(self, platform):
+        self.write_build_meta(platform)
         if platform == "macosx":
             return self.runtime
         runtime = self.root / ("runtime-" + platform)
@@ -51,6 +68,16 @@ class DistributionTests(unittest.TestCase):
             path.write_bytes(b"private runtime")
         write_manifest(runtime, "x86_64", platform=platform)
         return runtime
+
+    def test_stale_or_debug_binaries_are_rejected(self):
+        runtime = self.runtime_for("mingw")
+        metadata = self.source / "kforge-build-meta.json"
+        original = json.loads(metadata.read_text())
+        for field, value in (("mode", "debug"), ("cli_sha256", "0"*64), ("version", "0.1.0")):
+            metadata.write_text(json.dumps({**original, field: value}))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                distribution.stage_distribution(self.source, self.output, "mingw", "x86_64",
+                                                "0.2.0", runtime=runtime)
 
     def stage(self, platform="macosx", **kwargs):
         return distribution.stage_distribution(self.source, self.output, platform,
@@ -96,6 +123,7 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(info["CFBundleShortVersionString"], "0.2.0")
         self.assertEqual(info["LSMinimumSystemVersion"], "11.0.0")
         self.assertTrue((contents / "MacOS/KiCad_Forge").is_file())
+        self.assertTrue((contents / "MacOS/kiforge-cli").is_file())
         self.assertTrue((contents / "Resources/webui/dist/index.html").is_file())
         self.assertTrue((contents / "Helpers/python/bin/python3").is_file())
         self.assertTrue((contents / "Helpers/python/lib/python3.12/site-packages/certifi/cacert.pem").is_file())
@@ -110,6 +138,7 @@ class DistributionTests(unittest.TestCase):
             path.write_text("private")
         self.stage("mingw")
         self.assertTrue((self.output / "KiCad_Forge.exe").is_file())
+        self.assertTrue((self.output / "kiforge-cli.exe").is_file())
         self.assertFalse((self.output / "data").exists())
         self.assertFalse((self.output / "plugins/lcsc_import/fetched").exists())
         self.assertFalse((self.output / "plugins/lcsc_import/__pycache__").exists())

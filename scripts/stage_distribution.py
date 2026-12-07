@@ -1,6 +1,7 @@
 """Validate a completed build and stage the payload consumed by XPack."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,16 +13,25 @@ import sys
 import tempfile
 
 if __package__:
+    from .app_version import read_version, validate_version
     from .sync_runtime_assets import CACHE_IGNORE, PROTECTED_ROOTS, check_directory_chain, check_tree, overlaps
     from .prepare_packaging import verify_prepared
 else:
+    from app_version import read_version, validate_version
     from sync_runtime_assets import CACHE_IGNORE, PROTECTED_ROOTS, check_directory_chain, check_tree, overlaps
     from prepare_packaging import verify_prepared
 
 PROJECT = Path(__file__).resolve().parents[1]
+REQUIRED_LICENSES = ("pcre2-LICENCE.md", "sljit-LICENSE.txt", "cpptrace-LICENSE", "zlib-LICENSE",
+                     "zstd-LICENSE", "libdwarf-LGPL-2.1.txt", "libdwarf-COPYRIGHT",
+                     "libdwarf-BSD-NOTICES.txt", "THIRD_PARTY_NOTICES")
 ASSETS = ("webui", "plugins", "licenses")
 CONFIG_FILES = ("component_types.json", "component_type_matching.json")
 APP_NAME = "KiCad Forge.app"
+
+
+def cli_executable(platform):
+    return "kiforge-cli.exe" if platform == "mingw" else "kiforge-cli"
 
 
 def macos_binary_info(binary):
@@ -55,9 +65,10 @@ def validated_source(source, platform):
     source = Path(source).absolute()
     check_tree(source, source=True)
     executable = "KiCad_Forge.exe" if platform == "mingw" else "KiCad_Forge"
-    for name in (executable, *(f"config/{name}" for name in CONFIG_FILES), "plugins/git_version/manifest.json",
+    for name in (executable, cli_executable(platform), *(f"config/{name}" for name in CONFIG_FILES),
+                 "plugins/git_version/manifest.json",
                  "plugins/git_version/plugin.py", "plugins/lcsc_import/manifest.json",
-                 "plugins/lcsc_import/plugin.py", "licenses/pcre2-LICENCE.md", "licenses/sljit-LICENSE.txt"):
+                 "plugins/lcsc_import/plugin.py", *(f"licenses/{name}" for name in REQUIRED_LICENSES)):
         if not (source / name).is_file():
             raise FileNotFoundError("Build asset missing: " + str(source / name))
     if not any((source / p).is_file() for p in ("webui/dist/index.html", "webui/index.html")):
@@ -138,17 +149,31 @@ def validate_runtime(runtime, platform, arch):
 def stage_distribution(source, output, platform, arch, version, *, runtime=None):
     if platform not in ("mingw", "linux", "macosx"):
         raise ValueError("Unsupported distribution platform")
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError("Version must have the form major.minor.patch")
+    validate_version(version)
     source, executable = validated_source(source, platform)
+    cli = cli_executable(platform)
     runtime = validate_runtime(runtime, platform, arch)
     if platform == "macosx":
         native_arch, minimum_os = macos_binary_info(source / executable)
+        cli_arch, cli_minimum = macos_binary_info(source / cli)
         python_arch, python_minimum = macos_binary_info(runtime / "bin/python3")
-        if native_arch != arch or python_arch != arch:
+        if native_arch != arch or cli_arch != arch or python_arch != arch:
             raise ValueError("Mach-O executable architecture does not match the package")
-        minimum_os = max((minimum_os, python_minimum), key=lambda s: tuple(map(int, s.split("."))))
+        minimum_os = max((minimum_os, cli_minimum, python_minimum), key=lambda s: tuple(map(int, s.split("."))))
     output = validate_output(output, source, runtime)
+    meta = json.loads((source / "kforge-build-meta.json").read_text(encoding="utf-8"))
+    if not isinstance(meta, dict) or meta.get("schema_version") != 1 or (
+        meta.get("plat"), meta.get("arch"), meta.get("version")
+    ) != (platform, arch, version) or version != read_version():
+        raise ValueError("Build metadata differs from requested platform, architecture or VERSION")
+    if meta.get("mode") != "release" and not (
+        meta.get("mode") == "debug" and os.environ.get("KFORGE_ALLOW_DEBUG_PACK") == "1"
+    ):
+        raise ValueError("Packaging requires a release build")
+    for name, key in ((executable, "binary_sha256"), (cli, "cli_sha256")):
+        with (source / name).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != meta.get(key):
+                raise ValueError("Build metadata checksum mismatch: " + name)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".payload-", dir=output.parent) as temporary:
         stage = Path(temporary) / "payload"
@@ -175,8 +200,9 @@ def stage_distribution(source, output, platform, arch, version, *, runtime=None)
             (stage / "kforge-distribution.json").write_text(json.dumps({
                 "schema_version": 1, "platform": platform, "arch": arch, "version": version}, indent=2) + "\n",
                 encoding="utf-8")
-        shutil.copy2(source / executable, binary_dir / executable)
-        (binary_dir / executable).chmod((binary_dir / executable).stat().st_mode | 0o111)
+        for binary in (executable, cli):
+            shutil.copy2(source / binary, binary_dir / binary)
+            (binary_dir / binary).chmod((binary_dir / binary).stat().st_mode | 0o111)
         for name in ASSETS:
             shutil.copytree(source / name, resources / name, ignore=CACHE_IGNORE, symlinks=True)
         if platform == "mingw":

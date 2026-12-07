@@ -3,11 +3,12 @@
 #include "interface/api/api_server.h"
 #include "interface/api/import_manager.h"
 #include "interface/api/type_matching.h"
-#include <launcher/launcher.hpp>
 #include "platform/app_window.h"
 #include "util/config_store.h"
+#include "util/file_write.h"
 #include "util/lifecycle.h"
 #include "util/logger.h"
+#include "util/stacktrace.h"
 #include "util/platform.h"
 
 #include <cstdlib>
@@ -16,9 +17,12 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <launcher/launcher.hpp>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
 #include <thread>
+
 
 #ifdef _WIN32
 #include <windows.h>
@@ -26,6 +30,23 @@
 #endif
 
 // --------------- main entry point ---------------
+
+namespace
+{
+struct InstanceRecord
+{
+    std::filesystem::path path;
+
+    ~InstanceRecord()
+    {
+        if (!path.empty())
+        {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+    }
+};
+}
 
 static bool parse_heartbeat_timeout(std::string_view text, int64_t& out)
 {
@@ -51,6 +72,7 @@ static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout
     // --- 初始化全部在 main：服务实例先构造 ---
     auto data_dir = util::get_data_dir();
     std::filesystem::create_directories(data_dir);
+    util::set_crash_log_path(std::filesystem::path(data_dir) / "crash.log");
 
     util::ConfigStore cfg(data_dir + "/config.json");
     auto plugins = plugin::PluginManager::create_default(dev_dirs);
@@ -58,23 +80,20 @@ static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout
     // ---- Launcher 编排：声明序 build（logger→db→…→apiserver，依赖注入）。
     //      借用外部左值（cfg/*plugins/TypeRegistry）+ own/emplace 托管服务实例
     auto l = launcher::make_launcher(
-        launcher::emplace<util::Logger>(),
-        launcher::own(storage::DbService{data_dir + "/meta.db"}),
-        cfg,
-        *plugins,
-        core::TypeRegistry::instance(),
+        launcher::emplace<util::Logger>(), launcher::own(storage::DbService{data_dir + "/meta.db"}),
+        cfg, *plugins, core::TypeRegistry::instance(),
         launcher::emplace<api::TypeMatchingStartup>(
             classifier::TypeMatchingStore::instance(),
             (std::filesystem::path(data_dir) / "config" / "component_type_matching.json").string(),
-            (std::filesystem::path(util::get_resource_dir()) / "config" /
-             "component_type_matching.json").string()),
-        launcher::emplace<api::ImportManager>(),
-        launcher::emplace<api::ApiServer>());
+            (std::filesystem::path(util::get_resource_dir()) / "config" / "component_type_matching.json")
+                .string()),
+        launcher::emplace<api::ImportManager>(), launcher::emplace<api::ApiServer>());
 
     auto r = l.launch_all();  // 经 Launcher 触发各服务 build；失败带服务类型
     if (!r.ok())
     {
         kforge::util::log_error{}("Launch failed: {}", r.error().format_message());
+        kforge::util::shutdown_logger();
         return 1;
     }
 
@@ -106,6 +125,21 @@ static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout
         }
     }
     kforge::util::log_info{}("Server responding on http://127.0.0.1:{}", PORT);
+
+    InstanceRecord instance;
+    try
+    {
+        const auto& id = storage::Database::instance_id();
+        const auto directory = std::filesystem::path(data_dir) / "run";
+        std::filesystem::create_directories(directory);
+        auto path = directory / (id + ".json");
+        util::replace_file(path, nlohmann::json{{"instance_id", id}, {"port", PORT}}.dump());
+        instance.path = std::move(path);
+    }
+    catch (const std::exception& error)
+    {
+        util::log_warn{}("CLI instance registration failed: {}", error.what());
+    }
 
     // CI 和无界面运行共用正常服务、心跳及 /api/bye 退出流程。
     if (headless)
@@ -150,6 +184,7 @@ static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout
 
 static int run_application(int argc, char* argv[])
 {
+    kforge::util::install_crash_handlers();
     std::vector<std::filesystem::path> dev_dirs;
     bool headless = false;
     bool auto_import = true;

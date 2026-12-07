@@ -9,15 +9,18 @@ for _, format in ipairs(formats) do
         set_title("KiCad Forge")
         set_description("KiCad component library manager")
         set_inputkind("binary")
-        set_version(os.getenv("KFORGE_PACKAGE_VERSION") or "1.1.1")
         set_basename("KiCad_Forge-$(plat)-$(arch)-$(version)")
-        add_targets("KiCad_Forge")
+        add_targets("KiCad_Forge", "kiforge-cli")
 
         on_load(function (package)
             import("lib.detect.find_tool")
             local python = find_tool(is_host("windows") and "python" or "python3")
             assert(python, "Python is required to validate distribution contents")
             local root = os.projectdir()
+            local version = os.iorunv(python.program, {"-B", path.join(root, "scripts/app_version.py")}):trim()
+            package:set("version", version)
+            assert(not os.getenv("KFORGE_PACKAGE_VERSION") or os.getenv("KFORGE_PACKAGE_VERSION") == package:version(),
+                   "KFORGE_PACKAGE_VERSION differs from VERSION")
             local target = package:target("KiCad_Forge")
             local args = {"-B", "-X", "utf8", path.join(root, "scripts/stage_distribution.py"),
                 "--source", path.absolute(path.directory(target:targetfile()), root),

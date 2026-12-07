@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from scripts.verify_distributions import verify_distributions
+from scripts.app_version import read_version
 
 
 class DistributionOutputTests(unittest.TestCase):
@@ -31,6 +32,20 @@ class DistributionOutputTests(unittest.TestCase):
         self.write("linux", "x86_64", "zip")
         with self.assertRaisesRegex(FileNotFoundError, "deb"):
             verify_distributions(self.root, "linux", "x86_64", "0.2.0")
+
+    def test_selected_formats_and_version_boundaries(self):
+        archive = self.write("linux", "x86_64", "zip")
+        self.assertEqual(verify_distributions(self.root, "linux", "x86_64", "0.2.0", ["zip"]), [archive])
+        with self.assertRaises(ValueError):
+            verify_distributions(self.root, "linux", "x86_64", "0.2.0", ["nsis"])
+        path = self.root / "VERSION"
+        for data in (b"0.0.0\n", b"65535.65535.65535\r\n", b"1.2.0"):
+            path.write_bytes(data)
+            self.assertEqual(read_version(path), data.decode().strip())
+        for data in (b"01.0.0", b"65536.1.0", b"1.2.0\n\n", b"1.2.0 "):
+            path.write_bytes(data)
+            with self.assertRaises(ValueError):
+                read_version(path)
 
     def test_empty_installer_wrong_architecture_or_version_do_not_pass(self):
         self.write("macosx", "arm64", "zip")

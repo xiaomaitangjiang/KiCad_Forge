@@ -87,6 +87,66 @@
         "linux",
         "macosx"
       ]
+    },
+    {
+      "name": "cpptrace",
+      "path": "dependencies/xmake-repo/packages/c/cpptrace/xmake.lua",
+      "sha256": "6d4eee7d2f8166089c7f41e8b39772ee3b7dfdf260d238e03bb52d8170d0dfa4",
+      "version": "1.0.4",
+      "source_sha256": "5c9f5b301e903714a4d01f1057b9543fa540f7bfcc5e3f8bd1748e652e24f9ea",
+      "source_url": "https://github.com/jeremy-rifkin/cpptrace/archive/refs/tags/v1.0.4.tar.gz",
+      "platforms": [
+        "mingw",
+        "linux",
+        "macosx"
+      ],
+      "upstream_sha256": "d8ebdb25f9beb723376835fa385f3ffb0174f96b6274b8e4691f9f67c5613d7f",
+      "adaptation": "Pin the single archive and remove unused versions, patches and Git fallback. Select MinGW Makefiles explicitly on Windows and build through cmake."
+    },
+    {
+      "name": "libdwarf",
+      "path": "dependencies/xmake-repo/packages/l/libdwarf/xmake.lua",
+      "sha256": "39931e1e0d1ce5869a1bdd6490a48b920ed0e842a6b4a93abce2fcbc0f2fefc4",
+      "version": "2.3.1",
+      "source_sha256": "28cf9a5d27aceff5c1f906244a4fe7ae208e41d20a6d8fc7e091c633a40b6e97",
+      "source_url": "https://github.com/davea42/libdwarf-code/releases/download/v2.3.1/libdwarf-2.3.1.tar.xz",
+      "platforms": [
+        "mingw",
+        "linux",
+        "macosx"
+      ],
+      "upstream_sha256": "691781b8355881e20c4c59577825e00eb28566c44ba931bdf93041add30345d4",
+      "adaptation": "Pin the single archive and remove unused versions, patches and Git fallback. Select MinGW Makefiles explicitly on Windows and build through cmake."
+    },
+    {
+      "name": "zlib",
+      "path": "dependencies/xmake-repo/packages/z/zlib/xmake.lua",
+      "sha256": "0a1da27c7e983de122953a355f04c8308ef9481f34eee8a48986f82217ee890f",
+      "version": "1.3.2",
+      "source_sha256": "b99a0b86c0ba9360ec7e78c4f1e43b1cbdf1e6936c8fa0f6835c0cd694a495a1",
+      "source_url": "https://github.com/madler/zlib/archive/refs/tags/v1.3.2.tar.gz",
+      "platforms": [
+        "mingw",
+        "linux",
+        "macosx"
+      ],
+      "upstream_sha256": "7832bcb086709a0739ae1abeff035f7a103c7169dc8af61ebf91dd887fcbd054",
+      "adaptation": "Pin the single archive and remove unused versions, patches and Git fallback."
+    },
+    {
+      "name": "zstd",
+      "path": "dependencies/xmake-repo/packages/z/zstd/xmake.lua",
+      "sha256": "de28334cccecb385f32abff8473c3acefa53ef81508d5f3e6232f084432f2a43",
+      "version": "1.5.7",
+      "source_sha256": "37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3",
+      "source_url": "https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz",
+      "platforms": [
+        "mingw",
+        "linux",
+        "macosx"
+      ],
+      "upstream_sha256": "38447607eb6aac258da7076673a11f7c2e3f537c76a86605a8af5081c8c0a08c",
+      "adaptation": "Pin the single archive and remove unused versions, patches and Git fallback. Install the CMake import for the static xmake port."
     }
   ],
   "support_files": [
@@ -109,6 +169,14 @@
     {
       "path": "dependencies/xmake-repo/packages/c/cmake/schemes/source.lua",
       "sha256": "bf8bb454b513f28259700973a2c57a4a969442b7a93fdccd1882d04ce7c6f595"
+    },
+    {
+      "path": "dependencies/xmake-repo/packages/z/zstd/port/xmake.lua",
+      "sha256": "4298910e9c4f47f0c1f4c610dfdd2508636a714516058fe605b83479c0aeabb0"
+    },
+    {
+      "path": "dependencies/xmake-repo/packages/z/zstd/port/zstdConfig.cmake",
+      "sha256": "ab662049505bbc62cdf75a5f535ca4f2b4e6dee9e6cca996cbc49687d2830820"
     }
   ],
   "policy": "Vendored official recipe snapshots retain upstream commit/hash provenance. Five URL adapters remove unverified Git fallbacks; toml++ and fast_float additionally install their header-only public include trees directly. Source archives must match locked SHA256. Explicit dependency preparation resolves packages before application build. PCRE2 native builds retain upstream CMake, using a pre-existing system build tool."

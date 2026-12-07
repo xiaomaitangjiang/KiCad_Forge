@@ -7,6 +7,9 @@
 #include "../support/test_environment.h"
 
 #include <memory>
+#include <fstream>
+#include <set>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -97,4 +100,60 @@ TEST_CASE_FIXTURE(LoggerFixture, "zero-arg call")
     kforge::util::log_warn{}("bare");
     REQUIRE_FALSE(g_msgs.empty());
     CHECK_EQ(g_msgs.back().payload, "bare");
+}
+
+TEST_CASE("production logger uses one worker and drains before returning")
+{
+    test_support::TempDirectory dir;
+    test_support::RestoreDefaultLogger restore;
+    for (int cycle = 0; cycle < 3; ++cycle)
+    {
+        const auto folder = dir.path() / std::to_string(cycle);
+        std::filesystem::create_directories(folder);
+        const auto crash = folder / "crash.log";
+        std::ofstream(crash) << "previous crash";
+        std::filesystem::last_write_time(crash, std::filesystem::file_time_type::clock::now()
+                                                - std::chrono::hours(24 * 8));
+        kforge::util::init_logger((folder / "forge.log").string());
+        auto logger = spdlog::default_logger();
+        std::set<std::thread::id> workers;
+        const auto main_thread = std::this_thread::get_id();
+        logger->sinks().back() = std::make_shared<spdlog::sinks::callback_sink_mt>(
+            [&](const spdlog::details::log_msg& message) {
+                workers.insert(std::this_thread::get_id());
+                if (std::string_view(message.payload.data(), message.payload.size()) == "tail" &&
+                    std::this_thread::get_id() != main_thread)
+                    kforge::util::shutdown_logger();
+            });
+        logger->set_pattern("%v");
+        std::vector<std::jthread> producers;
+        for (int i = 0; i < 8; ++i)
+            producers.emplace_back([i] {
+                for (int j = 0; j < 500; ++j)
+                    kforge::util::log_debug{}("{}", i * 500 + j);
+            });
+        producers.clear();
+        kforge::util::log_debug{}("tail");
+        kforge::util::shutdown_logger();
+        REQUIRE(workers.size() == 1);
+        CHECK(std::filesystem::exists(crash));
+        CHECK(*workers.begin() != main_thread);
+        std::set<std::string> messages;
+        std::size_t count = 0;
+        for (const auto& item : std::filesystem::directory_iterator(folder))
+        {
+            if (item.path() == crash) continue;
+            std::ifstream stream(item.path());
+            for (std::string line; std::getline(stream, line); ++count)
+                messages.insert(line);
+        }
+        REQUIRE(count == 4001);
+        CHECK(messages.contains("tail"));
+        for (int i = 0; i < 4000; ++i)
+            REQUIRE(messages.contains(std::to_string(i)));
+        CHECK_NOTHROW(kforge::util::log_warn{}("logger is closed"));
+        CHECK_NOTHROW(kforge::util::log_error{}("logger is closed"));
+        CHECK_NOTHROW(kforge::util::log_debug{}("logger is closed"));
+        CHECK_NOTHROW(kforge::util::log_info{}("logger is closed"));
+    }
 }

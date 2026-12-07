@@ -26,7 +26,7 @@ class NativeUninstallTests(unittest.TestCase):
         self.install = self.root / "installed app with spaces"
         self.addCleanup(self.cleanup)
         source = self.root / "payload"
-        for name in ("KiCad_Forge.exe", "runtime.dll", "kforge-distribution.json",
+        for name in ("KiCad_Forge.exe", "kiforge-cli.exe", "runtime.dll", "kforge-distribution.json",
                      "runtime/python/python.exe", "webui/index.html",
                      "config/component_types.json", "config/component_type_matching.json",
                      "plugins/test/plugin.py", "licenses/test.txt"):
@@ -55,6 +55,7 @@ class NativeUninstallTests(unittest.TestCase):
         subprocess.run([str(setup), "/S"], cwd=self.root,
                        check=True, capture_output=True, timeout=30)
         self.assertTrue((self.install / "Uninstall.exe").is_file())
+        self.assertTrue((self.install / "kiforge-cli.exe").is_file())
         self.assertTrue(self.registered())
 
     def cleanup(self):

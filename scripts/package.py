@@ -5,13 +5,16 @@ from pathlib import Path
 import shutil
 
 if __package__:
-    from .stage_distribution import CONFIG_FILES
+    from .stage_distribution import REQUIRED_LICENSES, CONFIG_FILES, cli_executable
 else:
-    from stage_distribution import CONFIG_FILES
+    from stage_distribution import REQUIRED_LICENSES, CONFIG_FILES, cli_executable
 
 
 def stage_bundle(binary, name, output):
     binary = binary.resolve(strict=True)
+    cli = binary.with_name(cli_executable("mingw" if binary.suffix.lower() == ".exe" else "linux"))
+    if not cli.is_file() or cli.is_symlink():
+        raise FileNotFoundError("Build asset missing: " + str(cli))
     output = output.resolve()
     # The name comes from workflow inputs/local CLI use. Validate before the
     # existing bundle directory is removed, including on Windows.
@@ -26,7 +29,7 @@ def stage_bundle(binary, name, output):
     for directory in required:
         if not (binary.parent / directory).is_dir():
             raise FileNotFoundError("Build output is incomplete: " + directory)
-    for license_name in ("pcre2-LICENCE.md", "sljit-LICENSE.txt"):
+    for license_name in REQUIRED_LICENSES:
         if not (binary.parent / "licenses" / license_name).is_file():
             raise FileNotFoundError("Required dependency license missing: " + license_name)
     for config_name in CONFIG_FILES:
@@ -36,6 +39,7 @@ def stage_bundle(binary, name, output):
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
     shutil.copy2(binary, bundle / binary.name)
+    shutil.copy2(cli, bundle / cli.name)
     for directory in required:
         shutil.copytree(binary.parent / directory, bundle / directory,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".kiforge-cli-*", "fetched", "staging"))
