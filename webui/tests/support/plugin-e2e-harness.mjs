@@ -156,6 +156,7 @@ export async function runAppFixture(name, scenario) {
       let app
       let target
       const profile = path.join(temp, 'data', 'webview-profile')
+      mkdirSync(profile, { recursive: true })
       const restorePolicy = installWebView2CiPolicy({ port, profile })
       try {
         const log = openSync(logPath, 'a')
@@ -219,6 +220,9 @@ export async function runAppFixture(name, scenario) {
     failure = error
     report.status = 'failed'
     report.error = error.stack || error.message
+    report.appExits = [...apps].map(app => ({ pid: app.pid, exitCode: app.exitCode, signal: app.signalCode }))
+    const crashLog = temp && path.join(temp, 'data', 'crash.log')
+    if (crashLog && existsSync(crashLog)) cpSync(crashLog, path.join(results, `${name}.crash.log`))
     for (const cdp of connections) {
       try { writeFileSync(path.join(results, `${name}.body.txt`), String(await cdp.eval('document.body.innerText', { timeoutMs: 2000 }))) } catch { /* app may be gone */ }
     }
