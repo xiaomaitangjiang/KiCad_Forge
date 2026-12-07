@@ -125,6 +125,7 @@ async function launchHeadlessEdge(edgePath, profileDir) {
   let debugPort = null
   const child = spawn(edgePath, [
     '--headless=new',
+    '--edge-skip-compat-layer-relaunch',
     '--remote-debugging-port=0',
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
