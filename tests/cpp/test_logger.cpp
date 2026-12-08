@@ -126,12 +126,15 @@ TEST_CASE("production logger uses one worker and drains before returning")
                     kforge::util::shutdown_logger();
             });
         logger->set_pattern("%v");
-        std::vector<std::jthread> producers;
+        std::vector<std::thread> producers;
         for (int i = 0; i < 8; ++i)
             producers.emplace_back([i] {
                 for (int j = 0; j < 500; ++j)
                     kforge::util::log_debug{}("{}", i * 500 + j);
             });
+        // Apple's libc++ hides std::jthread behind _LIBCPP_ENABLE_EXPERIMENTAL,
+        // so join the workers explicitly before the shutdown sequence.
+        for (auto& producer : producers) producer.join();
         producers.clear();
         kforge::util::log_debug{}("tail");
         kforge::util::shutdown_logger();
