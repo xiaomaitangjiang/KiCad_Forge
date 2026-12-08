@@ -17,9 +17,11 @@ import urllib.request
 from uuid import uuid4
 
 if __package__:
+    from .app_version import read_version
     from .smoke_test import request_json, require, wait_for_application
     from .stage_distribution import cli_executable
 else:
+    from app_version import read_version
     from smoke_test import request_json, require, wait_for_application
     from stage_distribution import cli_executable
 
@@ -284,6 +286,9 @@ def smoke_cli(binary, log_dir):
         for flag in ("--help", "--version"):
             output = subprocess.run([str(cli), flag], check=True, capture_output=True, timeout=5)
             require(b"kiforge-cli" in output.stdout, f"{flag} did not identify the CLI")
+            if flag == "--version":
+                require(output.stdout.decode().strip() == "kiforge-cli " + read_version(),
+                        "Packaged CLI version differs from VERSION")
         invoke(cli, "status", expected=4, code="host_unavailable")
         check_failures(cli)
         marker = bundle / "lcsc-temp.txt"

@@ -37,8 +37,10 @@ class DistributionOutputTests(unittest.TestCase):
                 argv = ["release.py", "--arch", "x86_64", "--output", str(self.root / "out")]
                 if skip:
                     argv.append("--skip-tests")
+                # The simulated win32 host must not depend on the real Windows-only shutil.which path.
                 with mock.patch.object(release.platform, "machine", return_value="amd64"), mock.patch.object(release, "ROOT", self.root), mock.patch.object(sys, "argv", argv), \
                         mock.patch.object(sys, "platform", platform), mock.patch.object(subprocess, "run", run), \
+                        mock.patch.object(release.shutil, "which", return_value="npm"), \
                         mock.patch.object(release, "verify_distributions", return_value=[]):
                     if host == "mingw" and not skip:
                         with self.assertRaises(subprocess.CalledProcessError):

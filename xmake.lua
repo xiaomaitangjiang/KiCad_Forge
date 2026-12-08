@@ -1,7 +1,12 @@
 set_xmakever("3.0.9")
 set_project("KiCad_Forge")
 local version_python = is_host("windows") and "python" or "python3"
-local app_version = "$(shell " .. version_python .. " -B scripts/app_version.py)"
+-- Actions validates VERSION before xmake enters a toolchain environment.
+local app_version = os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("KFORGE_PACKAGE_VERSION")
+if not app_version then
+    local version_script = path.join(os.scriptdir(), "scripts", "app_version.py")
+    app_version = '$(shell ' .. version_python .. ' -B "' .. version_script .. '")'
+end
 set_version(app_version)
 set_configvar("KFORGE_VERSION", app_version)
 set_policy("build.always_update_configfiles", true)

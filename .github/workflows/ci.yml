@@ -142,6 +142,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Read the build version from VERSION
+        shell: bash
+        run: |
+          version=$(python -B scripts/app_version.py)
+          echo "KFORGE_PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+
       - name: Install the Linux C++23 compiler
         if: runner.os == 'Linux'
         timeout-minutes: 5
