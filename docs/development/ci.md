@@ -22,7 +22,7 @@ xmake 安装步骤固定使用 3.1.1，关闭 setup-xmake 内置的包缓存。�
 
 每个环境均构建 React/Vite 前端、C++ 应用，检查全部 Python 插件语法，并显式运行以下回归：
 
-- C++：`test_logger`、`test_plugin_manager`、`test_task_service`、`test_launcher`（含 lifecycle）、`test_symbol_hash`、`test_app_window`、`test_service_startup`、`test_data_integrity`。窗口回归实际编译平台窗口与两种心跳回调调用，运行时只检查未打开的窗口；服务启动与数据完整性测试覆盖普通正则匹配和元件库工作流。
+- C++：跨平台运行 12 个目标，包括 `test_logger`、`test_plugin_manager`、`test_launcher`、`test_symbol_hash`、`test_platform`、`test_launcher_standalone`、`test_stacktrace`、`test_task_service`、`test_graphics_core`、`test_app_window`、`test_service_startup` 和 `test_data_integrity`。`test_graphics_service.cpp` 随 `test_data_integrity` 运行。
 - Linux/Windows 另运行 `test_matching_regex_raii`，用 GNU `--wrap` 注入 PCRE2 编译上下文分配失败。Apple ld 不支持该选项，macOS 不注册这一项，不能据此声称 macOS 跑过同一故障注入测试。
 - Python：`tests.python.test_plugins`、`tests.python.test_lcsc_staging`、`tests.python.test_lcsc_workflow`、`tests.python.test_installer`、`tests.python.test_runtime_assets`、`tests.python.test_repository_layout`、`tests.python.test_build_cleanup`。其中两份 LCSC 测试有 22 项离线 staged 协议用例，安装包输入及参数转发有 17 项；资源刷新测试检查缺少源文件、复制失败与路径重定向时保留原输出和源码。布局检查器自身用临时目录验证禁止路径、大小写碰撞和本地链接判断；清理测试验证显式类别、未知包保留、清单指纹和联接边界，并覆盖 POSIX `S_ISLNK` 与 Windows reparse 判断。总数以 unittest 输出为准。Windows 无文件符号链接权限时会跳过对应的一项。旧的 `fetch_and_merge`/插件直接写目标库协议已移除。
 - 目录与本地链接：`python -B scripts/check_repository_layout.py` 检查已跟踪的 `__pycache__`、`.pyc`、编译数据库、构建输出回流，以及旧迁移路径、大小写碰撞和 Markdown/HTML/CSS 本地引用。脚本只用标准库和 `git ls-files`；`docs/AgentDocs` 是被忽略的本地资料，不纳入公开 CI 链接检查。
@@ -49,7 +49,7 @@ $env:Path = "C:\Program Files\Git\mingw64\bin;$env:Path"
 python -B -m unittest discover -s plugins/git_version/tests -v
 ```
 
-失败日志保留 7 天，通过检查的 Release ZIP 保留 14 天，均可在 Actions 运行页面下载。
+失败日志保留 7 天，通过检查的 Release 安装包与归档产物保留 14 天，均可在 Actions 运行页面下载。
 
 Edge 组件交互检查与应用内 WebView2 是两个环境。Windows Debug 在打包后另运行真实 WebView2 插件加载、状态跨重启和 Git 写按钮测试；这些脚本只启动自己的临时应用副本。原生文件夹选择器仍需人工桌面验收。
 Linux/macOS 当前使用系统浏览器，启动图形界面需要相应的桌面会话。
@@ -66,7 +66,7 @@ Actions 中手动运行 Release 默认启用 `dry_run`，仅构建和测试。�
 
 PCRE2 固定为 10.47、8 位静态库，应用不调用 JIT。仓库保存官方源码归档及 MSYS2 `10.47-1` 包，SHA256、许可和静态 SDK 文件校验记录在 `dependencies/pcre2.lock.json`：
 
-- Windows 开发构建默认保留 `MSYS2_DIR` 指向的已验证 SDK；缺省兼容原路径 `D:/msys64/mingw64`。CI 从仓库内锁定包提取到 `build/dependencies/`，通过 `PCRE2_SDK_DIR` 指定，不依赖当前 pacman 镜像中的 PCRE2 版本。
+- Windows 开发构建默认保留 `MSYS2_DIR` 指向的已验证 SDK；未指定时依次探测 `D:/msys64/mingw64` 和 `C:/msys64/mingw64`。CI 从仓库内锁定包提取到 `build/dependencies/`，通过 `PCRE2_SDK_DIR` 指定，不依赖当前 pacman 镜像中的 PCRE2 版本。
 - Linux/macOS 的 `scripts/prepare_dependencies.py` 先核对源码归档，再调用该版本自带的官方 CMakeLists.txt，关闭共享库、16/32 位库、JIT、grep 和上游测试。生成 SDK 位于平台/架构/模式独立目录，并记录输出文件校验和。准备脚本不联网、不安装用户环境。
 - SDK 头文件版本、归档、许可及 Windows SDK 三个原文件均严格校验；缺失或不符直接失败，不使用系统 PCRE2 代替。
 
@@ -166,7 +166,7 @@ python scripts/clean_build.py --fingerprint build/ci-dist/old-package
 ## English
 
 CI tests Debug builds and the release workflow tests Release builds on Linux x64, Windows x64, macOS ARM64 and macOS x64.
-It runs seven C++ regression executables on all platforms, plus the GNU-linker-only PCRE2 RAII fault injection executable on Linux/Windows, the offline Python regressions (including installer input/argument checks, runtime asset staging, and build-cleanup manifest/boundary checks; file-symlink tests are skipped on Windows without the required privilege), all Node test files including matching-rule regressions, Windows Edge interaction suites, and a relocated-bundle HTTP/SQLite smoke test. The smoke test disables automatic library imports and verifies matching configuration recovery only in its temporary bundle copy.
+It runs twelve C++ regression executables on all platforms, plus the GNU-linker-only PCRE2 RAII fault injection executable on Linux/Windows, the offline Python regressions (including installer input/argument checks, runtime asset staging, and build-cleanup manifest/boundary checks; file-symlink tests are skipped on Windows without the required privilege), all Node test files including matching-rule regressions, Windows Edge interaction suites, and a relocated-bundle HTTP/SQLite smoke test. The smoke test disables automatic library imports and verifies matching configuration recovery only in its temporary bundle copy.
 PCRE2 10.47 archives and source checksums are committed; native static SDKs use upstream CMake. Other dependency recipes are vendored from a fixed official xmake-repo commit with source SHA256 values. Configuration explicitly prepares dependencies before the build. Linux/macOS CI has not been executed from this Windows workspace; the matrix is the verification path, not evidence that those jobs have already passed.
 Desktop rendering and native dialogs are not covered by the headless test.
 
@@ -181,7 +181,7 @@ Merge a versioned PR into `release` to publish the tested packages at the trigge
 1. 在仓库根运行 `npm ci --prefix webui` 和 `npm ci --prefix webui/packages/plugin-cli`，并在三个示例和两个首方插件前端目录执行 npm ci，准备各自的锁定依赖。
 2. `node scripts/frontend_lock.mjs --verify` 校验框架版本、integrity 与许可证记录，随后运行 lint。
 3. `node scripts/build_plugins.mjs` 构建 SDK、三个示例和两个首方插件，再构建宿主与共享运行时。
-4. `tsc -p tests/types/tsconfig.json` 检查公共 SDK 类型正负例；五个插件目录各自按 lockfile 安装依赖并执行 `npm run typecheck`。Vite 转译不能替代源码类型检查。
+4. `tsc -p tests/types/tsconfig.json` 检查公共 SDK 类型正负例；五个插件目录各自执行 `npm run typecheck`。Vite 转译不能替代源码类型检查。
 5. 收集全部 `*.test.js` 和 `*.test.mjs`。`public-sdk-behavior.test.mjs` 使用公开 API 和内存夹具，验证服务等待/撤回/恢复、TaskHandle 与 imports 运行时契约。
 
 两个工作流各自以前端检查作为四平台原生构建的前置条件。发布还要求双架构 DMG 布局检查通过。
@@ -189,10 +189,18 @@ Merge a versioned PR into `release` to publish the tested packages at the trigge
 Windows Debug 在打包与 headless smoke 之后，串行运行：
 
 ```sh
+export KFORGE_STATE_E2E=1 KFORGE_GIT_WRITE_E2E=1 KFORGE_IMPORTS_E2E=1
 node webui/tests/e2e/run-plugin-webview2.mjs
-KFORGE_STATE_E2E=1 node webui/tests/e2e/run-plugin-state-e2e.mjs
-KFORGE_GIT_WRITE_E2E=1 node webui/tests/e2e/run-git-write-e2e.mjs
-KFORGE_IMPORTS_E2E=1 node webui/tests/e2e/run-import-contract-e2e.mjs
+node webui/tests/e2e/run-dev-plugin.mjs
+node webui/tests/e2e/run-editing-e2e.mjs
+node webui/tests/e2e/run-workbench-e2e.mjs
+node webui/tests/e2e/run-home-tab-e2e.mjs
+node webui/tests/e2e/run-delivery-review-e2e.mjs
+node webui/tests/e2e/run-plugin-state-e2e.mjs
+node webui/tests/e2e/run-git-write-e2e.mjs
+node webui/tests/e2e/run-git-graphic-e2e.mjs
+node webui/tests/e2e/run-import-contract-e2e.mjs
+node webui/tests/e2e/run-sse-session-e2e.mjs
 ```
 
 工作流设置 `KFORGE_BUILD_ROOT` 指向刚打包、data 为空的应用目录，`KFORGE_TEST_RESULTS` 指向 `test-results/webview2`。脚本再创建各自的临时副本，禁止操作日常开发目录或复制用户数据库。CI 未设置 opt-in 时必须失败，不能把未执行算通过；整个集成步骤有 15 分钟上限，失败会上传 stdout/stderr 与诊断记录。

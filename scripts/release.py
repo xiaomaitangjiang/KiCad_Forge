@@ -77,6 +77,8 @@ def main():
             raise ValueError("Unexpected build metadata")
         if not args.skip_tests:
             run("xmake", "test", "-v")
+            if host == "mingw":
+                script("check_mingw_imports.py", target_dir)
             suffix = ".exe" if host == "mingw" else ""
             script("smoke_crash.py", "--binary", target_dir / ("test_stacktrace" + suffix),
                    "--cli-fixture", target_dir / ("test_cli_diagnostics" + suffix))

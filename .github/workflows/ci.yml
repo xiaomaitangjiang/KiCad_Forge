@@ -135,6 +135,8 @@ jobs:
           cache-dependency-path: |
             webui/package-lock.json
             webui/packages/plugin-cli/package-lock.json
+            examples/plugins/*/package-lock.json
+            plugins/*/frontend/package-lock.json
 
       - uses: actions/setup-python@v7
         with:
