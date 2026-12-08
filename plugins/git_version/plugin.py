@@ -17,7 +17,17 @@ TIMEOUT = 30  # seconds — plenty for a local git operation
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 MANIFEST_PATH = os.path.join(".kforge", "manifest.json")
-GIT_EXECUTABLE = "git"
+def resolve_git_executable(command="git"):
+    if os.name == "nt":
+        launcher = shutil.which(command)
+        if launcher and launcher.lower().replace("\\", "/").endswith("/cmd/git.exe"):
+            native = os.path.join(os.path.dirname(os.path.dirname(launcher)), "mingw64", "bin", "git.exe")
+            if os.path.isfile(native):
+                return native
+    return command
+
+
+GIT_EXECUTABLE = resolve_git_executable()
 
 
 def launch_error(returncode, stdout, stderr):

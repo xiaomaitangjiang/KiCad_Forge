@@ -41,11 +41,11 @@ class PluginManifestFlowTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.lib = os.path.join(self.directory.name, "lib")
         os.makedirs(self.lib)
-        subprocess.run(["git", "init"], cwd=self.lib, check=True,
+        subprocess.run([plugin.GIT_EXECUTABLE, "init"], cwd=self.lib, check=True,
                        capture_output=True, text=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"],
+        subprocess.run([plugin.GIT_EXECUTABLE, "config", "user.email", "test@example.com"],
                        cwd=self.lib, check=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.lib,
+        subprocess.run([plugin.GIT_EXECUTABLE, "config", "user.name", "Test"], cwd=self.lib,
                        check=True)
         self.original = plugin._api_manifest
 
@@ -80,7 +80,7 @@ class PluginManifestFlowTest(unittest.TestCase):
         self.assertTrue(commit["ok"], commit)
         self.assertTrue(commit["manifest"], commit)
         import subprocess as sp
-        shown = sp.run(["git", "show", "HEAD:.kforge/manifest.json"], cwd=self.lib,
+        shown = sp.run([plugin.GIT_EXECUTABLE, "show", "HEAD:.kforge/manifest.json"], cwd=self.lib,
                        check=True, capture_output=True, text=True).stdout
         committed = json.loads(shown)
         self.assertEqual(committed["symbols"][0]["properties"]["Value"], "12k")

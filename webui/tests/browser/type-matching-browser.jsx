@@ -136,6 +136,11 @@ function installFetch() {
       body: options.body ? JSON.parse(options.body) : null, search: url.search, signal: options.signal,
       symbolRevision: revision }
     net.calls.push(call)
+    if (call.method === 'GET' && url.searchParams.get('format') === 'svg'
+        && [symbol(backend.known), ...backend.extraSymbols].some(row => call.path === '/api/symbols/' + row.id + '/graphics')) {
+      return Promise.resolve(new Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>',
+        { headers: { 'Content-Type': 'image/svg+xml' } }))
+    }
     const index = net.once.findIndex(item => item.path === call.path && item.method === call.method)
     try {
       const output = index < 0 ? route(call) : net.once.splice(index, 1)[0].handler(call)

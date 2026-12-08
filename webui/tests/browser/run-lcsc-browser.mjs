@@ -180,10 +180,11 @@ export function removeTempRoot(tempRoot) {
 }
 
 // ---- Vite / Edge ----
-async function startVite() {
+async function startVite(tempRoot) {
   const server = await createServer({
     configFile: false,
     root: webuiRoot,
+    cacheDir: path.join(tempRoot, 'vite-cache'),
     plugins: [react(), {
       name: 'inspector-preview-fixture',
       configureServer(server) {
@@ -720,7 +721,7 @@ export async function main() {
   try {
     await withTimeout((async () => {
       const port = await freePort()
-      const vite = await startVite()
+      const vite = await startVite(tempRoot)
       server = vite.server
       const base = vite.base
       profileDir = createProfileDir(tempRoot)

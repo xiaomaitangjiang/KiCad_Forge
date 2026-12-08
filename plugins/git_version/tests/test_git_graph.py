@@ -18,6 +18,16 @@ def same_path(left, right):
 
 
 class GitLaunchDiagnosticsTest(unittest.TestCase):
+    def test_windows_git_launcher_resolution(self):
+        with tempfile.TemporaryDirectory() as root:
+            launcher = os.path.join(root, "cmd", "git.exe")
+            native = os.path.join(root, "mingw64", "bin", "git.exe")
+            os.makedirs(os.path.dirname(native))
+            with mock.patch.object(plugin.os, "name", "nt"), mock.patch.object(plugin.shutil, "which", return_value=launcher):
+                self.assertEqual(plugin.resolve_git_executable(), "git")
+                open(native, "wb").close()
+                self.assertEqual(plugin.resolve_git_executable(), native)
+
     def test_wrapper_launch_failure_identifies_the_program_and_exit_code(self):
         with mock.patch.object(plugin, "GIT_EXECUTABLE", "fixture-git.exe"), \
                 mock.patch.object(plugin.subprocess, "run") as run:
