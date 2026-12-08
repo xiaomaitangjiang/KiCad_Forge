@@ -107,7 +107,11 @@ async function main() {
       body: JSON.stringify({ action: 'add', name: 'Graphic fixture', symbol_path: library, footprint_path: '' }),
     })
     check(added.ok === true, 'fixture library registration failed')
+    // Page.reload 只表示导航已发起；旧文档仍在时点击会落在即将卸载的页面上，
+    // 使 Git 面板从未打开。等 timeOrigin 变化后再操作新文档。
+    const beforeReload = Number(await cdp.eval('performance.timeOrigin'))
     if (!await seedFixtureLanguage(cdp)) await cdp.send('Page.reload')
+    await waitFor(() => cdp.eval(`performance.timeOrigin !== ${beforeReload}`), 30000, 'document reload')
     const exists = (selector) => cdp.eval('Boolean(document.querySelector(' + JSON.stringify(selector) + '))')
     const click = (selector) => cdp.eval('document.querySelector(' + JSON.stringify(selector) + ')?.click()')
     const clickText = (selector, text) => cdp.eval(
