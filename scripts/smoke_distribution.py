@@ -26,6 +26,7 @@ def extract_deb(archive, extracted):
     subprocess.run(["dpkg-deb", "--extract", archive, str(extracted)], check=True, timeout=60)
     require((extracted / "usr/share/applications/kicad-forge.desktop").is_file(), "Debian desktop entry is missing")
     require((extracted / "usr/bin/kicad-forge").is_file(), "Debian command launcher is missing")
+    require((extracted / "usr/bin/kiforge-cli").is_file(), "Debian CLI launcher is missing")
     return extracted / "opt/kicad-forge"
 
 
@@ -41,8 +42,8 @@ def main():
         extracted.mkdir()
         if args.platform == "linux" and args.archive.suffix == ".deb":
             source = extract_deb(args.archive, extracted)
-        elif args.platform == "mingw":
-            extract_zip(args.archive, extracted)
+        elif args.platform == "mingw" or args.archive.suffix == ".zip":
+            extract_zip(args.archive, extracted, preserve_permissions=args.platform == "linux")
         else:
             with tarfile.open(args.archive, "r:gz") as archive:
                 for member in archive.getmembers():

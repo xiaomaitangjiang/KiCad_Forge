@@ -2,10 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import i18next from 'i18next'
-import { api, setLoadingCallback } from '../../src/api.js'
+import { api, setLoadingCallback } from '../../src/api.ts'
 import { committedRefreshOutcome, configFrom, emptySample, isMatchingReport, isMatchingSamplePreview, newMatchingEntry,
   parseMatchingRead, sameMatchingContent, sampleBody, validateMatchingDraft, matchingErrorMessage,
-  matchingMessage, translateMatchingMessage } from '../../src/lib/typeMatching.js'
+  matchingMessage, translateMatchingMessage } from '../../src/lib/typeMatching.ts'
 import { resolveMode, validateOutcome } from '../browser/run-lcsc-browser.mjs'
 
 const rule = { id: 'r1', field: 'reference', pattern: '^R', priority: 2147483647,
@@ -42,7 +42,10 @@ test('匹配配置：坏版本/安全整数/缺字段/坏列表/重复跨表ID�
   assert.throws(() => configFrom(missing))
 })
 
-test('匹配配置：UTF8字节限制、空正则、非空精确原文与int32两端', () => {
+test('匹配配置：UTF8字节限制、六字段支持、空正则、非空精确原文与int32两端', () => {
+  for (const field of ['name', 'value', 'model', 'reference', 'description', 'keywords']) {
+    assert.doesNotThrow(() => configFrom({ ...config(), rules: [{ ...rule, field }] }))
+  }
   assert.doesNotThrow(() => configFrom({ ...config(), rules: [{ ...rule, pattern: '', priority: -2147483648 }] }))
   assert.throws(() => configFrom({ ...config(), rules: [{ ...rule, pattern: '中'.repeat(171) }] }))
   assert.throws(() => configFrom({ ...config(), exceptions: [{ ...exception, key: '' }] }))
@@ -105,6 +108,9 @@ test('样本：缺失、显式空串、清空后空串与两个空格保留；sa
   assert.deepEqual(sampleBody(sample), {})
   sample.model = { provided: true, text: 'Part-42' }
   assert.deepEqual(sampleBody(sample), { model: 'Part-42' })
+  sample.description = { provided: true, text: 'Dual OpAmp' }
+  sample.keywords = { provided: true, text: '' }
+  assert.deepEqual(sampleBody(sample), { model: 'Part-42', description: 'Dual OpAmp', keywords: '' })
 })
 
 test('提交报告：保留partial实际commit数，坏shape/缺计数/超100明细不可信', () => {

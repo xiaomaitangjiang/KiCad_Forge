@@ -280,7 +280,7 @@ async function main() {
       const result = await cdp.eval('(() => { const items = [...document.querySelectorAll(".activitybar .nav-item")]; const item = items[items.length - 1]; if (!item) return { clicked: false, titles: [] }; const titles = items.map((entry) => entry.title); item.click(); return { clicked: true, titles }; })()')
       check(result?.clicked === true, 'settings activity button missing: ' + JSON.stringify(result))
       await waitFor(() => cdp.eval('Boolean(document.querySelector(".settings-page"))'), 15000, 'settings page')
-      const tabClicked = await cdp.eval('(() => { const nodes = [...document.querySelectorAll(".settings-page div")]; const tab = nodes.find((node) => node.children.length === 0 && /工具|Utilities/.test(node.textContent)); if (!tab) return false; tab.click(); return true; })()')
+      const tabClicked = await cdp.eval('(() => { const tab = document.querySelector(".settings-page [data-settings-tab=\\"utils\\"]"); if (!tab) return false; tab.click(); return true; })()')
       check(tabClicked, 'settings utilities tab missing')
       await waitFor(() => cdp.eval('Boolean(document.querySelector(".settings-page select.kf-select"))'), 15000, 'settings select')
     }

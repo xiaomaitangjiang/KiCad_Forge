@@ -1,9 +1,12 @@
+#include "interface/api/duplicate_scan.h"
 #include "core/model/type_registry.h"
 #include "core/repo/repositories.h"
 #include "interface/api/api_server.h"
+#include "interface/api/event_hub.h"
+#include "interface/api/import_progress_throttle.h"
+#include "interface/api/graphics_routes.h"
 #include "interface/api/routes.h"
 #include "interface/api/type_matching.h"
-#include "interface/manager/setup/launcher.hpp"
 #include "interface/service/classification/service.h"
 #include "interface/service/correspondence/service.h"
 #include "interface/service/editing/history.h"
@@ -11,6 +14,7 @@
 #include "plugin/plugin_manager.h"
 #include "plugin/task_service.h"
 #include "util/logger.h"
+#include "util/stacktrace.h"
 #include "util/platform.h"
 #include "util/result.h"
 
@@ -84,7 +88,8 @@ std::string find_webui_dir()
         return pkg.string();
     }
 
-    kforge::util::log_error{}("FATAL: webui/index.html not found next to exe at {}", exe_dir.string());
+    kforge::util::log_error_trace("FATAL: webui/index.html not found next to exe at " + exe_dir.string());
+    kforge::util::shutdown_logger();
     std::abort();
 }
 
@@ -94,24 +99,10 @@ ApiServer::ApiServer(int port) : port_(port), srv_(std::make_unique<httplib::Ser
 {
 }
 
-ApiServer::ApiServer(ApiServer&& other) noexcept
-    : port_(other.port_),
-      srv_(std::move(other.srv_)),
-      thread_(std::move(other.thread_)),
-      db_(other.db_),
-      plugins_(other.plugins_),
-      tasks_(std::move(other.tasks_)),
-      config_(other.config_),
-      import_manager_(other.import_manager_),
-      shutting_down_(false),   // atomic 不可移动 —— 标量重置
-      last_heartbeat_(0),
-      closed_(other.closed_.exchange(true, std::memory_order_acq_rel))
-{
-}
 ApiServer::~ApiServer()
 {
-    // launcher destroy()/move 已完成 — dependencies may already be gone,
-    // do NOT touch anything (static store destruction order is unspecified)
+    // launcher destroy() 已完成 — dependencies may already be gone,
+    // do NOT touch anything in a still-open fallback only if caller skipped launcher.
     if (closed_.load(std::memory_order_acquire))
     {
         return;
@@ -130,35 +121,77 @@ ApiServer::~ApiServer()
     }
 }
 
-// ---- Launcher 服务接口：实例入右值槽（构造时已存在），build/destroy 只做启动/停止 ----
+// ---- Launcher 服务接口 ----
 util::Result<void> ApiServer::build(storage::DbService& db, util::ConfigStore& cfg,
-                                    plugin::PluginManager& plugins, ImportManager& imports)
+                                    plugin::PluginManager& plugins, ImportManager& imports,
+                                    TypeMatchingStartup& type_matching)
 {
-    auto& self = kforge::launcher::util::instance_store<ApiServer>().value();
-    return self.init(db, &cfg, &plugins, &imports);
+    return init(db, &cfg, &plugins, &imports, &type_matching);
 }
 
 util::Result<void> ApiServer::destroy()
 {
-    auto& self = kforge::launcher::util::instance_store<ApiServer>().value();
-    self.shutdown();
+    shutdown();
     return {};
 }
 
 util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cfg,
-                                   plugin::PluginManager* plugins, ImportManager* imports)
+                                   plugin::PluginManager* plugins, ImportManager* imports,
+                                   const TypeMatchingStartup* type_matching)
 {
     closed_.store(false, std::memory_order_release);
     db_ = db.db.get();
     config_ = cfg;
     plugins_ = plugins;
     import_manager_ = imports;
+    type_matching_ = type_matching;
 
     // TaskService owns async plugin actions and admission; it is created before
     // route registration so handlers can be wired to the same instance.
-    tasks_ = std::make_unique<plugin::TaskService>(config_);
+    events_ = std::make_shared<EventHub>(storage::Database::instance_id());
+    const std::weak_ptr hub = events_;
+    tasks_ = std::make_unique<plugin::TaskService>(config_, plugin::TaskLimits{}, [hub](const plugin::TaskUpdate& task)
+    {
+        if (auto events = hub.lock())
+        {
+            json payload = {{"task_id", task.id}, {"state", plugin::task_state_name(task.state)},
+                            {"cancelable", task.cancelable}, {"cancel_requested", task.cancel_requested},
+                            {"revision", task.revision}};
+            if (task.phase != plugin::TaskPhase::None)
+                payload["phase"] = plugin::task_phase_name(task.phase);
+            events->publish("task.updated", payload);
+        }
+    });
+    db_->set_data_observer([hub](int64_t revision)
+    {
+        if (auto events = hub.lock())
+            events->publish("data.changed", {{"instance_id", storage::Database::instance_id()},
+                                             {"data_revision", revision}}, "data.changed");
+    });
+    if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
+        orchestrator->set_progress_observer([hub, throttle = std::make_shared<ImportProgressThrottle>()](
+                                                const auto& progress, bool importing)
+        {
+            if (!throttle->should_publish(progress.phase, progress.completed, progress.total, importing))
+                return;
+            if (auto events = hub.lock())
+                events->publish("import.progress", {{"importing", importing}, {"phase", progress.phase},
+                                 {"completed", progress.completed}, {"total", progress.total}},
+                                "import.progress");
+        });
 
     setup_routes();
+    srv_->set_exception_handler([](const httplib::Request& req, httplib::Response& res,
+                                   std::exception_ptr exception) {
+        try { if (exception) std::rethrow_exception(exception); }
+        catch (const std::exception& e)
+        {
+            util::log_error{}("{} {}: {}: {}", req.method, req.path, typeid(e).name(), e.what());
+        }
+        catch (...) { util::log_error{}("{} {}: unknown exception", req.method, req.path); }
+        res.status = 500;
+        res.set_content(R"({"ok":false,"error":"Internal server error"})", "application/json");
+    });
     srv_->set_mount_point("/", find_webui_dir());
 
     // CORS: 仅对本机 origin 回显响应头；外来 Origin/Host 请求直接拒绝。
@@ -253,6 +286,12 @@ void ApiServer::shutdown()
     // An unopened instance (including skipped startup) has nothing to stop.
     if (closed_.exchange(true, std::memory_order_acq_rel))
         return;
+    if (events_)
+        events_->close();
+    if (db_)
+        db_->set_data_observer(nullptr);
+    if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
+        orchestrator->set_progress_observer(nullptr);
 
     // Close admission and converge all tasks while the service is still alive;
     // HTTP handlers may still be reading task snapshots here.
@@ -320,8 +359,18 @@ void ApiServer::shutdown()
     }
 }
 
+void ApiServer::touch_heartbeat()
+{
+    last_heartbeat_.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                          std::memory_order_relaxed);
+}
+
 int64_t ApiServer::ms_since_heartbeat() const
 {
+    if (events_ && events_->active_subscribers() > 0)
+    {
+        return 0;
+    }
     auto last = last_heartbeat_.load(std::memory_order_relaxed);
     if (last == 0)
     {
@@ -378,32 +427,39 @@ void ApiServer::serve_plugin_icon(const std::filesystem::path& plugin_dir,
 void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complexity)
 {
     // ---- Route groups (extracted to src/api/routes.cpp) ----
-    register_library_routes(*srv_, *db_,
-                            import_manager_ ? import_manager_->orchestrator() : nullptr);
+    register_library_routes(*srv_, *db_);
     register_symbol_routes(*srv_, *db_);
     register_library_manifest_routes(*srv_, *db_);
+    register_graphics_routes(*srv_, *db_);
     register_plugin_routes(*srv_, plugins_, *db_);
     register_plugin_task_routes(*srv_, tasks_.get(), plugins_, *db_, config_);
     register_settings_routes(*srv_, *db_, import_manager_, config_);
-    register_type_routes(*srv_, *db_);
+    register_type_routes(*srv_, *db_, type_matching_);
+    register_duplicate_scan_routes(*srv_, *db_);
     register_status_routes(*srv_, *db_);
     register_classify_routes(*srv_, *db_, import_manager_);
+    register_event_route(*srv_, events_, [this] { touch_heartbeat(); });
 
     // ---- Heartbeat + import status (need ApiServer internals) ----
     srv_->Get("/api/status",
              [this](const httplib::Request&, httplib::Response& r)
              {
-                 last_heartbeat_.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                                       std::memory_order_relaxed);
+                 touch_heartbeat();
                  json j;
                  j["ok"] = true;
-                 // 心跳不能被长事务拖住：限时取会话，拿不到就只回存活
-                 if (auto session = db_->try_session(std::chrono::milliseconds(250)))
+                 j["instance_id"] = storage::Database::instance_id();
+                 const auto counts = status_counts_.read(*db_);
+                 if (!counts)
                  {
-                     storage::SymbolRepository sr(*session);
-                     j["symbols"] = sr.count();
-                     storage::FootprintRepository fr(*session);
-                     j["footprints"] = fr.count();
+                     j["ok"] = false;
+                     j["error"] = counts.error().format_message();
+                 }
+                 else if (*counts)
+                 {
+                     const auto& snapshot = **counts;
+                     j["data_revision"] = snapshot.data_revision;
+                     j["symbols"] = snapshot.symbols;
+                     j["footprints"] = snapshot.footprints;
                  }
                  else
                  {
@@ -440,13 +496,15 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
               });
 
     // ---- Classify / Check / Automatch (need Database*) ----
-    const auto matching_context = configured_type_matching_context(*db_);
+    const auto matching_context = configured_type_matching_context(*db_, type_matching_);
     srv_->Post("/api/classify",
-              [matching_context](const httplib::Request&, httplib::Response& r)
+              [matching_context](const httplib::Request& req, httplib::Response& r)
               {
-                  auto j = matching_context ? type_matching_classify(*matching_context)
+                  auto body = type_matching_parse_request_body(req.body.empty() ? "{}" : req.body);
+                  auto j = !body ? type_matching_error(body.error().format_message())
+                      : matching_context ? type_matching_classify(*matching_context, *body)
                       : type_matching_error(matching_context.error().format_message());
-                  if (j.value("ok", false) && j.contains("summary") &&
+                  if (j.contains("summary") &&
                       j["summary"].value("type_updated", 0) > 0)
                       services::note_successful_edit();
                   r.set_content(j.dump(), "application/json");
@@ -458,15 +516,16 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
                   services::CorrespondenceService svc(db_);
                   auto issues = svc.check_all();
                   json arr = json::array();
-                  if (issues)
-                      for (auto& iss : *issues)
-                      {
-                          json o;
-                          o["symbol"] = iss.entity_name;
-                          o["issue"] = iss.message;
-                          o["severity"] = issue_severity_to_string(iss.severity);
-                          arr.push_back(o);
-                      }
+                  if (!issues)
+                  {
+                      r.status = 500;
+                      r.set_content(json{{"error", issues.error().format_message()}}.dump(),
+                                    "application/json");
+                      return;
+                  }
+                  for (const auto& issue : *issues)
+                      arr.push_back({{"symbol", issue.entity_name}, {"issue", issue.message},
+                                     {"severity", issue_severity_to_string(issue.severity)}});
                   r.set_content(arr.dump(), "application/json");
               });
 
@@ -476,17 +535,19 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
                   services::CorrespondenceService svc(db_);
                   auto sug = svc.suggest_matches();
                   json arr = json::array();
-                  if (sug)
+                  if (!sug)
                   {
-                      int n = std::min(50, (int) sug->size());
-                      for (int i = 0; i < n; i++)
-                      {
-                          json m;
-                          m["symbol"] = sug->at(i).symbol_name;
-                          m["footprint"] = sug->at(i).footprint_name;
-                          m["score"] = (int) (sug->at(i).score * 100);
-                          arr.push_back(m);
-                      }
+                      r.status = 500;
+                      r.set_content(json{{"error", sug.error().format_message()}}.dump(),
+                                    "application/json");
+                      return;
+                  }
+                  const auto count = std::min<std::size_t>(50, sug->size());
+                  for (std::size_t i = 0; i < count; ++i)
+                  {
+                      const auto& match = (*sug)[i];
+                      arr.push_back({{"symbol", match.symbol_name}, {"footprint", match.footprint_name},
+                                     {"score", static_cast<int>(match.score * 100)}});
                   }
                   r.set_content(arr.dump(), "application/json");
               });

@@ -1,19 +1,21 @@
-// Launcher 单元测试（doctest）：构造期 CTAD 绑定（引用槽/值槽）、build 即 start、
-// 依赖注入、fail-fast 错误透传、移动语义、server_result 类型判定
+// Launcher 单元测试（doctest）：纯左值核心、成员/静态 build/destroy、void + Result 混合、
+// ServiceHost 适配器、make_launcher / ManagedLauncher 适配器、依赖注入与 fail-fast
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
-#include "../src/interface/manager/setup/launcher.hpp"
-#include "../src/util/logger.h"
+#include <launcher/launcher.hpp>
+#include "util/error.h"
 
 #include <string>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
-using kforge::launcher::Launcher;
-using kforge::launcher::Server;
-using kforge::launcher::failed_by;
+using launcher::Launcher;
+using launcher::ServiceHost;
+using launcher::emplace;
+using launcher::failed_by;
+using launcher::make_launcher;
+using launcher::own;
 using Result = kforge::util::Result<void>;
 
 namespace
@@ -21,21 +23,19 @@ namespace
 
 std::vector<std::string> events;
 
-// ---- 桩类型 ----
+// ---- 桩类型（无需继承任何基类） ----
 
-// 纯依赖对象（无 build，不参与 launch）
-struct Db : Server<Db>
+struct Db
 {
     int conn = 1;
 };
 
-struct Logger : Server<Logger>
+struct Logger
 {
     int level = 2;
 };
 
-// build 即 start 的服务
-struct HttpServer : Server<HttpServer>
+struct HttpServer
 {
     inline static const Db* db_seen = nullptr;
     static Result build(Db& db)
@@ -46,7 +46,7 @@ struct HttpServer : Server<HttpServer>
     }
 };
 
-struct Pipeline : Server<Pipeline>
+struct Pipeline
 {
     inline static const HttpServer* http_seen = nullptr;
     inline static const Db* db_seen = nullptr;
@@ -59,7 +59,68 @@ struct Pipeline : Server<Pipeline>
     }
 };
 
-struct FailsBuild : Server<FailsBuild>
+struct MemberSvc
+{
+    int port = 8080;
+    bool running = false;
+    int seen_conn = 0;
+
+    Result build(const Db& db)
+    {
+        seen_conn = db.conn;
+        running = true;
+        events.push_back("MemberSvc.build");
+        return {};
+    }
+
+    Result destroy()
+    {
+        running = false;
+        events.push_back("MemberSvc.destroy");
+        return {};
+    }
+};
+
+struct VoidSvc
+{
+    bool started = false;
+    void build()
+    {
+        started = true;
+        events.push_back("VoidSvc.build");
+    }
+    void destroy()
+    {
+        started = false;
+        events.push_back("VoidSvc.destroy");
+    }
+};
+
+struct NonMovableSvc
+{
+    int id = 0;
+    bool active = false;
+    explicit NonMovableSvc(int i) : id(i) {}
+    NonMovableSvc(const NonMovableSvc&) = delete;
+    NonMovableSvc& operator=(const NonMovableSvc&) = delete;
+    NonMovableSvc(NonMovableSvc&&) = delete;
+    NonMovableSvc& operator=(NonMovableSvc&&) = delete;
+
+    Result build(Db& db)
+    {
+        active = db.conn > 0;
+        events.push_back("NonMovableSvc.build:" + std::to_string(id));
+        return {};
+    }
+    Result destroy()
+    {
+        active = false;
+        events.push_back("NonMovableSvc.destroy:" + std::to_string(id));
+        return {};
+    }
+};
+
+struct FailsBuild
 {
     static Result build()
     {
@@ -69,7 +130,7 @@ struct FailsBuild : Server<FailsBuild>
     }
 };
 
-struct Untouched : Server<Untouched>
+struct Untouched
 {
     static Result build()
     {
@@ -78,23 +139,29 @@ struct Untouched : Server<Untouched>
     }
 };
 
-// 槽位空间回归：大服务实例经引用槽绑定，槽位恒定两个指针宽
-struct BigSvc : Server<BigSvc>
+struct BigSvc
 {
-    char payload[4096];
+    char payload[4096]{};
 };
 
-static_assert(sizeof(Launcher<BigSvc&>) == 2 * sizeof(void*),
-              "slot footprint fixed: two pointer widths regardless of service size");
+static_assert(sizeof(Launcher<BigSvc>) <= 2 * sizeof(void*),
+              "slot footprint fixed regardless of service size");
+#if !defined(_MSC_VER) || defined(__clang__)
+static_assert(sizeof(Launcher<BigSvc>) == sizeof(void*),
+              "pure lvalue slot footprint is one pointer width");
+#endif
 
-// 不继承 Server 的裸依赖：验证继承契约已放开（owned_tag 仅作类型标签）
+// 编译期拒绝裸右值
+static_assert(std::constructible_from<Launcher<Db>, Db&>);
+static_assert(!std::constructible_from<Launcher<Db>, Db>);
+static_assert(!std::constructible_from<Launcher<Db>, Db&&>);
+
 struct RawDep
 {
     int n = 7;
 };
 
-// 可销毁服务（供 destroy 用例）
-struct ManagedA : Server<ManagedA>
+struct ManagedA
 {
     static Result destroy()
     {
@@ -103,7 +170,7 @@ struct ManagedA : Server<ManagedA>
     }
 };
 
-struct ManagedB : Server<ManagedB>
+struct ManagedB
 {
     static Result destroy()
     {
@@ -112,7 +179,7 @@ struct ManagedB : Server<ManagedB>
     }
 };
 
-struct FailedDestroy : Server<FailedDestroy>
+struct FailedDestroy
 {
     static Result destroy()
     {
@@ -124,30 +191,38 @@ struct FailedDestroy : Server<FailedDestroy>
 
 }  // namespace
 
-
-TEST_CASE("CTAD binding: lvalue → ref slot, rvalue → value slot")
+TEST_CASE("pure lvalue CTAD binding and const slot support")
 {
     Db db;
-    Launcher l(db, HttpServer{});  // CTAD → Launcher<Db&, HttpServer>
-    static_assert(std::is_same_v<decltype(l), Launcher<Db&, HttpServer>>);
+    HttpServer http;
+    Launcher l(db, http);
+    static_assert(std::is_same_v<decltype(l), Launcher<Db, HttpServer>>);
     static_assert(std::is_lvalue_reference_v<decltype(l.get<HttpServer>())>);
-
     CHECK(&l.get<Db>() == &db);
+    CHECK(&l.get<HttpServer>() == &http);
 }
 
-TEST_CASE("launch_all: declaration-order build with dependency injection")
+TEST_CASE("launch_all: declaration-order build with static and member dependency injection")
 {
     events.clear();
-    Db db;
-    Launcher<Db&, Logger&, HttpServer, Pipeline> l(db, Logger{}, HttpServer{}, Pipeline{});
-    HttpServer* http_slot = &l.get<HttpServer>();  // launch 前实例已在槽内
+    const Db db{42};
+    Logger log;
+    MemberSvc member{9000};
+    VoidSvc v_svc;
+    Launcher l(db, log, member, v_svc);
+
     auto r = l.launch_all();
     CHECK(r.ok());
-    CHECK(events == std::vector<std::string>({"HttpServer.build", "Pipeline.build"}));
-    CHECK(HttpServer::db_seen == &db);
-    CHECK(Pipeline::http_seen == http_slot);
-    CHECK(Pipeline::http_seen == &l.get<HttpServer>());
-    CHECK(Pipeline::db_seen == &db);
+    CHECK(member.running);
+    CHECK(member.seen_conn == 42);
+    CHECK(v_svc.started);
+    CHECK(events == std::vector<std::string>({"MemberSvc.build", "VoidSvc.build"}));
+
+    CHECK(l.destroy_all().ok());
+    CHECK_FALSE(member.running);
+    CHECK_FALSE(v_svc.started);
+    CHECK(events == std::vector<std::string>({
+        "MemberSvc.build", "VoidSvc.build", "VoidSvc.destroy", "MemberSvc.destroy"}));
 }
 
 TEST_CASE("non-Buildable pure-dependency slots are skipped")
@@ -155,7 +230,7 @@ TEST_CASE("non-Buildable pure-dependency slots are skipped")
     events.clear();
     Db db;
     Logger log;
-    Launcher<Db&, Logger&> l(db, log);
+    Launcher l(db, log);
     CHECK(l.launch_all().ok());
     CHECK(events.empty());
 }
@@ -163,13 +238,13 @@ TEST_CASE("non-Buildable pure-dependency slots are skipped")
 TEST_CASE("launch_all fail-fast with failing-service type tag")
 {
     events.clear();
-    Launcher<FailsBuild, Untouched> l(FailsBuild{}, Untouched{});
+    auto l = make_launcher(own(FailsBuild{}), own(Untouched{}));
     auto r = l.launch_all();
     CHECK_FALSE(r.ok());
     CHECK(failed_by<FailsBuild>(r));
     CHECK_FALSE(failed_by<Untouched>(r));
-    CHECK(r.result.error().kind() == kforge::util::Error::Kind::ServiceError);
-    CHECK_EQ(r.result.error().message(), "boom");
+    CHECK(r.error().kind() == kforge::util::Error::Kind::ServiceError);
+    CHECK_EQ(r.error().message(), "boom");
     CHECK(events == std::vector<std::string>({"FailsBuild.build"}));
 }
 
@@ -177,52 +252,76 @@ TEST_CASE("single launch injects deps")
 {
     events.clear();
     Db db;
-    Launcher<Db&, HttpServer> l(db, HttpServer{});
+    HttpServer http;
+    Launcher l(db, http);
     CHECK(l.launch<HttpServer>().ok());
     CHECK(HttpServer::db_seen == &db);
     CHECK(events == std::vector<std::string>({"HttpServer.build"}));
 }
 
-TEST_CASE("move semantics: ref binding kept, owned slot follows")
+TEST_CASE("ServiceHost adapter adapts rvalues and non-movable types for Launcher")
 {
     events.clear();
-    Db db;
-    Launcher<Db&, HttpServer> a(db, HttpServer{});
-    Launcher<Db&, HttpServer> b(std::move(a));
-    CHECK(&b.get<Db>() == &db);
-    auto r = b.launch_all();
-    CHECK(r.ok());
-    CHECK(HttpServer::db_seen == &db);
+    {
+        ServiceHost host;
+        auto& db = host.own(Db{9});
+        auto& http = host.emplace<HttpServer>();
+        auto& nm = host.emplace<NonMovableSvc>(77);
+        Launcher l(db, http, nm);
+
+        CHECK(l.launch_all().ok());
+        CHECK(HttpServer::db_seen == &db);
+        CHECK(nm.active);
+        CHECK(&l.get<NonMovableSvc>() == &nm);
+    }
+    CHECK(events == std::vector<std::string>({
+        "HttpServer.build", "NonMovableSvc.build:77", "NonMovableSvc.destroy:77"}));
 }
 
-TEST_CASE("owned instance address stable across launcher move (static storage)")
+TEST_CASE("ManagedLauncher move semantics keep ref bindings and heap addresses stable")
 {
     events.clear();
-    Db db;
-    Launcher<Db&, Logger&, HttpServer> a(db, Logger{}, HttpServer{});
+    Db db{11};
+    auto a = make_launcher(
+        db,
+        own(Logger{}),
+        own(HttpServer{}),
+        emplace<NonMovableSvc>(55),
+        emplace<Pipeline>());
+
     CHECK(a.get<Logger>().level == 2);
     Db* dbp = &a.get<Db>();
     HttpServer* hp = &a.get<HttpServer>();
-    Launcher<Db&, Logger&, HttpServer> b(std::move(a));
+    NonMovableSvc* nmp = &a.get<NonMovableSvc>();
+
+    auto b = std::move(a);
     CHECK(&b.get<Db>() == dbp);
     CHECK(&b.get<HttpServer>() == hp);
+    CHECK(&b.get<NonMovableSvc>() == nmp);
     CHECK(b.get<Logger>().level == 2);
+
     auto r = b.launch_all();
     CHECK(r.ok());
     CHECK(HttpServer::db_seen == &db);
+    CHECK(Pipeline::http_seen == hp);
+    CHECK(Pipeline::db_seen == &db);
+    CHECK(b.get<NonMovableSvc>().active);
 }
 
-TEST_CASE("raw (non-Server) dep usable — inheritance not forced")
+TEST_CASE("raw uninherited dep usable")
 {
     RawDep raw;
-    Launcher<RawDep&> lr(raw);
+    Launcher lr(raw);
     CHECK_EQ(lr.get<RawDep>().n, 7);
 }
 
 TEST_CASE("destroy_all reverse declaration order")
 {
     events.clear();
-    Launcher<ManagedA, ManagedB, Untouched> l(ManagedA{}, ManagedB{}, Untouched{});
+    ManagedA a;
+    ManagedB b;
+    Untouched u;
+    Launcher l(a, b, u);
     auto dr = l.destroy_all();
     CHECK(dr.ok());
     CHECK(events == std::vector<std::string>({"B.destroy", "A.destroy"}));
@@ -231,7 +330,9 @@ TEST_CASE("destroy_all reverse declaration order")
 TEST_CASE("single destroy calls only the named service")
 {
     events.clear();
-    Launcher<ManagedA, ManagedB> ls(ManagedA{}, ManagedB{});
+    ManagedA a;
+    ManagedB b;
+    Launcher ls(a, b);
     CHECK(ls.destroy<ManagedA>().ok());
     CHECK(events == std::vector<std::string>({"A.destroy"}));
 }
@@ -239,11 +340,13 @@ TEST_CASE("single destroy calls only the named service")
 TEST_CASE("destroy_all fail-fast with failing-service type tag")
 {
     events.clear();
-    Launcher<ManagedA, FailedDestroy> lf(ManagedA{}, FailedDestroy{});
+    ManagedA a;
+    FailedDestroy fd;
+    Launcher lf(a, fd);
     auto rf = lf.destroy_all();
     CHECK_FALSE(rf.ok());
     CHECK(failed_by<FailedDestroy>(rf));
     CHECK_FALSE(failed_by<ManagedA>(rf));
-    CHECK_EQ(rf.result.error().message(), "destroy boom");
+    CHECK_EQ(rf.error().message(), "destroy boom");
     CHECK(events == std::vector<std::string>({"FailedDestroy.destroy"}));
 }

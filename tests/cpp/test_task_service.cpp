@@ -2,6 +2,8 @@
 // commit arbitration, retention, phases, revisions, real-process integration.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+#include "interface/api/event_hub.h"
+#include "interface/api/import_progress_throttle.h"
 
 #include "../src/plugin/plugin_manager.h"
 #include "../src/plugin/task_service.h"
@@ -30,6 +32,92 @@ using kforge::plugin::TaskLimits;
 using kforge::plugin::TaskPhase;
 using kforge::plugin::TaskService;
 using kforge::plugin::TaskState;
+
+TEST_CASE("Import progress throttles repeated updates and publishes phase changes and terminals")
+{
+    kforge::api::ImportProgressThrottle throttle;
+    const auto start = kforge::api::ImportProgressThrottle::Clock::time_point{};
+    CHECK(throttle.should_publish("scanning", 0, 0, true, start));
+    CHECK_FALSE(throttle.should_publish("scanning", 0, 0, true, start + 1ms));
+    CHECK_FALSE(throttle.should_publish("scanning", 5, 0, true, start + 99ms));
+    CHECK(throttle.should_publish("scanning", 6, 0, true, start + 100ms));
+    CHECK(throttle.should_publish("models", 0, 2, true, start + 101ms));
+    CHECK_FALSE(throttle.should_publish("models", 1, 2, true, start + 102ms));
+    CHECK(throttle.should_publish("models", 2, 2, true, start + 103ms));
+    for (const auto phase : {"done", "failed", "cancelled"}) {
+        CHECK(throttle.should_publish(phase, 0, 0, false, start + 104ms));
+        CHECK(throttle.should_publish("scanning", 0, 0, true, start + 104ms));
+    }
+}
+
+TEST_CASE("SSE subscriptions are bounded and close without waiting for the heartbeat")
+{
+    kforge::api::EventHub hub("test-instance", 2, 2);
+    CHECK(hub.active_subscribers() == 0u);
+    auto slow = hub.subscribe();
+    auto fast = hub.subscribe();
+    REQUIRE(slow);
+    REQUIRE(fast);
+    CHECK(hub.active_subscribers() == 2u);
+    CHECK_FALSE(hub.subscribe());
+    hub.publish("task.updated", {{"task_id", "task"}, {"revision", 1}});
+    auto first = hub.next(fast, 0ms);
+    REQUIRE(first);
+    CHECK(first->find("id: test-instance:1\nevent: task.updated\n") == 0);
+    for (int revision : {2, 3})
+    {
+        hub.publish("task.updated", {{"task_id", "task"}, {"revision", revision}});
+        REQUIRE(hub.next(fast, 0ms));
+    }
+    CHECK_FALSE(hub.next(slow, 0ms));
+    CHECK(hub.active_subscribers() == 1u);
+    slow.reset();
+    auto third = hub.subscribe();
+    REQUIRE(third);
+    CHECK(hub.active_subscribers() == 2u);
+    // Explicit unsubscribe frees capacity immediately even if the caller still holds its shared_ptr.
+    hub.unsubscribe(third);
+    CHECK(hub.active_subscribers() == 1u);
+    auto fourth = hub.subscribe();
+    REQUIRE(fourth);
+    CHECK(hub.wait_event(fourth, 0ms).first == kforge::api::EventHub::WaitResult::Timeout);
+    hub.publish("data.changed", {{"instance_id", "test-instance"}, {"data_revision", 5}}, "data.changed");
+    hub.publish("data.changed", {{"instance_id", "test-instance"}, {"data_revision", 4}}, "data.changed");
+    hub.publish("data.changed", {{"instance_id", "test-instance"}, {"data_revision", 5}}, "data.changed");
+    hub.publish("data.changed", {{"instance_id", "test-instance"}, {"data_revision", 7}}, "data.changed");
+    auto coalesced = hub.wait_event(fourth, 0ms);
+    CHECK(coalesced.first == kforge::api::EventHub::WaitResult::Event);
+    CHECK(coalesced.second.find("\"data_revision\":7") != std::string::npos);
+    CHECK(hub.wait_event(fourth, 0ms).first == kforge::api::EventHub::WaitResult::Timeout);
+    auto fast_coalesced = hub.next(fast, 0ms);
+    REQUIRE(fast_coalesced);
+    CHECK(fast_coalesced->find("\"data_revision\":7") != std::string::npos);
+    CHECK(hub.next(fast, 1ms) == ": keepalive\n\n");
+    hub.close();
+    CHECK(hub.wait_event(fast, 10s).first == kforge::api::EventHub::WaitResult::Closed);
+    CHECK_FALSE(hub.next(fast, 10s));
+    CHECK_FALSE(hub.subscribe());
+}
+
+TEST_CASE("SSE task observer can read the service from a terminal callback")
+{
+    std::atomic<bool> resolved{false};
+    TaskService* service_address = nullptr;
+    TaskService service(nullptr, {}, [&](const kforge::plugin::TaskUpdate& update) {
+        if (update.state == TaskState::Succeeded)
+        {
+            const auto result = service_address->get(update.id);
+            resolved.store(result && result->result && result->result->value("ok", false));
+        }
+    });
+    service_address = &service;
+    auto submitted = service.submit("fixture", "read", false, [](auto&) {
+        return nlohmann::json{{"ok", true}};
+    });
+    REQUIRE(submitted.ok);
+    service.shutdown_all();
+    CHECK(resolved.load());
+}
 
 namespace kforge::plugin
 {
@@ -342,6 +430,31 @@ TEST_CASE_FIXTURE(Fixture, "T4.6 retention keeps 256 terminal records and never 
 
     release.store(true);
     CHECK(tasks.wait_terminal(running.task_id).has_value());
+}
+
+TEST_CASE("short read tasks retain their terminal state after the result budget is exhausted")
+{
+    TaskService tasks(nullptr, {.max_short_result_bytes = 96});
+    const auto runner = [](const auto&) -> kforge::util::Result<nlohmann::json> {
+        return nlohmann::json{{"ok", true}, {"content", std::string(40, 'x')}};
+    };
+    const auto first = tasks.submit("fixture", "read", true, runner, std::nullopt, true);
+    REQUIRE(first.ok);
+    REQUIRE(tasks.wait_terminal(first.task_id)->result.has_value());
+    auto list = tasks.list_for_plugin("fixture");
+    REQUIRE(list.size() == 1);
+    CHECK_FALSE(list.front().result.has_value());
+    CHECK(list.front().result_omitted);
+    CHECK(tasks.cancel(first.task_id).task.result_omitted);
+
+    const auto second = tasks.submit("fixture", "read", true, runner, std::nullopt, true);
+    REQUIRE(second.ok);
+    REQUIRE(tasks.wait_terminal(second.task_id)->result.has_value());
+    auto old = tasks.get(first.task_id);
+    REQUIRE(old);
+    CHECK(old->state == TaskState::Succeeded);
+    CHECK(old->result_expired);
+    CHECK_FALSE(old->result.has_value());
 }
 
 TEST_CASE_FIXTURE(Fixture, "T4.5 failed write action can publish uncertain; cancelable read action does not")

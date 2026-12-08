@@ -1,12 +1,12 @@
 // KiCad Forge plugin SDK — phase 2 public surface.
 //
 // This package is the only import a community plugin needs. It deliberately
-// does not re-export Cordis, SlotCore or any DSH package type: the public
+// keeps host implementation types private. The public
 // declarations below are self-contained apart from React's ReactNode type.
 
-import type { ReactNode } from 'react'
+import type { ComponentType, ReactNode } from 'react'
 
-export const SDK_VERSION = '1.1.0'
+export const SDK_VERSION = '1.2.0'
 export const CONTRACT_VERSION = '1.0.0'
 
 export type SlotKind = 'single' | 'list' | 'keyed' | 'chain'
@@ -285,6 +285,14 @@ export interface ImportSelection {
   footprintChoice: FootprintChoice
   /** Idempotency key for one confirmed intent; separate from task id. */
   operationId?: ImportOperationId
+  expectedTarget?: {
+    name: string
+    symbolPath: string
+    footprintPath: string
+    enabled: boolean
+    locked: boolean
+    isProtected: boolean
+  }
 }
 
 export interface ImportResult {
@@ -301,6 +309,10 @@ export interface ImportResult {
   createdLibrary?: boolean
   warnings?: string[]
   error?: string
+  code?: string
+  currentTarget?: unknown
+  instanceId?: string
+  dataRevision?: number
 }
 
 export type CancelStatus =
@@ -324,8 +336,88 @@ export interface TaskSnapshot<T = unknown> {
   phase?: string
   cancelable: boolean
   result?: T
+  resultExpired?: boolean
   error?: string
   uncertain?: boolean
+}
+
+export type GraphicsSymbolSource =
+  | { mode: 'content'; content: string; symbolName: string }
+  | { mode: 'lookup'; symbolId: string; name?: never; libraryId?: never; libraryName?: never; componentLibraryId?: never }
+  | { mode: 'lookup'; symbolId?: never; name: string; libraryId?: string; libraryName?: string; componentLibraryId?: string }
+
+export type GraphicsFootprintSource =
+  | { mode: 'content'; content: string }
+  | { mode: 'lookup'; footprintId: string; name?: never; library?: never; componentLibraryId?: never }
+  | { mode: 'lookup'; footprintId?: never; name: string; library?: string; componentLibraryId?: string }
+
+export type GraphicBox = [number, number, number, number]
+export interface GraphicView { unit: number; bodyStyle: number }
+export interface GraphicLayer { id: string; group: string }
+export interface GraphicIdentity {
+  mode: 'content' | 'lookup'
+  name: string
+  id?: string
+  libraryId?: string
+  library?: string
+  componentLibraryId?: string
+}
+export interface GraphicResult {
+  svg: string
+  viewBox: GraphicBox
+  bbox: GraphicBox | null
+  resolved: GraphicIdentity
+  primitiveCount: number
+  warnings: string[]
+}
+export interface GraphicSymbolViews {
+  units: number[]
+  bodyStyles: { id: number; name: string }[]
+  activeUnit: number
+  activeBodyStyle: number
+}
+export interface GraphicAttributeDiff { name: string; before: string | null; after: string | null }
+export interface GraphicDiffSummary {
+  graphicsChanged: boolean
+  pinsChanged: number
+  padsChanged: number
+  propertiesChanged: number
+  properties: GraphicAttributeDiff[]
+  metadata: GraphicAttributeDiff[]
+  shapesChanged: number
+  textsChanged: number
+}
+export interface GraphicDiffResult {
+  changeKind: 'added' | 'removed' | 'modified' | 'unchanged'
+  beforeSvg: string | null
+  afterSvg: string | null
+  overlaySvg: string
+  viewBox: GraphicBox
+  unionBbox: GraphicBox | null
+  summary: GraphicDiffSummary
+  resolvedBefore: GraphicIdentity | null
+  resolvedAfter: GraphicIdentity | null
+  warnings: string[]
+}
+export type SymbolGraphicResult = GraphicResult & GraphicSymbolViews
+export type FootprintGraphicResult = GraphicResult & { layers: GraphicLayer[]; padCount: number }
+export type SymbolGraphicDiffResult = GraphicDiffResult & GraphicSymbolViews & {
+  changedViews: GraphicView[]; changedUnits: number[]
+}
+export type FootprintGraphicDiffResult = GraphicDiffResult & { layers: GraphicLayer[] }
+
+export interface GraphicsContract {
+  renderSymbol(input: { source: GraphicsSymbolSource; unit?: number; bodyStyle?: number }, signal?: AbortSignal): Promise<SymbolGraphicResult>
+  renderFootprint(input: { source: GraphicsFootprintSource; showPadNumbers?: boolean }, signal?: AbortSignal): Promise<FootprintGraphicResult>
+  diffSymbol(input: { before: GraphicsSymbolSource | null; after: GraphicsSymbolSource | null; unit?: number; bodyStyle?: number }, signal?: AbortSignal): Promise<SymbolGraphicDiffResult>
+  diffFootprint(input: { before: GraphicsFootprintSource | null; after: GraphicsFootprintSource | null; showPadNumbers?: boolean }, signal?: AbortSignal): Promise<FootprintGraphicDiffResult>
+}
+
+export interface PluginModalProps {
+  title: string
+  children: ReactNode
+  onClose: () => void
+  className?: string
 }
 
 export interface TaskHandle<T = unknown> extends SnapshotStore<TaskSnapshot<T>> {
@@ -526,10 +618,10 @@ export interface Logger {
 /** The narrowed context a plugin's apply() receives. */
 export interface PluginContext {
   readonly plugin: { id: string; version: string }
-  /** Legacy Cordis service registration kept for phase-1 plugins. */
+  /** @deprecated Use contracts.provide(name, version, value). */
   provide(name: string, value: unknown): void
-  effect(disposer: () => void): void
-  on(event: 'dispose', listener: () => void): void
+  effect(setup: () => void | (() => void | Promise<void>)): () => void
+  on(event: 'dispose', listener: () => void | Promise<void>): () => void
   logger: Logger
 
   slots: SlotApi
@@ -544,14 +636,17 @@ export interface PluginContext {
   footprints: FootprintsContract
   imports: ImportsContract
   tasks: TasksContract
+  graphics?: GraphicsContract
+  overlays?: { Modal?: ComponentType<PluginModalProps> }
   commands: CommandsContract
   workspace: WorkspaceContract
 }
 
 export interface PluginDefinition {
   name: string
+  /** @deprecated Declare versioned dependencies in manifest frontend.requires. */
   inject?: string[]
-  apply(ctx: PluginContext): void | (() => void)
+  apply(ctx: PluginContext): void | (() => void) | Promise<void | (() => void)>
 }
 
 /** Identity helper; kept as a function so the plugin shape is explicit. */

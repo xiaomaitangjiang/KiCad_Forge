@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "../src/platform/app_window.h"
+#include "../src/util/lifecycle.h"
 
 #include <type_traits>
 
@@ -43,6 +44,14 @@ TEST_CASE("native window can be constructed and closed without opening a GUI")
     window.close();
     window.close();
     CHECK_FALSE(window.is_minimized());
+}
+
+TEST_CASE("frontend_alive honors heartbeat timeout and window minimization")
+{
+    CHECK(kforge::util::frontend_alive(0, false, 2000));
+    CHECK(kforge::util::frontend_alive(1999, false, 2000));
+    CHECK_FALSE(kforge::util::frontend_alive(2000, false, 2000));
+    CHECK(kforge::util::frontend_alive(500000, true, 2000));
 }
 
 #if defined(__APPLE__) || defined(__linux__)

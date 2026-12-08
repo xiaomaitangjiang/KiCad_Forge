@@ -187,6 +187,19 @@ await runAppFixture('editing-e2e', async ({ root, launch, stop, json, waitFor, r
   await key(cdp, { key: 'Escape', code: 'Escape', vk: 27 })
   await waitFor(() => cdp.eval('!document.querySelector(".symbol-context-menu")'), 3000, 'context menu closes')
 
+  // 4b) 空白区域右键：同样打开内建软件菜单（不再弹 WebView2 原生菜单），
+  // 且不改变已有多选；菜单内没有具体符号目标，不渲染插件插槽。
+  await cdp.eval(`document.querySelector('.symbol-list')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 300, clientY: 420 }))`)
+  await waitFor(() => cdp.eval('document.querySelectorAll(".symbol-context-menu [role=menuitem]").length >= 6'), 3000, 'blank-area context menu')
+  check(await cdp.eval('document.querySelectorAll(".symbol-context-menu [role=menuitem]").length >= 6'),
+    'blank-area right-click must open the built-in edit menu')
+  selection = await selectionState(cdp)
+  check(selection.count === 4, 'blank-area right-click must keep the current selection: ' + JSON.stringify(selection))
+  check(await cdp.eval('!document.querySelector(".symbol-context-menu .context-menu-separator")'),
+    'blank-area menu must not render plugin entries')
+  await key(cdp, { key: 'Escape', code: 'Escape', vk: 27 })
+  await waitFor(() => cdp.eval('!document.querySelector(".symbol-context-menu")'), 3000, 'blank-area context menu closes')
+
   // 5) 对象复制 → 粘贴到另一个符号库（不冲突），检查新 UUID、文件与历史。
   await clickCard(cdp, 'Alpha')
   selection = await selectionState(cdp)

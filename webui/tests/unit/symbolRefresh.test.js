@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createSymbolRefresher, switchWorkspaceQuery, selectAllQuery } from '../../src/lib/symbolRefresh.js'
+import { createSymbolRefresher, switchWorkspaceQuery, selectAllQuery } from '../../src/lib/symbolRefresh.ts'
 
 test('刷新把关键词和目标库一起传给 load，且读的是调用时的最新值', async () => {
   const calls = []

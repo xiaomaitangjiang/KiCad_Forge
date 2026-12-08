@@ -180,18 +180,29 @@ export function removeTempRoot(tempRoot) {
 }
 
 // ---- Vite / Edge ----
-async function startVite() {
+async function startVite(tempRoot) {
   const server = await createServer({
     configFile: false,
     root: webuiRoot,
-    plugins: [react()],
+    cacheDir: path.join(tempRoot, 'vite-cache'),
+    plugins: [react(), {
+      name: 'inspector-preview-fixture',
+      configureServer(server) {
+        server.middlewares.use((req, res, next) => {
+          if (!['/api/symbols/sym-type-test/graphics?format=svg',
+                '/api/footprints/fp-type-test/graphics?format=svg'].includes(req.url)) return next()
+          res.setHeader('Content-Type', 'image/svg+xml')
+          res.end('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>')
+        })
+      },
+    }],
     resolve: { dedupe: ['react', 'react-dom'] },
     optimizeDeps: {
       noDiscovery: true,
       include: [
         'react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime',
         'react-i18next', 'i18next',
-        '@deepseek-ai/cordis', '@deepseek-ai/dsh-client-ui-slots', '@kiforge/plugin-sdk',
+        '@deepseek-ai/dsh-client-ui-slots', '@kiforge/plugin-sdk',
       ],
     },
     server: { host: '127.0.0.1', port: 0, strictPort: false, fs: { strict: true } },
@@ -216,6 +227,8 @@ function launchEdge(port, profileDir) {
   if (!exe) throw new Error('Microsoft Edge not found (set EDGE_PATH)')
   const child = spawn(exe, [
     '--headless=new',
+    // Keep the spawned PID as the browser process that owns this test profile.
+    '--edge-skip-compat-layer-relaunch',
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profileDir}`,
     '--no-first-run', '--no-default-browser-check', '--disable-gpu',
@@ -708,7 +721,7 @@ export async function main() {
   try {
     await withTimeout((async () => {
       const port = await freePort()
-      const vite = await startVite()
+      const vite = await startVite(tempRoot)
       server = vite.server
       const base = vite.base
       profileDir = createProfileDir(tempRoot)
@@ -734,7 +747,16 @@ export async function main() {
       await cdp.send('Runtime.enable')
       await cdp.send('Page.enable')
 
-      await waitFor(() => cdp.eval('window.__ready === true'), 45000, 'harness page')
+      try {
+        await waitFor(() => cdp.eval('window.__ready === true'), 45000, 'harness page')
+      } catch (error) {
+        const reason = await cdp.eval(`(async () => {
+          const script = [...document.scripts].find(item => item.src.includes('/tests/browser/'))
+          try { if (script) await import(script.src) } catch (cause) { return String(cause) }
+          return document.body.innerText.slice(0, 1000)
+        })()`)
+        throw new Error([error.message, reason, ...consoleErrors.slice(0, 3)].filter(Boolean).join('\n'))
+      }
 
       const runTimeoutMs = HARNESS_RUN_TIMEOUT_MS[mode]
       const options = { onlyImportProgress: process.argv.includes('--import-progress'),

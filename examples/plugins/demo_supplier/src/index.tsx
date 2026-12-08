@@ -31,7 +31,6 @@ export default definePlugin({
       },
       calls: () => calls,
     }
-    ctx.provide('demo.supplier', service)
     ctx.contracts.provide('demo.supplier', '1.0.0', service)
     ctx.logger.info('demo.supplier ready')
   },

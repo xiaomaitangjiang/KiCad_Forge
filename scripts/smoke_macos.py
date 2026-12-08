@@ -16,10 +16,14 @@ import time
 import urllib.request
 
 if __package__:
+    from .app_version import read_version
     from .build_dmg import LAYOUT_SCRIPT
+    from .stage_distribution import cli_executable
     from .sign_macos_bundle import verify_bundle, assessment
 else:
+    from app_version import read_version
     from build_dmg import LAYOUT_SCRIPT
+    from stage_distribution import cli_executable
     from sign_macos_bundle import verify_bundle, assessment
 
 
@@ -91,6 +95,9 @@ def check_app(app, home, log_dir, platform="macosx"):
                PYTHONUSERBASE=str(home / "outside-python-userbase"))
     require(shutil.which("python", path=env["PATH"]) is None and shutil.which("python3", path=env["PATH"]) is None,
             "Smoke environment still exposes external Python")
+    cli = binary.with_name(cli_executable(platform))
+    version = subprocess.run([str(cli), "--version"], check=True, capture_output=True, env=env, timeout=10)
+    require(version.stdout.decode().strip() == "kiforge-cli " + read_version(), "Installed CLI version mismatch")
     result = subprocess.run([str(python), "-E", "-s", "-B", "-X", "utf8", "-c",
         "import sys,ssl,certifi; ssl.create_default_context(cafile=certifi.where()); print(sys.executable)"],
         check=True, capture_output=True, text=True, env=env, timeout=20)
@@ -130,7 +137,20 @@ def check_app(app, home, log_dir, platform="macosx"):
                 with opener.open(request, timeout=5) as response:
                     return json.load(response)
 
+            require(request("/api/app-info").get("version") == read_version(), "Installed host version mismatch")
             require(isinstance(request("/api/status"), dict), "Installed status API failed")
+            while time.monotonic() < deadline and not any((data / "run").glob("*.json")):
+                time.sleep(0.1)
+            status = subprocess.run([str(cli), "status"], check=True, capture_output=True, env=env, timeout=10)
+            require(json.loads(status.stdout)["data"]["instance_id"] == request("/api/status")["instance_id"],
+                    "Installed CLI discovered the wrong instance")
+            matching = request("/api/component-type-matching")
+            require(matching.get("ok") is True and matching.get("has_snapshot") is True
+                    and matching.get("load_error") == "",
+                    "Installed matching seed configuration failed: " + str(matching))
+            types = request("/api/component-types")
+            require(isinstance(types, list) and any(item.get("id") == "Resistor" for item in types),
+                    "Installed component types seed failed: " + str(types))
             with opener.open(origin + "/", timeout=5) as response:
                 require(b"<html" in response.read().lower(), "Installed frontend is missing")
             plugins = request("/api/plugins")

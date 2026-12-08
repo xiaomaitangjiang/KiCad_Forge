@@ -1,71 +1,71 @@
-import { test } from 'node:test'
+import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
-import ts from 'typescript'
+import { fileURLToPath } from 'node:url'
+import { createServer } from 'vite'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 
-const dataModule = (source) => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
-const fileUrl = (path) => new URL(path, import.meta.url).href
+const symbol = { id: 'symbol-1', name: 'Part', footprint_status: 'available', model_status: 'available' }
+const fixture = { menu: null, slots: [] }
+let server, SymbolTable
 
-// Transpile the real component with controlled hook inputs. Inspect its React
-// elements so the test exercises the owner props actually sent to PluginEntries.
-async function renderSymbolTable(workspaceId) {
-  const symbol = { id: 'symbol-1', name: 'Part', footprint_status: 'available', model_status: 'available' }
-  const menu = { x: 12, y: 24, symbol }
-  const imports = {
-    react: dataModule(`export const useState = () => [${JSON.stringify(menu)}, () => {}]
-export const useEffect = () => {}
-export const useRef = (value) => ({ current: value })`),
-    'react-i18next': dataModule('export const useTranslation = () => ({ t: (key) => key })'),
-    '../lib/footprintStatus': fileUrl('../../src/lib/footprintStatus.js'),
-    '../lib/typeMetadata': fileUrl('../../src/lib/typeMetadata.js'),
-    './PluginSlot': dataModule(`
-      export function PluginEntries() {}
-      export function PluginSlot() {}
-      export const usePluginEntries = () => [{}]
-    `),
-    '../editing/runtime': dataModule(`
-      export const editingRuntime = {
-        freeze: () => ({ owner: 'objects', objects: { history: {} } }),
-        getState: () => ({ disabled: true }),
-        execute: async () => ({ status: 'done' }),
-        platform: () => 'other',
-      }
-    `),
-    '../editing/reasons': dataModule("export const reasonLabel = () => ''"),
-    '../editing/selection-model': fileUrl('../../src/editing/selection-model.js'),
-    '../editing/command-service': dataModule("export const shortcutLabel = () => 'Ctrl+C'"),
-    '../workbench/overlay': dataModule('export const useOverlayLayer = () => false'),
-  }
-  let source = await readFile(new URL('../../src/components/SymbolTable.jsx', import.meta.url), 'utf8')
-  for (const [name, url] of Object.entries(imports)) {
-    source = source.replaceAll(`from '${name}'`, `from '${url}'`)
-  }
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-    fileName: 'SymbolTable.jsx',
+before(async () => {
+  globalThis.__kfSymbolSlotTest = fixture
+  server = await createServer({
+    root: fileURLToPath(new URL('../../', import.meta.url)),
+    server: { middlewareMode: true, hmr: false, ws: false },
+    plugins: [{
+      name: 'symbol-table-slot-fixture', enforce: 'pre',
+      transform(source, id) {
+        if (id.endsWith('/SymbolTable.tsx')) {
+          return source.replace('useState<Menu | null>(null)', 'useState<Menu | null>(globalThis.__kfSymbolSlotTest.menu)')
+        }
+      },
+      resolveId(source, importer) {
+        if (!importer?.includes('/src/components/')) return
+        if (/\/PluginSlot(?:\.tsx)?$/.test(source) || /\/usePluginEntries(?:\.ts)?$/.test(source)) return '\0fixture:slots'
+      },
+      load(id) {
+        if (id === '\0fixture:slots') return `
+          export const usePluginEntries = () => [{}]
+          export function PluginEntries(props) { globalThis.__kfSymbolSlotTest.slots.push(props); return null }
+          export const PluginSlot = PluginEntries
+        `
+      },
+    }],
   })
-  const output = outputText.replace('"react/jsx-runtime"', JSON.stringify(fileUrl('../../node_modules/react/jsx-runtime.js')))
-  const { default: SymbolTable } = await import(dataModule(output))
-  return SymbolTable({
+  ;({ default: SymbolTable } = await server.ssrLoadModule('/src/components/SymbolTable.tsx'))
+})
+after(async () => { await server?.close(); delete globalThis.__kfSymbolSlotTest })
+
+function renderSymbolTable(workspaceId, menu = { x: 12, y: 24, symbol }) {
+  fixture.menu = menu
+  fixture.slots = []
+  const html = renderToStaticMarkup(React.createElement(SymbolTable, {
     symbols: [symbol], selection: { ids: [], activeId: null, anchorId: null }, onSelect() {},
     typeMap: new Map(), workspaceId,
-  })
-}
-
-function elements(node) {
-  if (!node || typeof node !== 'object') return []
-  if (Array.isArray(node)) return node.flatMap(elements)
-  return [node, ...elements(node.props?.children)]
+  }))
+  return { html, slots: fixture.slots }
 }
 
 for (const workspaceId of ['workspace-1', '']) {
   test(`symbol context menu supplies the complete public owner contract (${workspaceId || 'no workspace'})`, async () => {
-    const tree = await renderSymbolTable(workspaceId)
-    const menu = elements(tree).find((element) => element.props?.slot === 'contextmenu.item')
+    const { slots } = await renderSymbolTable(workspaceId)
+    const menu = slots.find(entry => entry.slot === 'contextmenu.item')
+    const accessory = slots.find(entry => entry.slot === 'card.accessory')
+    assert.deepEqual(accessory?.ownerProps, { workspaceId: workspaceId || null, symbol, symbolId: symbol.id, selected: false })
     assert.ok(menu, 'the open context menu must render plugin entries')
-    assert.equal(menu.props.ownerProps.workspaceId, workspaceId || null)
-    assert.equal(menu.props.ownerProps.targetKind, 'symbol')
-    assert.equal(menu.props.ownerProps.symbolId, 'symbol-1')
-    assert.equal(menu.props.ownerProps.target.id, 'symbol-1')
+    assert.equal(menu.ownerProps.workspaceId, workspaceId || null)
+    assert.equal(menu.ownerProps.targetKind, 'symbol')
+    assert.equal(menu.ownerProps.symbolId, 'symbol-1')
+    assert.equal(menu.ownerProps.target.id, 'symbol-1')
   })
 }
+
+test('blank-area context menu keeps the edit commands but renders no plugin entries', async () => {
+  const { slots, html } = await renderSymbolTable('workspace-1', { x: 8, y: 16, symbol: null })
+  const entries = slots.filter(entry => entry.slot === 'contextmenu.item')
+  assert.deepEqual(entries, [], 'a blank-area menu has no symbol target, so no plugin slot may render')
+  const items = html.match(/role="menuitem"/g) || []
+  assert.ok(items.length >= 6, `the blank-area menu still lists the edit commands, got ${items.length}`)
+})

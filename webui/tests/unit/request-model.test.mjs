@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createRequestModel } from '../../src/models/request.js'
+import { createRequestModel } from '../../src/models/request.ts'
 
 test('inactive callbacks cannot start reads; StrictMode activation resumes the same model', async () => {
   const model = createRequestModel()

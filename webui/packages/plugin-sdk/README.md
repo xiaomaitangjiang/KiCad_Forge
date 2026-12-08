@@ -1,6 +1,6 @@
 # KiCad Forge Plugin SDK
 
-`@kiforge/plugin-sdk` 是前端插件的公共接口包，当前公开稳定版本 **1.1.0**（契约 `1.0.0`）。
+`@kiforge/plugin-sdk` 是前端插件的公共接口包，当前公开稳定版本 **1.2.0**（契约 `1.0.0`）。
 
 ## 公共接口
 
@@ -26,7 +26,7 @@
   独立测试和自建视图入口可从 SDK 导入 `createSnapshotStore(initial, { freeze?: boolean })`，
   复用相同实现并自行在生命周期结束时 dispose；`disposed` 是只读状态。`freeze` 默认 false，
   启用时只冻结快照顶层，保持已有宿主行为。
-- **版本**：公开稳定版 `1.1.0`；使用 `sidebarPanel` 的首方插件声明 `engines.sdk: ^1.1.0`；
+- **版本**：公开稳定版 `1.2.0`；使用 `sidebarPanel` 的首方插件声明 `engines.sdk: ^1.1.0`；
   旧插件可继续使用 `defineSlot` 的兼容路径。新代码使用 `SlotMap` 模块扩展 + `declareSlot()`，
   保留名称与 props 的关联；官方插槽还会检查固定 kind（`inspector.tab` 为 `keyed`，其它为
   `list`），省略 kind 时使用对应默认值。社区插槽可自行选择 kind，默认 `list`。
@@ -44,6 +44,20 @@
 主动将 handle 的名称扩宽成 `string`，仍可绕过名称与 props/kind 的关联。任意社区名称及
 合法结构 handle 不要求额外品牌标记。编译检查不能代替运行时校验，也不承诺阻止类型断言。
 `renderSlot` 继续允许省略整个 props 参数以兼容旧调用；一旦传入 props，就检查完整形状。
+
+## 生命周期与清理
+
+宿主为每次激活创建独立的上下文。同步或异步的 `apply(ctx)` 都可以返回一个清理函数。
+`ctx.effect(setup)` 立即运行 setup，将它返回的函数登记为清理函数，并返回可提前执行一次的释放函数。
+`ctx.on('dispose', listener)` 返回取消监听的函数，取消时不会调用 listener。
+
+停用时，宿主按登记顺序的逆序（LIFO）同步启动清理，撤回插槽、视图和契约，再等待全部异步清理结束。
+某一项清理失败会产生 `plugin/dispose-error` 警告，其余清理继续执行。
+已停用的上下文再次注册贡献会收到 `plugin/inactive-context` 警告。异步 apply 迟到的清理函数会立即执行。
+
+在 manifest 的 `frontend.requires` 声明依赖版本，通过 `ctx.contracts.provide(name, version, value)` 提供服务。
+旧 `inject` 按 `*` 匹配，显式声明的同名契约范围优先。旧 `ctx.provide(name, value)` 使用版本 `0.0.0`；
+同一插件已经提供同名契约时保留已有注册。每个插件首次使用旧接口时会收到 `sdk/deprecated-api` 警告。
 
 ## 最小插件
 
@@ -79,7 +93,8 @@ export default definePlugin({
 
 ```sh
 npm ci
-node ../../webui/scripts/build-plugin.mjs .
+npm run typecheck
+npm run build
 ```
 
 产物为 `<plugin>/dist/index.js`（及可选 CSS）。`react`、`react-dom`、`react/jsx-runtime`、

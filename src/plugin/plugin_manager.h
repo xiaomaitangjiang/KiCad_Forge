@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <filesystem>
 
@@ -63,7 +64,8 @@ public:
     /// search_paths: directories to scan for plugin bundles.
     /// execution_options: bounds applied to every plugin subprocess.
     explicit PluginManager(const std::vector<std::filesystem::path>& search_paths,
-                           const ExecutionOptions& execution_options = ExecutionOptions{});
+                           const ExecutionOptions& execution_options = ExecutionOptions{},
+                           std::vector<std::filesystem::path> dev_dirs = {});
 
     ~PluginManager();
 
@@ -72,6 +74,8 @@ public:
     /// Equivalent of the former ApiServer::init_plugins(); kept as a factory so
     /// tests can still construct with explicit paths.
     static std::unique_ptr<PluginManager> create_default();
+    static std::unique_ptr<PluginManager> create_default(const std::vector<std::filesystem::path>& dev_dirs);
+    bool is_dev_plugin(const std::string& id) const;
 
     // --- Discovery ---
 
@@ -178,6 +182,8 @@ private:
     std::atomic<bool> stopped_{false};   // set by shutdown_all(), never cleared
     ExecutionOptions execution_options_;
     std::vector<std::filesystem::path> search_paths_;
+    std::vector<std::filesystem::path> dev_dirs_;
+    std::unordered_set<std::string> dev_plugins_;
     std::unordered_map<std::string, PluginManifest> available_;
     std::unordered_map<std::string, std::filesystem::path> plugin_dirs_;  // id → directory
     std::unordered_map<std::string, LoadedPlugin> loaded_;

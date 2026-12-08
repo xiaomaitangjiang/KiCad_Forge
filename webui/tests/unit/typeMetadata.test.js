@@ -12,7 +12,7 @@ import {
   TYPE_ICON_PLACEHOLDER, TYPE_ICON_MAX_BYTES, buildTypeMap, typeMetaOf, typeIconOf, typeColorOf,
   typeLabelOf, iconByteLength, validateIconInput, normalizeColor, validateColorInput,
   buildTypePatch, patchHasChanges, buildAddPayload,
-} from '../../src/lib/typeMetadata.js'
+} from '../../src/lib/typeMetadata.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 

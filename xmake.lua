@@ -1,16 +1,46 @@
 set_xmakever("3.0.9")
 set_project("KiCad_Forge")
+local version_python = is_host("windows") and "python" or "python3"
+-- Actions validates VERSION before xmake enters a toolchain environment.
+local app_version = os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("KFORGE_PACKAGE_VERSION")
+if not app_version then
+    local version_script = path.join(os.scriptdir(), "scripts", "app_version.py")
+    app_version = '$(shell ' .. version_python .. ' -B "' .. version_script .. '")'
+end
+set_version(app_version)
+set_configvar("KFORGE_VERSION", app_version)
+set_policy("build.always_update_configfiles", true)
+add_configfiles("src/version.h.in")
+add_includedirs("$(builddir)/generated")
+set_configdir("$(builddir)/generated")
 set_languages("cxx23")
 set_defaultmode("debug")
 add_rules("mode.debug", "mode.release")
-add_rules("plugin.compile_commands.autoupdate")
-set_targetdir("build/$(plat)/$(arch)/$(mode)")
+if os.getenv("KFORGE_NO_COMPILE_COMMANDS") ~= "1" then
+    add_rules("plugin.compile_commands.autoupdate", {lsp = "clangd"})
+end
+set_targetdir("$(builddir)/$(plat)/$(arch)/$(mode)")
 
 if is_host("windows") then
     set_defaultplat("mingw")
 end
 
-local msys2 = os.getenv("MSYS2_DIR") or os.getenv("MINGW_PREFIX") or "D:/msys64/mingw64"
+local function non_empty(value)
+    return value ~= nil and value ~= ""
+end
+
+local function resolve_msys2(mingw_cfg)
+    local env_msys2 = os.getenv("MSYS2_DIR")
+    if non_empty(env_msys2) then return env_msys2 end
+    local env_mingw = os.getenv("MINGW_PREFIX")
+    if non_empty(env_mingw) and os.isdir(env_mingw) then return env_mingw end
+    if non_empty(mingw_cfg) then return mingw_cfg end
+    if os.isdir("D:/msys64/mingw64") then return "D:/msys64/mingw64" end
+    if os.isdir("C:/msys64/mingw64") then return "C:/msys64/mingw64" end
+    return "D:/msys64/mingw64"
+end
+
+local msys2 = resolve_msys2(get_config("mingw"))
 option("portable_deps")
     set_default(not is_host("windows"))
     set_showmenu(true)
@@ -18,24 +48,31 @@ option("portable_deps")
 option_end()
 
 if is_plat("mingw") then
+    add_toolchaindirs("dependencies/xmake-toolchains")
     set_toolchains("clang", {target = "x86_64-w64-windows-gnu"})
     add_cxflags("--target=x86_64-w64-windows-gnu")
-    add_ldflags("-fuse-ld=lld")
+    add_ldflags("-fuse-ld=lld", {force = true})
     add_defines("_WIN32_WINNT=0x0A00")
     add_syslinks("ws2_32", "ole32", "oleaut32", "shell32", "uuid", "imm32", "shlwapi", "version")
 end
 if is_plat("linux", "mingw") then add_syslinks("pthread") end
 if is_plat("linux") then add_syslinks("dl") end
-add_includedirs("src", "src/third_party")
+add_includedirs("src", "src/third_party", "libs/launcher/include")
+
+add_repositories("locked dependencies/xmake-repo", {rootdir = os.scriptdir()})
+set_policy("package.requires_lock", true)
+set_policy("package.precompiled", false)
+set_policy("package.cmake_generator.ninja", false)
+add_requireconfs("**.cmake", {system = true, override = true})
+add_requires("locked@cpptrace 1.0.4", {alias = "cpptrace", system = false, configs = {shared = false}})
+add_requireconfs("cpptrace.libdwarf", {version = "2.3.1", system = false, override = true, configs = {shared = false, tools = false}})
+add_requireconfs("cpptrace.libdwarf.zlib", {version = "1.3.2", system = false, override = true, configs = {shared = false}})
+add_requireconfs("cpptrace.libdwarf.zstd", {version = "1.5.7", system = false, override = true, configs = {shared = false, cmake = false}})
 
 if has_config("portable_deps") then
     -- Official recipe install logic and selected archive checksums are committed
     -- together; URL-only adapters remove unverified Git-tag fallbacks.
     -- Resolve/install in the explicit CI dependency preparation step, before build.
-    add_repositories("locked dependencies/xmake-repo", {rootdir = os.scriptdir()})
-    set_policy("package.requires_lock", true)
-    set_policy("package.precompiled", false)
-    set_policy("package.cmake_generator.ninja", false)
     add_requires("locked@spdlog 1.17.0", {alias = "spdlog", system = false, configs = {header_only = true}})
     add_requires("locked@nlohmann_json 3.12.0", {alias = "nlohmann_json", system = false})
     add_requires("locked@toml++ 3.4.0", {alias = "toml++", system = false})
@@ -46,12 +83,10 @@ if has_config("portable_deps") then
     end
     add_requires("locked@sqlite3 3.53.0+400", {alias = "sqlite3", system = false, configs = {shared = false}})
     -- Reuse runner/local CMake; do not bootstrap an unlocked tool dependency.
-    add_requireconfs("**.cmake", {system = true, override = true})
     add_packages("spdlog", "nlohmann_json", "toml++")
 else
     -- Preserve the existing, locally verified MSYS2 SDK for developer builds.
     add_includedirs(path.join(msys2, "include"))
-    add_linkdirs(path.join(msys2, "lib"))
     add_links(path.join(msys2, "lib/libfmt.dll.a"))
     add_runenvs("PATH", path.join(msys2, "bin"))
 end
@@ -68,8 +103,16 @@ rule("pcre2.locked")
         end
         for _, entry in pairs(lock.licenses) do verify(path.join(root, entry.vendored), entry.sha256) end
         local sdk = os.getenv("PCRE2_SDK_DIR")
+        if not non_empty(sdk) then sdk = nil end
         if target:is_plat("mingw") then
-            sdk = sdk or msys2
+            local prepared = path.join(root, "build/dependencies/pcre2", target:plat(), target:arch(), config.mode(), "install")
+            if not sdk then
+                if config.get("portable_deps") or os.isdir(prepared) then
+                    sdk = prepared
+                else
+                    sdk = resolve_msys2(config.get("mingw"))
+                end
+            end
             for _, entry in ipairs(lock.sdk.files) do verify(path.join(sdk, entry.path), entry.sha256) end
         else
             sdk = sdk or path.join(root, "build/dependencies/pcre2", target:plat(), target:arch(), config.mode(), "install")
@@ -97,6 +140,8 @@ local function storage_dependencies()
     else add_links(path.join(msys2, "lib/libsqlite3.a")) end
 end
 local function storage_test_sources()
+    add_files("src/util/stacktrace.cpp")
+    add_packages("cpptrace")
     add_files("src/core/db/**.cpp", "src/core/repo/**.cpp", "src/core/io/**.cpp")
     add_files("src/core/model/**.cpp")
     add_files("src/interface/api/import_manager.cpp", "src/interface/api/import_orchestrator.cpp")
@@ -108,6 +153,29 @@ local function storage_test_sources()
     add_files("src/classifier/**.cpp", "src/correspondence/**.cpp")
     storage_dependencies()
 end
+local function stacktrace_symbols()
+    add_cxflags("-fno-omit-frame-pointer")
+    if is_plat("linux") then add_ldflags("-Wl,--build-id=sha1") end
+    if is_mode("release") then
+        set_strip("none")
+        add_cxflags("-ffile-prefix-map=" .. os.projectdir() .. "=.")
+        if is_plat("linux") then
+            add_cxflags("-g1")
+            add_ldflags("-rdynamic")
+        elseif is_plat("mingw") then
+            -- MinGW's DWARF reader needs subprogram DIEs for local throw sites.
+            add_cxflags("-g", "-fno-standalone-debug")
+        else
+            add_cxflags("-gline-tables-only")
+        end
+        if is_plat("macosx") then add_rules("kforge.dsym") end
+    end
+end
+rule("kforge.dsym")
+    after_link(function(target)
+        os.vrunv("xcrun", {"dsymutil", target:targetfile(), "-o", target:targetfile() .. ".dSYM"})
+    end)
+rule_end()
 local function register_test()
     if has_config("portable_deps") then add_packages("doctest") end
     set_rundir("$(projectdir)")
@@ -115,9 +183,13 @@ local function register_test()
 end
 
 target("KiCad_Forge")
+    stacktrace_symbols()
+    add_deps("kiforge-cli", {inherit = false})
+    add_packages("cpptrace")
     set_kind("binary")
     add_files("src/main.cpp", "src/interface/**.cpp", "src/core/io/**.cpp", "src/core/repo/**.cpp")
     add_files("src/core/db/**.cpp", "src/core/model/**.cpp", "src/util/**.cpp")
+    add_files("src/core/graphics/**.cpp")
     add_files("src/classifier/**.cpp", "src/correspondence/**.cpp", "src/plugin/plugin_manager.cpp",
               "src/plugin/task_service.cpp")
     storage_dependencies()
@@ -127,19 +199,23 @@ target("KiCad_Forge")
         add_files("packaging/windows/app.rc")
         if is_mode("release") then add_ldflags("-mwindows") end
     end
-    -- 前端：dist 落后于源码就重建；缺依赖时按 lockfile 安装（npm ci）。
+    -- 前端依赖在构建前准备；dist 落后于源码时使用已安装的工具链。
     -- 不做这一步，发布构建会直接打包上一次留下的 dist。
     before_build(function(target)
         local root = os.projectdir()
         local webui = path.join(root, "webui")
+        local shared_status = path.join(webui, "packages", "shared", "footprintStatus.ts")
         local index = path.join(webui, "dist", "index.html")
         local stale = not os.isfile(index)
         if not stale then
             local built = os.mtime(index)
             local inputs = os.files(path.join(webui, "src", "**"))
+            table.insert(inputs, shared_status)
             table.join2(inputs, os.files(path.join(webui, "index.html")))
             table.join2(inputs, os.files(path.join(webui, "package.json")))
             table.join2(inputs, os.files(path.join(webui, "package-lock.json")))
+            table.join2(inputs, {path.join(webui, "tsconfig.json"), path.join(webui, "tsconfig.worker.json"), path.join(webui, "vite.config.js")})
+            table.join2(inputs, os.files(path.join(webui, "prototype", "**")))
             -- The shared runtime imports SDK source; plugin source is NOT an
             -- input here. Changing one plugin must not rebuild the host.
             table.join2(inputs, os.files(path.join(webui, "packages", "plugin-sdk", "src", "**")))
@@ -150,10 +226,7 @@ target("KiCad_Forge")
         if stale then
             local npm = is_host("windows") and "npm.cmd" or "npm"
             if not os.isdir(path.join(webui, "node_modules")) then
-                print("  -> npm ci (webui)")
-                if not os.execv(npm, {"ci"}, {curdir = webui}) then
-                    raise("webui: npm ci failed — 前端依赖无法按 lockfile 安装")
-                end
+                raise("Missing host dependencies: npm ci --prefix webui")
             end
             print("  -> npm run build (webui)")
             if not os.execv(npm, {"run", "build"}, {curdir = webui}) then
@@ -171,6 +244,12 @@ target("KiCad_Forge")
                 if os.mtime(f) > sdk_built then plugins_stale = true break end
             end
         end
+        local cli = path.join(webui, "packages", "plugin-cli")
+        local cli_inputs = os.files(path.join(cli, "src", "**"))
+        table.join2(cli_inputs, os.files(path.join(cli, "bin", "**")))
+        for _, name in ipairs({"package.json", "package-lock.json", "tsconfig.base.json"}) do
+            table.insert(cli_inputs, path.join(cli, name))
+        end
         local examples = path.join(root, "examples", "plugins")
         if not plugins_stale and os.isdir(examples) then
             for _, manifest in ipairs(os.files(path.join(examples, "*", "manifest.json"))) do
@@ -179,6 +258,7 @@ target("KiCad_Forge")
                 if not os.isfile(out) then plugins_stale = true break end
                 local built = os.mtime(out)
                 local inputs = os.files(path.join(dir, "src", "**"))
+                table.join2(inputs, cli_inputs)
                 table.join2(inputs, {manifest, path.join(dir, "package.json"), path.join(dir, "tsconfig.json")})
                 for _, f in ipairs(inputs) do
                     if os.mtime(f) > built then plugins_stale = true break end
@@ -198,6 +278,7 @@ target("KiCad_Forge")
                 if not os.isfile(out) then plugins_stale = true break end
                 local built = os.mtime(out)
                 local inputs = os.files(path.join(frontend, "src", "**"))
+                table.join2(inputs, cli_inputs)
                 table.join2(inputs, {path.join(frontend, "package.json"), path.join(frontend, "tsconfig.json")})
                 for _, f in ipairs(inputs) do
                     if os.mtime(f) > built then plugins_stale = true break end
@@ -206,6 +287,9 @@ target("KiCad_Forge")
             end
         end
         if plugins_stale then
+            if not os.isdir(path.join(cli, "node_modules")) then
+                raise("Missing plugin CLI dependencies: npm ci --prefix webui/packages/plugin-cli")
+            end
             print("  -> build plugins (SDK + examples)")
             if not os.execv("node", {path.join(root, "scripts", "build_plugins.mjs")}, {curdir = root}) then
                 raise("plugins: SDK/example build failed — 插件产物缺失或过期")
@@ -221,20 +305,38 @@ target("KiCad_Forge")
         os.execv(python.program, {"-B", "-X", "utf8", path.join(os.projectdir(), "scripts/sync_runtime_assets.py"),
                                 "--project", os.projectdir(), "--output", root})
         os.mkdir(path.join(root, "data"))
+        local config = import("core.project.config")
         if target:is_plat("mingw") then
+            local msys2_dir = resolve_msys2(config.get("mingw"))
             local cxx = target:tool("cxx")
             local bindir = path.directory(cxx)
             for _, name in ipairs({"libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll"}) do
                 local source = path.join(bindir, name)
-                if not os.isfile(source) then source = path.join(msys2, "bin", name) end
+                if not os.isfile(source) then source = path.join(msys2_dir, "bin", name) end
                 assert(os.isfile(source), "Missing MinGW runtime: " .. source)
                 os.cp(source, path.join(root, name))
             end
-            if not has_config("portable_deps") then
-                os.cp(path.join(msys2, "bin/libfmt-12.dll"), path.join(root, "libfmt-12.dll"))
+            if not config.get("portable_deps") then
+                os.cp(path.join(msys2_dir, "bin/libfmt-12.dll"), path.join(root, "libfmt-12.dll"))
             end
         end
+        local json = import("core.base.json")
+        local mode = config.mode()
+        json.savefile(path.join(root, "kforge-build-meta.json"), {
+            schema_version = 1, mode = mode, plat = target:plat(), arch = target:arch(),
+            version = target:version(), binary_sha256 = hash.sha256(target:targetfile()),
+            cli_sha256 = hash.sha256(target:dep("kiforge-cli"):targetfile()),
+            symbols = mode == "release" and (target:is_plat("mingw") and "limited-dwarf" or "line-tables") or "full"
+        })
     end)
+target_end()
+
+target("kiforge-cli")
+    stacktrace_symbols()
+    add_files("src/util/stacktrace.cpp")
+    add_packages("cpptrace")
+    set_kind("binary")
+    add_files("src/cli/*.cpp")
 target_end()
 
 target("bench_import")
@@ -255,11 +357,44 @@ for _, name in ipairs({"test_logger", "test_plugin_manager", "test_launcher", "t
     target_end()
 end
 
+target("test_launcher_standalone")
+    set_kind("binary")
+    add_files("libs/launcher/tests/launcher_tests.cpp")
+    set_rundir("$(projectdir)")
+    add_tests("default", {run_timeout = 120000})
+target_end()
+
+target("test_cli_diagnostics")
+    set_kind("binary")
+    stacktrace_symbols()
+    add_packages("cpptrace")
+    add_files("src/cli/main.cpp", "src/cli/commands.cpp", "src/util/stacktrace.cpp",
+              "tests/cpp/cli_throw_fixture.cpp")
+target_end()
+
+target("test_stacktrace")
+    set_kind("binary")
+    add_defines("KFORGE_TEST_TRACE_FAILURE")
+    stacktrace_symbols()
+    add_files("tests/cpp/test_stacktrace.cpp", "src/util/stacktrace.cpp")
+    add_packages("cpptrace")
+    register_test()
+target_end()
+
 target("test_task_service")
+    add_files("src/util/stacktrace.cpp")
+    add_packages("cpptrace")
     set_kind("binary")
     add_files("tests/cpp/test_task_service.cpp")
     add_files("src/plugin/task_service.cpp", "src/plugin/plugin_manager.cpp")
     add_files("src/util/config_store.cpp")
+    register_test()
+target_end()
+
+target("test_graphics_core")
+    set_kind("binary")
+    add_files("tests/cpp/test_graphics_core.cpp", "src/core/graphics/**.cpp")
+    add_files("src/core/io/sexpr/ast/sexpr_ast.cpp", "src/core/io/sexpr/token/tokenizer.cpp")
     register_test()
 target_end()
 
@@ -275,6 +410,7 @@ target_end()
 
 target("test_service_startup")
     set_kind("binary")
+    add_defines('KFORGE_TEST_PROJECT_ROOT="' .. string.gsub(os.projectdir(), "\\", "/") .. '"')
     add_files("tests/cpp/test_service_startup.cpp")
     storage_test_sources()
     register_test()
@@ -286,9 +422,11 @@ target("test_data_integrity")
     add_files("tests/cpp/test_config_store.cpp", "tests/cpp/test_text_util.cpp", "tests/cpp/test_library_workflows.cpp")
     add_files("tests/cpp/test_import_contract.cpp")
     add_files("tests/cpp/test_symbol_inheritance.cpp")
+    add_files("tests/cpp/test_graphics_service.cpp", "src/core/graphics/**.cpp",
+              "src/interface/service/graphics/service.cpp")
     add_files("tests/cpp/test_public_queries.cpp", "tests/cpp/test_library_manifest.cpp", "src/interface/service/correspondence/service.cpp")
-    add_files("src/interface/service/library/binding.cpp", "src/interface/service/classification/service.cpp")
-    add_files("src/interface/service/library/footprint_resolver.cpp")
+    add_files("src/interface/service/library/binding.cpp", "src/interface/service/classification/*.cpp")
+    add_files("src/interface/service/library/footprint_resolver.cpp", "src/interface/api/symbol_page.cpp")
     add_files("src/interface/service/editing/export.cpp", "src/interface/service/editing/paste.cpp")
     add_files("src/interface/service/editing/move.cpp")
     add_files("tests/cpp/test_editing_commands.cpp")
@@ -304,9 +442,12 @@ if is_plat("linux", "mingw") then
         set_kind("binary")
         add_files("tests/cpp/test_matching_regex_raii.cpp", "src/classifier/matching_regex.cpp")
         add_rules("pcre2.locked")
-        add_ldflags("-Wl,--wrap=pcre2_compile_context_create_8", "-Wl,--wrap=pcre2_compile_context_free_8")
+        add_ldflags("-Wl,--wrap=pcre2_compile_context_create_8", "-Wl,--wrap=pcre2_compile_context_free_8",
+                    "-Wl,--wrap=pcre2_match_context_create_8",
+                    "-Wl,--wrap=pcre2_match_data_create_from_pattern_8", "-Wl,--wrap=pcre2_match_data_free_8")
         register_test()
     target_end()
 end
 
 includes("packaging/xpack.lua")
+includes("packaging/release.lua")

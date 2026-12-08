@@ -1,0 +1,84 @@
+/* ---- LCSC staged import (dedicated dialog) ---- */
+.lcsc-device {
+  border: 1px solid var(--sep);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--card);
+  font-size: 12.5px;
+}
+.lcsc-meta { display: block; font-size: 11px; color: var(--text2); font-family: var(--mono); }
+.lcsc-warning { font-size: 11.5px; color: var(--orange); margin: 6px 0 0 0; }
+.lcsc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--sep);
+  border-radius: 7px;
+  padding: 6px;
+}
+.lcsc-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+/* 候选行在 .form-group 里：通用 label 规则（display:block、font-weight:600、
+   margin-bottom:6px 的优先级 0,1,1 高于单个类）会盖掉上面的 flex，computed
+   display 变成 block，行被拆成「整行宽的 radio + 换行名称」。这里用更高优先级
+   把它们复位成 flex，恢复 radio 与名称首行左右并排。 */
+.form-group .lcsc-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 0;
+  font-weight: 400;
+}
+/* radio 固定尺寸、不拉伸、不吃输入框内边距 */
+.form-group .lcsc-option input[type="radio"] {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+/* 名称与元信息占满剩余宽度：长名称换行，不把行撑出横向滚动条 */
+.form-group .lcsc-option .lcsc-option-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lcsc-option:hover { background: var(--accent-soft); }
+.lcsc-option.disabled { cursor: not-allowed; opacity: .6; }
+/* 选中要看得出来：用主题里真实存在的 --accent-soft，不再依赖未定义变量 */
+.lcsc-option.selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.lcsc-option.selected .lcsc-option-name { font-weight: 700; }
+.lcsc-option-name { font-weight: 600; }
+.lcsc-reason { font-size: 11px; color: var(--text2); }
+.lcsc-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border: 1px solid var(--sep);
+  border-radius: 4px;
+  font-size: var(--fs-xs);
+  color: var(--text2);
+}
+.lcsc-summary {
+  border: 1px solid var(--sep);
+  border-radius: 7px;
+  padding: 8px 10px;
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.8;
+  background: var(--bg);
+}

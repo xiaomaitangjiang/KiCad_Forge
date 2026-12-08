@@ -24,6 +24,7 @@ class DiskImageTests(unittest.TestCase):
         contents = self.source / "KiCad Forge.app/Contents"
         (contents / "MacOS").mkdir(parents=True)
         (contents / "MacOS/KiCad_Forge").write_bytes(b"native executable")
+        (contents / "MacOS/kiforge-cli").write_bytes(b"native CLI")
         with (contents / "Info.plist").open("wb") as stream:
             plistlib.dump({"CFBundleIdentifier": "com.kicadforge.desktop", "CFBundleExecutable": "KiCad_Forge",
                           "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.1.0"}, stream)

@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { createSlotHost, PluginContributionIcon, SlotOutlet } from '../../src/plugin-host/slot-host.js'
+import { createSlotHost, PluginContributionIcon, SlotOutlet } from '../../src/plugin-host/slot-host.ts'
 
 function createHost() {
   const host = createSlotHost({

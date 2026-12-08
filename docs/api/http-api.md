@@ -4,7 +4,7 @@ Base URL: `http://127.0.0.1:{port}/api`
 
 导入的状态、提交/取消、幂等和界面验收规则见 [功能规格索引](../specs/README.md)。其中现状与拟定功能分开记录；规格不代表新增 HTTP 路由。
 
-所有请求体和响应均为 `application/json`。GET 参数放 query string，POST 参数放 body。
+JSON 接口使用 `application/json`，事件流使用 `text/event-stream`。GET 参数放 query string，POST 参数放 body。
 
 ---
 
@@ -12,17 +12,38 @@ Base URL: `http://127.0.0.1:{port}/api`
 
 ### GET /api/status
 
-后端心跳 + 库统计。前端每 1 秒递归 `fetch` 保持心跳。
+后端心跳与库统计。成功统计带上 `(instance_id, data_revision)`。后端繁忙时返回
+`{"ok":true,"busy":true}`，客户端保留上次有效的统计。前端每秒发送一次 `/api/status` 心跳，
+macOS 和 Linux 的外部浏览器会话验收通过后再切换续期方式。事件流连接或数据变更也会触发统计对账，
+遇到忙态或瞬时失败时执行有界退避重试。
 
 ```
 发送: GET /api/status
-返回: { "ok": true, "symbols": 22776, "footprints": 1952 }
+返回: { "ok": true, "symbols": 22776, "footprints": 1952, "instance_id": "…", "data_revision": 17 }
 ```
+
+### GET /api/events
+
+本机 SSE 事件流。事件 ID 格式为 `<instance_id>:<seq>`，序号在宿主进程内递增。
+首次连接和重连后均应调用现有 GET 接口对账。服务器只发送订阅之后的更新，客户端可通过
+`instance_id` 识别宿主重启。
+
+| 事件 | JSON 载荷 | 对账方式 |
+| --- | --- | --- |
+| `task.updated` | `task_id`、`state`、`phase`、`cancelable`、`revision` | 终态须从 `GET /api/tasks/{id}` 拉取完整 `result` |
+| `import.progress` | `importing`、`phase`、`completed`、`total` | `GET /api/import-status` |
+| `data.changed` | `instance_id`、`data_revision` | 刷新统计、库列表以及落后的分页快照 |
+
+同源标签通过 `SharedWorker` 共用连接。服务端最多接受 4 条事件流，超额请求返回 HTTP 503。
+流空闲时每 10 秒发送注释保活。服务端合并未发送的进度和数据版本通知，队列满时关闭慢订阅，
+客户端重连后用 GET 对账。活跃 SSE 连接存在期间宿主保持运行；最后一条连接关闭后，若未在宽限
+超时期（默认 120 秒，可通过 `--heartbeat-timeout-ms` 调整）内收到新的 SSE 订阅或
+`/api/status` 心跳，宿主将自动安全退出。推送断开期间，活跃任务和导入进度回退至轮询，重连后停止。
 
 ### GET /api/import-status
 
-导入进度。前端在上一次请求结束后等待 2 秒再请求；只有有效响应中的
-`importing` 明确为 `false` 时触发数据刷新。关闭弹窗不取消后台导入。
+导入进度快照。前端连接事件流后读取快照，断线时在上一次请求结束 2 秒后轮询。
+有效快照或事件中的 `importing` 明确为 `false` 时触发数据刷新。关闭弹窗不取消后台导入。
 
 ```
 发送: GET /api/import-status
@@ -120,6 +141,51 @@ UUID 是否非空或来源键是否非空。
 封装不可用时（`not_found`/`stale`/`ambiguous`/`check_failed`），`model_status` 不会是 `available`：
 3D 状态建立在封装本身可用的前提上。DB 读失败返回 `500` + `{"error": "..."}`，
 不会退化成空数组。
+
+### GET /api/symbols?format=page
+
+分页模式返回对象，按 `name, id` 排序。省略 `format` 仍使用原有数组接口。
+
+| 参数 | 默认值 | 行为 |
+| --- | --- | --- |
+| `q` / `library` | 空 | 沿用数组接口的搜索及符号子库筛选 |
+| `component_library_id` / `type_id` | 空 | 按元件库包 UUID 和已登记类型 ID 与其他条件取交集 |
+| `issue_only` | `0` | 为真时只保留封装或 3D 模型不可用的符号，按请求检查磁盘 |
+| `limit` / `offset` | `100` / `0` | `limit` 为 1–500，`offset` 为非负整数。超出结果集时页为空，`total` 仍为真实结果数 |
+| `include_facets` | `0` | 为真时返回统计。工作区分母按 `q + library + component_library_id`，`type_counts` 按 `q + library`，`workspace_type_counts` 按 `q + library + component_library_id` |
+| `locate_id` | 空 | 返回当前筛选下从 0 开始的 `located_index`，并将偏移对齐到目标所在页。目标不可见或未提供时索引为 `null`，保留请求偏移 |
+| `fields=ids` | 省略，返回行摘要 | 返回相同次序的 `ids` 字段。未启用 `issue_only` 时跳过封装和模型检查 |
+
+布尔参数接受 `0` / `1` 和 `false` / `true`。非法分页参数返回 HTTP 400。
+
+```json
+{
+  "items": [],
+  "total": 0,
+  "limit": 100,
+  "offset": 0,
+  "located_index": null,
+  "instance_id": "32-character-process-id",
+  "data_revision": 42,
+  "facets": {"workspace_total": 0, "type_counts": [], "workspace_type_counts": []}
+}
+```
+
+`instance_id` 每次宿主进程启动重新生成。`data_revision` 随已提交的库数据更改推进。客户端只合并同查询、同宿主实例及同版本的页。启用 `issue_only` 时再比较 `result_signature`，它标识完整、有序的问题符号 UUID 集合，外部删补文件也可能使它变化。`facets` 仅在请求聚合时返回。
+
+### POST /api/symbols/verify-selection
+
+用分页接口的相同条件核验当前选择和锚点。请求示例为
+
+```json
+{
+  "query": {"q": "STM32", "component_library_id": "package-id", "issue_only": false},
+  "ids": ["symbol-a", "symbol-b"],
+  "anchor_id": "symbol-a"
+}
+```
+
+`query` 可包含 `q`、`library`、`component_library_id`、`type_id` 和布尔类型的 `issue_only`。每批最多 500 个非空 ID，非法请求返回 HTTP 400。响应包含按查询排序的 `matched_ids`、其中处于锁定库的 `locked_ids`、`anchor_index`（锚点不可见或未提供时为 `null`）、`instance_id`、`data_revision`，以及问题筛选下的 `result_signature`。端点为只读。
 
 ### GET /api/symbols/{id}
 
@@ -533,6 +599,8 @@ UUID 是否非空或来源键是否非空。
 只读回放已提交导入：`{ "ok": true, "operation_id": "...", "result": { ... } }`；
 不存在 404 `operation_not_found`，绝不创建记录。
 
+首方 LCSC 任务可以在 `args.expected_target` 附上用户确认时的包快照。该对象包含 `name`、`symbol_path`、`footprint_path` 和布尔字段 `enabled`、`locked`、`protected`。宿主在解析目标身份和检查幂等成功记录之后，对新意图执行转换前预检。目标、子库或复用封装校验失败时，任务以 `failed` 结束，`result` 包含 `ok:false`、`code`、`error` 和 `current_target`。已提交结果包含 `instance_id` 和该次提交的 `data_revision`，历史记录保留原值。
+
 ### GET /api/plugin-diagnostics
 
 返回宿主发现阶段的诊断数组：`[{ "code": "...", "plugin_id": "...", "message": "..." }]`。
@@ -654,6 +722,10 @@ UUID 是否非空或来源键是否非空。
 
 ### POST /api/classify
 
+请求体可为空，或提供 `component_library_id`、`library_id`。省略两者时处理全库。
+两个 ID 同时提供时，符号子库必须属于指定元件库包。空字符串、未知 ID、错误类型及归属冲突返回错误。
+数据库预览和规则应用接受相同范围。样本预览只接受样本与可选草稿。
+
 使用已保存的元件类型匹配配置执行批量应用。只补齐空类型 / 字面 `Unknown`；已有内置、
 自定义及未登记历史类型身份均保留。此兼容入口不要求 `expected_revision`，与下文
 `/api/component-type-matching/apply` 使用同一应用服务。
@@ -705,20 +777,12 @@ UUID 是否非空或来源键是否非空。
 
 ## 8. 规则 / 类型管理
 
-### GET /api/rules
-
-```
-发送: GET /api/rules
-返回: [{ "name": "Resistors", "target": "Resistor", "confidence": 100 }]
-```
-
-该接口保留既有推荐库规则展示。下面的元件类型匹配接口管理实际类型判定配置。
-
 ### GET /api/component-type-matching
 
 配置作用域固定为 `global`，所有库共用；读取不会重新加载文件或触发分类。正式启动顺序是
 类型注册表 → 匹配配置加载 → 导入管理器 → API。匹配配置路径在启动时确定为数据目录下
-`config/component_type_matching.json`，API 注册时保存该路径副本。
+`config/component_type_matching.json`。仅用户文件缺失时读取资源目录中的同名分发种子，
+首次保存才创建用户文件。API 注册时保存两条路径的副本。
 
 ```json
 {
@@ -762,9 +826,10 @@ UUID 是否非空或来源键是否非空。
 `id/enabled/field/key/type_id`。两张表的 `id` 全局唯一；exception 的 `field + key` 组合唯一，
 `key` 非空。`type_id` 必须登记为元件类型，禁用条目同样进行结构、类型引用及正则编译校验。
 
-四个匹配来源字段均使用原文、不 trim：`name` 是名称，`value` 是值，`model` 是型号 MPN，
-`reference` 是实际 Reference 属性。`model` 与 3D 模型无关。缺失的 Reference 与显式空串不同：
-缺失不参与该字段匹配，显式 `"reference":""` 可以命中 `^$`；不按名称或 `reference_prefix`
+六个匹配来源字段均使用原文、不 trim：`name` 是名称，`value` 是值，`model` 是型号 MPN，
+`reference` 是实际 Reference 属性，`description` 是描述，`keywords` 是关键字 `ki_keywords`。
+`model` 与 3D 模型无关。缺失的 Reference / Keywords 与显式空串不同：
+缺失不参与该字段匹配，显式 `"reference":""` 或 `"keywords":""` 可以命中 `^$`；不按名称或 `reference_prefix`
 补造来源。精确特例先于正则、区分大小写；正则采用搜索语义，取命中项的最高数值 priority，
 同级最高命中给出多个类型时报告冲突。
 
@@ -814,7 +879,7 @@ UUID 是否非空或来源键是否非空。
 
 请求体只接受可选的完整草稿 `config` 和可选的 `sample`。仅按 `sample` 键是否存在选择模式：
 `{"sample":{}}` 是纯样本预览；`sample:null`、数组、非字符串字段均拒绝。样本只接受
-`name/value/model/reference` 四个可选字符串，省略与空串原样保留。
+`name/value/model/reference/description/keywords` 六个可选字符串，省略与空串原样保留。
 
 ```json
 {"sample":{"reference":"R12"}}
@@ -881,6 +946,11 @@ UUID 是否非空或来源键是否非空。
 ```
 
 ### 匹配批量报告字段
+
+报告顶层的 `instance_id` 与 `data_revision` 可与 `GET /api/status` 对账。
+部分提交使用最后一个实际写入批次的版本。零写入报告返回操作完成时确认的版本。
+`summary.revision` 仍表示本次使用的规则版本。已移出请求范围的候选计入
+`summary.out_of_scope`，对应明细的 `write_status` 为 `out_of_scope`。
 
 数据库 preview、apply 和旧 classify 共用同一 serializer。`summary` 覆盖全部行，`details`
 最多 100 条，明细上限不限制计数。上述示例的 details 只摘录一条的部分字段；实际每条返回
@@ -973,31 +1043,14 @@ source_changed/cas_skipped/deleted/rolled_back`；不要从 `reason` 文本反�
 同时存在数据库引用时 `references` 如实返回实际行数。成功删除时返回
 `"references":0,"matching_referenced":false,"reason":""`，以及被删除的 `id`。
 
-### GET /api/package-types
-
-```
-发送: GET /api/package-types
-返回: [{ "name": "QFN-32", "category": "SMD IC" }]
-```
-
-### POST /api/package-types
-
-```
-发送: { "action": "add", "name": "QFN-32", "category": "SMD IC" }
-发送: { "action": "update", "id": "custom:3c4d...", "name": "QFN-32-EP" }
-发送: { "action": "remove", "id": "custom:3c4d..." }
-返回: { "ok": true, "id": "custom:3c4d..." }
-      { "ok": false, "error": "Built-in types cannot be deleted" }
-      { "ok": false, "error": "Type is still referenced; reclassify first", "references": 2 }
-```
-
-- 与 `/api/component-types` 同一套语义（`action` / `id` / `name` / 省略与空值的区分 / `name` 不得为空 / 保存失败不报 ok），
-  差别在字段集合：`category` 仅封装类型会返回与落盘 —— `add` 省略时默认 `Other`；
-  `update` 省略或 `null` = 不改，显式空串 = 清空；序列化时 `category` 为空则省略该字段，
-  加载时缺失按空串读回（不回填 `Other`），GET 原样返回（可能是空串）
-- 封装类型删除检查 DB 封装引用，不依赖元件类型匹配配置健康状态。
-
 ---
+
+## 重复符号扫描
+
+- `POST /api/duplicate-symbols/scan` 接受与批量分类相同的范围对象。返回 `scan_id`、`instance_id`、`data_revision`、扫描符号数、待核对数和第一组结果页。客户端关闭请求可以取消扫描。
+- `GET /api/duplicate-symbols?scan_id=…&offset=…` 按分组偏移读取下一页。添加 `group=…` 时，该偏移用于读取指定组内的符号。
+- 按 `lcsc_id`、完整厂商与料号、完整符号内容提供独立的证据组。源定义不可读或继承链无法核对时返回待核对组。结果携带参与符号的 UUID 和库归属。
+- 数据库版本或参与核对的源文件变化时，旧结果返回 HTTP 409。扫描和读取结果是只读操作。
 
 ## 9. 其他
 
@@ -1072,9 +1125,7 @@ source_changed/cas_skipped/deleted/rolled_back`；不要从 `reason` 文本反�
 | `api.autoMatch()` | `POST /api/automatch` |
 | `api.settings()` | `GET /api/config` |
 | `api.saveSettings(s)` | `POST /api/config {key:val, ...}` |
-| `api.rules()` | `GET /api/rules` |
 | `api.compTypes()` | `GET /api/component-types` |
-| `api.pkgTypes()` | `GET /api/package-types` |
 | `api.manageType(url, action, name, extra)` | `POST url {action, name, ...}` |
 | `api.resetDb()` | `POST /api/db/reset` |
 | `api.pickFolder()` | `POST /api/pick-folder` |

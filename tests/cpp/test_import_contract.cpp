@@ -11,6 +11,8 @@
 #include <fstream>
 #include <future>
 #include <nlohmann/json.hpp>
+#include <spdlog/sinks/ostream_sink.h>
+#include <sstream>
 #include <thread>
 
 using namespace kforge;
@@ -186,6 +188,29 @@ TEST_CASE_FIXTURE(ImportBoundaryFixture, "U08EDGE nested sources and uppercase s
     CHECK(snapshots->size() == 2);
 }
 
+TEST_CASE_FIXTURE(ImportBoundaryFixture, "Footprint success details are trace-only and directory totals stay visible")
+{
+    std::ostringstream output;
+    test_support::RestoreDefaultLogger restore;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(output);
+    auto logger = std::make_shared<spdlog::logger>("footprint-log", sink);
+    bool detail = false;
+    SUBCASE("normal debug logging") {}
+    SUBCASE("explicit trace logging") { detail = true; }
+    logger->set_level(detail ? spdlog::level::trace : spdlog::level::debug);
+    spdlog::set_default_logger(logger);
+    const auto dir = temp.path() / "packages";
+    write(dir / "Pad.pretty" / "Pad.kicad_mod", R"((footprint "Pad" (model "Unresolved.step")))");
+    auto pipe = pipeline();
+    const auto result = pipe | services::footprints_from{dir.string()} | services::execute;
+    REQUIRE(result.ok());
+    CHECK(result.footprints == 1);
+    const auto log = output.str();
+    CHECK(log.find("FP DIR:") != std::string::npos);
+    CHECK((log.find("FP: Pad.kicad_mod") != std::string::npos) == detail);
+    CHECK((log.find("FP 3D: 1 refs") != std::string::npos) == detail);
+}
+
 TEST_CASE_FIXTURE(ImportBoundaryFixture, "U08EDGE parse failures are failures and same-mtime repair retries")
 {
     const auto root = temp.path() / "sources";
@@ -278,4 +303,151 @@ TEST_CASE_FIXTURE(ImportBoundaryFixture, "U08EDGE model scan disappearance prese
     CHECK(result.error_count >= 1);
     CHECK(result.symbols == 1);
     CHECK(result.models_3d == 0);
+}
+
+TEST_CASE("Default component library initialization handles missing KiCad, legacy locked rows, and partial UTF-8 share dirs")
+{
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "default-lib.db";
+
+    auto find_default = [](storage::Database& database) -> std::optional<storage::ComponentLibraryRepository::ComponentLibrary>
+    {
+        auto session = database.session();
+        auto libs = storage::ComponentLibraryRepository(session).find_all();
+        REQUIRE(libs.has_value());
+        for (const auto& lib : *libs)
+        {
+            if (lib.id == "default")
+                return lib;
+        }
+        return std::nullopt;
+    };
+
+    SUBCASE("fresh DB without KiCad keeps default library unlocked and editable")
+    {
+        auto opened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(opened.has_value());
+        auto def = find_default(**opened);
+        REQUIRE(def.has_value());
+        CHECK(def->symbol_path.empty());
+        CHECK(def->footprint_path.empty());
+        CHECK(def->model_3d_path.empty());
+        CHECK_FALSE(def->locked);
+        CHECK_FALSE(def->is_protected);
+    }
+
+    SUBCASE("reopening legacy DB with empty locked default row unlocks it")
+    {
+        {
+            auto opened = storage::Database::open(db_path, std::string(""));
+            REQUIRE(opened.has_value());
+            REQUIRE((*opened)->execute(
+                "UPDATE component_libraries SET locked=1, protected=1 WHERE id='default'").has_value());
+        }
+        auto reopened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(reopened.has_value());
+        auto def = find_default(**reopened);
+        REQUIRE(def.has_value());
+        CHECK_FALSE(def->locked);
+        CHECK_FALSE(def->is_protected);
+    }
+
+    SUBCASE("reopening DB with custom non-empty default paths preserves paths and lock flags")
+    {
+        const std::string custom_sym = (temp.path() / "custom_sym").string();
+        {
+            auto opened = storage::Database::open(db_path, std::string(""));
+            REQUIRE(opened.has_value());
+            auto def = find_default(**opened);
+            REQUIRE(def.has_value());
+            def->symbol_path = custom_sym;
+            def->locked = true;
+            def->is_protected = false;
+            auto session = (*opened)->session();
+            storage::ComponentLibraryRepository repo(session);
+            REQUIRE(repo.update(*def).has_value());
+        }
+        auto reopened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(reopened.has_value());
+        auto def = find_default(**reopened);
+        REQUIRE(def.has_value());
+        CHECK(def->symbol_path == custom_sym);
+        CHECK(def->locked);
+        CHECK_FALSE(def->is_protected);
+    }
+
+    SUBCASE("reopening empty unlocked default with valid KiCad populates paths, locks, and preserves enabled=0")
+    {
+        const auto share = temp.path() / "KiCad" / "share" / "kicad";
+        fs::create_directories(share / "symbols");
+        {
+            auto opened = storage::Database::open(db_path, std::string(""));
+            REQUIRE(opened.has_value());
+            REQUIRE((*opened)->execute("UPDATE component_libraries SET enabled=0 WHERE id='default'").has_value());
+        }
+        const auto share_u8 = share.generic_u8string();
+        const std::string share_utf8(reinterpret_cast<const char*>(share_u8.data()), share_u8.size());
+        auto reopened = storage::Database::open(db_path, share_utf8);
+        REQUIRE(reopened.has_value());
+        auto def = find_default(**reopened);
+        REQUIRE(def.has_value());
+        CHECK_FALSE(def->symbol_path.empty());
+        CHECK(def->footprint_path.empty());
+        CHECK(def->model_3d_path.empty());
+        CHECK_FALSE(def->enabled);
+        CHECK(def->locked);
+        CHECK(def->is_protected);
+    }
+
+    SUBCASE("Chinese UTF-8 share path without 3dmodels imports cleanly via ImportOrchestrator")
+    {
+        const auto share = temp.path() / fs::path(u8"中文KiCad") / "share" / "kicad";
+        const auto sym_dir = share / "symbols";
+        const auto fp_dir = share / "footprints" / "Pkg.pretty";
+        fs::create_directories(sym_dir);
+        fs::create_directories(fp_dir);
+        {
+            std::ofstream out(sym_dir / "Device.kicad_sym");
+            out << boundary_symbol;
+            REQUIRE(out.good());
+        }
+        {
+            std::ofstream out(fp_dir / "Pad.kicad_mod");
+            out << "(footprint \"Pad\")";
+            REQUIRE(out.good());
+        }
+
+        const auto share_u8 = share.generic_u8string();
+        const std::string share_utf8(reinterpret_cast<const char*>(share_u8.data()), share_u8.size());
+        auto opened = storage::Database::open(db_path, share_utf8);
+        REQUIRE(opened.has_value());
+        auto def = find_default(**opened);
+        REQUIRE(def.has_value());
+        CHECK(def->symbol_path == share_utf8 + "/symbols");
+        CHECK(def->footprint_path == share_utf8 + "/footprints");
+        CHECK(def->model_3d_path.empty());
+        CHECK(def->locked);
+        CHECK(def->is_protected);
+
+        const auto matching_cfg = temp.path() / "matching.json";
+        {
+            std::ofstream out(matching_cfg);
+            out << R"({"schema_version":1,"revision":0,"rules":[],"exceptions":[]})";
+            REQUIRE(out.good());
+        }
+        classifier::TypeMatchingStore matching;
+        REQUIRE(matching.load(matching_cfg.string()).has_value());
+        api::ImportOrchestrator orchestrator(**opened, nullptr, &matching);
+        const auto res = orchestrator.run_now();
+        CHECK(res.ok());
+        CHECK(res.symbols == 1);
+        CHECK(res.footprints == 1);
+
+        auto session = (*opened)->session();
+        auto libs = storage::LibraryRepository(session).find_all();
+        REQUIRE(libs.has_value());
+        REQUIRE(libs->size() == 1);
+        CHECK(libs->front().source_key == storage::existing_source_key(sym_dir / "Device.kicad_sym"));
+        CHECK_FALSE(libs->front().source_key.empty());
+    }
 }

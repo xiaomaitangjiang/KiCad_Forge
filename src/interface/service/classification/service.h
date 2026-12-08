@@ -8,9 +8,8 @@
 #include <vector>
 
 #include "util/error.h"
-#include "classifier/rule.h"
 #include "classifier/type_matching.h"
-#include "core/model/symbol.h"
+#include "core/repo/repositories.h"
 
 namespace kforge::storage { class Database; }
 
@@ -42,8 +41,9 @@ public:
         Unchanged,      // Matched 但候选等于原值：不需要写
         NotAttempted,   // apply 里待写候选：本批未开始，或前批失败后没轮到
         Updated,        // 已提交批中确实写入了类型
-        SourceChanged,  // 已提交批中发现四个来源字段变化，跳过
+        SourceChanged,  // 已提交批中发现六个来源字段变化，跳过
         CasSkipped,     // 已提交批中原类型已被并发改写，CAS 没写
+        OutOfScope,
         Deleted,        // 已提交批中行已不存在，跳过
         RolledBack,     // 当前批失败：本批候选未提交
     };
@@ -51,11 +51,9 @@ public:
 
     struct Result {
         std::string symbol_name;
-        std::string target_library;   // 推荐库（兼容展示，不参与类型判定）
         std::string type_id;          // 类型身份
         std::string type_name;        // 展示名
-        int confidence = 0;
-        // ---- U04-B1：来源与决策数据（旧字段全部保留） ----
+        // ---- U04-B1：来源与决策数据 ----
         std::string symbol_id;
         /// 匹配状态名：matched/unmatched/conflict/input_too_long/
         /// evaluation_limit/evaluation_error；已知身份受保护时是 "protected"
@@ -67,7 +65,7 @@ public:
         // ---- U04-B1 返工：同一次仓储读快照产生的事实（B2 直接消费） ----
         /// 仓储读到的原值；SQL NULL 与空串在现有仓储里都读成空串（不区分）
         std::string raw_type_id;
-        /// 四个真实来源字段（缺失与显式空串是两回事，空白不 trim，model 是 MPN）
+        /// 六个真实来源字段（缺失与显式空串是两回事，空白不 trim，model 是 MPN）
         classifier::MatchSample sample;
         /// 只有 eligible 且实际 Matched 时非空；protected 行不伪造候选
         std::string candidate_type_id;
@@ -80,6 +78,7 @@ public:
     };
 
     struct Summary {
+        std::int64_t data_revision = 0;
         int total = 0;          // 读取的全部行
         int matched = 0;        // eligible 的配置候选数（decision == Matched）
         int type_updated = 0;   // 只计已提交的类型更新
@@ -92,11 +91,12 @@ public:
         int input_too_long = 0;
         int evaluation_limited = 0;
         int evaluation_errors = 0;
-        int source_changed = 0;   // 已提交批中四个来源字段被并发改过 → 跳过
+        int source_changed = 0;   // 已提交批中六个来源字段被并发改过 → 跳过
         int cas_skipped = 0;      // 已提交批中原类型已被并发改写 / 值未变 → 跳过
         // ---- U04-B1 返工：写计划与真实写过程的计数 ----
         int would_update = 0;     // 计划事实：eligible + Matched + 候选 != 原值
         int unchanged = 0;        // 计划事实：Matched 但候选等于原值，不需要写
+        int out_of_scope = 0;
         int deleted = 0;          // 只计已提交批中行已不存在的候选
         int rolled_back = 0;      // 当前失败批里已 begin 的候选数（本批未提交）
         int not_attempted = 0;    // 没成功开启的当前批 + 后续未开始的候选
@@ -112,13 +112,15 @@ public:
     /// 计算结束；draft 只替换求值快照，不替代健康判定。detail_limit 只限制 results
     /// 明细条数，计数始终覆盖全部行。所有明细的 write_status 都是 ReadOnly。
     util::Result<Summary> preview_all(std::shared_ptr<const classifier::MatchingSnapshot> draft = {},
-                                      std::size_t detail_limit = 100);
+                                      std::size_t detail_limit = 100,
+                                      const storage::SymbolScope& scope = {});
 
     /// 执行写回：只使用业务健康领取到的已保存快照。expected_revision 给了就必须与
     /// 该 lease 的 revision 一致，否则在任何写入之前失败。每 500 条一个短事务，
     /// COMMIT 成功才发布该批的计数与明细状态；当前批失败时以 ApplyReport::error
     /// 返回错误，summary 保留此前已提交的计数。
-    util::Result<ApplyReport> apply_all(std::optional<std::uint64_t> expected_revision = {});
+    util::Result<ApplyReport> apply_all(std::optional<std::uint64_t> expected_revision = {},
+                                        const storage::SymbolScope& scope = {});
 
     /// Classify all symbols in the database using the saved matching config.
     /// 写回只更新 component_type 一列（带原值比较），已有类型原样保留。

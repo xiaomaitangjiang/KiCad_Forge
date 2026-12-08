@@ -3,7 +3,6 @@
 #include "../src/core/io/parser/symbol_lib_parser.h"
 #include "../src/core/io/sexpr/token/tokenizer.h"
 #include "../src/core/io/sexpr/dom/dom_builder.h"
-#include "../src/classifier/rule_engine.h"
 #include "../src/classifier/type_matching.h"
 #include "../src/core/db/database.h"
 #include "../src/core/repo/repositories.h"
@@ -396,22 +395,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- Phase 6: Classification (guess_type_from_name) ----
+    // ---- Phase 6: DB insert (temp file SQLite) ----
     if (sym_count > 0) {
-        printf("\n--- Phase 6: Classification ---\n");
-        auto result = parser::SymbolLibParser::parse(test_file);
-        if (result) {
-            Timer t;
-            for (auto& s : result->items) {
-                classifier::guess_type_from_name(s.name());
-            }
-            printf("  %d classifications: %.1f ms\n", sym_count, t.ms());
-        }
-    }
-
-    // ---- Phase 7: DB insert (temp file SQLite) ----
-    if (sym_count > 0) {
-        printf("\n--- Phase 7: DB insert ---\n");
+        printf("\n--- Phase 6: DB insert ---\n");
         auto tmp_path = fs::temp_directory_path() / "kforge_bench.db";
         std::error_code ec;
         fs::remove(tmp_path, ec);
@@ -453,11 +439,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- Phase 8: LibraryService full import pipeline ----
+    // ---- Phase 7: LibraryService full import pipeline ----
     // 隔离：本次运行专用的 TempDirectory + 独立 DB 文件 + 显式空规则局部 matcher，
     // 不再共享固定的 kforge_bench2.db 名称。基准仍然读取本机 KiCad 源库。
     if (sym_count > 0) {
-        printf("\n--- Phase 8: LibraryService::import_symbol_library ---\n");
+        printf("\n--- Phase 7: LibraryService::import_symbol_library ---\n");
         test_support::TempDirectory temp;
         const auto config_path = temp.path() / "matching.json";
         const auto db_path = temp.path() / "bench_import.db";
@@ -478,9 +464,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- Phase 9: Bulk file scan (largest files) ----
+    // ---- Phase 8: Bulk file scan (largest files) ----
     {
-        printf("\n--- Phase 9: Scan directory ---\n");
+        printf("\n--- Phase 8: Scan directory ---\n");
         fs::path dir = test_file.parent_path();
         Timer t;
         int file_count = 0;

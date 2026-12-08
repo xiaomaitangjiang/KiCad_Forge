@@ -208,6 +208,46 @@ void remove_quietly(const fs::path& path)
     fs::remove(path, ec);
 }
 
+enum class Probe { Missing, Ok, Unreadable };
+
+Probe probe_file(const fs::path& path, std::string& out)
+{
+    std::error_code ec;
+    const auto entry = fs::symlink_status(path, ec);
+    if (entry.type() == fs::file_type::not_found) return Probe::Missing;
+    if (ec || !fs::is_regular_file(path, ec) || ec || !read_file(path, out))
+        return Probe::Unreadable;
+    return Probe::Ok;
+}
+
+std::string cleanup_artifact(const fs::path& path)
+{
+    std::error_code ec;
+    const auto entry = fs::symlink_status(path, ec);
+    if (entry.type() == fs::file_type::not_found) return {};
+    if (ec) return "cannot inspect " + path.string() + ": " + ec.message();
+    if (!fs::is_regular_file(entry)) return "not a temporary file: " + path.string();
+    fs::remove(path, ec);
+    return ec ? "cannot remove " + path.string() + ": " + ec.message() : std::string{};
+}
+
+std::string clear_mutation(storage::DbSession& session, const std::string& id, const std::string& state)
+{
+    auto* db = session.handle();
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "DELETE FROM file_mutations WHERE id=?1 AND state=?2",
+                           -1, &stmt, nullptr) != SQLITE_OK)
+        return sqlite3_errmsg(db);
+    const bool bound = sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                       sqlite3_bind_text(stmt, 2, state.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK;
+    const int rc = bound ? sqlite3_step(stmt) : SQLITE_ERROR;
+    std::string error;
+    if (rc != SQLITE_DONE) error = sqlite3_errmsg(db);
+    else if (sqlite3_changes(db) != 1) error = "mutation state changed during finalization";
+    sqlite3_finalize(stmt);
+    return error;
+}
+
 /// 候选文件的结构自检：括号深度不能变负、收尾必须归零（跳过字符串与转义）。
 /// 只对 KiCad S-expression 文件生效 —— 写坏源文件比写不进去严重得多。
 bool structurally_sane(const fs::path& path, const std::string& text)
@@ -775,91 +815,126 @@ util::Result<void> SourceMutationService::apply(
     // ---- 6. 业务事务 + applied，同一事务提交；失败则回滚 DB 并还原文件 ----
     auto restore_files = [&]
     {
+        bool restored = true;
         for (auto* file : replaced)
         {
+            std::error_code ec;
             if (file->existed)
             {
-                std::error_code ec;
                 fs::copy_file(file->backup, file->path, fs::copy_options::overwrite_existing, ec);
-                if (ec)
-                    kforge::util::log_error{}("Restore failed for {}: {}", file->path.string(),
-                                              ec.message());
             }
             else
             {
-                remove_quietly(file->path);
+                fs::remove(file->path, ec);
+            }
+            if (ec)
+            {
+                restored = false;
+                kforge::util::log_error{}("Restore failed for {}: {}", file->path.string(), ec.message());
             }
         }
+        return restored;
     };
-    // 用调用方已有的 session —— 同一线程不能再开第二个（不可重入）
-    auto drop_log = [&](storage::DbSession& session)
+    auto finish_rollback = [&](storage::DbSession& session)
     {
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(session.handle(), "DELETE FROM file_mutations WHERE id = ?1", -1,
-                               &stmt, nullptr) == SQLITE_OK)
+        if (!restore_files()) return;  // Keep the prepared journal and backups for startup recovery.
+        std::string failure;
+        for (const auto& file : planned)
         {
-            sqlite3_bind_text(stmt, 1, operation.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
+            failure = cleanup_artifact(file.temp);
+            if (failure.empty()) failure = cleanup_artifact(file.backup);
+            if (!failure.empty()) break;
         }
-    };
-    auto drop_log_short = [&]
-    {
-        auto session = db_->session();
-        drop_log(session);
+        if (failure.empty()) failure = clear_mutation(session, operation, "prepared");
+        if (!failure.empty())
+            kforge::util::log_warn{}("Source mutation {} rollback finalization pending: {}", operation, failure);
     };
 
     if (!error.empty())
     {
-        restore_files();
-        drop_log_short();
-        cleanup_temp_backups();
+        auto session = db_->session();
+        finish_rollback(session);
         unlock();
         return std::unexpected(util::Error::make<Kind::IoError>(error));
     }
 
     {
         auto session = db_->session();
+        const auto previous_revision = db_->data_version();
         if (auto begun = session.begin(); !begun)
         {
-            restore_files();
-            drop_log(session);
-            cleanup_temp_backups();
+            finish_rollback(session);
             unlock();
             return std::unexpected(begun.error());
         }
         if (auto done = business(session); !done)
         {
             (void) session.rollback();  // 先撤业务写入，再在自动提交下清日志
-            restore_files();
-            drop_log(session);
-            cleanup_temp_backups();
+            finish_rollback(session);
             unlock();
             return std::unexpected(done.error());
         }
+        auto* db = session.handle();
         sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(session.handle(),
-                               "UPDATE file_mutations SET state='applied' WHERE id=?1", -1, &stmt,
-                               nullptr) == SQLITE_OK)
+        const bool marked = sqlite3_prepare_v2(db,
+            "UPDATE file_mutations SET state='applied' WHERE id=?1 AND state='prepared'",
+            -1, &stmt, nullptr) == SQLITE_OK &&
+            sqlite3_bind_text(stmt, 1, operation.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1;
+        const auto failure = marked ? std::string{} : sqlite3_errmsg(db);
+        sqlite3_finalize(stmt);
+        if (!marked)
         {
-            sqlite3_bind_text(stmt, 1, operation.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
+            (void) session.rollback();
+            finish_rollback(session);
+            unlock();
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Cannot mark source mutation applied: " + failure));
         }
         if (auto committed = session.commit(); !committed)
         {
             (void) session.rollback();
-            restore_files();
-            drop_log(session);
-            cleanup_temp_backups();
+            finish_rollback(session);
             unlock();
             return std::unexpected(committed.error());
         }
+        if (db_->data_version() == previous_revision &&
+            std::ranges::any_of(planned, [](const PlannedFile& file)
+            {
+                return file.old_digest != file.new_digest;
+            }))
+            db_->bump_data_version();
     }
 
-    cleanup_temp_backups();
-    // 数据变了：让按版本失效的缓存（绑定索引等）跟着刷新
-    db_->bump_data_version();
+    // Business data is committed; finalization can be retried from the journal.
+    for (const auto& file : planned)
+    {
+        std::string current;
+        const auto state = probe_file(file.path, current);
+        const bool verified = file.remove ? state == Probe::Missing
+            : state == Probe::Ok && content_digest(current) == file.new_digest;
+        if (!verified)
+        {
+            error = "cannot verify committed source " + file.path.string();
+            break;
+        }
+    }
+    if (error.empty())
+    {
+        for (const auto& file : planned)
+        {
+            error = cleanup_artifact(file.temp);
+            if (error.empty()) error = cleanup_artifact(file.backup);
+            if (!error.empty()) break;
+        }
+    }
+    if (error.empty())
+    {
+        auto session = db_->session();
+        error = clear_mutation(session, operation, "applied");
+    }
+    if (!error.empty())
+        kforge::util::log_warn{}("Source mutation {} committed, finalization pending: {}", operation, error);
     unlock();
     return {};
 }
@@ -937,26 +1012,6 @@ RecoveryReport SourceMutationService::recover()
             return false;
         out = it->get<bool>();
         return true;
-    };
-
-    // 读目标：区分「不存在」与「存在但读不出来」——后者同样不能动文件
-    enum class Probe
-    {
-        Missing,
-        Ok,
-        Unreadable
-    };
-    auto probe_file = [](const fs::path& path, std::string& out)
-    {
-        std::error_code ec;
-        bool exists = fs::exists(path, ec);
-        if (ec)
-            return Probe::Unreadable;
-        if (!exists)
-            return Probe::Missing;
-        if (!read_file(path, out))
-            return Probe::Unreadable;
-        return Probe::Ok;
     };
 
     struct Item
@@ -1235,36 +1290,27 @@ RecoveryReport SourceMutationService::recover()
         if (io_failed)
             continue;
 
-        for (auto& step : steps)
+        // Missing artifacts are valid on retry after partial cleanup.
+        for (const auto& item : items)
         {
-            if (row.state == "applied")
-                report.finalized++;
+            auto error = cleanup_artifact(item.temp);
+            if (error.empty()) error = cleanup_artifact(item.backup);
+            if (!error.empty())
+            {
+                conflict(row.id, error);
+                io_failed = true;
+                break;
+            }
         }
-
-        // ---- 3. 日志行删除成功才清理备份与临时文件 ----
-        sqlite3_stmt* drop = nullptr;
-        if (sqlite3_prepare_v2(session.handle(), "DELETE FROM file_mutations WHERE id = ?1", -1,
-                               &drop, nullptr) != SQLITE_OK)
+        if (io_failed)
+            continue;
+        if (const auto error = clear_mutation(session, row.id, row.state); !error.empty())
         {
-            conflict(row.id, std::string("cannot clear mutation log: ") +
-                                 sqlite3_errmsg(session.handle()));
+            conflict(row.id, "cannot clear mutation log: " + error);
             continue;
         }
-        sqlite3_bind_text(drop, 1, row.id.c_str(), -1, SQLITE_TRANSIENT);
-        bool dropped = sqlite3_step(drop) == SQLITE_DONE;
-        sqlite3_finalize(drop);
-        if (!dropped)
-        {
-            conflict(row.id, std::string("cannot clear mutation log: ") +
-                                 sqlite3_errmsg(session.handle()));
-            continue;
-        }
-
-        for (auto& item : items)
-        {
-            remove_quietly(item.backup);
-            remove_quietly(item.temp);
-        }
+        if (row.state == "applied")
+            report.finalized += static_cast<int>(items.size());
     }
 
     for (const auto& message : report.messages)

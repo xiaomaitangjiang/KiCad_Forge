@@ -105,3 +105,12 @@ export default definePlugin({
     })
   },
 })
+
+definePlugin({
+  name: 'lifecycle',
+  async apply(ctx) {
+    const release: () => void = ctx.effect(() => async () => {})
+    const cancel: () => void = ctx.on('dispose', async () => {})
+    return () => { cancel(); release() }
+  },
+})

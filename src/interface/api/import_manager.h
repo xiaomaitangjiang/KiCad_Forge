@@ -11,7 +11,7 @@
 #include "interface/api/import_orchestrator.h"
 #include "interface/service/import/pipeline.h"
 #include "util/config_store.h"
-#include "util/service_runtime.hpp"
+#include "util/error.h"
 
 namespace kforge::api {
 
@@ -34,8 +34,8 @@ public:
     ~ImportManager();
 
     // Launcher 服务接口
-    static util::Result<void> build(storage::DbService& db, util::ConfigStore& cfg);
-    static util::Result<void> destroy();
+    util::Result<void> build(storage::DbService& db, util::ConfigStore& cfg);
+    util::Result<void> destroy();
 
     // Background auto-import (app startup / after db reset) — forwards to orchestrator
     void start_async();

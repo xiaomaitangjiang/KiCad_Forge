@@ -14,7 +14,7 @@ import {
   candidateIdentity, candidateSelectable, candidateAvailable, candidateChoice,
   buildImportBody, newOperationId, formatScore, refreshOutcome,
   parseSymbolLibraries, normalizeSymbolLibraryName, validateSymbolLibraryChoice, symbolLibraryPath,
-} from '../../../plugins/lcsc_import/frontend/src/lcscImport.js'
+} from '../../../plugins/lcsc_import/frontend/src/lcscImport.ts'
 
 // ---------- 编号规范化 ----------
 test('编号规范化：纯数字补 C、大写、去首尾空白', () => {
@@ -74,27 +74,18 @@ test('guard：同一 token 被重复使用时不会互相冒充', () => {
 
 // ---------- 插件返回包装 ----------
 test('插件包装：外层失败、内层失败都算失败，具体错误优先内层', () => {
-  assert.deepEqual(pluginOutcome(null), { ok: false, error: 'Invalid plugin response' })
-  assert.equal(pluginOutcome({ ok: false, error: 'http 500' }).error, 'http 500')
-  assert.equal(pluginOutcome({ ok: false }).ok, false)
-  const inner = pluginOutcome({ ok: true, plugin_result: { ok: false, error: 'conversion failed' } })
-  assert.equal(inner.ok, false)
-  assert.equal(inner.error, 'conversion failed')
+  const failures = [
+    [null, 'Invalid plugin response'],
+    [{ ok: false, error: 'http 500' }, 'http 500'],
+    [{ ok: true, plugin_result: { ok: false, error: 'conversion failed' } }, 'conversion failed'],
+    [{ ok: false, plugin_result: { ok: false, error: 'download conversion reason' } }, 'download conversion reason'],
+    [{ ok: false }, 'Plugin request failed'],
+    [{ ok: false, plugin_result: { ok: false } }, 'Plugin request failed'],
+  ]
+  for (const [response, error] of failures) {
+    assert.deepEqual(pluginOutcome(response), { ok: false, error })
+  }
   assert.equal(pluginOutcome({ ok: true, plugin_result: { ok: true, candidates: [] } }).ok, true)
-})
-
-test('真实包装：outer ok=false + inner ok=false 时必须显示内层的具体原因', () => {
-  // routes.cpp 把插件的 {ok:false,error:"..."} 包成 {ok:false, plugin_result:{...}}，
-  // 外层没有 error 字段 —— 通用文案会把下载/转换失败的具体原因吃掉
-  const real = { ok: false, plugin_result: { ok: false, error: 'download conversion reason' } }
-  const outcome = pluginOutcome(real)
-  assert.equal(outcome.ok, false)
-  assert.equal(outcome.error, 'download conversion reason')
-  assert.notEqual(outcome.error, 'Plugin request failed')
-
-  // 外层完全没有信息时才退回通用文案
-  assert.equal(pluginOutcome({ ok: false }).error, 'Plugin request failed')
-  assert.equal(pluginOutcome({ ok: false, plugin_result: { ok: false } }).error, 'Plugin request failed')
 })
 
 test('候选清洗：null/数字/数组等损坏元素被剔除并计数，合法候选全部保留', () => {

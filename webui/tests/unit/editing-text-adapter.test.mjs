@@ -45,7 +45,7 @@ globalThis.document = {
   execCommand: (command) => command === 'insertText' || command === 'delete' || command === 'selectAll',
 }
 
-const { selectAllText, copyText } = await import('../../src/editing/text-adapter.js')
+const { selectAllText, copyText } = await import('../../src/editing/text-adapter.ts')
 
 after(() => {
   if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator)

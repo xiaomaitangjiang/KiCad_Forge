@@ -65,6 +65,7 @@ Section "KiCad Forge" Main
   SectionIn RO
   SetOutPath "$INSTDIR"
   File "${KFORGE_SOURCE}\KiCad_Forge.exe"
+  File "${KFORGE_SOURCE}\kiforge-cli.exe"
   File "${KFORGE_SOURCE}\*.dll"
   File "${KFORGE_SOURCE}\kforge-distribution.json"
   SetOutPath "$INSTDIR\runtime"
@@ -72,7 +73,8 @@ Section "KiCad Forge" Main
   SetOutPath "$INSTDIR\webui"
   File /r "${KFORGE_SOURCE}\webui\*"
   SetOutPath "$INSTDIR\config"
-  File /r "${KFORGE_SOURCE}\config\*"
+  File "${KFORGE_SOURCE}\config\component_types.json"
+  File "${KFORGE_SOURCE}\config\component_type_matching.json"
   SetOutPath "$INSTDIR\plugins"
   File /r /x __pycache__ /x *.pyc /x .git /x fetched /x staging /x node_modules "${KFORGE_SOURCE}\plugins\*"
   SetOutPath "$INSTDIR\licenses"
@@ -106,6 +108,7 @@ Section "Uninstall"
   SetOutPath "$TEMP"
   StrCpy $UninstallFailed 0
   !insertmacro RemoveInstalledFile "$INSTDIR\KiCad_Forge.exe"
+  !insertmacro RemoveInstalledFile "$INSTDIR\kiforge-cli.exe"
   ; Do not dismantle a running application if its executable is still in use.
   ${If} $UninstallFailed == 0
     !insertmacro RemoveInstalledFile "$INSTDIR\*.dll"

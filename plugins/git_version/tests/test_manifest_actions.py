@@ -24,7 +24,13 @@ class ManifestActionsTest(unittest.TestCase):
                    for action in manifest["python"]["actions"]}
         self.assertEqual(set(actions), {
             "commit", "status", "init", "history", "commit_detail",
-            "commit_file", "diff"})
+            "commit_file", "diff", "changed_items", "item_source"})
+        for action_id in ("changed_items", "item_source"):
+            action = actions[action_id]
+            self.assertEqual(action["auto_args"], ["target_library"])
+            self.assertTrue(action["cancelable"])
+            self.assertFalse(action["button"]["show"])
+            self.assertEqual(action["result_retention"], "short_read")
         for action_id in ("commit_detail", "commit_file"):
             action = actions[action_id]
             self.assertEqual(action["trigger"], "inline")

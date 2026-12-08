@@ -289,6 +289,11 @@ async function main() {
     check(identity.reactSame === true, `plugin React identity mismatch: ${JSON.stringify(identity)}`)
     check(identity.pluginReactVersion === identity.reactVersion, `react version mismatch: ${JSON.stringify(identity)}`)
 
+    const sharedSdk = await cdp.eval(`import('@kiforge/plugin-sdk').then(sdk =>
+      sdk.createSnapshotStore === window.__KF_RUNTIME__.SDK.createSnapshotStore &&
+      sdk.sidebarPanel === window.__KF_RUNTIME__.SDK.sidebarPanel)`)
+    check(sharedSdk, 'plugin SDK store factory or slot identity differs from the host')
+
     check(await cdp.eval('document.querySelectorAll("[data-testid=supply-page]").length === 1'), 'supply page missing')
     check(await cdp.eval('document.querySelectorAll("[data-testid=supply-tab]").length === 1'), 'supply tab missing')
     check(await cdp.eval('document.querySelectorAll("[data-testid=supplier-status]").length === 1'), 'supplier status missing')

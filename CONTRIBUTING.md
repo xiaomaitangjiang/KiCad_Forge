@@ -18,7 +18,7 @@
 ### 开发流程
 
 1. Fork 仓库并 clone
-2. 创建分支：`git checkout -b xxx/xxx`
+2. 创建分支：`git switch -c feat/xxx main`
 3. 安装依赖（见 [README 快速开始](README.md#快速开始)）
 4. 遵循下方规范提交修改
 5. Debug + Release 均通过编译
@@ -141,7 +141,7 @@ KiCad_Forge
 ### Workflow
 
 1. Fork & clone
-2. Branch: `git checkout -b feature/xxx`
+2. Branch: `git switch -c feat/xxx main`
 3. Install dependencies (see [README Quick Start](docs/README.en.md#quick-start))
 4. Follow conventions below
 5. Both debug & release build cleanly

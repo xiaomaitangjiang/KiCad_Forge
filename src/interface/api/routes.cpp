@@ -1,11 +1,12 @@
 // Route handlers extracted from setup_routes()
-#include "classifier/rule_loader.h"
 #include "core/model/type_registry.h"
 #include "core/repo/repositories.h"
 #include "interface/api/api_server.h"
+#include "interface/api/app_info_route.h"
 #include "interface/api/footprint_status_json.h"
 #include "interface/api/library_manifest.h"
-#include "interface/api/import_orchestrator.h"
+#include "interface/api/log_directory_route.h"
+#include "interface/api/symbol_page.h"
 #include "interface/api/symbol_summary_json.h"
 #include "interface/api/routes.h"
 #include "interface/api/staged_import.h"
@@ -34,6 +35,7 @@
 #include "version.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
@@ -226,9 +228,16 @@ json task_record_json(const plugin::TaskRecord& record)
         out["finished_at"] = record.finished_at_ms;
     if (record.result)
         out["result"] = *record.result;
+    if (record.short_read_result)
+        out["result_retention"] = "short_read";
+    if (record.result_expired)
+        out["result_expired"] = true;
+    if (record.result_omitted)
+        out["result_omitted"] = true;
     if (!record.error.empty())
         out["error"] = record.error;
     out["uncertain"] = record.uncertain;
+    out["event_revision"] = record.event_revision;
     if (record.client_request_id)
         out["client_request_id"] = *record.client_request_id;
     return out;
@@ -254,6 +263,7 @@ struct PreparedTaskRequest
     std::string plugin_id;
     std::string action;
     bool cancelable{false};
+    bool short_read_result{false};
     bool staged{false};
     std::string generic_args{"{}"};
     std::optional<StagedImporter::Request> staged_request;
@@ -321,6 +331,7 @@ std::optional<TaskRequestProblem> prepare_task_request(plugin::PluginManager* pl
         return TaskRequestProblem{"invalid_request", "Invalid action: " + action};
     }
     prepared.cancelable = declared->cancelable;
+    prepared.short_read_result = declared->short_read_result;
 
     if (declared->protocol == "staged-import-v1")
     {
@@ -485,16 +496,13 @@ inline int param_limit(const httplib::Request& req, int default_limit)
 struct BindingMgrHolder
 {
     storage::Database* db{nullptr};
-    ImportOrchestrator* orch_ptr{nullptr};
     std::mutex mtx;
     int64_t last_seq{0};
-    int64_t last_import_seq{0};
     std::shared_ptr<services::SymbolBindingManager> mgr;
 
-    void init(storage::Database& d, ImportOrchestrator* o)
+    void init(storage::Database& d)
     {
         db = &d;
-        orch_ptr = o;
     }
 
     std::shared_ptr<services::SymbolBindingManager> get()
@@ -503,12 +511,10 @@ struct BindingMgrHolder
         // 缁熶竴鏁版嵁鐗堟湰锛氬鍏ャ€佹簮鏂囦欢鍙樻洿銆佸垹闄ら兘浼氳嚜澧?鈥斺€?
         // 鍙洴瀵煎叆搴忓彿浼氳缁戝畾绱㈠紩鍦ㄥ埆鐨勫啓鍏ヤ箣鍚庣户缁敤鏃у揩鐓?
         auto cur = db ? db->data_version() : 0;
-        auto imported = orch_ptr ? orch_ptr->import_seq() : 0;
-        if (!mgr || cur != last_seq || imported != last_import_seq)
+        if (!mgr || cur != last_seq)
         {
             mgr = std::make_shared<services::SymbolBindingManager>(*db);
             last_seq = cur;
-            last_import_seq = imported;
         }
         return mgr;
     }
@@ -596,7 +602,7 @@ static std::string short_uuid()
 // Library routes
 // ============================================================
 
-void register_library_routes(httplib::Server& srv, storage::Database& db, ImportOrchestrator* import_orch)
+void register_library_routes(httplib::Server& srv, storage::Database& db)
 {
     srv.Get("/api/libraries",
             [&db](const httplib::Request&, httplib::Response& r)
@@ -605,6 +611,12 @@ void register_library_routes(httplib::Server& srv, storage::Database& db, Import
                 storage::SymbolRepository sr(session);
                 storage::LibraryRepository lr(session);
                 auto libs = lr.find_all();
+                if (!libs)
+                {
+                    send_json(r, {{"ok", false},
+                                  {"error", libs.error().format_message()}}, 500);
+                    return;
+                }
                 auto symbol_counts = sr.count_by_library();
                 if (!symbol_counts)
                 {
@@ -618,6 +630,12 @@ void register_library_routes(httplib::Server& srv, storage::Database& db, Import
                 std::unordered_map<std::string, std::string> group_name;
                 std::unordered_map<std::string, bool> cl_locked;
                 auto comp_libs = cl_repo.find_all();
+                if (!comp_libs)
+                {
+                    send_json(r, {{"ok", false},
+                                  {"error", comp_libs.error().format_message()}}, 500);
+                    return;
+                }
                 if (comp_libs)
                 {
                     for (auto& cl : *comp_libs)
@@ -658,12 +676,7 @@ void register_library_routes(httplib::Server& srv, storage::Database& db, Import
                 r.set_content(arr.dump(), "application/json");
             });
 
-    // Init the binding manager holder once with the orchestrator pointer
-    // before any /api/symbols/{id}/binding route runs.
-    {
-        auto* the_orch = import_orch;
-        g_binding_mgr.init(db, the_orch);
-    }
+    g_binding_mgr.init(db);
 
     srv.Post("/api/libraries",
              [&db](const httplib::Request& req, httplib::Response& r)
@@ -837,11 +850,75 @@ void register_library_manifest_routes(httplib::Server& srv, storage::Database& d
              });
 }
 
+static bool parse_page_integer(const httplib::Request& req, const char* key, int64_t& out)
+{
+    if (!req.has_param(key))
+        return true;
+    const auto value = req.get_param_value(key);
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, out);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+static bool parse_page_bool(const httplib::Request& req, const char* key, bool& out)
+{
+    if (!req.has_param(key))
+        return true;
+    const auto value = req.get_param_value(key);
+    out = value == "1" || value == "true";
+    return out || value == "0" || value == "false";
+}
+
+static void send_symbol_page(httplib::Response& response, util::Result<json> result)
+{
+    if (result)
+        send_json(response, *result);
+    else
+        send_json(response, {{"error", result.error().format_message()}},
+                  result.error().kind() == util::Error::Kind::ValidationError ? 400 : 500);
+}
+
 void register_symbol_routes(httplib::Server& srv, storage::Database& db)
 {
+    const auto pages = std::make_shared<SymbolPageReader>(db);
+    srv.Post("/api/symbols/verify-selection",
+             [pages](const httplib::Request& req, httplib::Response& res)
+             {
+                 const auto body = json::parse(req.body, nullptr, false);
+                 auto request = parse_verify_symbol_selection(body);
+                 if (!request)
+                 {
+                     send_json(res, {{"error", request.error().format_message()}}, 400);
+                     return;
+                 }
+                 send_symbol_page(res, pages->verify(*request));
+             });
     srv.Get("/api/symbols",
-            [&db](const httplib::Request& req, httplib::Response& r)
+            [&db, pages](const httplib::Request& req, httplib::Response& r)
             {
+                if (req.has_param("format"))
+                {
+                    SymbolPageRequest page;
+                    const auto fields = req.get_param_value("fields");
+                    if (req.get_param_value("format") != "page" ||
+                        (req.has_param("fields") && fields != "ids") ||
+                        !parse_page_integer(req, "limit", page.limit) ||
+                        !parse_page_integer(req, "offset", page.offset) ||
+                        !parse_page_bool(req, "issue_only", page.issue_only) ||
+                        !parse_page_bool(req, "include_facets", page.include_facets))
+                    {
+                        send_json(r, {{"error", "Invalid symbol page parameters"}}, 400);
+                        return;
+                    }
+                    page.filter = {.keyword = req.get_param_value("q"),
+                                   .library_id = req.get_param_value("library"),
+                                   .component_library_id = req.get_param_value("component_library_id"),
+                                   .type_id = req.get_param_value("type_id")};
+                    page.locate_id = req.get_param_value("locate_id");
+                    page.ids_only = fields == "ids";
+                    send_symbol_page(r, pages->read(page));
+                    return;
+                }
                 std::string q = req.get_param_value("q");
                 std::string lib_id = req.get_param_value("library");
                 // 鍒嗛〉/绛涢€?locked/蹇収鍦ㄥ悓涓€涓?session 閲屽彇瀹岋紝閲婃斁浼氳瘽涔嬪悗鍐嶅仛纾佺洏妫€鏌?
@@ -849,9 +926,11 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                 std::unordered_map<std::string, bool> lib_locked;
                 std::vector<core::Symbol> page_symbols;
                 const auto request_started = std::chrono::steady_clock::now();
+                std::chrono::steady_clock::duration session_time{};
                 {
                     const auto wait_started = std::chrono::steady_clock::now();
                     auto session = db.session();
+                    const auto session_started = std::chrono::steady_clock::now();
                     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - wait_started);
                     kforge::util::log_debug{}("symbols list: db session acquired after {} ms", waited.count());
@@ -915,6 +994,7 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                         return;
                     }
                     snapshot = std::move(*loaded);
+                    session_time = std::chrono::steady_clock::now() - session_started;
                 }
                 services::FileCheckContext files;  // 鏈〉娑夊強鐨勬枃浠跺悇 stat 涓€娆?
                 json arr = json::array();
@@ -929,7 +1009,38 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                 r.set_content(arr.dump(), "application/json");
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - request_started);
-                kforge::util::log_debug{}("symbols list: {} rows in {} ms", arr.size(), elapsed.count());
+                kforge::util::log_debug{}("symbols list: rows={} total_ms={} session_us={} stat_calls={}",
+                    arr.size(), elapsed.count(),
+                    std::chrono::duration_cast<std::chrono::microseconds>(session_time).count(),
+                    files.stat_calls());
+            });
+
+    srv.Get("/api/symbols/search",
+            [](const httplib::Request& req, httplib::Response& r)
+            {
+                auto q = req.get_param_value("q");
+                auto anchor = req.get_param_value("near");  // "near" is a Windows macro
+                int limit = param_limit(req, 20);
+                auto mgr = g_binding_mgr.get();
+                auto result = mgr->search_symbols(q.empty() ? "" : q, limit, anchor);
+                if (!result)
+                {
+                    r.status = 500;
+                    json j;
+                    j["error"] = result.error().format_message();
+                    r.set_content(j.dump(), "application/json");
+                    return;
+                }
+                json arr = json::array();
+                for (auto& s : *result)
+                {
+                    json j;
+                    j["id"] = s.id;
+                    j["name"] = s.name;
+                    j["score"] = s.score;
+                    arr.push_back(j);
+                }
+                r.set_content(arr.dump(), "application/json");
             });
 
     srv.Get("/api/symbols/([^/]+)",
@@ -1169,34 +1280,6 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                     j["name"] = m.name;
                     j["format"] = m.format;
                     j["score"] = m.score;
-                    arr.push_back(j);
-                }
-                r.set_content(arr.dump(), "application/json");
-            });
-
-    srv.Get("/api/symbols/search",
-            [](const httplib::Request& req, httplib::Response& r)
-            {
-                auto q = req.get_param_value("q");
-                auto anchor = req.get_param_value("near");  // "near" is a Windows macro
-                int limit = param_limit(req, 20);
-                auto mgr = g_binding_mgr.get();
-                auto result = mgr->search_symbols(q.empty() ? "" : q, limit, anchor);
-                if (!result)
-                {
-                    r.status = 500;
-                    json j;
-                    j["error"] = result.error().format_message();
-                    r.set_content(j.dump(), "application/json");
-                    return;
-                }
-                json arr = json::array();
-                for (auto& s : *result)
-                {
-                    json j;
-                    j["id"] = s.id;
-                    j["name"] = s.name;
-                    j["score"] = s.score;
                     arr.push_back(j);
                 }
                 r.set_content(arr.dump(), "application/json");
@@ -2107,7 +2190,8 @@ void register_plugin_routes(httplib::Server& srv, plugin::PluginManager* plugins
                          {
                              auto submitted = deps.tasks->submit(
                                  plugin_id, action, prepared.cancelable,
-                                 make_task_runner(prepared, deps.plugins, deps.db));
+                                 make_task_runner(prepared, deps.plugins, deps.db), std::nullopt,
+                                 prepared.short_read_result);
                              if (!submitted.ok)
                              {
                                  j["ok"] = false;
@@ -2345,7 +2429,8 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                  }
                  auto reply = deps.tasks->submit(
                      plugin_id, action, prepared.cancelable,
-                     make_task_runner(prepared, deps.plugins, deps.db), client_request_id);
+                     make_task_runner(prepared, deps.plugins, deps.db), client_request_id,
+                     prepared.short_read_result);
                  if (!reply.ok)
                  {
                      int status = 400;
@@ -2368,9 +2453,11 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                                status);
                      return;
                  }
-                 send_json(r, {{"ok", true},
-                               {"task_id", reply.task_id},
-                               {"state", plugin::task_state_name(reply.state)}});
+                 json created = {{"ok", true}, {"task_id", reply.task_id},
+                                 {"state", plugin::task_state_name(reply.state)}};
+                 if (prepared.short_read_result)
+                     created["result_retention"] = "short_read";
+                 send_json(r, created);
              });
 
     // GET /api/tasks/{task_id}
@@ -2793,6 +2880,12 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                 auto session = db.session();
                 storage::ComponentLibraryRepository repo(session);
                 auto libs = repo.find_all();
+                if (!libs)
+                {
+                    send_json(r, {{"ok", false},
+                                  {"error", libs.error().format_message()}}, 500);
+                    return;
+                }
                 json arr = json::array();
                 if (libs)
                     for (auto& l : *libs)
@@ -2938,19 +3031,9 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                                      // silently bypassed for a "user" library.
                                      if (!toggling_lock)
                                      {
-                                         auto is_official = [](const std::string& p) -> bool
-                                         {
-                                             if (p.empty())
-                                             {
-                                                 return false;
-                                             }
-                                             auto norm = services::normalized_source_path(p)
-                                                             .generic_string();
-                                             return norm.contains("/share/kicad");
-                                         };
-                                         lib.is_protected = is_official(lib.symbol_path) ||
-                                                            is_official(lib.footprint_path) ||
-                                                            is_official(lib.model_3d_path);
+                                         lib.is_protected = storage::is_official_kicad_utf8(lib.symbol_path) ||
+                                                            storage::is_official_kicad_utf8(lib.footprint_path) ||
+                                                            storage::is_official_kicad_utf8(lib.model_3d_path);
                                          if (lib.is_protected)
                                          {
                                              lib.locked = true;
@@ -3144,6 +3227,11 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                                          "DELETE FROM symbol_footprint_links",
                                          "DELETE FROM footprint_model_links",
                                          "DELETE FROM imported_files"};
+                 if (auto begun = session.begin(); !begun)
+                 {
+                     send_json(r, {{"ok", false}, {"error", begun.error().format_message()}});
+                     return;
+                 }
                  for (const char* sql : clears)
                  {
                      if (!exec(sql))
@@ -3152,6 +3240,11 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                          r.set_content(j.dump(), "application/json");
                          return;
                      }
+                 }
+                 if (auto committed = session.commit(); !committed)
+                 {
+                     send_json(r, {{"ok", false}, {"error", committed.error().format_message()}});
+                     return;
                  }
                  if (!exec("VACUUM"))
                  {
@@ -3200,10 +3293,10 @@ inline bool read_patch_field(const json& body, const char* key, std::optional<st
     return true;
 }
 
-void register_type_routes(httplib::Server& srv, storage::Database& db)
+void register_type_routes(httplib::Server& srv, storage::Database& db, const TypeMatchingStartup* type_matching)
 {
     // 娉ㄥ唽鏃舵嫹璐濇寮忚矾寰勶紱鍧忛厤缃緷鐒舵敞鍐岋紝缂哄惎鍔ㄨ閰嶅垯璇锋眰杩斿洖鏄庣‘閿欒銆?
-    const auto matching_context = configured_type_matching_context(db);
+    const auto matching_context = configured_type_matching_context(db, type_matching);
     srv.Get("/api/component-type-matching",
             [matching_context](const httplib::Request&, httplib::Response& response)
             {
@@ -3226,6 +3319,9 @@ void register_type_routes(httplib::Server& srv, storage::Database& db)
                 out = body ? operation(*matching_context, *body)
                            : type_matching_error(body.error().format_message());
             }
+            if (operation == type_matching_apply && out.contains("summary") &&
+                out["summary"].value("type_updated", 0) > 0)
+                services::note_successful_edit();
             response.set_content(out.dump(), "application/json");
         });
     };
@@ -3237,157 +3333,142 @@ void register_type_routes(httplib::Server& srv, storage::Database& db)
     // 鍒犻櫎鐨勫疄闄呭叆鍙ｅ湪 api/type_mutation.h锛氬紩鐢ㄦ鏌?+ 鎸佷箙鍖栧垹闄ゅ悓 session锛?
     // 娴嬭瘯鐩存帴璋冨畠锛屽洜姝?琚紩鐢ㄦ椂鎷掑垹"鏄湪鐪熷疄鐢熶骇璺緞涓婇獙璇佺殑銆?
 
-    auto register_kind = [&](const char* base, bool package)
-    {
-        auto& reg = core::TypeRegistry::instance();
-        srv.Get(base,
-                [&reg, package](const httplib::Request&, httplib::Response& r)
+    auto& reg = core::TypeRegistry::instance();
+    srv.Get("/api/component-types",
+            [&reg](const httplib::Request&, httplib::Response& r)
+            {
+                json arr = json::array();
+                for (auto& entry : reg.component_types())
                 {
-                    json arr = json::array();
-                    for (auto& entry : package ? reg.package_types() : reg.component_types())
-                    {
-                        json o;
-                        o["id"] = entry.id;
-                        o["name"] = entry.name;
-                        o["icon"] = entry.icon;
-                        o["color"] = entry.color;
-                        if (package) o["category"] = entry.category;
-                        // 鍐呯疆鍒ゅ畾鐢辨湇鍔＄缁欏嚭锛氱晫闈笉蹇呰嚜宸辩淮鎶や竴浠?ID 娓呭崟锛?
-                        // 涔熷氨涓嶄細鎶婂唴缃」閿欐斁鎴愬彲鍒狅紙鐪熸鐨勬嫆缁濅粛鍦ㄦ湇鍔＄锛?
-                        o["builtin"] = package ? core::is_builtin_package_id(entry.id)
-                                               : core::is_builtin_component_id(entry.id);
-                        arr.push_back(o);
-                    }
-                    r.set_content(arr.dump(), "application/json");
-                });
+                    json o;
+                    o["id"] = entry.id;
+                    o["name"] = entry.name;
+                    o["icon"] = entry.icon;
+                    o["color"] = entry.color;
+                    // 鍐呯疆鍒ゅ畾鐢辨湇鍔＄缁欏嚭锛氱晫闈笉蹇呰嚜宸辩淮鎶や竴浠?ID 娓呭崟锛?
+                    // 涔熷氨涓嶄細鎶婂唴缃」閿欐斁鎴愬彲鍒狅紙鐪熸鐨勬嫆缁濅粛鍦ㄦ湇鍔＄锛?
+                    o["builtin"] = core::is_builtin_component_id(entry.id);
+                    arr.push_back(o);
+                }
+                r.set_content(arr.dump(), "application/json");
+            });
 
-        srv.Post(base,
-                 [&reg, &db, package](const httplib::Request& req, httplib::Response& r)
+    srv.Post("/api/component-types",
+             [&reg, &db](const httplib::Request& req, httplib::Response& r)
+             {
+                 json j;
+                 try
                  {
-                     json j;
-                     try
+                     auto body = json::parse(req.body.empty() ? "{}" : req.body);
+                     std::string error;
+                     std::string action;
+                     std::string id;
+                     std::string name;
+                     if (!read_text_field(body, "action", action, error) ||
+                         !read_text_field(body, "id", id, error) ||
+                         !read_text_field(body, "name", name, error))
                      {
-                         auto body = json::parse(req.body.empty() ? "{}" : req.body);
-                         std::string error;
-                         std::string action;
-                         std::string id;
-                         std::string name;
-                         if (!read_text_field(body, "action", action, error) ||
-                             !read_text_field(body, "id", id, error) ||
-                             !read_text_field(body, "name", name, error))
-                         {
-                             j["ok"] = false;
-                             j["error"] = error;
-                             r.set_content(j.dump(), "application/json");
-                             return;
-                         }
-                         // 鐪佺暐瀛楁 = 涓嶆敼锛涙樉寮忕┖涓?= 娓呯┖ 鈥斺€?鍙敼鍚嶄笉浼氬啀鎶规帀鍥炬爣/棰滆壊
-                         core::TypePatch patch;
-                         if (!read_patch_field(body, "name", patch.name, error) ||
-                             !read_patch_field(body, "icon", patch.icon, error) ||
-                             !read_patch_field(body, "color", patch.color, error) ||
-                             !read_patch_field(body, "category", patch.category, error))
-                         {
-                             j["ok"] = false;
-                             j["error"] = error;
-                             r.set_content(j.dump(), "application/json");
-                             return;
-                         }
+                         j["ok"] = false;
+                         j["error"] = error;
+                         r.set_content(j.dump(), "application/json");
+                         return;
+                     }
+                     // 鐪佺暐瀛楁 = 涓嶆敼锛涙樉寮忕┖涓?= 娓呯┖ 鈥斺€?鍙敼鍚嶄笉浼氬啀鎶规帀鍥炬爣/棰滆壊
+                     core::TypePatch patch;
+                     if (!read_patch_field(body, "name", patch.name, error) ||
+                         !read_patch_field(body, "icon", patch.icon, error) ||
+                         !read_patch_field(body, "color", patch.color, error))
+                     {
+                         j["ok"] = false;
+                         j["error"] = error;
+                         r.set_content(j.dump(), "application/json");
+                         return;
+                     }
 
-                         // 鏃ц皟鐢ㄥ彧缁?name锛氫粎鍦ㄥ悕瀛楀敮涓€鍖归厤鏃舵墠璁?
-                         if (id.empty() && !name.empty())
-                         {
-                             auto found = package ? reg.package_by_name(name)
-                                                  : reg.component_by_name(name);
-                             if (found) id = found->id;
-                         }
+                     // 鏃ц皟鐢ㄥ彧缁?name锛氫粎鍦ㄥ悕瀛楀敮涓€鍖归厤鏃舵墠璁?
+                     if (id.empty() && !name.empty())
+                     {
+                         auto found = reg.component_by_name(name);
+                         if (found) id = found->id;
+                     }
 
-                         if (action == "add")
+                     if (action == "add")
+                     {
+                         core::TypeEntry entry;
+                         entry.name = name;
+                         entry.icon = patch.icon.value_or("");
+                         entry.color = patch.color.value_or("");
+                         // 鍐呭瓨涓庢枃浠朵竴璧锋彁浜わ細鍐欑洏澶辫触灏变笉鍐嶆姤 ok
+                         auto added = reg.add_component_type_persistent(entry);
+                         if (added)
                          {
-                             core::TypeEntry entry;
-                             entry.name = name;
-                             entry.icon = patch.icon.value_or("");
-                             entry.color = patch.color.value_or("");
-                             entry.category = patch.category.value_or("Other");
-                             // 鍐呭瓨涓庢枃浠朵竴璧锋彁浜わ細鍐欑洏澶辫触灏变笉鍐嶆姤 ok
-                             auto added = package ? reg.add_package_type_persistent(entry)
-                                                  : reg.add_component_type_persistent(entry);
-                             if (added)
-                             {
-                                 j["ok"] = true;
-                                 j["id"] = *added;
-                             }
-                             else
-                             {
-                                 j["ok"] = false;
-                                 j["error"] = added.error().format_message();
-                             }
-                         }
-                         else if (action == "rename" || action == "update")
-                         {
-                             auto updated = package
-                                                ? reg.update_package_type_persistent(id, patch)
-                                                : reg.update_component_type_persistent(id, patch);
-                             if (updated)
-                             {
-                                 j["ok"] = true;
-                                 j["id"] = id;
-                             }
-                             else
-                             {
-                                 j["ok"] = false;
-                                 j["error"] = updated.error().format_message();
-                             }
-                         }
-                         else if (action == "remove")
-                         {
-                             // 鍐呯疆鍒ゅ畾銆佸紩鐢ㄦ鏌ヤ笌鎸佷箙鍖栧垹闄ら兘鍦ㄧ敓浜?helper 閲岋紝
-                             // 璁℃暟澶辫触鏄敊璇紙涓嶆斁琛岋級锛岃寮曠敤鍒欏瀹炲洖鎶ュ紩鐢ㄦ暟
-                             auto outcome = package ? api::remove_package_type(db, id)
-                                                    : api::remove_component_type(db, id);
-                             if (!outcome)
-                             {
-                                 j["ok"] = false;
-                                 j["error"] = outcome.error().format_message();
-                             }
-                             else
-                             {
-                                 j["ok"] = outcome->removed;
-                                 j["references"] = outcome->references;
-                                 j["matching_referenced"] = outcome->matching_referenced;
-                                 j["reason"] = outcome->reason;
-                                 if (outcome->removed)
-                                 {
-                                     j["id"] = id;
-                                 }
-                                 else
-                                 {
-                                     j["error"] = outcome->reason;
-                                 }
-                             }
+                             j["ok"] = true;
+                             j["id"] = *added;
                          }
                          else
                          {
                              j["ok"] = false;
-                             j["error"] = "Invalid";
+                             j["error"] = added.error().format_message();
                          }
                      }
-                     catch (const std::exception& e)
+                     else if (action == "rename" || action == "update")
+                     {
+                         auto updated = reg.update_component_type_persistent(id, patch);
+                         if (updated)
+                         {
+                             j["ok"] = true;
+                             j["id"] = id;
+                         }
+                         else
+                         {
+                             j["ok"] = false;
+                             j["error"] = updated.error().format_message();
+                         }
+                     }
+                     else if (action == "remove")
+                     {
+                         // 鍐呯疆鍒ゅ畾銆佸紩鐢ㄦ鏌ヤ笌鎸佷箙鍖栧垹闄ら兘鍦ㄧ敓浜?helper 閲岋紝
+                         // 璁℃暟澶辫触鏄敊璇紙涓嶆斁琛岋級锛岃寮曠敤鍒欏瀹炲洖鎶ュ紩鐢ㄦ暟
+                         auto outcome = api::remove_component_type(db, id);
+                         if (!outcome)
+                         {
+                             j["ok"] = false;
+                             j["error"] = outcome.error().format_message();
+                         }
+                         else
+                         {
+                             j["ok"] = outcome->removed;
+                             j["references"] = outcome->references;
+                             j["matching_referenced"] = outcome->matching_referenced;
+                             j["reason"] = outcome->reason;
+                             if (outcome->removed)
+                             {
+                                 j["id"] = id;
+                             }
+                             else
+                             {
+                                 j["error"] = outcome->reason;
+                             }
+                         }
+                     }
+                     else
                      {
                          j["ok"] = false;
-                         j["error"] = std::string("Invalid request: ") + e.what();
+                         j["error"] = "Invalid";
                      }
-                     catch (...)
-                     {
-                         j["ok"] = false;
-                         j["error"] = "Invalid request";
-                     }
-                     r.set_content(j.dump(), "application/json");
-                 });
-    };
-
-    register_kind("/api/component-types", false);
-    register_kind("/api/package-types", true);
+                 }
+                 catch (const std::exception& e)
+                 {
+                     j["ok"] = false;
+                     j["error"] = std::string("Invalid request: ") + e.what();
+                 }
+                 catch (...)
+                 {
+                     j["ok"] = false;
+                     j["error"] = "Invalid request";
+                 }
+                 r.set_content(j.dump(), "application/json");
+             });
 }
 
 // ============================================================
@@ -3396,6 +3477,10 @@ void register_type_routes(httplib::Server& srv, storage::Database& db)
 
 void register_status_routes(httplib::Server& srv, storage::Database& /*db*/)
 {
+    register_log_directory_route(srv);
+    register_app_info_route(srv);
+    register_open_url_route(srv);
+
     srv.Post("/api/pick-folder",
              [](const httplib::Request&, httplib::Response& r)
              {
@@ -3414,21 +3499,6 @@ void register_status_routes(httplib::Server& srv, storage::Database& /*db*/)
                  r.set_content(j.dump(), "application/json");
              });
 
-    srv.Get("/api/rules",
-            [](const httplib::Request&, httplib::Response& r)
-            {
-                auto rules = classifier::RuleLoader::default_rules();
-                json arr = json::array();
-                for (auto& rule : rules)
-                {
-                    json o;
-                    o["name"] = rule.name;
-                    o["target"] = rule.target_library;
-                    o["confidence"] = rule.confidence;
-                    arr.push_back(o);
-                }
-                r.set_content(arr.dump(), "application/json");
-            });
 }
 
 // ============================================================

@@ -1,11 +1,29 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHostServices } from '../../src/plugin-host/host-services.js'
-import { api } from '../../src/api.js'
+import { createHostServices } from '../../src/plugin-host/host-services.ts'
+import { api } from '../../src/api.ts'
 
 function services(api) {
   return createHostServices({ api })
 }
+
+test('graphics maps the wire contract, AbortSignal and ambiguous candidates', async () => {
+  const signal = new AbortController().signal
+  const host = services({ graphics: async (path, payload, passedSignal) => {
+    assert.equal(path, 'diff/symbol')
+    assert.equal(passedSignal, signal)
+    assert.deepEqual(payload, {
+      before: null, after: { mode: 'lookup', name: 'R', component_library_id: 'package' },
+      options: { body_style: 3 },
+    })
+    throw Object.assign(new Error('Ambiguous'), {
+      status: 409, payload: { code: 'ambiguous', candidates: [{ id: 's1', library_id: 'lib' }] },
+    })
+  } })
+  await assert.rejects(host.graphics.diffSymbol({
+    before: null, after: { mode: 'lookup', name: 'R', componentLibraryId: 'package' }, bodyStyle: 3,
+  }, signal), error => error.code === 'ambiguous' && error.candidates[0].libraryId === 'lib')
+})
 
 test('symbols list maps the actual HTTP DTO and preserves zero, false and empty text', async () => {
   const dto = {

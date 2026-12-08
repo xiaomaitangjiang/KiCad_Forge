@@ -5,7 +5,7 @@
 #include "core/model/type_registry.h"
 #include "interface/api/import_manager.h"
 #include "interface/api/type_matching.h"
-#include "interface/manager/setup/launcher.hpp"
+#include <launcher/launcher.hpp>
 #include "../support/test_environment.h"
 #include "util/lifecycle.h"
 
@@ -16,8 +16,12 @@
 
 namespace
 {
-using kforge::launcher::Launcher;
-using kforge::launcher::failed_by;
+using launcher::Launcher;
+using launcher::ServiceHost;
+using launcher::emplace;
+using launcher::failed_by;
+using launcher::make_launcher;
+using launcher::own;
 using kforge::storage::DbService;
 using kforge::api::ImportManager;
 using Result = kforge::util::Result<void>;
@@ -76,11 +80,6 @@ struct StartupFixture
         ApiProbe::database = nullptr;
         ApiProbe::database_alive_at_shutdown = false;
     }
-    ~StartupFixture()
-    {
-        kforge::launcher::util::instance_store<ImportManager>().reset();
-        kforge::launcher::util::instance_store<DbService>().reset();
-    }
 };
 }
 
@@ -89,12 +88,16 @@ TEST_CASE_FIXTURE(StartupFixture, "DB failure is logged and prevents import and 
     // An existing directory cannot be opened as an SQLite database file.
     kforge::util::ConfigStore config(temp.path() / "config.json");
     {
-        Launcher l(TestLogger{}, DbService{temp.path().string()}, config,
-                   ImportManager{&matching_store}, ApiProbe{});
+        auto l = make_launcher(
+            emplace<TestLogger>(),
+            own(DbService{temp.path().string()}),
+            config,
+            emplace<ImportManager>(&matching_store),
+            emplace<ApiProbe>());
         const auto result = l.launch_all();
         REQUIRE_FALSE(result.ok());
         CHECK(failed_by<DbService>(result));
-        CHECK(result.result.error().kind() == kforge::util::Error::Kind::DbError);
+        CHECK(result.error().kind() == kforge::util::Error::Kind::DbError);
         CHECK(l.get<DbService>().db == nullptr);
         CHECK(l.get<ImportManager>().orchestrator() == nullptr);
         CHECK_FALSE(ApiProbe::started);
@@ -132,16 +135,20 @@ TEST_CASE_FIXTURE(StartupFixture, "uninitialized import manager can be stopped r
 TEST_CASE_FIXTURE(StartupFixture, "DB stays alive for dependents and closes on launcher exit")
 {
     kforge::util::ConfigStore config(temp.path() / "config.json");
+    DbService db_service{(temp.path() / "test.db").string()};
     {
-        Launcher l(TestLogger{}, DbService{(temp.path() / "test.db").string()}, config,
-                   ImportManager{&matching_store}, ApiProbe{});
+        ServiceHost host;
+        auto& logger = host.emplace<TestLogger>();
+        auto& imports = host.emplace<ImportManager>(&matching_store);
+        auto& api = host.emplace<ApiProbe>();
+        Launcher l(logger, db_service, config, imports, api);
         REQUIRE(l.launch_all().ok());
         CHECK(l.get<DbService>().db != nullptr);
         CHECK(l.get<ImportManager>().orchestrator() != nullptr);
         CHECK(ApiProbe::started);
     }
     CHECK(ApiProbe::database_alive_at_shutdown);
-    CHECK(kforge::launcher::util::instance_store<DbService>()->db == nullptr);
+    CHECK(db_service.db == nullptr);
 }
 
 namespace
@@ -188,9 +195,9 @@ struct MatchingApiProbe
     inline static std::optional<TypeMatchingContext> context;
     inline static nlohmann::json initial_state;
 
-    static Result build(ImportManager&, DbService& db)
+    static Result build(ImportManager&, DbService& db, TypeMatchingStartup& matching)
     {
-        auto configured = kforge::api::configured_type_matching_context(db.database());
+        auto configured = kforge::api::configured_type_matching_context(db.database(), &matching);
         if (!configured) return std::unexpected(configured.error());
         context.emplace(*configured);
         initial_state = kforge::api::type_matching_get(*context);
@@ -215,7 +222,7 @@ struct MatchingStartupFixture
 
     MatchingStartupFixture()
     {
-        reset_slots();
+        MatchingApiProbe::context.reset();
         TypeReadyProbe::ready = false;
         TypeReadyProbe::validations = 0;
         TypeReadyProbe::validations_before_ready = 0;
@@ -225,20 +232,13 @@ struct MatchingStartupFixture
         MatchingApiProbe::database_alive_at_shutdown = false;
         MatchingApiProbe::initial_state = nullptr;
     }
-    ~MatchingStartupFixture() { reset_slots(); }
+    ~MatchingStartupFixture() { MatchingApiProbe::context.reset(); }
 
-    static void reset_slots()
-    {
-        // 依赖先释放；启动槽位必须在本地 matching_store 析构前清掉。
-        MatchingApiProbe::context.reset();
-        kforge::launcher::util::instance_store<MatchingApiProbe>().reset();
-        kforge::launcher::util::instance_store<ImportManager>().reset();
-        kforge::launcher::util::instance_store<TypeMatchingStartup>().reset();
-        kforge::launcher::util::instance_store<TypeReadyProbe>().reset();
-        kforge::launcher::util::instance_store<DbService>().reset();
-        kforge::launcher::util::instance_store<TestLogger>().reset();
-    }
     std::filesystem::path matching_path() const { return temp.path() / "component_type_matching.json"; }
+    static std::filesystem::path seed_path()
+    {
+        return std::filesystem::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json";
+    }
     static std::string config_bytes(std::uint64_t revision)
     {
         return nlohmann::json{
@@ -272,14 +272,13 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup adapter construction d
     REQUIRE_FALSE(missing.has_value());
     CHECK(missing.error().format_message().find("assembly error") != std::string::npos);
 
-    auto& slot = kforge::launcher::util::instance_store<TypeMatchingStartup>();
-    slot.emplace(matching_store, matching_path().string());
-    CHECK_FALSE(slot->attempted);
+    TypeMatchingStartup startup(matching_store, matching_path().string(), seed_path().string());
+    CHECK_FALSE(startup.attempted);
     CHECK_FALSE(matching_store.has_snapshot());
     CHECK(matching_store.path().empty());
     CHECK_FALSE(std::filesystem::exists(matching_path()));
     CHECK(TypeReadyProbe::validations == 0);
-    auto unattempted = kforge::api::configured_type_matching_context(**db);
+    auto unattempted = kforge::api::configured_type_matching_context(**db, &startup);
     REQUIRE_FALSE(unattempted.has_value());
     CHECK(unattempted.error().format_message().find("not attempted") != std::string::npos);
 }
@@ -289,10 +288,16 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup loads the existing con
     const auto bytes = config_bytes(7);
     write_matching(bytes);
     kforge::util::ConfigStore config(temp.path() / "config.json");
+    DbService db_service{(temp.path() / "test.db").string()};
     {
-        Launcher l(TestLogger{}, DbService{(temp.path() / "test.db").string()}, config,
-                   TypeReadyProbe{}, TypeMatchingStartup{matching_store, matching_path().string()},
-                   ImportManager{&matching_store}, MatchingApiProbe{});
+        auto l = make_launcher(
+            emplace<TestLogger>(),
+            db_service,
+            config,
+            emplace<TypeReadyProbe>(),
+            emplace<TypeMatchingStartup>(matching_store, matching_path().string(), seed_path().string()),
+            emplace<ImportManager>(&matching_store),
+            emplace<MatchingApiProbe>());
         CHECK_FALSE(l.get<TypeMatchingStartup>().attempted);
         CHECK_FALSE(matching_store.has_snapshot());
         CHECK(TypeReadyProbe::validations == 0);
@@ -320,7 +325,7 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup loads the existing con
     }
     CHECK(MatchingApiProbe::database_alive_at_shutdown);
     CHECK_FALSE(MatchingApiProbe::context.has_value());
-    CHECK(kforge::launcher::util::instance_store<DbService>()->db == nullptr);
+    CHECK(db_service.db == nullptr);
 }
 
 TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup installs the missing-file seed and binds the explicit path")
@@ -328,9 +333,15 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup installs the missing-f
     REQUIRE_FALSE(std::filesystem::exists(matching_path()));
     kforge::util::ConfigStore config(temp.path() / "config.json");
     {
-        Launcher l(TestLogger{}, DbService{(temp.path() / "test.db").string()}, config,
-                   TypeReadyProbe{}, TypeMatchingStartup{matching_store, matching_path().string()},
-                   ImportManager{&matching_store}, MatchingApiProbe{});
+        ServiceHost host;
+        auto& logger = host.emplace<TestLogger>();
+        auto& db_service = host.own(DbService{(temp.path() / "test.db").string()});
+        auto& types = host.emplace<TypeReadyProbe>();
+        auto& matching = host.emplace<TypeMatchingStartup>(matching_store, matching_path().string(), seed_path().string());
+        auto& imports = host.emplace<ImportManager>(&matching_store);
+        auto& api = host.emplace<MatchingApiProbe>();
+        Launcher l(logger, db_service, config, types, matching, imports, api);
+
         REQUIRE(l.launch_all().ok());
         CHECK(l.get<TypeMatchingStartup>().attempted);
         CHECK(TypeReadyProbe::validations_before_ready == 0);
@@ -341,8 +352,10 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup installs the missing-f
         CHECK(matching_store.path() == matching_path().string());
         auto lease = matching_store.acquire_business_snapshot();
         REQUIRE(lease.has_value());
+        std::ifstream seed(seed_path());
+        REQUIRE(seed.good());
         CHECK(nlohmann::json::parse(kforge::classifier::matching_config_to_json((*lease)->config()))
-              == nlohmann::json::parse(kforge::classifier::default_matching_config_json()));
+              == nlohmann::json::parse(seed));
         // 首次 load 只安装内存默认值；普通保存才负责持久化。
         CHECK_FALSE(std::filesystem::exists(matching_path()));
     }
@@ -355,9 +368,14 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup bad initial JSON keeps
     write_matching(bad_bytes);
     kforge::util::ConfigStore config(temp.path() / "config.json");
     {
-        Launcher l(TestLogger{}, DbService{(temp.path() / "test.db").string()}, config,
-                   TypeReadyProbe{}, TypeMatchingStartup{matching_store, matching_path().string()},
-                   ImportManager{&matching_store}, MatchingApiProbe{});
+        auto l = make_launcher(
+            emplace<TestLogger>(),
+            own(DbService{(temp.path() / "test.db").string()}),
+            config,
+            emplace<TypeReadyProbe>(),
+            emplace<TypeMatchingStartup>(matching_store, matching_path().string(), seed_path().string()),
+            emplace<ImportManager>(&matching_store),
+            emplace<MatchingApiProbe>());
         REQUIRE(l.launch_all().ok());
         CHECK(l.get<TypeMatchingStartup>().attempted);
         CHECK(l.get<ImportManager>().orchestrator() != nullptr);
@@ -405,9 +423,14 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup DB failure prevents ma
     write_matching(bytes);
     kforge::util::ConfigStore config(temp.path() / "config.json");
     {
-        Launcher l(TestLogger{}, DbService{temp.path().string()}, config,
-                   TypeReadyProbe{}, TypeMatchingStartup{matching_store, matching_path().string()},
-                   ImportManager{&matching_store}, MatchingApiProbe{});
+        auto l = make_launcher(
+            emplace<TestLogger>(),
+            own(DbService{temp.path().string()}),
+            config,
+            emplace<TypeReadyProbe>(),
+            emplace<TypeMatchingStartup>(matching_store, matching_path().string(), seed_path().string()),
+            emplace<ImportManager>(&matching_store),
+            emplace<MatchingApiProbe>());
         const auto result = l.launch_all();
         REQUIRE_FALSE(result.ok());
         CHECK(failed_by<DbService>(result));

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {
   describeEditRefresh, selectableCommitIds, EDIT_REFRESH_SOURCES,
   nextEditRefreshAttempt, planEditRefreshRetry, runEditRefreshFlow,
-} from '../../src/lib/editRefresh.js'
+} from '../../src/lib/editRefresh.ts'
+import { createSymbolPageModel, symbolQuery } from '../../src/models/symbol-pages.ts'
 
 const published = (data) => ({ status: 'fulfilled', value: { status: 'published', data } })
 const failed = (message) => ({ status: 'fulfilled', value: { status: 'failed', error: message } })
@@ -122,19 +123,22 @@ function createHarness({ symbols = [], query = { search: '', targetLib: 'lib-a' 
     selectionEpoch: state.selectionEpoch,
   })
   const reads = {
-    probe: (search, targetLib) => {
+    symbols: (search, targetLib) => {
       const gate = deferred()
       gates.push(gate)
       state.probes.push({ search, targetLib })
-      return gate.promise
+      return gate.promise.then(data => ({
+        status: Array.isArray(data) ? 'published' : 'failed',
+        data,
+        commit: () => {
+          state.publishes.push({ search, targetLib })
+          return true
+        },
+      }))
     },
     libraries: async () => ({ status: 'published', data: [] }),
     status: async () => ({ status: 'published', data: {} }),
     history: async () => ({ status: 'published' }),
-    publish: async (search, targetLib) => {
-      state.publishes.push({ search, targetLib })
-      return { status: 'published', data: state.symbols.slice() }
-    },
   }
   const present = {
     pending: notice => { state.notice = notice },
@@ -438,4 +442,96 @@ test('N1: a refresh does not replace a newer user selection', async () => {
   assert.deepEqual(h.state.selection, ['user-picked'])
   assert.equal(h.state.publishes.length, 1)
   assert.equal(h.state.notice, null)
+})
+
+test('editRefresh merges probe and publish into one symbol-page read and survives background snapshotEpoch bumps', async () => {
+  const reads = []
+  let revision = 1
+  const model = createSymbolPageModel({
+    pageSize: 2,
+    read: async (request) => {
+      reads.push(request)
+      const inLibB = request.library === 'lib-b'
+      const items = inLibB
+        ? [{ id: 'pasted-1', library_id: 'lib-b' }]
+        : [{ id: 'a-0', library_id: 'lib-a' }, { id: 'a-1', library_id: 'lib-a' }]
+      return {
+        items,
+        total: inLibB ? 1 : 4,
+        limit: request.limit,
+        offset: 0,
+        located_index: inLibB && request.locate_id === 'pasted-1' ? 0 : null,
+        instance_id: 'inst-1',
+        data_revision: revision,
+        facets: { workspace_total: 4, type_counts: [] },
+      }
+    },
+  })
+
+  await model.refresh(symbolQuery({ library: 'lib-a' }))
+  assert.equal(reads.length, 1)
+
+  const state = {
+    notice: null,
+    selection: null,
+    location: null,
+    applied: [],
+    toasts: [],
+    context: { attempt: 1, intentEpoch: 0, workspaceId: 'ws', route: 'kf:home', noticeEpoch: 0, selectionEpoch: 0 },
+  }
+  const present = {
+    pending: n => { state.notice = n },
+    failed: n => { state.notice = n },
+    clear: a => { if (state.notice?.attempt === a) state.notice = null },
+    applyQuery: lib => { state.applied.push(lib) },
+    select: (ids, loc) => { state.selection = ids; state.location = loc },
+  }
+
+  // Simulate paste commit bumping data_revision to 2 and locating pasted-1 in lib-b.
+  revision = 2
+  const { page, commit } = await model.readLocation(symbolQuery({ library: 'lib-b' }), 'pasted-1')
+  assert.equal(reads.length, 2, 'readLocation issues a single symbol page read')
+
+  // Simulate a background page load bumping snapshotEpoch before commit() runs.
+  await model.loadWindow(2, 4)
+  assert.equal(commit(), true, 'background snapshotEpoch bump on old query must not abort locate commit')
+
+  const report = await runEditRefreshFlow({
+    request: {
+      kind: 'paste',
+      ids: ['pasted-1'],
+      query: { search: '', targetLib: 'lib-b' },
+      targetLibraryId: 'lib-b',
+      locate: true,
+      requireAll: true,
+      successKey: 'topbar.pasteSuccess',
+    },
+    attempt: 2,
+    readContext: () => ({ ...state.context, attempt: state.notice?.attempt ?? 0 }),
+    getNoticeAttempt: () => state.notice?.attempt ?? null,
+    reads: {
+      symbols: async () => {
+        const res = await model.readLocation(symbolQuery({ library: 'lib-b' }), 'pasted-1')
+        return {
+          status: 'published',
+          data: res.page.items,
+          commit: res.commit,
+          selection: { selected: ['pasted-1'], missing: [] },
+          location: { id: 'pasted-1', index: res.page.located_index },
+        }
+      },
+      libraries: async () => ({ status: 'published', data: [] }),
+      status: async () => ({ status: 'published', data: {} }),
+      history: async () => ({ status: 'published' }),
+    },
+    present,
+    toast: msg => state.toasts.push(msg),
+    translate: k => k,
+  })
+
+  assert.equal(report.status, 'published')
+  assert.deepEqual(state.applied, ['lib-b'])
+  assert.deepEqual(state.selection, ['pasted-1'])
+  assert.deepEqual(state.location, { id: 'pasted-1', index: 0 })
+  assert.equal(page.located_index, 0)
 })

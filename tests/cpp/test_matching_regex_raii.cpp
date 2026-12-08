@@ -39,6 +39,66 @@
 #include <string>
 #include <string_view>
 
+namespace {
+int data_created = 0;
+int data_freed = 0;
+bool fail_next_data = false;
+bool fail_next_match_context = false;
+}
+extern "C" pcre2_match_context* __real_pcre2_match_context_create_8(pcre2_general_context*);
+extern "C" pcre2_match_context* __wrap_pcre2_match_context_create_8(pcre2_general_context* context)
+{
+    if (fail_next_match_context)
+    {
+        fail_next_match_context = false;
+        return nullptr;
+    }
+    return __real_pcre2_match_context_create_8(context);
+}
+extern "C" pcre2_match_data* __real_pcre2_match_data_create_from_pattern_8(const pcre2_code*, pcre2_general_context*);
+extern "C" void __real_pcre2_match_data_free_8(pcre2_match_data*);
+extern "C" pcre2_match_data* __wrap_pcre2_match_data_create_from_pattern_8(
+    const pcre2_code* code, pcre2_general_context* context)
+{
+    if (fail_next_data) { fail_next_data = false; return nullptr; }
+    auto* data = __real_pcre2_match_data_create_from_pattern_8(code, context);
+    if (data) ++data_created;
+    return data;
+}
+extern "C" void __wrap_pcre2_match_data_free_8(pcre2_match_data* data)
+{
+    if (data) ++data_freed;
+    __real_pcre2_match_data_free_8(data);
+}
+
+TEST_CASE("session reuses match data and preserves smaller storage after a failed growth")
+{
+    using namespace kforge::classifier;
+    const auto small = RegexProgram::compile("a", true, "small");
+    const auto large = RegexProgram::compile("(a)(b)", true, "large");
+    REQUIRE(small.has_value());
+    REQUIRE(large.has_value());
+    const int before = data_created;
+    const int releases = data_freed;
+    {
+        RegexSession session;
+        fail_next_match_context = true;
+        CHECK(session.search(*small, "a").outcome == RegexOutcome::EngineError);
+        session.reset_budget();
+        fail_next_data = true;
+        CHECK(session.search(*small, "a").outcome == RegexOutcome::EngineError);
+        CHECK(session.search(*small, "a").outcome == RegexOutcome::Matched);
+        CHECK(session.search(*small, "b").outcome == RegexOutcome::NoMatch);
+        fail_next_data = true;
+        CHECK(session.search(*large, "ab").outcome == RegexOutcome::EngineError);
+        CHECK(session.search(*small, "a").outcome == RegexOutcome::Matched);
+        CHECK(session.search(*large, "ab").outcome == RegexOutcome::Matched);
+        CHECK(session.search(*small, "a").outcome == RegexOutcome::Matched);
+        CHECK(data_created - before == 2);
+    }
+    CHECK(data_freed - releases == data_created - before);
+}
+
 namespace
 {
 

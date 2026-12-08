@@ -1,4 +1,5 @@
 #include "core/io/parser/footprint_parser.h"
+#include "core/io/parser/import_file.h"
 #include "core/io/sexpr/dom/dom.h"
 #include "core/io/sexpr/dom/dom_builder.h"
 
@@ -57,11 +58,23 @@ util::Result<core::Footprint> FootprintParser::parse(const std::filesystem::path
     return parse_buffer(buffer.str());
 }
 
+util::Result<core::Footprint> FootprintParser::parse_import(const std::filesystem::path& path)
+{
+    auto input = read_import_file(path);
+    if (!input) return std::unexpected(input.error());
+    return decode(*input, true);
+}
+
 util::Result<core::Footprint> FootprintParser::parse_buffer(std::string_view buffer)
+{
+    return decode(buffer, false);
+}
+
+util::Result<core::Footprint> FootprintParser::decode(std::string_view buffer, bool import_only)
 {
     sexpr::DomBuilder builder;
 
-    auto root_result = builder.parse_one(buffer);
+    auto root_result = import_only ? builder.parse_import(buffer) : builder.parse_one(buffer);
     if (!root_result)
         return std::unexpected(root_result.error());
 

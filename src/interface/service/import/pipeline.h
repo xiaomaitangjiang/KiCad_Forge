@@ -179,9 +179,16 @@ private:
     // Symbol library import split: parallel-safe parse (no DB access) + serial
     // DB write — the pipeline must never touch the single sqlite3* connection
     // from more than one thread at a time
+    struct SourceStamp
+    {
+        std::filesystem::file_time_type modified;
+        std::string key;
+    };
+    static util::Result<SourceStamp> source_stamp(const std::filesystem::path& path);
     struct ParsedSymbolLib
     {
         std::filesystem::path path;
+        SourceStamp stamp;
         std::string lib_name;
         std::vector<core::Symbol> items;
         /// 与 items 一一对应的决策（在取得 DbSession 之前算好）
@@ -193,7 +200,12 @@ private:
                                     ImportCounts& counts);
 
     // Footprint import split: parallel-safe parse (no DB access) + serial DB write
-    util::Result<std::optional<core::Footprint>> parse_footprint_file(const std::filesystem::path& path);
+    struct ParsedFootprint
+    {
+        core::Footprint footprint;
+        SourceStamp stamp;
+    };
+    util::Result<std::optional<ParsedFootprint>> parse_footprint_file(const std::filesystem::path& path);
 
     /// 批内暂存的「内存状态发布」：事务提交成功才写进成员池/快照表，
     /// 回滚时直接丢掉，失败的文件不会被当成已导入而永远跳过。
@@ -209,7 +221,7 @@ private:
     /// batch 是批级（已 RELEASE 的 SAVEPOINT 合并结果），local 是本文件自己的
     /// 暂存：查找按 local → batch → 已提交池的顺序，写入只落在 local。
     IMP_Result write_footprint(const storage::DbSession& session, const std::filesystem::path& path,
-                               const core::Footprint& fp, PendingPublish& batch,
+                               const ParsedFootprint& parsed, PendingPublish& batch,
                                PendingPublish& local);
     /// 一个文件的 SAVEPOINT RELEASE 成功后，把它的局部发布合入批级暂存
     static void merge_publish(PendingPublish& target, PendingPublish&& from);

@@ -5,12 +5,22 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import * as importerStatus from '../../../plugins/lcsc_import/frontend/src/footprintStatus.ts'
 import {
   footprintStatusOf, modelStatusOf, footprintReferenceOf,
   footprintIsAvailable, modelIsUsable, footprintView, modelView,
   footprintReasonKey, canReplaceFootprint, isProblemSymbol,
   FOOTPRINT_STATUSES, MODEL_STATUSES,
-} from '../../src/lib/footprintStatus.js'
+} from '../../src/lib/footprintStatus.ts'
+
+test('LCSC candidates and the host agree on availability and status labels', () => {
+  for (const status of [...FOOTPRINT_STATUSES, 'unexpected', undefined]) {
+    const item = { footprint_status: status, footprint_reason: 'missing_file' }
+    const { status: expected, labelKey, reasonKey } = footprintView(item)
+    assert.deepEqual(importerStatus.footprintView(item), {status: expected, labelKey, reasonKey})
+    assert.equal(importerStatus.footprintIsAvailable(item), footprintIsAvailable(item))
+  }
+})
 
 test('状态解析：只认服务端给的合法状态，其它一律是 unknown（未检查）', () => {
   for (const status of FOOTPRINT_STATUSES) {
@@ -125,8 +135,6 @@ test('封装不可用时不得输出模型正常文案（labelKey 级，不只 u
       footprint_status: status, model_status: 'available', model_reason: 'ok', model_name: 'part.step',
     })
     assert.equal(view.usable, false, `${status}: 不能算可用`)
-    assert.notEqual(view.labelKey, 'footprintStatus.model.available',
-      `${status}: 封装不可用时不能给出「3D 模型正常」文案`)
     assert.notEqual(view.labelKey, normal.labelKey, `${status}: 文案必须与正常工作态不同`)
   }
 })

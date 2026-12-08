@@ -5,6 +5,321 @@
     {
       "case_sensitive": false,
       "enabled": true,
+      "field": "description",
+      "id": "desc-simulation",
+      "pattern": "for simulation( only)?\\b|(Device|Driver) model for IBIS|0V reference potential for simulation",
+      "priority": 1100,
+      "type_id": "Simulation"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-simulation",
+      "pattern": "\\bsimulation\\b",
+      "priority": 1100,
+      "type_id": "Simulation"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-pwr",
+      "pattern": "^#(PWR|FLG)[0-9?]*$",
+      "priority": 1050,
+      "type_id": "PowerSymbol"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-power-symbol",
+      "pattern": "^Power symbol\\b",
+      "priority": 1050,
+      "type_id": "PowerSymbol"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-power-symbol",
+      "pattern": "\\bglobal power\\b",
+      "priority": 1050,
+      "type_id": "PowerSymbol"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-sym",
+      "pattern": "^#?SYM[0-9?]*$",
+      "priority": 1040,
+      "type_id": "Graphic"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-graphic",
+      "pattern": "\\b(symbol arrow|open hardware|logo)\\b",
+      "priority": 1040,
+      "type_id": "Graphic"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-j",
+      "pattern": "^J[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Connector"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-p",
+      "pattern": "^P[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Connector"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-tp",
+      "pattern": "^TP[0-9?]*$",
+      "priority": 1000,
+      "type_id": "TestPoint"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-h",
+      "pattern": "^H[0-9?]*$",
+      "priority": 1000,
+      "type_id": "MountingHole"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-mech",
+      "pattern": "^(FID|HS|DRA)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Mechanical"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-jp",
+      "pattern": "^JP[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Jumper"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-nt",
+      "pattern": "^(NT|TJ)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Jumper"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-sw",
+      "pattern": "^SW[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Switch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-bt",
+      "pattern": "^BT[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Battery"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-f",
+      "pattern": "^F[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Fuse"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-cb",
+      "pattern": "^CB[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Fuse"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-fb",
+      "pattern": "^FB[0-9?]*$",
+      "priority": 1000,
+      "type_id": "FerriteBead"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-k",
+      "pattern": "^K[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Relay"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-rl",
+      "pattern": "^RL[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Relay"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-t",
+      "pattern": "^T[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Transformer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-tr",
+      "pattern": "^TR[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Transformer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-m",
+      "pattern": "^M[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Motor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-ae",
+      "pattern": "^(AE|RF)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "RF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-fl",
+      "pattern": "^FL[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Filter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-av",
+      "pattern": "^(MK|LS|BZ)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-ds",
+      "pattern": "^(DS|AFF|BAR)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Display"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-rn",
+      "pattern": "^RN[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Resistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-c",
+      "pattern": "^C[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Capacitor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-cn",
+      "pattern": "^CN[0-9?]*$",
+      "priority": 0,
+      "type_id": "Capacitor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-ln",
+      "pattern": "^LN[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Inductor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-th",
+      "pattern": "^TH[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Thermistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-tc",
+      "pattern": "^(TC|MES)[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "reference",
+      "id": "designator-gd",
+      "pattern": "^GD[0-9?]*$",
+      "priority": 1000,
+      "type_id": "Varistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
       "field": "reference",
       "id": "designator-r",
       "pattern": "^R[0-9?]*$",
@@ -15,10 +330,10 @@
       "case_sensitive": false,
       "enabled": true,
       "field": "reference",
-      "id": "designator-c",
-      "pattern": "^C[0-9?]*$",
+      "id": "designator-rv",
+      "pattern": "^RV[0-9?]*$",
       "priority": 0,
-      "type_id": "Capacitor"
+      "type_id": "Resistor"
     },
     {
       "case_sensitive": false,
@@ -51,46 +366,10 @@
       "case_sensitive": false,
       "enabled": true,
       "field": "reference",
-      "id": "designator-sw",
-      "pattern": "^SW[0-9?]*$",
+      "id": "designator-ld",
+      "pattern": "^LD[0-9?]*$",
       "priority": 0,
-      "type_id": "Switch"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-fb",
-      "pattern": "^FB[0-9?]*$",
-      "priority": 0,
-      "type_id": "FerriteBead"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-jp",
-      "pattern": "^JP[0-9?]*$",
-      "priority": 0,
-      "type_id": "Jumper"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-tp",
-      "pattern": "^TP[0-9?]*$",
-      "priority": 0,
-      "type_id": "TestPoint"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
-      "id": "designator-vr",
-      "pattern": "^VR[0-9?]*$",
-      "priority": 0,
-      "type_id": "VoltageRegulator"
+      "type_id": "LED"
     },
     {
       "case_sensitive": false,
@@ -105,15 +384,6 @@
       "case_sensitive": false,
       "enabled": true,
       "field": "reference",
-      "id": "designator-j",
-      "pattern": "^J[0-9?]*$",
-      "priority": 0,
-      "type_id": "Connector"
-    },
-    {
-      "case_sensitive": false,
-      "enabled": true,
-      "field": "reference",
       "id": "designator-xy",
       "pattern": "^(X|Y)[0-9?]*$",
       "priority": 0,
@@ -123,37 +393,2197 @@
       "case_sensitive": false,
       "enabled": true,
       "field": "reference",
-      "id": "designator-f",
-      "pattern": "^F[0-9?]*$",
+      "id": "designator-vr",
+      "pattern": "^VR[0-9?]*$",
       "priority": 0,
-      "type_id": "Fuse"
+      "type_id": "PowerManagement"
     },
     {
       "case_sensitive": false,
       "enabled": true,
-      "field": "reference",
-      "id": "designator-k",
-      "pattern": "^K[0-9?]*$",
-      "priority": 0,
+      "field": "description",
+      "id": "desc-power-supervisor",
+      "pattern": "\\b(Power[- ]?(Supply )?Supervisor|Supervisory|Microcontroller reset|Microprocessor [Rr]eset|Voltage Detector IC|Watchdog Timer|Overvoltage and Undervoltage Monitor)\\b",
+      "priority": 910,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-mechanical",
+      "pattern": "\\b(Mounting Hole|Heatsink|Fiducial Marker|DIN Rail adapter|Mouse bites|Mechanical shape)\\b|^Housing\\b",
+      "priority": 905,
+      "type_id": "Mechanical"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-power-mgmt-sw",
+      "pattern": "\\b(Load Switch(es)?|Power Switch(es)?|Powertrain Switch|Power Distribution|Hot[- ]?Swap|Inrush|Power Sequencer|Sequencer|Watchdog|Reset[- ].*Circuit|Overvoltage Protection|Current Limiter|Current Source|Power[- ]?Path|Voltage Detector|eFuse)\\b",
+      "priority": 895,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-power-mgmt-bat",
+      "pattern": "\\b(Battery Charger|Battery Protection|Charge Management|PMIC|Energy Harvester|MPPT|Capacitor Disc(?:h)?arg(?:er?|ing)|Power[- ]?Stage|X capacitor|Nonvolatile (?:Power )?Controller|Cell Monitor|Battery Monitor|Battery Stack Monitor|Battery Capacity Monitor(ing)?|Cell Balancer|Linear Charger|Fuel Gauge|Battery Pack|Charge/Discharge|Li-Ion|OR-?ing|OR Controller|Reverse Supply Protection|Start-Up IC|Push-button on/off|Load-Share Controller)\\b",
+      "priority": 895,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-power-mgmt",
+      "pattern": "\\b(Hot-Swap|Supervisor|Sequencer|Watchdog|Battery Charger|Battery Capacity Monitor|PMIC|Load Switch|Power Switch|High[- _]Side[- _]Switch|Low[- _]Side[- _]Switch|Current Source|Power Protection|Fuel Gauge|cell-balancing|battery protection|voltage detector|Discharge|or-ing|efuse|load share)\\b",
+      "priority": 895,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-fpga",
+      "pattern": "\\b(FPGAs?|CPLDs?|EPLD|EE-PLD|PAL Device|Programmable Array Logic|Programmable Logic)\\b",
+      "priority": 890,
+      "type_id": "FPGA"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-fpga",
+      "pattern": "\\b(FPGAs?|CPLDs?|EPLD|EE-PLD|GAL|PAL|PLD)\\b",
+      "priority": 890,
+      "type_id": "FPGA"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-mcu",
+      "pattern": "\\b(Microcontrollers?|Microcontroll?er|MCU|Single ?board Computer|(?:Compute|Computing|Computer) Modules?|System[- ]on[- ]Module|SoM computer|HPMicro|WCH RISC-V)\\b|Cortex.{0,3}[- ]M[0-9]*|\\bARM M[0-9]{1,2} SoC\\b|\\bRISC.{1,3}V (?:SoC|MCU)\\b|\\bupro\\b",
+      "priority": 880,
+      "type_id": "Microcontroller"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-mcu",
+      "pattern": "\\b((?:Compute|Computing|Computer) Modules?|System[- ]on[- ]Module|Single[- ]?board Computer|Microcontrollers?|Microcontroll?er|MCUs?|STM32\\w*|STM8\\w*|MSP430\\w*|MSPM0\\w*|HPM[56]\\d{3}|CH32[VFXLM]\\d*|ESP8266|ESP32)\\b|CORTEX[- ]M[0-9]*",
+      "priority": 880,
+      "type_id": "Microcontroller"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-processor",
+      "pattern": "\\b(Microprocessors?|CPU|Microprocessing unit|Digital Signal Processors?|Digital Signal Controllers?|Application Processors?|CRT Controller|Graphics Display Controller|Cryptographic Co-Processor|Trusted Platform Module|Embedded Processor|ARM Cortex-A|Math Coprocessor|PowerPC)\\b",
+      "priority": 870,
+      "type_id": "Processor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-processor",
+      "pattern": "\\b(Processors?|Microprocessors?|DSPs?|CPUs?|MPUs?|Cortex-A|CISC|Video-Display-Processor|Cryptographic coprocessor|FPU|TPU|TPM|POWERPC)\\b",
+      "priority": 870,
+      "type_id": "Processor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-driver",
+      "pattern": "\\b(Gate Driver|FET Driver|Half-Bridge Driver|Full-Bridge Driver|Low[- ]Side Driver|High[- ]Side Driver|Motor Driver|H-Bridge|Stepper Driver|LED Driver|LED Sink Driver|LED Matrix Driver|LED Lamp Driver|LED Display Driver|LED Controller|Digital tube driver|Relay Driver|Haptic Driver|Touch ?Screen Driver|Touchscreen Controller|LCD Driver|Line Drivers?|Power Driver|Source Driver|Half-H Drivers?|Four-Channel Driver|MOS Driver)\\b",
+      "priority": 860,
+      "type_id": "Driver"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-driver",
+      "pattern": "\\b(Gate Drivers?|Motor Drivers?|Stepper Drivers?|Relay Drivers?|H-bridges?|LED drivers?|LED Display Drivers?|driver display|Half-H Drivers?|LED Matrix Drivers?|Half-Bridge Drivers?|Full-Bridge Drivers?|Low[- ]Side Drivers?|High[- ]Side Drivers?|Solenoid Drivers?|Haptic Drivers?|LCD Drivers?)\\b",
+      "priority": 860,
+      "type_id": "Driver"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-relay",
+      "pattern": "\\b(Solid State Relay|Opto-?Triac|Photo MOSFET|Reed Relay|Relay)\\b",
+      "priority": 850,
       "type_id": "Relay"
     },
     {
       "case_sensitive": false,
       "enabled": true,
-      "field": "reference",
-      "id": "designator-t",
-      "pattern": "^T[0-9?]*$",
-      "priority": 0,
+      "field": "keywords",
+      "id": "kw-relay",
+      "pattern": "\\b(Opto-?Triac|Solid State Relay|Relay)\\b",
+      "priority": 850,
+      "type_id": "Relay"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-isolator",
+      "pattern": "\\b(Optocouplers?|Photocouple|Digital Isolators?|(SPI|I2C|LVDS) Isolators?|Isolation[- ]Amplifi?ers?|Isolated[- ]Amplifi?ers?|Opto-?isolators?|Photo-?couplers?|Optical Isolat|Isolated.*Receiver|Isolated Voltage Sensor|AC Line Monitor|Vactrols?)\\b",
+      "priority": 840,
+      "type_id": "Isolator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-isolator",
+      "pattern": "\\b(Optocouplers?|Photocouplers?|Photocouple|Digital Isolators?|(?:SPI|I2C|LVDS|CAN|RS-?485|USB) Isolators?|Isolation[- ]?Amplifi?ers?|Isolated[- ]?Amplifi?ers?|Isolated[- ]?Modulators?|Isolated[- ]?Gate[- ]?Drivers?|optically coupled|Reinforced-Isolation|vactrol)\\b",
+      "priority": 840,
+      "type_id": "Isolator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-display",
+      "pattern": "\\b(7[- ]?segment|14[- ]?segment|16[- ]?segment|Character Display|Graphical Display|Graphics Display|Graphic Display|Character LCD|Graphical LCD|Dot Matrix LCD|LCD Module|OLED|TFT|indicator tube)\\b|^(Flash )?(Neon )?Lamp( tube)?$",
+      "priority": 830,
+      "type_id": "Display"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-display",
+      "pattern": "\\b(7-segment|display LCD|display TFT|display LED|(flash |neon )?lamp)\\b",
+      "priority": 830,
+      "type_id": "Display"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-phototransistor",
+      "pattern": "\\b(Phototransistor|Photo[- ]?transistor)\\b",
+      "priority": 820,
+      "type_id": "Phototransistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-phototransistor",
+      "pattern": "\\bphototransistor\\b",
+      "priority": 820,
+      "type_id": "Phototransistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-photodiode",
+      "pattern": "\\b(Photodiode|Photo[- ]?diode|Silicon photomultiplier|Solar cell)\\b",
+      "priority": 815,
+      "type_id": "Photodiode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-photodiode",
+      "pattern": "\\b(photodiode|SiPM|solar cell)\\b",
+      "priority": 815,
+      "type_id": "Photodiode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-led",
+      "pattern": "\\b(Light Emitting Diode|Laser Diode|Infrared LED|RGB LED|Dual LED|LEDs in series)\\b",
+      "priority": 810,
+      "type_id": "LED"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-led",
+      "pattern": "\\b(LED diode|opto laserdiode|LED RGB)\\b",
+      "priority": 810,
+      "type_id": "LED"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-opamp",
+      "pattern": "\\b(Op[- ]?Amps?|Operational[- ]Amplifiers?|Operational Transconductance Amplifiers?|Instrumentation Amplifiers?|Inst[r]?umentation Amplifier|Difference Amplifi?ers?|Differential Amplifier|Current[- ]Sense Amplifier|Current[-, ]+Shunt ?Monitor|Current Sense|Transimpedance Amplifier|Buffer Amplifier|Closed-Loop Buffer|High-Speed Buffer|Programmable Gain Amplifier|Video Amplifier|Unity Gain Follower|Logarithmic Converter|Logarithmic Difference Amplifi?er)\\b",
+      "priority": 805,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-opamp",
+      "pattern": "\\b(Op[- ]?Amps?|Operational[- ]Amplifiers?|OTA|Instrumentation Amplifiers?|Difference Amplifiers?|Differential Amplifiers?|Current[- ]Sense Amplifiers?|Current shunt monitors?|Buffer Amplifiers?|Single Buffers?|PGAs?|Programmable Gain Amplifiers?|Transimpedance Amplifiers?|FET Input\\s*Amplifiers?|Precision Amplifiers?|Zero[- ]Drift Amplifiers?|High[- ]Speed Amplifiers?|Logarithmic Amplifiers?)\\b",
+      "priority": 805,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-triac",
+      "pattern": "\\bTriac\\b",
+      "priority": 800,
+      "type_id": "TRIAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-triac",
+      "pattern": "\\bTriac\\b",
+      "priority": 800,
+      "type_id": "TRIAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-scr",
+      "pattern": "\\b(Silicon Controlled Rectifier|Thyristor|SCR)\\b",
+      "priority": 795,
+      "type_id": "SCR"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-scr",
+      "pattern": "\\b(Thyristor|SCR)\\b",
+      "priority": 795,
+      "type_id": "SCR"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-jfet",
+      "pattern": "\\b(JFET|N-JFET|P-JFET)\\b",
+      "priority": 790,
+      "type_id": "JFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-jfet",
+      "pattern": "\\b(JFET|NJFET|PJFET|N-JFET|P-JFET)\\b",
+      "priority": 790,
+      "type_id": "JFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-mosfet",
+      "pattern": "\\b(MOSFET|N-MOSFET|P-MOSFET|Depletion-mode.*MOSFET)\\b",
+      "priority": 785,
+      "type_id": "MOSFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-mosfet",
+      "pattern": "\\b(N-?MOSFET|P-?MOSFET|MOSFET|N-MOS|P-MOS)\\b",
+      "priority": 785,
+      "type_id": "MOSFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-transistor",
+      "pattern": "\\b(IGBT|Bipolar Transistor|NPN Transistor|PNP Transistor|Darlington Transistor|Transistor Array)\\b",
+      "priority": 780,
+      "type_id": "Transistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-transistor",
+      "pattern": "\\b(BJT|IGBT|Darlington Transistor|Digital.*Transistor)\\b",
+      "priority": 780,
+      "type_id": "Transistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-varistor",
+      "pattern": "\\b(Varistor|Metal Oxide Varistor|Gas Discharge Tube|Spark Gap)\\b",
+      "priority": 775,
+      "type_id": "Varistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-varistor",
+      "pattern": "\\b(Varistor|MOV|GDT)\\b",
+      "priority": 775,
+      "type_id": "Varistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-thermistor",
+      "pattern": "\\bThermistor\\b",
+      "priority": 770,
+      "type_id": "Thermistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-thermistor",
+      "pattern": "\\b(Thermistor|NTC|PTC)\\b",
+      "priority": 770,
+      "type_id": "Thermistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-fuse",
+      "pattern": "\\b(Fuse|Circuit Breaker)\\b",
+      "priority": 765,
+      "type_id": "Fuse"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-ferrite",
+      "pattern": "\\bFerrite Bead\\b",
+      "priority": 760,
+      "type_id": "FerriteBead"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-sensor",
+      "pattern": "\\b(Sensor|Accelerometer|Gyroscope|Magnetometer|Thermometer|Thermostat|Barometer|Hygrometer|Current Monitor|Current Sensing|Shunt and Bus Voltage Monitor|Current/power/voltage monitor|Power Monitor|Power Detect(?:or|ion)|Energy Meter|Energy Metering|Inertial Measurement Unit|Spectrometer|LWIR Camera|Light to Digital|RTD-to-Digital|Opto Interrupter|ToF|Proximity|Touch|Photomultiplier|Thermocouple|Photoresistor|Light Dependent Resistor|Hall Effect|Radiation Detector|Transducer)\\b",
+      "priority": 750,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-sensor",
+      "pattern": "\\b(Sensors?|Accelerometers?|Gyroscopes?|Magnetometers?|Thermocouples?|LDR|Photo Resistors?|Energy Metering|Power Monitors?|Current Monitors?|Voltage Monitors?|Hall (?:Switch|Effect|Sensors?)|IMUs?|LWIR camera|spectrometer|ToF|Temperature Sensors?|Pressure Sensors?|Humidity Sensors?|Magnetic Sensors?|Optical Sensors?|Proximity Sensors?|Gas Sensors?|Ultrasonic Sensors?)\\b",
+      "priority": 750,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-filter",
+      "pattern": "\\b(Common[- ]?Mode Choke|Common[- ]?Mode Filter|Line Filter|EMI Filter|SAW Filter|Band ?Pass Filter|Low ?Pass Filter|High ?Pass Filter|Video Filter|Ceramic.*Filter)\\b",
+      "priority": 740,
+      "type_id": "Filter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-filter",
+      "pattern": "\\b(SAW filter|EMI filter|band pass filter|low pass filter|high pass filter|signal line filter|common mode filter)\\b",
+      "priority": 740,
+      "type_id": "Filter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-analog-switch",
+      "pattern": "\\b(Analog Switch(es)?|Analog Multiplexer|Analog Demultiplexer|Crosspoint( Switch)?|Video Multiplexer|FET Bus[- ]?(exchange )?Switch|MUX/deMUX Switch|2 to 1 Switch)\\b",
+      "priority": 730,
+      "type_id": "AnalogSwitch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-analog-switch",
+      "pattern": "\\b(Analog Switch(?:es)?|Analog Multiplexers?|Analog Demultiplexers?|Multiplexers?|FET Bus Switch(?:es)?|Signal Switch(?:es)?|Crosspoint Switch(?:es)?)\\b",
+      "priority": 730,
+      "type_id": "AnalogSwitch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-interface-bus",
+      "pattern": "\\b(Universal Asynchronous Receiver[ /-]+Transmitter|UART|USART|RS-?232|RS-?485|RS-?422|CAN|LIN|Ethernet (PHY|Controller|Switch|MAC|Transceiver|Physical Layer|Interface)|10BASE|100BASE|1000BASE|PHY|USB|HDMI|DVI|LVDS|LVPECL|PECL driver|PECL receiv?er|PCI|Level[- ]?Translator|Level[- ]?Shifter|Level-Translating|Voltage Translator|Translating Transceiver|Current Loop|Differential Bus|Differential Transceiver|Serializer|Deserializer|Line Receiver|Limiting Amplifier)\\b",
+      "priority": 720,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-interface-expander",
+      "pattern": "\\b(I/O Expander|IO Expander|Port Expander|SMBus I/?O port|I2C switch|I2C (Hub|SMBus Hub|Bus Buffer|to 1-Wire|to SPI bridge|Buffer)|SPI to I2C|Bus Buffer)\\b",
+      "priority": 720,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-interface-ctrl",
+      "pattern": "\\b(Parallel[- ]to[- ]Serial Data Converter|Light Detector|Photosensor|IR Receiver|Photo Module|Remote Control (Encoder|Decoder|Transmitter|Receiver)|Modem|SLIC|Subscriber Line Interface(?: Circuit)?|DTMF|Fiber Optic|Peripheral Interface|Communications Interface Adapter|Serial Communication Controller|Floppy dis[ck] controller|Direct Memory Access Controller|DMA Controller|Interrupt Controller|Bus Controller|Parallel I/O|Switch *Debouncer|SATA|PCIe|Joystick Controller)\\b",
+      "priority": 720,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-interface",
+      "pattern": "\\b(UARTs?|USARTs?|RS-?485|RS-?422|RS-?232|CAN Transceivers?|LIN Transceivers?|Ethernet (?:PHYs?|Controllers?|Switch(?:es)?|MACs?|Transceivers?|802\\.3)|USB|HDMI|DVI|LVDS|PECL|PCIe?|Level[- ]?Shifters?|Level[- ]?Translators?|Voltage[- ]?Translators?|IR receivers?|Current Loop|Transceivers?|Port Expanders?|I/?O Expanders?|I2C Expanders?|bus-bridge|I2C buffers?|Serializers?|Deserializers?|Line Receivers?|OneWire|1-Wire|ACIA|SLIC|Subscriber Line Interface|OPIC|PIO|Debouncers?)\\b",
+      "priority": 720,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-rf",
+      "pattern": "\\b(RF|Bluetooth|BLE|Wi-?Fi|ZigBee|LoRa|GPS|GNSS|GSM|GPRS|NB-IoT|NFC|RFID|Contactless Identification|Antenna|Directional Coupler|RF Power Detect(?:or|ion)|(?:RMS|Log(?:arithmic)?) Power Detector|Power Splitter|Combiner|Circulator|Attenuator|Mixer|VCO|Prescaler|Frequency Multiplier|Phase Detector|FM (receiver|IF)|(?:Radio|Wireless) Receiver|(?:ASK|FSK|OOK) Receiver|Sigfox|Ultra Wideband|ASK/OOK|FSK|Sub-?GHz|2\\.4GHz|802\\.11|802\\.15\\.4|EMI RF shielding|Integrated Ceramic Passive)\\b",
+      "priority": 710,
+      "type_id": "RF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-rf",
+      "pattern": "\\b(RF|Bluetooth|BLE|WiFi|ZigBee|LoRa|GPS|GNSS|GSM|NB-IoT|NFC|RFID|UWB|VCO|Prescaler|Frequency Multiplier|Phase Detector|Sigfox|RF Power Detect(?:or|ion)|(?:RMS|Log(?:arithmic)?) Power Detector|Radio Receiver|RF attenuator|RF coupler|RF amplifier)\\b",
+      "priority": 710,
+      "type_id": "RF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-audiovideo",
+      "pattern": "\\b(Audio|Headphone|Speaker|Microphone|Buzzer|Earphone|Class[- ]?D|Voltage Controlled Amplifier|VCA|VCF|Graphic Equalizer|Volume Controller|Reverb IC|Preamplifier|Voice Record|Bucket Brigade|BBD|Video|NTSC|PAL|CVBS|Sync Separator|Envelope Generator|Voltage Controlled Filter)\\b",
+      "priority": 700,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-audiovideo",
+      "pattern": "\\b(Audio|Video|Microphone|Speaker|Buzzer|VCA|VCF|BBD|Codec|Equalizer|Preamp)\\b",
+      "priority": 700,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-timer",
+      "pattern": "\\b(Timer|RTC|Real-?Time Clock|Realtime Clock|Timekeeping|Timebase Generator|Clock Generator|Clock Converter|Programmable Clock|Configurable Clock|Delay (?:Line|Block|Module|Generator)|Elapsed Time Counter|Frequency Synthesizer|Clock Buffer|Fanout Buffer|Clock Multiplier|Clock Jitter|Direct Digital Synthesizer|DDS|PLL)\\b",
+      "priority": 695,
+      "type_id": "Timer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-timer",
+      "pattern": "\\b(Timers?|RTCs?|Real-?Time Clocks?|PLLs?|DDS|Clock Buffers?|Clock Generators?|Clock Converters?|Clock Jitter|Timebase generators?|Delay (?:Lines?|Blocks?|Modules?|Generators?)|Frequency Synthesizers?|Configurable clocks?|Watchdog Timers?)\\b",
+      "priority": 695,
+      "type_id": "Timer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-dataconverter",
+      "pattern": "\\b(ADC|DAC|Analog[- ]to[- ]Digital|Digital[- ]to[- ]Analog|Capacitance-to-Digital|A/D Converter|D/A Converter|Multiplying DAC)\\b",
+      "priority": 690,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-dataconverter",
+      "pattern": "\\b(ADCs?|DACs?|CAD|Analog[- ]to[- ]Digital|Digital[- ]to[- ]Analog|A/D Converters?|D/A Converters?|Capacitance-to-Digital|Resolver-to-Digital|Sigma-Delta Modulators?)\\b",
+      "priority": 690,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-memory",
+      "pattern": "\\b(EEPROM|EPROM|Flash Memory|Serial Flash|\\d+\\s*[KMG]b(?:its?)?\\s+Serial\\s+\\w*Flash|Flash ROM|Field Memory|FIFO Memory|FRAM|NVRAM|SRAMs?|DRAMs?|PSRAM|SDRAM|In-System PROM|(?:Asynchronous|Synchronous) FIFOs?|FIFO (?:Memory|Buffer)|Serial Number)\\b",
+      "priority": 680,
+      "type_id": "Memory"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-memory",
+      "pattern": "\\b(EEPROMs?|EPROMs?|Flash Memory|Serial Flash|NOR Flash|NAND Flash|FRAMs?|NVRAMs?|SRAMs?|DRAMs?|PSRAMs?|SDRAMs?|Nonvolatile Memory|Field Memory|FIFO Memory|PROMs?)\\b",
+      "priority": 680,
+      "type_id": "Memory"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-oscillator",
+      "pattern": "\\b(Crystal Clock Oscillator|MEMS Oscillator|TCXO|VCXO|OCXO|VCTCXO|Clock Oscillator|Oscillator)\\b",
+      "priority": 660,
+      "type_id": "Oscillator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-crystal",
+      "pattern": "\\b(Crystal|Resonator)\\b",
+      "priority": 650,
+      "type_id": "Crystal"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-transformer",
+      "pattern": "\\b(Transformer|Balun)\\b",
+      "priority": 640,
       "type_id": "Transformer"
     },
     {
       "case_sensitive": false,
       "enabled": true,
-      "field": "reference",
-      "id": "designator-h",
-      "pattern": "^H[0-9?]*$",
-      "priority": 0,
-      "type_id": "MountingHole"
+      "field": "description",
+      "id": "desc-vreg-linear",
+      "pattern": "\\b(LDO|Linear Regulator|Low Dropout|Voltage Regulators?|Voltage References?|Shunt Regulator|Negative Regulator|Current Regulator|Negative Bias Generator|Virtual Ground)\\b",
+      "priority": 620,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-vreg-switch",
+      "pattern": "\\b(Switching Regulator|Switch-?Mode Regulator|Step-?Down|Step[- ]?Up|Buck|Boost|Flyback|SEPIC|Cuk[- ]topology|Cuk Converter|DC/DC|DC-DC|DC-to-DC|DCDC|AC/DC|AC-DC|AC DC|ACDC|Charge Pump|Switched[- ]Capacitor|Voltage Converter|Split-Rail Converter)\\b",
+      "priority": 620,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-vreg-ctrl",
+      "pattern": "\\b(Power Module|PWM Controller|Phase-Shift|PFC|Power Factor Controller|PoE Controller|Synchronous Rectifi(?:er|cation)|Synchronous Converter|SMPS|Off[- ]?line Switch(?:er|ing Power Supply|ing Regulator|[- ]mode Power Supply)|Off[- ]?line (?:PWM (?:Controller|Switcher)|Regulator|Power Supply|Converter))\\b",
+      "priority": 620,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-vreg",
+      "pattern": "\\b(LDOs?|Linear (?:Voltage )?Regulators?|Switching Regulators?|Voltage Regulators?|DC/DC|DC-DC|DC-to-DC|DCDC|AC/DC|AC-DC|ac dc power supply|Step-down|Step-up|Buck|Boost Converter|Split-rail|Charge Pumps?|Voltage References?|Shunt Regulators?|Current Regulators?|Virtual Ground|PFC|PoE|SMPS|Power Modules?|Off[- ]?line (?:Switchers?|Regulators?|Power Supply|PWM (?:Controllers?|Switch(?:ers?)?))|Synchronous Rectifiers?|Bias-Supply|full-bridge converter|CV/CC Switcher|CV Switcher With CC Control)\\b",
+      "priority": 620,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-comparator",
+      "pattern": "\\bComparator\\b",
+      "priority": 600,
+      "type_id": "Comparator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-comparator",
+      "pattern": "\\b(Comparators?|Voltage Comparators?|cmp)\\b",
+      "priority": 600,
+      "type_id": "Comparator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-analog-ic",
+      "pattern": "\\b(Digital Pot(entiometer)?|Digital Rheostat|Trimmer Potentiometer|RMS-to-DC|Voltage-to-Frequency|Analog Multiplier|Modulator/Demodulator|Signal Conditioner|Sample and Hold|Peltier|pentode|triode|heptode)\\b",
+      "priority": 590,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-analog-ic",
+      "pattern": "\\b(digital pot(?:entiometers?)?|digipots?|rms-to-dc|v-to-f|analog multipliers?|signal conditioning|Signal Conditioners?|Analog Front Ends?|AFEs?|Peltier|valve)\\b",
+      "priority": 590,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-logic",
+      "pattern": "\\b(Logic Gate|Inverter|NAND|NOR|AND Gate|OR Gate|XOR|XNOR|Flip-?Flop|D[- ]?Latch|Transparent Latch|Octal Latch|Hex Latch|Quad Latch|Shift Registers?|Addressable Latch|Binary Counter|Decade Counter|Up/Down Counter|Ring Counter|Asynchronous Counter|Synchronous Counter|Counter(?!-clockwise)|Multiplexer|Demultiplexer|Decoder|Encoder|Schmitt Trigger|Monostable|Multivibrator|3-State|Tri-?State|Bus Transceiver|Buffer Gate)\\b",
+      "priority": 580,
+      "type_id": "LogicGate"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-logic",
+      "pattern": "\\b(TTL|CMOS|Logic|CNT|MUX|DEMUX|DFF|Flip-?Flops?|Latches|Shift Registers?|Registers?|Schmitt|3State|Single Gate|Inverters?|Logic Gates?|Buffers?|Decoders?|Encoders?|Counters?)\\b",
+      "priority": 580,
+      "type_id": "LogicGate"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-motor",
+      "pattern": "\\b(Fan|Motor|Servo)\\b",
+      "priority": 570,
+      "type_id": "Motor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-battery",
+      "pattern": "^Battery\\b",
+      "priority": 560,
+      "type_id": "Battery"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-switch",
+      "pattern": "\\b(Rotary encoder|Push ?button|Tactile Switch|DIP Switch|Rotary Switch|Slide Switch|Toggle Switch|Rocker Switch|Microswitch|Switch,)\\b",
+      "priority": 550,
+      "type_id": "Switch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-connector",
+      "pattern": "\\b(Connector|Audio Jack|RJ connector|Terminal Block|Pin Header)\\b",
+      "priority": 540,
+      "type_id": "Connector"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-diode",
+      "pattern": "\\b(Diode|Rectifier|Schottky|Zener|TVS|ESD[- ]?(Protection|Solution|Clamp)|Surge Protection|Suppressor|DIAC|Varicap|Varactor)\\b",
+      "priority": 530,
+      "type_id": "Diode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-diode",
+      "pattern": "\\b(Bridge Rectifiers?|ESD[- ]Protection|TVS|Schottky Diodes?|Zener Diodes?|Switching Diodes?|Rectifiers?)\\b",
+      "priority": 530,
+      "type_id": "Diode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-memristor",
+      "pattern": "\\bMemristor\\b",
+      "priority": 500,
+      "type_id": "Resistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-connector",
+      "pattern": "\\b(Connectors?|Wire To Board|Wire To Wire|Board to Board|Mezzanine Connectors?|Battery Connectors?|Pin Headers?|Terminal Blocks?|Audio Jacks?|USB Connectors?|FPC Connectors?|FFC Connectors?)\\b",
+      "priority": 540,
+      "type_id": "Connector"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-resistor",
+      "pattern": "\\b(Resistors?|Variable Resistors?|Potentiometers?|Trimmer Potentiometers?|Rheostats?|Resistor Networks?|Current Sense Resistors?)\\b",
+      "priority": 500,
+      "type_id": "Resistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-capacitor",
+      "pattern": "\\b(Capacitors?|Capacitor Network|Capacitor Array|Supercapacitor)\\b",
+      "priority": 510,
+      "type_id": "Capacitor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-capacitor",
+      "pattern": "\\b(Capacitors?|MLCC|Tantalum Capacitors?|Electrolytic Capacitors?|Supercapacitors?)\\b",
+      "priority": 510,
+      "type_id": "Capacitor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-inductor",
+      "pattern": "\\b(Inductors?|Power Inductor|RF Inductor|Coupled Inductor|Choke)\\b",
+      "priority": 520,
+      "type_id": "Inductor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-inductor",
+      "pattern": "\\b(Inductors?|Power Inductors?|Chokes?)\\b",
+      "priority": 520,
+      "type_id": "Inductor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-isolator-ti-adi",
+      "pattern": "^(?:ISO(?:[167]\\d{2,3}|224|308\\d|35\\d)|ISOW7\\d{3}|ISOM8\\d{3}|AMC(?:1[1234]|23|33)\\d{2}|ADuM(?:[12567]\\d{3}|3[014]\\d{2}|4[04]\\d{2})|AD2[01]\\d|AD740[0-5]|ADM(?:2[4-8][689]\\d|305[234]|325[12])|LTM28[89]\\d|MAX14(?:13\\d|4\\d{2}|85\\d|93\\d)|MAX22(?:19\\d|2\\d{2}|34\\d|4\\d{2}|56\\d|8\\d{2}))",
+      "priority": 480,
+      "type_id": "Isolator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-isolator-ti-adi",
+      "pattern": "^(?:ISO(?:[167]\\d{2,3}|224|308\\d|35\\d)|ISOW7\\d{3}|ISOM8\\d{3}|AMC(?:1[1234]|23|33)\\d{2}|ADuM(?:[12567]\\d{3}|3[014]\\d{2}|4[04]\\d{2})|AD2[01]\\d|AD740[0-5]|ADM(?:2[4-8][689]\\d|305[234]|325[12])|LTM28[89]\\d|MAX14(?:13\\d|4\\d{2}|85\\d|93\\d)|MAX22(?:19\\d|2\\d{2}|34\\d|4\\d{2}|56\\d|8\\d{2}))",
+      "priority": 480,
+      "type_id": "Isolator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-isolator-st-3peak-opto",
+      "pattern": "^(?:STISO62\\d|TPT(?:7[678]\\d{2}|7487|7105\\d|82\\d{2})|TPI\\d{3,4}|TP8[24]\\d{2}|TPA8[01]\\d{2}|PS2[5789]\\d{2}|PC8[14]7|TLP\\d{3,4}|6N13[5-9]|HCPL-?\\d{3,4}|FOD\\d{3,4}|EL[38]\\d{2}|Si86\\d{2}|CA-IS\\d{4})",
+      "priority": 480,
+      "type_id": "Isolator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-isolator-st-3peak-opto",
+      "pattern": "^(?:STISO62\\d|TPT(?:7[678]\\d{2}|7487|7105\\d|82\\d{2})|TPI\\d{3,4}|TP8[24]\\d{2}|TPA8[01]\\d{2}|PS2[5789]\\d{2}|PC8[14]7|TLP\\d{3,4}|6N13[5-9]|HCPL-?\\d{3,4}|FOD\\d{3,4}|EL[38]\\d{2}|Si86\\d{2}|CA-IS\\d{4})",
+      "priority": 480,
+      "type_id": "Isolator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-analog-switch-ti-adi",
+      "pattern": "^(?:TMUX\\d{4}|TS(?:3A|5A|12A|3USB|3DV|3L|5V)\\d{2,4}|HD3SS\\d{3,4}|SN74CB\\w+|SN74LVC(?:1G3157|2G53|1G66)|CD40(?:16|5[123]|6[67]|97)\\b|CD74HC40(?:5[123]|6[67])|MPC50[6-9]|ADG\\d{3,4}|MAX3(?:0[6-9]|1[234]|2\\d|3[35]|5[123]|6[1245]|8[1-5]|9[1-6])(?:[A-Z]|$)|MAX4[5-9]\\d{2}|MAX14(?:66|7[57])\\d|DG4\\d{2})",
+      "priority": 470,
+      "type_id": "AnalogSwitch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-analog-switch-ti-adi",
+      "pattern": "^(?:TMUX\\d{4}|TS(?:3A|5A|12A|3USB|3DV|3L|5V)\\d{2,4}|HD3SS\\d{3,4}|SN74CB\\w+|SN74LVC(?:1G3157|2G53|1G66)|CD40(?:16|5[123]|6[67]|97)\\b|CD74HC40(?:5[123]|6[67])|MPC50[6-9]|ADG\\d{3,4}|MAX3(?:0[6-9]|1[234]|2\\d|3[35]|5[123]|6[1245]|8[1-5]|9[1-6])(?:[A-Z]|$)|MAX4[5-9]\\d{2}|MAX14(?:66|7[57])\\d|DG4\\d{2})",
+      "priority": 470,
+      "type_id": "AnalogSwitch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-analog-switch-st-wch-3peak",
+      "pattern": "^(?:STG[3578]\\d{2,3}|STMAV3\\d{2}|CH44[02-9]|CH48[23]|TPW(?:1221|[34567]\\d{3}|H405\\d)|TP3[12]57|40(?:16|5[123]|66)$)",
+      "priority": 470,
+      "type_id": "AnalogSwitch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-analog-switch-st-wch-3peak",
+      "pattern": "^(?:STG[3578]\\d{2,3}|STMAV3\\d{2}|CH44[02-9]|CH48[23]|TPW(?:1221|[34567]\\d{3}|H405\\d)|TP3[12]57|40(?:16|5[123]|66)$)",
+      "priority": 470,
+      "type_id": "AnalogSwitch"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-comparator-ti-st-gm",
+      "pattern": "^(?:TLV(?:70[1234][124](?![0-9])|170[124]|18\\d{2}|3(?:01[12]|20[12]|40[124]|49[124]|50[12]|60[1-5]|691|70[124])|40\\d{2}|67(?:00|03|10|13))|TLC3(?:39|5[24]|7[024]|93)|TL(?:331|391|71[24]|3016|3116)|LM(?:[123]11|[123]39|[123]93|290[13]|36[01])(?![0-9])|LMV(?:33[19]|393|72\\d{2}|76[12])|LMC72\\d{2}|LMP73\\d{2}|LMH7(?:220|322)|TS(?:3011|302[12]|33[124]|37[024]|39[13]|72[12]1|8[68][124]|985)|GM(?:33[19]|393|290[13]))",
+      "priority": 460,
+      "type_id": "Comparator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-comparator-ti-st-gm",
+      "pattern": "^(?:TLV(?:70[1234][124](?![0-9])|170[124]|18\\d{2}|3(?:01[12]|20[12]|40[124]|49[124]|50[12]|60[1-5]|691|70[124])|40\\d{2}|67(?:00|03|10|13))|TLC3(?:39|5[24]|7[024]|93)|TL(?:331|391|71[24]|3016|3116)|LM(?:[123]11|[123]39|[123]93|290[13]|36[01])(?![0-9])|LMV(?:33[19]|393|72\\d{2}|76[12])|LMC72\\d{2}|LMP73\\d{2}|LMH7(?:220|322)|TS(?:3011|302[12]|33[124]|37[024]|39[13]|72[12]1|8[68][124]|985)|GM(?:33[19]|393|290[13]))",
+      "priority": 460,
+      "type_id": "Comparator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-comparator-adi-3peak",
+      "pattern": "^(?:ADCMP\\d{3,4}|CMP(?:04|40[12])|AD(?:790|856[14]|861[12])(?![0-9])|LT(?:101[1678]|1116|1394|171[1-69]|172[01]|670\\d)|LTC(?:104[02]|144[0-5]|154[012]|184[123]|675\\d)|MAX9(?:0\\d{1,2}|10\\d|11[0789]|120|13(?![0-9])|14[0124]|2[1-4](?![0-9])|3[1-4](?![0-9])|4[124](?![0-9])|[6-9][1-9](?![0-9]))|MAX400[012]\\d|TPCMP\\d{3}|TP(?:19(?:3\\d?|41|[678]\\d?)|20[1247]\\d?|33[19]|393)|TPA(?:2031|170C)|TPC(?:19\\d|20\\d|3[39]\\d|70\\d{2}))",
+      "priority": 460,
+      "type_id": "Comparator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-comparator-adi-3peak",
+      "pattern": "^(?:ADCMP\\d{3,4}|CMP(?:04|40[12])|AD(?:790|856[14]|861[12])(?![0-9])|LT(?:101[1678]|1116|1394|171[1-69]|172[01]|670\\d)|LTC(?:104[02]|144[0-5]|154[012]|184[123]|675\\d)|MAX9(?:0\\d{1,2}|10\\d|11[0789]|120|13(?![0-9])|14[0124]|2[1-4](?![0-9])|3[1-4](?![0-9])|4[124](?![0-9])|[6-9][1-9](?![0-9]))|MAX400[012]\\d|TPCMP\\d{3}|TP(?:19(?:3\\d?|41|[678]\\d?)|20[1247]\\d?|33[19]|393)|TPA(?:2031|170C)|TPC(?:19\\d|20\\d|3[39]\\d|70\\d{2}))",
+      "priority": 460,
+      "type_id": "Comparator"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-driver-ti-adi",
+      "pattern": "^(?:UCC(?:2[137]\\d{3}|37\\d{3}|53\\d{2})|UC37\\d{2}|ISO5[48]5\\d|LM51(?:0\\d|1[0-4])|LMG1(?:02\\d|2\\d{2})|DRV(?:1[0-3]\\d{1,2}|2[67]\\d{2}|32\\d{2}|8\\d{3})|TPS92\\d{3,4}|TLC59\\d{2,3}|LP(?:5[058]|8[58])\\d{2}|LM3(?:40[124-79]|41[04]|42[1349]|[56][34]\\d|91[456])|ULN2(?:00[1-4]|80[34])|TPL7407|SN754\\d{2}|TMC[245678]\\d{3}|ADuM(?:322\\d|41\\d{2}|422\\d)|LTC(?:444|700)\\d|LT1(?:158|910)|MAX(?:7219|7221|695\\d|1501[23]|5048)|ADN(?:28\\d{2}|883\\d))",
+      "priority": 450,
+      "type_id": "Driver"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-driver-ti-adi",
+      "pattern": "^(?:UCC(?:2[137]\\d{3}|37\\d{3}|53\\d{2})|UC37\\d{2}|ISO5[48]5\\d|LM51(?:0\\d|1[0-4])|LMG1(?:02\\d|2\\d{2})|DRV(?:1[0-3]\\d{1,2}|2[67]\\d{2}|32\\d{2}|8\\d{3})|TPS92\\d{3,4}|TLC59\\d{2,3}|LP(?:5[058]|8[58])\\d{2}|LM3(?:40[124-79]|41[04]|42[1349]|[56][34]\\d|91[456])|ULN2(?:00[1-4]|80[34])|TPL7407|SN754\\d{2}|TMC[245678]\\d{3}|ADuM(?:322\\d|41\\d{2}|422\\d)|LTC(?:444|700)\\d|LT1(?:158|910)|MAX(?:7219|7221|695\\d|1501[23]|5048)|ADN(?:28\\d{2}|883\\d))",
+      "priority": 450,
+      "type_id": "Driver"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-driver-st-wch-3peak",
+      "pattern": "^(?:STSPIN\\w+|STDRIVE\\w+|STGAP\\w+|L62(?:0[1-8]|19|2[5-9]|3[045]|58)|L63(?:8[4-8]|9\\d)|L64(?:[78]\\d|9[148])|L29[378]|L9958|VNH[2357]\\d{3}|PWRSTEP01|TD35[012]|PM88\\d{2}|STP(?:04|08|16|24)[CD][MP]|STLED\\d{3}|ALED\\d{4}|LED(?:1202|1642|200\\d|2472|5000|600\\d|770\\d|8102)|CH4(?:2[123]|5\\d|6[23])|TPM(?:0596|102[05]|16050|20[012]\\d|235\\d{2}|275\\d{2}|44\\d{3}|5355|8[89]\\d{2})|TP275\\d{2})",
+      "priority": 450,
+      "type_id": "Driver"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-driver-st-wch-3peak",
+      "pattern": "^(?:STSPIN\\w+|STDRIVE\\w+|STGAP\\w+|L62(?:0[1-8]|19|2[5-9]|3[045]|58)|L63(?:8[4-8]|9\\d)|L64(?:[78]\\d|9[148])|L29[378]|L9958|VNH[2357]\\d{3}|PWRSTEP01|TD35[012]|PM88\\d{2}|STP(?:04|08|16|24)[CD][MP]|STLED\\d{3}|ALED\\d{4}|LED(?:1202|1642|200\\d|2472|5000|600\\d|770\\d|8102)|CH4(?:2[123]|5\\d|6[23])|TPM(?:0596|102[05]|16050|20[012]\\d|235\\d{2}|275\\d{2}|44\\d{3}|5355|8[89]\\d{2})|TP275\\d{2})",
+      "priority": 450,
+      "type_id": "Driver"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-sensor-ti",
+      "pattern": "^(?:TMP(?:0[13-6]|1\\d{1,2}|2\\d{2}|3\\d{1,2}|4\\d{2}|75)|LMT(?:01|70|8[4-9])|LM(?:35|45|50|6[0-4]|7[013-7]|8[34679]|9[2-6])(?![0-9])|INA(?:219|22[0689]|23\\d|260|3221|7\\d{2})|TMAG\\d{4}|DRV(?:50\\d{2}|42[15])|HDC[123]0\\d{2}|OPT(?:101|300\\d|40\\d{2})|LDC(?:08|1[0136])\\d{2}|PGA4(?:11|50|60)|TDC(?:1000|720[01])|TUSS44\\d{2}|[IA]WR[126]\\d{3}|AFE4[349]\\d{2})",
+      "priority": 440,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-sensor-ti",
+      "pattern": "^(?:TMP(?:0[13-6]|1\\d{1,2}|2\\d{2}|3\\d{1,2}|4\\d{2}|75)|LMT(?:01|70|8[4-9])|LM(?:35|45|50|6[0-4]|7[013-7]|8[34679]|9[2-6])(?![0-9])|INA(?:219|22[0689]|23\\d|260|3221|7\\d{2})|TMAG\\d{4}|DRV(?:50\\d{2}|42[15])|HDC[123]0\\d{2}|OPT(?:101|300\\d|40\\d{2})|LDC(?:08|1[0136])\\d{2}|PGA4(?:11|50|60)|TDC(?:1000|720[01])|TUSS44\\d{2}|[IA]WR[126]\\d{3}|AFE4[349]\\d{2})",
+      "priority": 440,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-sensor-adi",
+      "pattern": "^(?:ADXL\\d{3}|ADXRS\\d{3}|ADIS16\\d{3}|ADT7\\d{1,3}|AD59(?:[02]|3[34]|4[01])|AD823[23]|AD849[4-7]|ADAS1000|ADPD\\d{3,4}|ADE[79]\\d{3}|LTC29(?:8[346]|9[012])|MAX(?:66\\d{2}|30[01]0\\d|31[78]\\d{2}|861\\d{2})|DS(?:18(?:B20|S20|2[0125])|162[0146]|1775|7505))",
+      "priority": 440,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-sensor-adi",
+      "pattern": "^(?:ADXL\\d{3}|ADXRS\\d{3}|ADIS16\\d{3}|ADT7\\d{1,3}|AD59(?:[02]|3[34]|4[01])|AD823[23]|AD849[4-7]|ADAS1000|ADPD\\d{3,4}|ADE[79]\\d{3}|LTC29(?:8[346]|9[012])|MAX(?:66\\d{2}|30[01]0\\d|31[78]\\d{2}|861\\d{2})|DS(?:18(?:B20|S20|2[0125])|162[0146]|1775|7505))",
+      "priority": 440,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-sensor-st-3peak-other",
+      "pattern": "^(?:H3LIS\\w+|LIS[23]\\w+|IIS[23]\\w+|AIS[123]\\w+|LSM(?:303|[69]\\w+)|ISM3[03]\\d|ASM330|L3G(?:D20|4200)|A3G4250|LPS(?:2[2578]|3[35])|ILPS2[28]|HTS221|STLM(?:20|75)|STTS(?:22|75)|STDS75|VL53L\\w+|VL6180|VD6283|I?MP(?:23|34|45)[AD][BT]|STPM3[234]|TPTMP\\d{2,3}|TPA(?:626|8801|FE411)|TPT(?:75(?![0-9])|1075)|TPH1\\d{2,3}|XGZP\\d{4}|BME\\d{3}|BMP\\d{3}|SHT[234]\\d)",
+      "priority": 440,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-sensor-st-3peak-other",
+      "pattern": "^(?:H3LIS\\w+|LIS[23]\\w+|IIS[23]\\w+|AIS[123]\\w+|LSM(?:303|[69]\\w+)|ISM3[03]\\d|ASM330|L3G(?:D20|4200)|A3G4250|LPS(?:2[2578]|3[35])|ILPS2[28]|HTS221|STLM(?:20|75)|STTS(?:22|75)|STDS75|VL53L\\w+|VL6180|VD6283|I?MP(?:23|34|45)[AD][BT]|STPM3[234]|TPTMP\\d{2,3}|TPA(?:626|8801|FE411)|TPT(?:75(?![0-9])|1075)|TPH1\\d{2,3}|XGZP\\d{4}|BME\\d{3}|BMP\\d{3}|SHT[234]\\d)",
+      "priority": 440,
+      "type_id": "Sensor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-dataconverter-ti",
+      "pattern": "^(?:ADS[1456789]\\d[0-9A-Z]\\d+|ADC(?:08|1[01246]|3\\d)\\d{2,3}|DDC[123]\\d{2}|DAC(?:08|1[026]|3\\d|43|5[356]|6[0135]|[789]\\d)\\d{1,3}|TLC(?:08\\d{2}|15\\d{2}|2543|354\\d|454\\d|54\\d|56\\d{2}|752\\d)|TLV(?:15|25|56)\\d{2}|TLA2(?:02[124]|5\\d{2}))",
+      "priority": 430,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-dataconverter-ti",
+      "pattern": "^(?:ADS[1456789]\\d[0-9A-Z]\\d+|ADC(?:08|1[01246]|3\\d)\\d{2,3}|DDC[123]\\d{2}|DAC(?:08|1[026]|3\\d|43|5[356]|6[0135]|[789]\\d)\\d{1,3}|TLC(?:08\\d{2}|15\\d{2}|2543|354\\d|454\\d|54\\d|56\\d{2}|752\\d)|TLV(?:15|25|56)\\d{2}|TLA2(?:02[124]|5\\d{2}))",
+      "priority": 430,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-dataconverter-adi-3peak-gm",
+      "pattern": "^(?:AD5[034567]\\d{2}|AD66\\d{2}|AD7(?:091|124|14\\d|17\\d|19\\d|[2356789]\\d{2}|4[016-9]\\d)|AD9[012467]\\d{2}|AD2S\\d{3,4}|AD4[0168]\\d{2}|ADAQ\\d{4}|DAQ79\\d{2}|HMCAD\\d{4}|LTC1(?:2[5789]\\d|4[012]\\d|59\\d|6[056]\\d|8[56]\\d)|LTC2(?:000|[1-7]\\d{2})|LT23\\d{2}|MAX1(?:[0-3]\\d{2,3}|40[0-3]|41[56])|MAX5(?:[123]\\d{1,2}|[578]\\d{2})|3P[AD]\\d{3,4}|TPAFE5\\d{3,4}|TPC(?:1[012468]\\d|5\\d{3,5}|6[12]\\d{2,3})|GM[35]\\d{3,4})",
+      "priority": 430,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-dataconverter-adi-3peak-gm",
+      "pattern": "^(?:AD5[034567]\\d{2}|AD66\\d{2}|AD7(?:091|124|14\\d|17\\d|19\\d|[2356789]\\d{2}|4[016-9]\\d)|AD9[012467]\\d{2}|AD2S\\d{3,4}|AD4[0168]\\d{2}|ADAQ\\d{4}|DAQ79\\d{2}|HMCAD\\d{4}|LTC1(?:2[5789]\\d|4[012]\\d|59\\d|6[056]\\d|8[56]\\d)|LTC2(?:000|[1-7]\\d{2})|LT23\\d{2}|MAX1(?:[0-3]\\d{2,3}|40[0-3]|41[56])|MAX5(?:[123]\\d{1,2}|[578]\\d{2})|3P[AD]\\d{3,4}|TPAFE5\\d{3,4}|TPC(?:1[012468]\\d|5\\d{3,5}|6[12]\\d{2,3})|GM[35]\\d{3,4})",
+      "priority": 430,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-timer-ti-adi-st",
+      "pattern": "^(?:CDC[EILMV]\\w+|LMK[0156]\\d{4}|LMX2\\d{3,4}|TPL5(?:010|11[01])|BQ3200[02]|(?:NE|SA|SE|NA|LMC|TLC)55[56]|AD95\\d{2}|AD98(?:3[2-8]|5\\d)|AD99[15]\\d|LTC69(?:0\\d|30|[459]\\d)|DS13(?:0[25-8]|3[7-9]|[479]\\d|88)|DS323[124]|MAX313\\d{2}|DS1[01]\\d{2}|M41S?T\\d{2})",
+      "priority": 420,
+      "type_id": "Timer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-timer-ti-adi-st",
+      "pattern": "^(?:CDC[EILMV]\\w+|LMK[0156]\\d{4}|LMX2\\d{3,4}|TPL5(?:010|11[01])|BQ3200[02]|(?:NE|SA|SE|NA|LMC|TLC)55[56]|AD95\\d{2}|AD98(?:3[2-8]|5\\d)|AD99[15]\\d|LTC69(?:0\\d|30|[459]\\d)|DS13(?:0[25-8]|3[7-9]|[479]\\d|88)|DS323[124]|MAX313\\d{2}|DS1[01]\\d{2}|M41S?T\\d{2})",
+      "priority": 420,
+      "type_id": "Timer"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-interface-ti",
+      "pattern": "^(?:TX[SBUV]0[123]0\\d|LSF0[12]0\\d|SN74(?:LVC|AVC|AXC|LXC)\\d+T\\d+|[TP]CA9(?:306|406|5\\d{2}|617|80\\d)|TCA64\\d{2}|PCF857[45]|THVD\\d{4}|SN[67]5(?:HVD\\d{2,4}|LBC\\d{3}|C32\\d{2}|17\\d|LVDS\\w+|LVDT\\w+|MLVD\\w+|DPHY\\w+|DSI\\w+|DP\\w+)|TCAN\\d{4}|TLIN\\d{4}|TRS(?:232|F?32\\d{2})|GD75232|DS90\\w+|TFP4[01]\\d|TSB4\\d+|XIO2\\d{3}|TUSB\\d{3,4}|DP83(?:[68]\\d{2}|T[CG]\\d{3})|TLK1[01]\\d|TL16C\\d{3,4}|PC1655\\d)",
+      "priority": 410,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-interface-ti",
+      "pattern": "^(?:TX[SBUV]0[123]0\\d|LSF0[12]0\\d|SN74(?:LVC|AVC|AXC|LXC)\\d+T\\d+|[TP]CA9(?:306|406|5\\d{2}|617|80\\d)|TCA64\\d{2}|PCF857[45]|THVD\\d{4}|SN[67]5(?:HVD\\d{2,4}|LBC\\d{3}|C32\\d{2}|17\\d|LVDS\\w+|LVDT\\w+|MLVD\\w+|DPHY\\w+|DSI\\w+|DP\\w+)|TCAN\\d{4}|TLIN\\d{4}|TRS(?:232|F?32\\d{2})|GD75232|DS90\\w+|TFP4[01]\\d|TSB4\\d+|XIO2\\d{3}|TUSB\\d{3,4}|DP83(?:[68]\\d{2}|T[CG]\\d{3})|TLK1[01]\\d|TL16C\\d{3,4}|PC1655\\d)",
+      "priority": 410,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-interface-adi",
+      "pattern": "^(?:ADM(?:101E|202|21[13]|222|23\\d|3101|3202|3222|3232|33\\d{2}|48[3589]|148[56]|305[01567]|30[679]\\d|348[3568]|349[013])|ADN46\\d{2}|LT1(?:039|13\\d|18[01]|28[01]|381|78[015])|LTC(?:48[5-9]|13[48]\\d|148\\d|1535|1685|280[1-4]|28[56]\\d|287[0-5]|43[01]\\d|6820)|MAX2(?:0[2-9]|1[134]|2[0235]|3\\d|4\\d)(?![0-9])|MAX4(?:8[135789]|9[01])(?![0-9])|MAX14(?:78\\d|8[0237])|MAX3(?:0[345789]\\d|10[0789]|120|140|16\\d|2[234]\\d|362|3[79]\\d|4[34689]\\d)|MAX13[04]\\d{2}|MAX92\\d{2}|MAX73[12]\\d|DS248\\d)",
+      "priority": 410,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-interface-adi",
+      "pattern": "^(?:ADM(?:101E|202|21[13]|222|23\\d|3101|3202|3222|3232|33\\d{2}|48[3589]|148[56]|305[01567]|30[679]\\d|348[3568]|349[013])|ADN46\\d{2}|LT1(?:039|13\\d|18[01]|28[01]|381|78[015])|LTC(?:48[5-9]|13[48]\\d|148\\d|1535|1685|280[1-4]|28[56]\\d|287[0-5]|43[01]\\d|6820)|MAX2(?:0[2-9]|1[134]|2[0235]|3\\d|4\\d)(?![0-9])|MAX4(?:8[135789]|9[01])(?![0-9])|MAX14(?:78\\d|8[0237])|MAX3(?:0[345789]\\d|10[0789]|120|140|16\\d|2[234]\\d|362|3[79]\\d|4[34689]\\d)|MAX13[04]\\d{2}|MAX92\\d{2}|MAX73[12]\\d|DS248\\d)",
+      "priority": 410,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-interface-st-wch-3peak",
+      "pattern": "^(?:ST(?:232|3222|3232|324[13]|485|490|1480|3485|26C3[12]|75185|7540|7580|8024|60A|2378|[2468]G32\\d{2}|16G32\\d{2}|1T45)|L96(?:16|37)|CH34\\d|CH91(?:0[1-4]|1[14]|2[01]|3[01]|4[0-3])|CH93(?:2[689]|4[034]|50)|CH33[45689]|CH31[57]|CH37[24568]|CH39[02457]|CH182|CH35[1235-9]|CH36[05-8]|CH38[24]|CH43[28]|CH485|TPT(?:1[012346]\\d{2,3}|20[12]\\d{2}|2[349]\\d{1,3}|3232|4[01289]\\d{1,2}|7485|75176|9[HL]\\d{3,4}))",
+      "priority": 410,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-interface-st-wch-3peak",
+      "pattern": "^(?:ST(?:232|3222|3232|324[13]|485|490|1480|3485|26C3[12]|75185|7540|7580|8024|60A|2378|[2468]G32\\d{2}|16G32\\d{2}|1T45)|L96(?:16|37)|CH34\\d|CH91(?:0[1-4]|1[14]|2[01]|3[01]|4[0-3])|CH93(?:2[689]|4[034]|50)|CH33[45689]|CH31[57]|CH37[24568]|CH39[02457]|CH182|CH35[1235-9]|CH36[05-8]|CH38[24]|CH43[28]|CH485|TPT(?:1[012346]\\d{2,3}|20[12]\\d{2}|2[349]\\d{1,3}|3232|4[01289]\\d{1,2}|7485|75176|9[HL]\\d{3,4}))",
+      "priority": 410,
+      "type_id": "Interface"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-power-mgmt-ti",
+      "pattern": "^(?:BQ(?:2[045789]\\d{2,3}|30\\d{2}|34\\d{2,3}|40\\d{2}|5[01]\\d{2,3}|7[679]\\d{2,3})|TPS(?:16[68]\\d|2(?:[01]\\d{2,3}|2[89]\\d{2,3}|3[78]\\d{1,2}|4\\d{2,3}|5\\d{2,4}|66\\d{1,2}|7\\d{2,3})|[124]H\\d{2,3}|3[1345678]\\d{2,4}|65(?:0\\d{2}|1[024-9]\\d|2\\d{2,3}|[3478]\\d{2}|9\\d{2,3}))|TLV8(?:0[39]|10|4[01])|TL77\\d{2}|LM50(?:50|6[06-9])|LM74(?:50\\d|610|[78]0\\d|9\\d{2})|LM388[01]|LM8(?:09|10|36[45])|LM37\\d{2})",
+      "priority": 400,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-power-mgmt-ti",
+      "pattern": "^(?:BQ(?:2[045789]\\d{2,3}|30\\d{2}|34\\d{2,3}|40\\d{2}|5[01]\\d{2,3}|7[679]\\d{2,3})|TPS(?:16[68]\\d|2(?:[01]\\d{2,3}|2[89]\\d{2,3}|3[78]\\d{1,2}|4\\d{2,3}|5\\d{2,4}|66\\d{1,2}|7\\d{2,3})|[124]H\\d{2,3}|3[1345678]\\d{2,4}|65(?:0\\d{2}|1[024-9]\\d|2\\d{2,3}|[3478]\\d{2}|9\\d{2,3}))|TLV8(?:0[39]|10|4[01])|TL77\\d{2}|LM50(?:50|6[06-9])|LM74(?:50\\d|610|[78]0\\d|9\\d{2})|LM388[01]|LM8(?:09|10|36[45])|LM37\\d{2})",
+      "priority": 400,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-power-mgmt-adi",
+      "pattern": "^(?:ADM(?:[68]\\d{2,3}|70[5-9]|1[012]\\d{2}|181\\d)|ADP19\\d|LT4[23]\\d{2}|LTC(?:29[0-7]\\d|3300|4[0-4]\\d{2}|68[01]\\d)|ADBMS\\d{4}|LT(?:151[0-3]|365\\d|849[01])|MAX(?:69[0-7]|70[5-9]|80[39]|81[012]|82[1-5]|63[0136-9]\\d|6[478]\\d{2}|16[01]\\d{2}|17(?:0[45]\\d|20[15]|26\\d|3\\d{2})|77\\d{2,3})|DS(?:123[23]|181\\d|27\\d{2}))",
+      "priority": 400,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-power-mgmt-adi",
+      "pattern": "^(?:ADM(?:[68]\\d{2,3}|70[5-9]|1[012]\\d{2}|181\\d)|ADP19\\d|LT4[23]\\d{2}|LTC(?:29[0-7]\\d|3300|4[0-4]\\d{2}|68[01]\\d)|ADBMS\\d{4}|LT(?:151[0-3]|365\\d|849[01])|MAX(?:69[0-7]|70[5-9]|80[39]|81[012]|82[1-5]|63[0136-9]\\d|6[478]\\d{2}|16[01]\\d{2}|17(?:0[45]\\d|20[15]|26\\d|3\\d{2})|77\\d{2,3})|DS(?:123[23]|181\\d|27\\d{2}))",
+      "priority": 400,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-power-mgmt-st-wch-3peak-gm",
+      "pattern": "^(?:STM(?:10\\d{2}|140[34]|18\\d{2}|6[35-9]\\d{2}|70[568]|809|81[012])|ST(?:WD100|EF\\d{2}|PD01|USB\\d{4}|PMIC\\d|NS01|BC\\d{2}|C31\\d{2}|C4054|WLC\\d{2})|TCPP0[123]|VN[DHQIKL5789]\\d{3,4}|VPS\\d{4}|CH2(?:1[237]|2[14]|36)|TPV[3678]\\d{2,3}|TPK103[124]|TPS(?:05P\\d{2}|14P\\d{2}|42[QS]\\d{2}|60C\\d{2}|65R\\d{2})|TPW20400|TPB(?:4056|7[679]\\d{2,3})|GM8(?:0[39]|1[012])|IP53\\d{2}|SW6[123]\\d{2})",
+      "priority": 400,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-power-mgmt-st-wch-3peak-gm",
+      "pattern": "^(?:STM(?:10\\d{2}|140[34]|18\\d{2}|6[35-9]\\d{2}|70[568]|809|81[012])|ST(?:WD100|EF\\d{2}|PD01|USB\\d{4}|PMIC\\d|NS01|BC\\d{2}|C31\\d{2}|C4054|WLC\\d{2})|TCPP0[123]|VN[DHQIKL5789]\\d{3,4}|VPS\\d{4}|CH2(?:1[237]|2[14]|36)|TPV[3678]\\d{2,3}|TPK103[124]|TPS(?:05P\\d{2}|14P\\d{2}|42[QS]\\d{2}|60C\\d{2}|65R\\d{2})|TPW20400|TPB(?:4056|7[679]\\d{2,3})|GM8(?:0[39]|1[012])|IP53\\d{2}|SW6[123]\\d{2})",
+      "priority": 400,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-vreg-ti-1",
+      "pattern": "^(?:TPS(?:4[03]\\d{2,3}|5[013-9]\\d{2,3}|5[46][A-Z]\\d{2}|6[0123]\\d{2,3}|62[A-Z]\\d{2}|6513[01]|7[0-9ABH]\\w+|8[24]\\d{2,3}|M\\d{3,5})|TLV(?:1117|431|6[12][015]\\d{2}|7(?:0[02457]\\d{2}|1\\d{2}|33\\d{2}|4\\d{2}|5\\d{2,3}|6\\d{2}))|TL(?:317|43[12]|49[47]|594|720|750|78[03]|1431|2575|4050|5001)|LP(?:29(?:5[01]|8[0159]|9[25-8])|3[89][5-9]\\d|59[01]\\d|87\\d{2,3})|UA7(?:23|[89]\\w?\\d{2}))",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-vreg-ti-1",
+      "pattern": "^(?:TPS(?:4[03]\\d{2,3}|5[013-9]\\d{2,3}|5[46][A-Z]\\d{2}|6[0123]\\d{2,3}|62[A-Z]\\d{2}|6513[01]|7[0-9ABH]\\w+|8[24]\\d{2,3}|M\\d{3,5})|TLV(?:1117|431|6[12][015]\\d{2}|7(?:0[02457]\\d{2}|1\\d{2}|33\\d{2}|4\\d{2}|5\\d{2,3}|6\\d{2}))|TL(?:317|43[12]|49[47]|594|720|750|78[03]|1431|2575|4050|5001)|LP(?:29(?:5[01]|8[0159]|9[25-8])|3[89][5-9]\\d|59[01]\\d|87\\d{2,3})|UA7(?:23|[89]\\w?\\d{2}))",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-vreg-ti-2",
+      "pattern": "^(?:LM(?:108[456]|1117|25[01]\\d{2}|25[79][456]|26[67]\\d|27(?:3[13-6]|76\\d?)|29(?:3[17]|4[01]|9[01])|31(?:0[02]|5[0-3]|7)|33[678]|34(?:0|78|8[01589])|350|36[79]\\d|385|40[45][01]|41(?:2[018]|32|40)|4360\\d|50(?:0[1-9]|[123]\\d|8[58])|51(?:1[678]|4\\d|5[5-8]|6\\d|7[567])|5360\\d|6[012]4\\d{2}|7[36]\\d{3}|7[89]\\d{2})|LM[ZR]\\d{4,5})",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-vreg-ti-2",
+      "pattern": "^(?:LM(?:108[456]|1117|25[01]\\d{2}|25[79][456]|26[67]\\d|27(?:3[13-6]|76\\d?)|29(?:3[17]|4[01]|9[01])|31(?:0[02]|5[0-3]|7)|33[678]|34(?:0|78|8[01589])|350|36[79]\\d|385|40[45][01]|41(?:2[018]|32|40)|4360\\d|50(?:0[1-9]|[123]\\d|8[58])|51(?:1[678]|4\\d|5[5-8]|6\\d|7[567])|5360\\d|6[012]4\\d{2}|7[36]\\d{3}|7[89]\\d{2})|LM[ZR]\\d{4,5})",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-vreg-ti-3",
+      "pattern": "^(?:UCC(?:246\\d{2}|256\\d{2,3}|2[89]\\d{2,3}|3[89]\\d{2,3})|UC[123]8\\d{2}|UCD(?:3138|9[02]\\d{2})|REF(?:0[123]|102|19\\d|20\\d{2}|3[0-5]\\d{2}|5[04]\\d{2}|6[012]\\d{2}|70\\d{2})|REG(?:10[1-4]|1117|113|710)|PTN78\\d{3}|DC[PHR]0[12]\\d{2})",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-vreg-ti-3",
+      "pattern": "^(?:UCC(?:246\\d{2}|256\\d{2,3}|2[89]\\d{2,3}|3[89]\\d{2,3})|UC[123]8\\d{2}|UCD(?:3138|9[02]\\d{2})|REF(?:0[123]|102|19\\d|20\\d{2}|3[0-5]\\d{2}|5[04]\\d{2}|6[012]\\d{2}|70\\d{2})|REG(?:10[1-4]|1117|113|710)|PTN78\\d{3}|DC[PHR]0[12]\\d{2})",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-vreg-adi-1",
+      "pattern": "^(?:ADP(?:1[25678]\\d{1,2}|[23]\\d{2,3}|5[013]\\d{2}|71\\d{2})|ADM71\\d{2}|ADR(?:0[1236]|[12]\\d{2}|[34]\\d{2,3}|504\\d|51\\d)|AD(?:58[014678]|68[08]|780|158\\d)|MAX6(?:[012]\\d{2}|3[245]0|60)|MAX8[5-9]\\d{1,2}|MAX1(?:5\\d{2}|6[2-9]\\d|7[24567]\\d{1,2}|[89]\\d{2})|MAX20[04]\\d{2}|MAX38\\d{3}|MAX50\\d{2})",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-vreg-adi-1",
+      "pattern": "^(?:ADP(?:1[25678]\\d{1,2}|[23]\\d{2,3}|5[013]\\d{2}|71\\d{2})|ADM71\\d{2}|ADR(?:0[1236]|[12]\\d{2}|[34]\\d{2,3}|504\\d|51\\d)|AD(?:58[014678]|68[08]|780|158\\d)|MAX6(?:[012]\\d{2}|3[245]0|60)|MAX8[5-9]\\d{1,2}|MAX1(?:5\\d{2}|6[2-9]\\d|7[24567]\\d{1,2}|[89]\\d{2})|MAX20[04]\\d{2}|MAX38\\d{3}|MAX50\\d{2})",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-vreg-adi-2",
+      "pattern": "^(?:LT10(?:0[49]|19|2[179]|34|7[0-46]|8[3-6])|LT11(?:17|2[19]|7[0125]|85)|LT12(?:36|6[89])|LT13[07]\\d|LT146[01]|LT15[27]\\d|LT16(?:1\\d|34)|LT17(?:6[1-9]|90)|LT19(?:[34]\\d|6[2-5])|LT3[04-9]\\d{2}|LT665\\d|LT8[3-7]\\d{2,3}|LTC1(?:62\\d|70\\d|735|77\\d|798|87\\d)|LTC3[1-8]\\d{2}|LTC665\\d|LTC7[18]\\d{2}|LTM(?:4[67]|80)\\d{2})",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-vreg-adi-2",
+      "pattern": "^(?:LT10(?:0[49]|19|2[179]|34|7[0-46]|8[3-6])|LT11(?:17|2[19]|7[0125]|85)|LT12(?:36|6[89])|LT13[07]\\d|LT146[01]|LT15[27]\\d|LT16(?:1\\d|34)|LT17(?:6[1-9]|90)|LT19(?:[34]\\d|6[2-5])|LT3[04-9]\\d{2}|LT665\\d|LT8[3-7]\\d{2,3}|LTC1(?:62\\d|70\\d|735|77\\d|798|87\\d)|LTC3[1-8]\\d{2}|LTC665\\d|LTC7[18]\\d{2}|LTM(?:4[67]|80)\\d{2})",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-vreg-st-3peak-gm",
+      "pattern": "^(?:LD(?:1117|108[456]|[235][69]\\d{2,3}|[KLSF]\\d{2,3})|KF\\d{2}BD|L49[3478]\\d|L7[89][LMS]?\\d{2}|ST(?:1[LS]\\d{2}|2S\\d{2}|715|730|8R00|BB\\d|LQ\\d{3}|NRG\\w+|CH0\\d)|L59[78]\\d|L69[028]\\d|L798\\d|A[56]9[78]\\d|VIPER\\w+|ALTAIR\\w+|L65[69]\\d|L66[69][89]|HVLED\\w+|TS(?:3?431|40[46][01])|TPL(?:50[38]\\d|51[12]\\d{2}|[6789]\\d{2,3})|TPR[1-7]\\d{1,3}|TP[PQ]\\d{4,6}|TPE15\\d{3}|TPM(?:1525|650[15])|GM[1267]\\d{3,4}|GM(?:431|1117|7[89]\\d{2})|AMS1117|ME62\\d{2}|NCP1(?:39\\d|65\\d)|TEA19\\d{2}|MC34063)",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-vreg-st-3peak-gm",
+      "pattern": "^(?:LD(?:1117|108[456]|[235][69]\\d{2,3}|[KLSF]\\d{2,3})|KF\\d{2}BD|L49[3478]\\d|L7[89][LMS]?\\d{2}|ST(?:1[LS]\\d{2}|2S\\d{2}|715|730|8R00|BB\\d|LQ\\d{3}|NRG\\w+|CH0\\d)|L59[78]\\d|L69[028]\\d|L798\\d|A[56]9[78]\\d|VIPER\\w+|ALTAIR\\w+|L65[69]\\d|L66[69][89]|HVLED\\w+|TS(?:3?431|40[46][01])|TPL(?:50[38]\\d|51[12]\\d{2}|[6789]\\d{2,3})|TPR[1-7]\\d{1,3}|TP[PQ]\\d{4,6}|TPE15\\d{3}|TPM(?:1525|650[15])|GM[1267]\\d{3,4}|GM(?:431|1117|7[89]\\d{2})|AMS1117|ME62\\d{2}|NCP1(?:39\\d|65\\d)|TEA19\\d{2}|MC34063)",
+      "priority": 390,
+      "type_id": "PowerManagement"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-opamp-ti-1",
+      "pattern": "^(?:OPA\\d{3,4}|X?THS[346]\\d{3}|ALM240[23]|INA(?:1\\d{2}|21[0-5]|24[01]|25[034]|28[2-6]|29[036]|[38]\\d{2})|LMH(?:3[24]|54|6[567])\\d{2}|LMC(?:6\\d{2,3}|71\\d{2})|LMP(?:20|77|8\\d)\\d{2}|LMV(?:32[14]|34[124]|358|[6789]\\d{2})|TLV(?:2[23467]\\d{1,2}|3[135]\\d{1,2}|4[13]\\d{1,2}|52[12]|600\\d|674[124]|854\\d|880\\d|9[013]\\d{1,2})|TLC(?:2[2567]\\d{1,2}|450[12])|TLE2(?:0\\d{2}|14\\d))",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-opamp-ti-1",
+      "pattern": "^(?:OPA\\d{3,4}|X?THS[346]\\d{3}|ALM240[23]|INA(?:1\\d{2}|21[0-5]|24[01]|25[034]|28[2-6]|29[036]|[38]\\d{2})|LMH(?:3[24]|54|6[567])\\d{2}|LMC(?:6\\d{2,3}|71\\d{2})|LMP(?:20|77|8\\d)\\d{2}|LMV(?:32[14]|34[124]|358|[6789]\\d{2})|TLV(?:2[23467]\\d{1,2}|3[135]\\d{1,2}|4[13]\\d{1,2}|52[12]|600\\d|674[124]|854\\d|880\\d|9[013]\\d{1,2})|TLC(?:2[2567]\\d{1,2}|450[12])|TLE2(?:0\\d{2}|14\\d))",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-opamp-ti-2",
+      "pattern": "^(?:TL0[235678][0124]|TL(?:347[24]|97[124])|LM358[A-Z0-9_-]|LM(?:301|308|318|321|324|348|741|833|290[24]|4562|61[3457]\\d|73\\d{2})|LME49\\d{2,3}|LF(?:347|35[135-8]|41[12])|NE553[24]|RC455[89]|MC3[34]07[12489]|PGA(?:11|20|28|8[45])\\d|VCA8\\d{2}|LOG1\\d{2}|BUF6\\d{2})",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-opamp-ti-2",
+      "pattern": "^(?:TL0[235678][0124]|TL(?:347[24]|97[124])|LM358|LM(?:301|308|318|321|324|348|741|833|290[24]|4562|61[3457]\\d|73\\d{2})|LME49\\d{2,3}|LF(?:347|35[135-8]|41[12])|NE553[24]|RC455[89]|MC3[34]07[12489]|PGA(?:11|20|28|8[45])\\d|VCA8\\d{2}|LOG1\\d{2}|BUF6\\d{2})",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-opamp-adi-1",
+      "pattern": "^(?:ADA4[0-35-9]\\d{2}|OP(?:0[57]|17\\d?|27\\d?|37|42|77|9[07]|177|184|19[16]|200|27[05]|284|29[1567]|400|470|484|49[1567]|[124]177)|AD62\\d|AD82[02-79]\\d*|AD84(?:1[78]|2\\d*|7[59])|AD7(?:0[5-8]|1[123]|4[345]|9[57])(?![0-9])|AD8(?:0\\d{2}|1[012378]\\d*|5[0-57-9]\\d|60[1-9]|61[0568]|62[02489]|63[89]|64[1-8]|65[125679]|66[1-9]|67[1-7]|69[124])|AD(?:549|648)|AMP0[1-4])",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-opamp-adi-1",
+      "pattern": "^(?:ADA4[0-35-9]\\d{2}|OP(?:0[57]|17\\d?|27\\d?|37|42|77|9[07]|177|184|19[16]|200|27[05]|284|29[1567]|400|470|484|49[1567]|[124]177)|AD62\\d|AD82[02-79]\\d*|AD84(?:1[78]|2\\d*|7[59])|AD7(?:0[5-8]|1[123]|4[345]|9[57])(?![0-9])|AD8(?:0\\d{2}|1[012378]\\d*|5[0-57-9]\\d|60[1-9]|61[0568]|62[02489]|63[89]|64[1-8]|65[125679]|66[1-9]|67[1-7]|69[124])|AD(?:549|648)|AMP0[1-4])",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-opamp-adi-2",
+      "pattern": "^(?:LT1(?:00[12678]|01[2-4]|028|037|05[5-8]|07[7-9]|097|11[2-5]|12[24-8]|16[7-9]|21[1-6]|22\\d|35[1-9]|36\\d|46[89]|49[0-389]|63[0-36-9]|67[7-9]|78[2-4]|79[23]|80\\d|81\\d|88[0124-6]|99\\d)|LT6[0-3]\\d{2}|LTC(?:105[0-3]|115[0-2]|205[0-8]|6[0-4]\\d{2})|MAX4[0-4]\\d{2}|MAX9(?:61|63|9[1-4])\\d)",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-opamp-adi-2",
+      "pattern": "^(?:LT1(?:00[12678]|01[2-4]|028|037|05[5-8]|07[7-9]|097|11[2-5]|12[24-8]|16[7-9]|21[1-6]|22\\d|35[1-9]|36\\d|46[89]|49[0-389]|63[0-36-9]|67[7-9]|78[2-4]|79[23]|80\\d|81\\d|88[0124-6]|99\\d)|LT6[0-3]\\d{2}|LTC(?:105[0-3]|115[0-2]|205[0-8]|6[0-4]\\d{2})|MAX4[0-4]\\d{2}|MAX9(?:61|63|9[1-4])\\d)",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-opamp-st-3peak-gm",
+      "pattern": "^(?:TS[VZUBXC]\\d{3,4}|TS(?:18[57][124]|27[124]|321|507|51[24]|9[1-7][1245])|MC3317[12489]|TP(?:0[679]|1[0-7]\\d*|18[12]|19[019]|2[1-6]\\d{2}|27(?![0-9])|32[14]|358|55[3579]\\d|6[035]\\d{2})|TPA(?:12[789]\\d?|13[1235]|15[58]\\d?|165\\d|17[38]\\d|18[0123689]\\d?|19\\d|2[1-467]\\d{2}|3[56]\\d{2}|5[56]\\d{2}|65\\d{2}|725\\d|8304|9[123]\\d{2})|TPH2\\d{3}|GM4\\d{3,4}|GM(?:32[14]|358|290[24]))",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-opamp-st-3peak-gm",
+      "pattern": "^(?:TS[VZUBXC]\\d{3,4}|TS(?:18[57][124]|27[124]|321|507|51[24]|9[1-7][1245])|MC3317[12489]|TP(?:0[679]|1[0-7]\\d*|18[12]|19[019]|2[1-6]\\d{2}|27(?![0-9])|32[14]|358|55[3579]\\d|6[035]\\d{2})|TPA(?:12[789]\\d?|13[1235]|15[58]\\d?|165\\d|17[38]\\d|18[0123689]\\d?|19\\d|2[1-467]\\d{2}|3[56]\\d{2}|5[56]\\d{2}|65\\d{2}|725\\d|8304|9[123]\\d{2})|TPH2\\d{3}|GM4\\d{3,4}|GM(?:32[14]|358|290[24]))",
+      "priority": 380,
+      "type_id": "OpAmp"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-mcu-ti-adi",
+      "pattern": "^(?:MSP(?:43[02]|M0)\\w+|CC430\\w+|TM4C\\w+|LM[34][SF]\\w+|TMS[45]70\\w+|RM(?:4[12468]|57)\\w+|AM2[467]3\\w+|F28(?:00|0[1-9]|3[378])\\w+|TMS320(?:F28|LF24|C28)\\w+|CC(?:13[15]\\d|2340|253[0138]|254[01]|26[3457]\\d|32[023]\\d)|ADuC(?:7\\d{3}|8\\d{2}|M\\d{3,4})|MAX(?:326\\d{2}|7800[02]|Q\\d{3,4})|DS89C\\d{3})",
+      "priority": 370,
+      "type_id": "Microcontroller"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-mcu-ti-adi",
+      "pattern": "^(?:MSP(?:43[02]|M0)\\w+|CC430\\w+|TM4C\\w+|LM[34][SF]\\w+|TMS[45]70\\w+|RM(?:4[12468]|57)\\w+|AM2[467]3\\w+|F28(?:00|0[1-9]|3[378])\\w+|TMS320(?:F28|LF24|C28)\\w+|CC(?:13[15]\\d|2340|253[0138]|254[01]|26[3457]\\d|32[023]\\d)|ADuC(?:7\\d{3}|8\\d{2}|M\\d{3,4})|MAX(?:326\\d{2}|7800[02]|Q\\d{3,4})|DS89C\\d{3})",
+      "priority": 370,
+      "type_id": "Microcontroller"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-mcu-st-hpm-wch",
+      "pattern": "^(?:STM32(?!MP[12])[A-Z]\\w+|STM8[SALT]\\w+|SPC5[678]\\w+|STR[79]\\w+|ST7[2FL]\\w+|ST10F\\w+|HPM[12356][0-9A-Z]{3}\\w*|CH32[VFXLM]\\d{3}\\w*|CH5[4-9]\\d\\w*|CH64[135]\\w*|MCF5\\d{3}|MMC21\\d{2}|ESP(?:32|8266)|CHIP(?:-PRO)?$)",
+      "priority": 370,
+      "type_id": "Microcontroller"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-mcu-st-hpm-wch",
+      "pattern": "^(?:STM32(?!MP[12])[A-Z]\\w+|STM8[SALT]\\w+|SPC5[678]\\w+|STR[79]\\w+|ST7[2FL]\\w+|ST10F\\w+|HPM[12356][0-9A-Z]{3}\\w*|CH32[VFXLM]\\d{3}\\w*|CH5[4-9]\\d\\w*|CH64[135]\\w*|MCF5\\d{3}|MMC21\\d{2}|ESP(?:32|8266)|CHIP(?:-PRO)?$)",
+      "priority": 370,
+      "type_id": "Microcontroller"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-processor-ti-adi-st",
+      "pattern": "^(?:AM(?:1[78]|335|3[57]|437|57|6[245789])\\w+|TDA[234][A-Z]\\w*|DRA[78]\\d{2}\\w*|OMAP\\w+|DM(?:3[5-8]|64|81)\\d+\\w*|66AK2\\w+|TMS320(?:C[3456]|DM|VC|TCI|DA)\\w+|ADSP-\\w+|STM32MP[12]\\w+|STA1\\d{3}\\w*|SPEAr\\w+|ST33\\w+|STSAFE[-\\w]+|RK3\\d{3}\\w*|MPC8\\d{3}\\w*)",
+      "priority": 360,
+      "type_id": "Processor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-processor-ti-adi-st",
+      "pattern": "^(?:AM(?:1[78]|335|3[57]|437|57|6[245789])\\w+|TDA[234][A-Z]\\w*|DRA[78]\\d{2}\\w*|OMAP\\w+|DM(?:3[5-8]|64|81)\\d+\\w*|66AK2\\w+|TMS320(?:C[3456]|DM|VC|TCI|DA)\\w+|ADSP-\\w+|STM32MP[12]\\w+|STA1\\d{3}\\w*|SPEAr\\w+|ST33\\w+|STSAFE[-\\w]+|RK3\\d{3}\\w*|MPC8\\d{3}\\w*)",
+      "priority": 360,
+      "type_id": "Processor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-fpga-all",
+      "pattern": "^(?:XC(?:20\\d{2}|2[SC]\\d+|30\\d{2}|3S\\d+|40\\d{2}|5V\\w+|6S\\w+|7[ASVXKZ]\\w+|95\\d+|U\\w+|ZU\\w+)|EP(?:[1-4]C|[24]S|M\\d{3,4})\\w*|10M\\d{2}\\w+|5C(?:E|GX|SX)\\w+|ICE40\\w+|LFE5\\w+|LCMXO\\w+|GW[125]N\\w+)",
+      "priority": 350,
+      "type_id": "FPGA"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-fpga-all",
+      "pattern": "^(?:XC(?:20\\d{2}|2[SC]\\d+|30\\d{2}|3S\\d+|40\\d{2}|5V\\w+|6S\\w+|7[ASVXKZ]\\w+|95\\d+|U\\w+|ZU\\w+)|EP(?:[1-4]C|[24]S|M\\d{3,4})\\w*|10M\\d{2}\\w+|5C(?:E|GX|SX)\\w+|ICE40\\w+|LFE5\\w+|LCMXO\\w+|GW[125]N\\w+)",
+      "priority": 350,
+      "type_id": "FPGA"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-memory-st-adi-std",
+      "pattern": "^(?:M24(?:C\\d{2}|M0[12]|128|256|512)|M95(?:\\d{2,3}|M0[124]|P\\d{2})|M93C\\d{2}|M34[CE]\\d{2}|M35B\\d{2}|DS(?:243[0-3]|250\\d|28EC20|12\\d{2})|W25[QXM]\\d+|GD25\\w+|IS25\\w+|AT2[45]\\w+|24(?:AA|LC|FC|C)\\d{2,4}|93(?:AA|LC|C)\\d{2}|CY7C1\\d{2,3}|IDT7[012]\\d{2}|XC18V\\d{2}|IS6[12]C\\w+)",
+      "priority": 340,
+      "type_id": "Memory"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-memory-st-adi-std",
+      "pattern": "^(?:M24(?:C\\d{2}|M0[12]|128|256|512)|M95(?:\\d{2,3}|M0[124]|P\\d{2})|M93C\\d{2}|M34[CE]\\d{2}|M35B\\d{2}|DS(?:243[0-3]|250\\d|28EC20|12\\d{2})|W25[QXM]\\d+|GD25\\w+|IS25\\w+|AT2[45]\\w+|24(?:AA|LC|FC|C)\\d{2,4}|93(?:AA|LC|C)\\d{2}|CY7C1\\d{2,3}|IDT7[012]\\d{2}|XC18V\\d{2}|IS6[12]C\\w+)",
+      "priority": 340,
+      "type_id": "Memory"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-rf-ti-adi-st",
+      "pattern": "^(?:CC(?:1[012]\\d{2}|24\\d{2}|2500|2520|259\\d|3000|31\\d{2}|33\\d{2}|85\\d{2})|WL18\\d{2}|TRF(?:37|79)\\d{2}|ADF[4579]\\d{3}|ADL[5-8]\\d{3}|ADRF\\d{4}|ADMV\\d{4}|ADTR\\d{4}|AD93[67][1345]|ADRV9\\d{3}|AD83(?:0[2679]|1\\d|[4-7]\\d)|LTC?55\\d{2}|HMC(?!AD)\\d{3,4}|MAX(?:2[678]\\d{2}|4146\\d|70[34]\\d)|ST25[RDT][-\\w]+|M24(?:SR|LR)\\w+|(?:CR|ST)95HF|S2-LP|SPIRIT1|SPSGRF|SPBTLE|BLUENRG[-\\w]+|BALF?-\\w+|MLPF-\\w+|(?:MW-R|TWE-L)-)",
+      "priority": 330,
+      "type_id": "RF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-rf-ti-adi-st",
+      "pattern": "^(?:CC(?:1[012]\\d{2}|24\\d{2}|2500|2520|259\\d|3000|31\\d{2}|33\\d{2}|85\\d{2})|WL18\\d{2}|TRF(?:37|79)\\d{2}|ADF[4579]\\d{3}|ADL[5-8]\\d{3}|ADRF\\d{4}|ADMV\\d{4}|ADTR\\d{4}|AD93[67][1345]|ADRV9\\d{3}|AD83(?:0[2679]|1\\d|[4-7]\\d)|LTC?55\\d{2}|HMC(?!AD)\\d{3,4}|MAX(?:2[678]\\d{2}|4146\\d|70[34]\\d)|ST25[RDT][-\\w]+|M24(?:SR|LR)\\w+|(?:CR|ST)95HF|S2-LP|SPIRIT1|SPSGRF|SPBTLE|BLUENRG[-\\w]+|BALF?-\\w+|MLPF-\\w+|(?:MW-R|TWE-L)-)",
+      "priority": 330,
+      "type_id": "RF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-audiovideo-ti",
+      "pattern": "^(?:TPA(?:0[12]\\d{2}|1517|20[0125]\\d|203[5-9]|3[012]\\d{2}|4411|486\\d|6[01]\\d{2}|620\\d|6211|7\\d{2})|TAS[256]\\d{3}|TLV320\\w+|PCM(?:1[78]|2[79]|30|42|5[12]|6\\d|92)\\d{2}|PGA23\\d{2}|DRV6(?:0[1-4]|32)|LM(?:386|1875|1881|3886|4[789]\\d{2})|TVP(?:51\\d{2}|7002)|THS(?:73\\d{2}|813\\d))",
+      "priority": 320,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-audiovideo-ti",
+      "pattern": "^(?:TPA(?:0[12]\\d{2}|1517|20[0125]\\d|203[5-9]|3[012]\\d{2}|4411|486\\d|6[01]\\d{2}|620\\d|6211|7\\d{2})|TAS[256]\\d{3}|TLV320\\w+|PCM(?:1[78]|2[79]|30|42|5[12]|6\\d|92)\\d{2}|PGA23\\d{2}|DRV6(?:0[1-4]|32)|LM(?:386|1875|1881|3886|4[789]\\d{2})|TVP(?:51\\d{2}|7002)|THS(?:73\\d{2}|813\\d))",
+      "priority": 320,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-audiovideo-adi-st",
+      "pattern": "^(?:ADAU\\d{4}|AD1[89]\\d{2}|SSM[234]\\d{3}|MAX9(?:7\\d{2}|8\\d{2,3}|5\\d{2})|ADV7\\d{3}|AD72[345](?![0-9])|MAX7456|TDA(?:1950|20[0345]\\d|2593|7[2-58]\\d{2}|95[01]\\d)|TEA5115|TS(?:4[689]\\d{1,2}|472|2012)|STA[35]\\d{2}|CX7930|HD63484|MB88303|S178$|SI582$)",
+      "priority": 320,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-audiovideo-adi-st",
+      "pattern": "^(?:ADAU\\d{4}|AD1[89]\\d{2}|SSM[234]\\d{3}|MAX9(?:7\\d{2}|8\\d{2,3}|5\\d{2})|ADV7\\d{3}|AD72[345](?![0-9])|MAX7456|TDA(?:1950|20[0345]\\d|2593|7[2-58]\\d{2}|95[01]\\d)|TEA5115|TS(?:4[689]\\d{1,2}|472|2012)|STA[35]\\d{2}|CX7930|HD63484|MB88303|S178$|SI582$)",
+      "priority": 320,
+      "type_id": "AudioVideo"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-analog-ic-ti-adi-3peak",
+      "pattern": "^(?:TPL(?:0[1245]0[12]|1401)|XTR[13][01]\\d|RCV420|LM29[01]7|LM331|VFC(?:32|110)|MPY634|AFE(?:03\\d|58\\d{2}|[78]\\d{3})|AD5[12]\\d{2}|AD840[023]|DS180\\d|MAX54\\d{2}|AD(?:53[246]|63[02367]|65[024]|73[467]|83[45](?![0-9])|8436)|LTC196[678]|STABI$)",
+      "priority": 310,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-analog-ic-ti-adi-3peak",
+      "pattern": "^(?:TPL(?:0[1245]0[12]|1401)|XTR[13][01]\\d|RCV420|LM29[01]7|LM331|VFC(?:32|110)|MPY634|AFE(?:03\\d|58\\d{2}|[78]\\d{3})|AD5[12]\\d{2}|AD840[023]|DS180\\d|MAX54\\d{2}|AD(?:53[246]|63[02367]|65[024]|73[467]|83[45](?![0-9])|8436)|LTC196[678]|STABI$)",
+      "priority": 310,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-filter-adi-st-3peak",
+      "pattern": "^(?:LTC1(?:06\\d|164|264|56\\d)|LTC660\\d|MAX29[1-7](?![0-9])|MAX74\\d{2}|EMIF0\\d-\\w+|TPF[16]\\d{2}|TPAEF\\d{4})",
+      "priority": 300,
+      "type_id": "Filter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-filter-adi-st-3peak",
+      "pattern": "^(?:LTC1(?:06\\d|164|264|56\\d)|LTC660\\d|MAX29[1-7](?![0-9])|MAX74\\d{2}|EMIF0\\d-\\w+|TPF[16]\\d{2}|TPAEF\\d{4})",
+      "priority": 300,
+      "type_id": "Filter"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-logic-ti-3peak-std",
+      "pattern": "^(?:SN74(?!CB|LVC\\d+T\\d+|AVC\\d+T\\d+|AXC\\d+T\\d+|LXC\\d+T\\d+|LVC1G3157|LVC2G53|LVC1G66)(?:HC|HCT|AHC|AHCT|AC|ACT|ALS|AS|F|LS|S|LV|LVC|ALVC|AUP|AUC|ABT|BCT|GTL)\\d+|(?:74|54)(?:HC|HCT|AC|ACT|AHC|AHCT|ALS|AS|F|LS|S|LV|LVC|ALVC|AUP|AUC|ABT|VHC|VHCT)?\\d{2,5}|CD40(?!11$|16\\b|5[123]\\b|6[67]\\b|97\\b)\\d{2}|CD4011[A-Z0-9_-]+|CD45\\d{2}|CD74(?!HC40(?:5[123]|6[67]))\\w+|4(?:0\\d{2,3}|1\\d{2}|5\\d{2})$|T74(?:L[12]G|AT1G)\\d{2,3})",
+      "priority": 290,
+      "type_id": "LogicGate"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-logic-ti-3peak-std",
+      "pattern": "^(?:SN74(?!CB|LVC\\d+T\\d+|AVC\\d+T\\d+|AXC\\d+T\\d+|LXC\\d+T\\d+|LVC1G3157|LVC2G53|LVC1G66)(?:HC|HCT|AHC|AHCT|AC|ACT|ALS|AS|F|LS|S|LV|LVC|ALVC|AUP|AUC|ABT|BCT|GTL)\\d+|(?:74|54)(?:HC|HCT|AC|ACT|AHC|AHCT|ALS|AS|F|LS|S|LV|LVC|ALVC|AUP|AUC|ABT|VHC|VHCT)?\\d{2,5}|CD40(?!11$|16\\b|5[123]\\b|6[67]\\b|97\\b)\\d{2}|CD4011|CD45\\d{2}|CD74(?!HC40(?:5[123]|6[67]))\\w+|4(?:0\\d{2,3}|1\\d{2}|5\\d{2})$|T74(?:L[12]G|AT1G)\\d{2,3})",
+      "priority": 290,
+      "type_id": "LogicGate"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-mosfet-ti-st-3peak-std",
+      "pattern": "^(?:CSD[128]\\d{4}|LMG(?:(?:21|34|35)\\d{2}|5200)|ST[BDFHILNPUW]A?\\d{1,3}N[KFM]?\\d{2,3}|STL\\d{1,3}[NP]\\d{1,2}LL|SCT\\w?\\d{2,3}N\\d{2,3}|MASTERGAN\\d|SGT\\d{2,3}R\\d{2}|TPZS\\d{3}[NP]\\d{2}|TPZT\\d{3,4}|IPP\\d{2,3}R\\d{3}|IR[FL]\\w+|AO[34]\\d{3}|BSC\\d{3,4}N|FD[MSN]\\d{3,4}|2N700[02]|BSS1(?:23|38))",
+      "priority": 280,
+      "type_id": "MOSFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-mosfet-ti-st-3peak-std",
+      "pattern": "^(?:CSD[128]\\d{4}|LMG(?:(?:21|34|35)\\d{2}|5200)|ST[BDFHILNPUW]A?\\d{1,3}N[KFM]?\\d{2,3}|STL\\d{1,3}[NP]\\d{1,2}LL|SCT\\w?\\d{2,3}N\\d{2,3}|MASTERGAN\\d|SGT\\d{2,3}R\\d{2}|TPZS\\d{3}[NP]\\d{2}|TPZT\\d{3,4}|IPP\\d{2,3}R\\d{3}|IR[FL]\\w+|AO[34]\\d{3}|BSC\\d{3,4}N|FD[MSN]\\d{3,4}|2N700[02]|BSS1(?:23|38))",
+      "priority": 280,
+      "type_id": "MOSFET"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-transistor-st-std",
+      "pattern": "^(?:STG[BDFPWWAY]+\\d{1,3}[NHM]\\d{2,3}|2ST\\w+|BUL\\d+|MJD\\d+|TIP[1-4]\\d+|BC[358]\\d{2}|2N(?:2222|2907|3904|3906|440[13]|5401|5551)|MMBT\\d{4}|S?S8[05]50)",
+      "priority": 270,
+      "type_id": "Transistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-transistor-st-std",
+      "pattern": "^(?:STG[BDFPWWAY]+\\d{1,3}[NHM]\\d{2,3}|2ST\\w+|BUL\\d+|MJD\\d+|TIP[1-4]\\d+|BC[358]\\d{2}|2N(?:2222|2907|3904|3906|440[13]|5401|5551)|MMBT\\d{4}|S?S8[05]50)",
+      "priority": 270,
+      "type_id": "Transistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-triac-st",
+      "pattern": "^(?:BT[AB]\\d{2}-\\d{3}|ACST\\d+|ACS1\\d{2}|T(?:[48]|1[26]|2[05]|30)\\d{2}-\\d{3})",
+      "priority": 260,
+      "type_id": "TRIAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-triac-st",
+      "pattern": "^(?:BT[AB]\\d{2}-\\d{3}|ACST\\d+|ACS1\\d{2}|T(?:[48]|1[26]|2[05]|30)\\d{2}-\\d{3})",
+      "priority": 260,
+      "type_id": "TRIAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-scr-st",
+      "pattern": "^(?:TN\\d{4}|TYN\\d{3,4}|BTW6[789])",
+      "priority": 250,
+      "type_id": "SCR"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-scr-st",
+      "pattern": "^(?:TN\\d{4}|TYN\\d{3,4}|BTW6[789])",
+      "priority": 250,
+      "type_id": "SCR"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-diode-ti-st-std",
+      "pattern": "^(?:TPD[123468][ES]\\w+|TVS[0123]\\d{3}|ESD[12345Z]\\w+|STPS\\d+|STTH\\d+|STPSC\\d+|FERD\\d+|USBLC6|ESD[ALZ]\\w+|HSP0\\d+|ECMF\\d+|SM(?:[246]|15|30|50)T\\d+|SM[ABCD]J\\d+|LDP\\d{2}|1N(?:400[1-7]|4148|4448|47\\d{2}|540[0-8]|581[7-9]|582[0-2])|BAT[4578]\\d|BAV(?:70|99)|SS[1235][2-9]|PESD\\w+)",
+      "priority": 240,
+      "type_id": "Diode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-diode-ti-st-std",
+      "pattern": "^(?:TPD[123468][ES]\\w+|TVS[0123]\\d{3}|ESD[12345Z]\\w+|STPS\\d+|STTH\\d+|STPSC\\d+|FERD\\d+|USBLC6|ESD[ALZ]\\w+|HSP0\\d+|ECMF\\d+|SM(?:[246]|15|30|50)T\\d+|SM[ABCD]J\\d+|LDP\\d{2}|1N(?:400[1-7]|4148|4448|47\\d{2}|540[0-8]|581[7-9]|582[0-2])|BAT[4578]\\d|BAV(?:70|99)|SS[1235][2-9]|PESD\\w+)",
+      "priority": 240,
+      "type_id": "Diode"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-led-part",
+      "pattern": "^(?:PLT5_\\w+|WS281[235])",
+      "priority": 230,
+      "type_id": "LED"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-led-part",
+      "pattern": "^(?:PLT5_\\w+|WS281[235])",
+      "priority": 230,
+      "type_id": "LED"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-resistor-3peak-pot",
+      "pattern": "^(?:TPR8[24]\\d{2}|33(?:14|61)[JP]-|RK(?:09|119)\\d+|LHE5400)",
+      "priority": 220,
+      "type_id": "Resistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-resistor-3peak-pot",
+      "pattern": "^(?:TPR8[24]\\d{2}|33(?:14|61)[JP]-|RK(?:09|119)\\d+|LHE5400)",
+      "priority": 220,
+      "type_id": "Resistor"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-connector-part",
+      "pattern": "^(?:DF40C-\\d+|FX10[AB]-\\d+|X0502[FW]VS-\\d+|646908\\d-\\d|WAFER-)",
+      "priority": 215,
+      "type_id": "Connector"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-connector-part",
+      "pattern": "^(?:DF40C-\\d+|FX10[AB]-\\d+|X0502[FW]VS-\\d+|646908\\d-\\d|WAFER-)",
+      "priority": 215,
+      "type_id": "Connector"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-relay-part",
+      "pattern": "^(?:SSP80\\d{2})",
+      "priority": 210,
+      "type_id": "Relay"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-relay-part",
+      "pattern": "^(?:SSP80\\d{2})",
+      "priority": 210,
+      "type_id": "Relay"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-display-part",
+      "pattern": "^(?:HS96L\\d+|X077-\\d+)",
+      "priority": 205,
+      "type_id": "Display"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-display-part",
+      "pattern": "^(?:HS96L\\d+|X077-\\d+)",
+      "priority": 205,
+      "type_id": "Display"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-opto",
+      "pattern": "\\b(?:Optocouplers?|Opto[- ]?isolators?|Photocouplers?|Photo[- ]?couplers?|Optical Couplers?|Optically Coupled Devices?)\\b",
+      "priority": 855,
+      "type_id": "OPTO"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-opto",
+      "pattern": "\\b(?:Optocouplers?|Opto[- ]?isolators?|Photocouplers?|Photo[- ]?couplers?|Optical Couplers?|Optically Coupled Devices?)\\b",
+      "priority": 855,
+      "type_id": "OPTO"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-opto",
+      "pattern": "^(?:6N13[5-9]\\w*|HCPL-?\\d{3,4}\\w*|ACPL-?\\d{3,4}\\w*|FOD\\d{3,4}\\w*|TLP\\d{3,4}\\w*|PC817\\w*|PC8[147]7\\w*|EL(?:[38]\\d{2,3}|817)\\w*|LTV-?\\d{3,4}\\w*|VO615[A-Z]?\\w*|PS2[5789]\\d{2}\\w*)",
+      "priority": 485,
+      "type_id": "OPTO"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-opto",
+      "pattern": "^(?:6N13[5-9]\\w*|HCPL-?\\d{3,4}\\w*|ACPL-?\\d{3,4}\\w*|FOD\\d{3,4}\\w*|TLP\\d{3,4}\\w*|PC817\\w*|PC8[147]7\\w*|EL(?:[38]\\d{2,3}|817)\\w*|LTV-?\\d{3,4}\\w*|VO615[A-Z]?\\w*|PS2[5789]\\d{2}\\w*)",
+      "priority": 485,
+      "type_id": "OPTO"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-esd",
+      "pattern": "\\b(?:ESD[- ]?(?:Protection|Suppressors?|Protectors?|Arrays?)|Electrostatic Discharge Protection|TVS(?: Diodes?| Arrays?| Suppressors?)|Transient Voltage Suppressors?|Surge Protection Devices?)\\b",
+      "priority": 535,
+      "type_id": "ESD"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-esd",
+      "pattern": "\\b(?:ESD|ESD[- ]?(?:Protection|Suppressors?|Protectors?|Arrays?)|Electrostatic Discharge Protection|TVS(?: Diodes?| Arrays?| Suppressors?)|Transient Voltage Suppressors?|Surge Protection Devices?)\\b",
+      "priority": 535,
+      "type_id": "ESD"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-esd",
+      "pattern": "^(?:TPD[123468][ES]\\w+|TVS[0-3]\\d{3}\\w*|ESD[1-5Z]\\w+|USBLC6\\w*|PESD\\w+|RClamp\\w*|SM(?:[246]|15|30|50)T\\d+|SM[ABCD]J\\d+|ESD[ALZ]\\w*)",
+      "priority": 245,
+      "type_id": "ESD"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-esd",
+      "pattern": "^(?:TPD[123468][ES]\\w+|TVS[0-3]\\d{3}\\w*|ESD[1-5Z]\\w+|USBLC6\\w*|PESD\\w+|RClamp\\w*|SM(?:[246]|15|30|50)T\\d+|SM[ABCD]J\\d+|ESD[ALZ]\\w*)",
+      "priority": 245,
+      "type_id": "ESD"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-pwrmod",
+      "pattern": "\\b(?:Power Modules?|DC[-/]?DC Modules?|AC[-/]?DC Modules?|Isolated Power Modules?|Power Supply Modules?|DC[-/]?DC Converter Modules?)\\b",
+      "priority": 681,
+      "type_id": "PWRMOD"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-pwrmod",
+      "pattern": "\\b(?:Power Modules?|DC[-/]?DC Modules?|AC[-/]?DC Modules?|Isolated Power Modules?|Power Supply Modules?|DC[-/]?DC Converter Modules?)\\b",
+      "priority": 681,
+      "type_id": "PWRMOD"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-pwrmod",
+      "pattern": "^(?:LMZ\\d{3,5}|TPSM\\d{3,5}|LTM(?!28[89])\\d{3,5}|GM6\\d{3,4})",
+      "priority": 397,
+      "type_id": "PWRMOD"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-pwrmod",
+      "pattern": "^(?:LMZ\\d{3,5}|TPSM\\d{3,5}|LTM(?!28[89])\\d{3,5}|GM6\\d{3,4})",
+      "priority": 397,
+      "type_id": "PWRMOD"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-pot",
+      "pattern": "\\b(?:Potentiometers?|Trimmer (?:Potentiometers?|Resistors?)|Variable Resistors?|Digital Pots?|Digital Potentiometers?|Rheostats?)\\b",
+      "priority": 605,
+      "type_id": "POT"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-pot",
+      "pattern": "\\b(?:Potentiometers?|Trimmer (?:Potentiometers?|Resistors?)|Variable Resistors?|Digital Pots?|Digital Potentiometers?|Rheostats?)\\b",
+      "priority": 605,
+      "type_id": "POT"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-pot",
+      "pattern": "^(?:TPL(?:010[245]|0202|0401|0501|1401)|AD(?:840[023]|524[12]|527\\d)|DS18\\d{2}|DS186\\d|MCP4[12]\\d{2}|X9C(?:10[234]|50[123])|MAX54\\d{2}|MAX548[12])",
+      "priority": 315,
+      "type_id": "POT"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-pot",
+      "pattern": "^(?:TPL(?:010[245]|0202|0401|0501|1401)|AD(?:840[023]|524[12]|527\\d)|DS18\\d{2}|DS186\\d|MCP4[12]\\d{2}|X9C(?:10[234]|50[123])|MAX54\\d{2}|MAX548[12])",
+      "priority": 315,
+      "type_id": "POT"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-adc",
+      "pattern": "\\b(?:ADCs?|A/D Converters?|Analog[- ]to[- ]Digital(?: Converters?)?|SAR ADCs?|Delta[- ]Sigma ADCs?|Capacitance[- ]to[- ]Digital(?: Converters?)?|Resolver[- ]to[- ]Digital(?: Converters?)?|Sigma[- ]Delta Modulators?)\\b",
+      "priority": 718,
+      "type_id": "ADC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-adc",
+      "pattern": "\\b(?:ADCs?|A/D Converters?|Analog[- ]to[- ]Digital(?: Converters?)?|SAR ADCs?|Delta[- ]Sigma ADCs?|Capacitance[- ]to[- ]Digital(?: Converters?)?|Resolver[- ]to[- ]Digital(?: Converters?)?|Sigma[- ]Delta Modulators?)\\b",
+      "priority": 718,
+      "type_id": "ADC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-adc",
+      "pattern": "^(?:ADS(?:\\d{3,4}|\\d{2}[A-Z]\\d{2,4})\\w*|ADC\\d{3,4}\\w*|AD(?:7091|7124|71[4789]|72\\d{2}|76\\d{2}|77\\d{2}|79\\d{2}|92\\d{2}|94\\d{2}|96\\d{2})\\w*|LTC(?:12\\d{2}|14\\d{2}|23\\d{2}|24\\d{2}|25\\d{2})\\w*|MAX1[0-4]\\d{2,3}\\w*|HMCAD\\d+\\w*|GM3501\\w*)",
+      "priority": 435,
+      "type_id": "ADC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-adc",
+      "pattern": "^(?:ADS(?:\\d{3,4}|\\d{2}[A-Z]\\d{2,4})\\w*|ADC\\d{3,4}\\w*|AD(?:7091|7124|71[4789]|72\\d{2}|76\\d{2}|77\\d{2}|79\\d{2}|92\\d{2}|94\\d{2}|96\\d{2})\\w*|LTC(?:12\\d{2}|14\\d{2}|23\\d{2}|24\\d{2}|25\\d{2})\\w*|MAX1[0-4]\\d{2,3}\\w*|HMCAD\\d+\\w*|GM3501\\w*)",
+      "priority": 435,
+      "type_id": "ADC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-dac",
+      "pattern": "\\b(?:DACs?|D/A Converters?|Digital[- ]to[- ]Analog(?: Converters?)?)\\b",
+      "priority": 716,
+      "type_id": "DAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-dac",
+      "pattern": "\\b(?:DACs?|D/A Converters?|Digital[- ]to[- ]Analog(?: Converters?)?)\\b",
+      "priority": 716,
+      "type_id": "DAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-dac",
+      "pattern": "^(?:DAC\\d{3,5}\\w*|AD(?:53\\d{2}|54\\d{2}|55\\d{2}|56\\d{2}|57\\d{2}|97\\d{2})\\w*|LTC(?:26\\d{2}|27\\d{2})\\w*|MAX5[1235678]\\d{2,3}\\w*|MCP47\\d{2,3}\\w*|TLV56\\d{2,3}\\w*|GM5\\d{3,4}\\w*)",
+      "priority": 432,
+      "type_id": "DAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-dac",
+      "pattern": "^(?:DAC\\d{3,5}\\w*|AD(?:53\\d{2}|54\\d{2}|55\\d{2}|56\\d{2}|57\\d{2}|97\\d{2})\\w*|LTC(?:26\\d{2}|27\\d{2})\\w*|MAX5[1235678]\\d{2,3}\\w*|MCP47\\d{2,3}\\w*|TLV56\\d{2,3}\\w*|GM5\\d{3,4}\\w*)",
+      "priority": 432,
+      "type_id": "DAC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-mixed-converter",
+      "pattern": "\\b(?:ADC\\s*/\\s*DAC|ADC/DAC|Combined ADC/DAC|Mixed-Signal ADC/DAC)\\b",
+      "priority": 725,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-mixed-converter",
+      "pattern": "\\b(?:ADC\\s*/\\s*DAC|ADC/DAC|Combined ADC/DAC|Mixed-Signal ADC/DAC)\\b",
+      "priority": 725,
+      "type_id": "AnalogIC"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-linreg",
+      "pattern": "\\b(?:Linear Voltage Regulators?|Linear Regulators?|Series[- ]Pass Regulators?|Adjustable Linear Regulators?)\\b",
+      "priority": 684,
+      "type_id": "LINREG"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-linreg",
+      "pattern": "\\b(?:Linear Voltage Regulators?|Linear Regulators?|Series[- ]Pass Regulators?|Adjustable Linear Regulators?)\\b",
+      "priority": 684,
+      "type_id": "LINREG"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-linreg",
+      "pattern": "^(?:LM(?:78\\d{2}|79\\d{2}|317|337|340|350|338)|UA78\\d{2}|UA79\\d{2}|L78\\d{2}|L79\\d{2})",
+      "priority": 398,
+      "type_id": "LINREG"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-linreg",
+      "pattern": "^(?:LM(?:78\\d{2}|79\\d{2}|317|337|340|350|338)|UA78\\d{2}|UA79\\d{2}|L78\\d{2}|L79\\d{2})",
+      "priority": 398,
+      "type_id": "LINREG"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-ldo",
+      "pattern": "\\b(?:LDOs?|Low[- ]Drop(?:out)? (?:Voltage )?Regulators?|Low Dropout Linear Regulators?)\\b",
+      "priority": 687,
+      "type_id": "LDO"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-ldo",
+      "pattern": "\\b(?:LDOs?|Low[- ]Drop(?:out)? (?:Voltage )?Regulators?|Low Dropout Linear Regulators?)\\b",
+      "priority": 687,
+      "type_id": "LDO"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-ldo",
+      "pattern": "^(?:TPS7A?\\d{3,5}|TLV(?:7\\d{3,5}|1117)|LP(?:295|298|299)\\d{1,3}|LD(?:1117|39200|K\\d{3,5}|L\\d{3,5}|S\\d{3,5}|F\\d{3,5})|LM1117|LM108[345]|LT30\\d{2}|LT3045|LT308\\d|ADP(?:17|71)\\d{2}|ADM7150|GM1[0-5]\\d{2})",
+      "priority": 399,
+      "type_id": "LDO"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-ldo",
+      "pattern": "^(?:TPS7A?\\d{3,5}|TLV(?:7\\d{3,5}|1117)|LP(?:295|298|299)\\d{1,3}|LD(?:1117|39200|K\\d{3,5}|L\\d{3,5}|S\\d{3,5}|F\\d{3,5})|LM1117|LM108[345]|LT30\\d{2}|LT3045|LT308\\d|ADP(?:17|71)\\d{2}|ADM7150|GM1[0-5]\\d{2})",
+      "priority": 399,
+      "type_id": "LDO"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-buckboost",
+      "pattern": "\\b(?:Buck[- ]?Boost(?: Converters?| Regulators?)?|SEPIC(?: Converters?| Regulators?)?|Inverting Buck[- ]?Boost)\\b",
+      "priority": 678,
+      "type_id": "BUCKBOOST"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-buckboost",
+      "pattern": "\\b(?:Buck[- ]?Boost(?: Converters?| Regulators?)?|SEPIC(?: Converters?| Regulators?)?|Inverting Buck[- ]?Boost)\\b",
+      "priority": 678,
+      "type_id": "BUCKBOOST"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-buckboost",
+      "pattern": "^(?:TPS630\\d{2,3}|TPS552\\d{2,3}|TPS63710\\w*|LTC311\\d\\w*|LTC353[136]\\w*)",
+      "priority": 396,
+      "type_id": "BUCKBOOST"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-buckboost",
+      "pattern": "^(?:TPS630\\d{2,3}|TPS552\\d{2,3}|TPS63710\\w*|LTC311\\d\\w*|LTC353[136]\\w*)",
+      "priority": 396,
+      "type_id": "BUCKBOOST"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-boost",
+      "pattern": "\\b(?:Boost Converters?|Boost Regulators?|Step[- ]Up(?: DC[-/]?DC)? Converters?)\\b",
+      "priority": 675,
+      "type_id": "BOOST"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-boost",
+      "pattern": "\\b(?:Boost Converters?|Boost Regulators?|Step[- ]Up(?: DC[-/]?DC)? Converters?)\\b",
+      "priority": 675,
+      "type_id": "BOOST"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-boost",
+      "pattern": "^(?:TPS61\\d{2,3}|LM2577\\w*|MT3608\\w*|XL6009\\w*|LTC3421\\w*|LT1302\\w*)",
+      "priority": 395,
+      "type_id": "BOOST"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-boost",
+      "pattern": "^(?:TPS61\\d{2,3}|LM2577\\w*|MT3608\\w*|XL6009\\w*|LTC3421\\w*|LT1302\\w*)",
+      "priority": 395,
+      "type_id": "BOOST"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-buck",
+      "pattern": "\\b(?:Buck Converters?|Buck Regulators?|Step[- ]Down(?: DC[-/]?DC)? Converters?)\\b",
+      "priority": 672,
+      "type_id": "BUCK"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-buck",
+      "pattern": "\\b(?:Buck Converters?|Buck Regulators?|Step[- ]Down(?: DC[-/]?DC)? Converters?)\\b",
+      "priority": 672,
+      "type_id": "BUCK"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-buck",
+      "pattern": "^(?:TPS(?:54\\d{2,3}|56A?\\d{2,3}|62\\d{3}|621\\d{2})|LM(?:2576|2596)\\w*|MP(?:1584|2307)\\w*|SY8208\\w*|RT8250\\w*|L6981\\w*|ST1S10\\w*|MAX17504\\w*|GM2[45]\\d{2,3}\\w*)",
+      "priority": 394,
+      "type_id": "BUCK"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-buck",
+      "pattern": "^(?:TPS(?:54\\d{2,3}|56A?\\d{2,3}|62\\d{3}|621\\d{2})|LM(?:2576|2596)\\w*|MP(?:1584|2307)\\w*|SY8208\\w*|RT8250\\w*|L6981\\w*|ST1S10\\w*|MAX17504\\w*|GM2[45]\\d{2,3}\\w*)",
+      "priority": 394,
+      "type_id": "BUCK"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "description",
+      "id": "desc-vref",
+      "pattern": "\\b(?:Voltage References?|Precision References?|Shunt References?|Bandgap References?|Reference Voltage Sources?)\\b",
+      "priority": 669,
+      "type_id": "VREF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "keywords",
+      "id": "kw-vref",
+      "pattern": "\\b(?:Voltage References?|Precision References?|Shunt References?|Bandgap References?|Reference Voltage Sources?)\\b",
+      "priority": 669,
+      "type_id": "VREF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "name",
+      "id": "name-vref",
+      "pattern": "^(?:REF\\d{2,4}\\w*|ADR\\d{3,4}\\w*|LM(?:336|385|404[01])\\w*|TL43[12]\\w*|TS431\\w*|MAX60\\d{2}\\w*|MAX61\\d{2}\\w*|MAX607\\d\\w*|LT665\\d\\w*|GM(?:72\\d{2}|74\\d{2}))",
+      "priority": 393,
+      "type_id": "VREF"
+    },
+    {
+      "case_sensitive": false,
+      "enabled": true,
+      "field": "model",
+      "id": "model-vref",
+      "pattern": "^(?:REF\\d{2,4}\\w*|ADR\\d{3,4}\\w*|LM(?:336|385|404[01])\\w*|TL43[12]\\w*|TS431\\w*|MAX60\\d{2}\\w*|MAX61\\d{2}\\w*|MAX607\\d\\w*|LT665\\d\\w*|GM(?:72\\d{2}|74\\d{2}))",
+      "priority": 393,
+      "type_id": "VREF"
     }
   ],
   "schema_version": 1

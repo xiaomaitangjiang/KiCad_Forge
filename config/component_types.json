@@ -49,12 +49,6 @@
       "name": "JFET"
     },
     {
-      "color": "#5856D6",
-      "icon": "▦",
-      "id": "VoltageRegulator",
-      "name": "VoltageRegulator"
-    },
-    {
       "color": "#FF9500",
       "icon": "▷",
       "id": "OpAmp",
@@ -191,6 +185,192 @@
       "icon": "△",
       "id": "SCR",
       "name": "SCR"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "⚡",
+      "id": "PowerManagement",
+      "name": "PowerManagement"
+    },
+    {
+      "color": "#30B0C7",
+      "icon": "◎",
+      "id": "Sensor",
+      "name": "Sensor"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "⇄",
+      "id": "Interface",
+      "name": "Interface"
+    },
+    {
+      "color": "#AF52DE",
+      "icon": "⫼",
+      "id": "Isolator",
+      "name": "Isolator"
+    },
+    {
+      "color": "#FF9500",
+      "icon": "▶",
+      "id": "Driver",
+      "name": "Driver"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "⏣",
+      "id": "AnalogSwitch",
+      "name": "AnalogSwitch"
+    },
+    {
+      "color": "#FF9500",
+      "icon": "∿",
+      "id": "AnalogIC",
+      "name": "AnalogIC"
+    },
+    {
+      "color": "#AF52DE",
+      "icon": "◈",
+      "id": "RF",
+      "name": "RF"
+    },
+    {
+      "color": "#34C759",
+      "icon": "≋",
+      "id": "Filter",
+      "name": "Filter"
+    },
+    {
+      "color": "#FF2D55",
+      "icon": "♫",
+      "id": "AudioVideo",
+      "name": "AudioVideo"
+    },
+    {
+      "color": "#FFCC00",
+      "icon": "▤",
+      "id": "Display",
+      "name": "Display"
+    },
+    {
+      "color": "#AF52DE",
+      "icon": "◷",
+      "id": "Timer",
+      "name": "Timer"
+    },
+    {
+      "color": "#007AFF",
+      "icon": "⬢",
+      "id": "Processor",
+      "name": "Processor"
+    },
+    {
+      "color": "#8E8E93",
+      "icon": "⚙",
+      "id": "Motor",
+      "name": "Motor"
+    },
+    {
+      "color": "#34C759",
+      "icon": "▮",
+      "id": "Battery",
+      "name": "Battery"
+    },
+    {
+      "color": "#FF3B30",
+      "icon": "⏚",
+      "id": "PowerSymbol",
+      "name": "PowerSymbol"
+    },
+    {
+      "color": "#8E8E93",
+      "icon": "⬚",
+      "id": "Mechanical",
+      "name": "Mechanical"
+    },
+    {
+      "color": "#8E8E93",
+      "icon": "✦",
+      "id": "Graphic",
+      "name": "Graphic"
+    },
+    {
+      "color": "#30B0C7",
+      "icon": "∑",
+      "id": "Simulation",
+      "name": "Simulation"
+    },
+    {
+      "color": "#AF52DE",
+      "icon": "⫼",
+      "id": "OPTO",
+      "name": "OPTO"
+    },
+    {
+      "color": "#FF9500",
+      "icon": "⚡",
+      "id": "ESD",
+      "name": "ESD"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "▦",
+      "id": "PWRMOD",
+      "name": "PWRMOD"
+    },
+    {
+      "color": "#34C759",
+      "icon": "◉",
+      "id": "POT",
+      "name": "POT"
+    },
+    {
+      "color": "#007AFF",
+      "icon": "⇢",
+      "id": "ADC",
+      "name": "ADC"
+    },
+    {
+      "color": "#007AFF",
+      "icon": "⇠",
+      "id": "DAC",
+      "name": "DAC"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↔",
+      "id": "LINREG",
+      "name": "LINREG"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↓",
+      "id": "LDO",
+      "name": "LDO"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↓",
+      "id": "BUCK",
+      "name": "BUCK"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↑",
+      "id": "BOOST",
+      "name": "BOOST"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "↕",
+      "id": "BUCKBOOST",
+      "name": "BUCKBOOST"
+    },
+    {
+      "color": "#5856D6",
+      "icon": "◇",
+      "id": "VREF",
+      "name": "VREF"
     },
     {
       "color": "#8E8E93",

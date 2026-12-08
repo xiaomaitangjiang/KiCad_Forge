@@ -1,12 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createPluginLoader } from '../../src/plugin-host/loader.js'
-import { createSlotHost } from '../../src/plugin-host/slot-host.js'
+import { createPluginLoader } from '../../src/plugin-host/loader.ts'
+import { createSlotHost } from '../../src/plugin-host/slot-host.ts'
 
 let fixtureSequence = 0
 
 // These fixtures deliberately use only the public SDK context and manifest
-// contracts. Adding Cordis inject/provide would hide SDK activation defects.
+// contracts. Adding legacy inject/provide would hide SDK activation defects.
 async function loadFixture(t, { providerEnabled = true, request = null, probeRequires = [], importActions = null } = {}) {
   const stateKey = `__kfPublicSdkBehavior${++fixtureSequence}`
   const state = { generation: 0, activations: [], disposals: 0, context: null, calls: [] }

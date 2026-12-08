@@ -1,0 +1,18 @@
+KiCad Forge and kiforge-cli include cpptrace 1.0.4 (MIT), libdwarf 2.3.1
+(LGPL-2.1 and component-specific BSD notices), zlib 1.3.2 (zlib) and
+zstd 1.5.7 (BSD-3-Clause). Their copyright and license texts accompany
+this notice.
+
+The release page supplies libdwarf-2.3.1.tar.xz and the matching application
+source archive. The latter includes the build configuration, dependency
+recipes and recipe adjustments under dependencies/xmake-repo. The upstream
+libdwarf archive SHA256 is
+28cf9a5d27aceff5c1f906244a4fe7ae208e41d20a6d8fc7e091c633a40b6e97.
+Upstream: https://github.com/davea42/libdwarf-code/releases/download/v2.3.1/libdwarf-2.3.1.tar.xz
+
+To relink with a modified libdwarf, extract the application source, modify
+the library source, archive it, and update the libdwarf recipe archive URL
+and digest to your replacement. Update its hashes in
+dependencies/xmake-recipes.lock.json and use a fresh xmake package cache.
+Install the toolchain described in docs/development/ci.md, prepare the
+locked inputs, then run xmake release --no-pack to build both executables.

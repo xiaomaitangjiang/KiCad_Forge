@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createSlotHost } from '../../src/plugin-host/slot-host.js'
+import { createSlotHost } from '../../src/plugin-host/slot-host.ts'
 
 const panel = { name: 'sidebar.panel', kind: 'list' }
 function createHost() {

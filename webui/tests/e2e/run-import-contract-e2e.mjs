@@ -115,13 +115,24 @@ async function main() {
         && analysis.footprintName === 'ContractFP', `bad public analysis: ${JSON.stringify(analysis)}`)
       const selection = { ...firstInput, targetComponentLibraryId: added.library.id,
         symbolLibraryChoice: { mode: 'new', name: 'Selected' }, footprintChoice: { mode: 'new' },
+        expectedTarget: { name: 'ContractLibrary', symbolPath: symbols, footprintPath: footprints,
+          enabled: true, locked: false, isProtected: false },
         operationId: 'contract-new-10001' }
+      const rejected = await call('commit', { ...selection, operationId: 'contract-stale-target',
+        expectedTarget: { ...selection.expectedTarget, name: 'Outdated name' } })
+      check(rejected.state === 'failed' && rejected.result?.code === 'target_changed'
+        && rejected.result?.currentTarget?.id === added.library.id
+        && !existsSync(path.join(symbols, 'Selected.kicad_sym')),
+      `expected a failed task with structured preflight details: ${JSON.stringify(rejected)}`)
       const committed = await call('commit', selection)
       check(committed.state === 'succeeded' && committed.result?.ok === true,
         `full staged import failed: ${JSON.stringify(committed)}`)
       const result = committed.result
       check(result.operationId === selection.operationId && result.symbolId && result.footprintId,
         `unmapped public import result: ${JSON.stringify(result)}`)
+      const firstPage = await json(`${origin}/api/symbols?format=page&locate_id=${encodeURIComponent(result.symbolId)}`)
+      check(result.instanceId === firstPage.instance_id && result.dataRevision === firstPage.data_revision,
+        'successful import and immediate list read must observe the same committed revision')
       const symbolFile = path.join(symbols, 'Selected.kicad_sym')
       check(existsSync(symbolFile) && readFileSync(symbolFile, 'utf8').includes('Part_C10001'), 'selected sublibrary not written')
       const originalSymbol = readFileSync(symbolFile, 'utf8')

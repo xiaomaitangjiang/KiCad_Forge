@@ -5,7 +5,7 @@ import {
   createConfigApi,
   mergeConfig,
   validateConfig,
-} from '../../src/plugin-host/config.js'
+} from '../../src/plugin-host/config.ts'
 
 const schema = {
   type: 'object',

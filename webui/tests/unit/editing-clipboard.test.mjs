@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import {
   CLIPBOARD_PREFIX, buildEnvelope, serializeEnvelope, parseEnvelope,
   budgetViolation, copyEnvelope, readClipboardText, writeClipboardText,
-} from '../../src/editing/clipboard-model.js'
-import { MAX_CLIPBOARD_ITEMS } from '../../src/editing/limits.js'
+} from '../../src/editing/clipboard-model.ts'
+import { MAX_CLIPBOARD_ITEMS } from '../../src/editing/limits.ts'
 
 const item = (uuid = 'u-1', extra = {}) => ({
   uuid, kf_id: 'kf-' + uuid, name: 'R_' + uuid, library_id: 'lib-1', library_name: 'Lib',

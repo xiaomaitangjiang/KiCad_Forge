@@ -6,7 +6,7 @@
 
 KiCad 元件库（符号、封装库）管理器
 
- [![Version](https://img.shields.io/github/v/release/xiaomaitangjiang/KiCad_Forge?style=flat-square&label=release&color=45658D)](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) [![License](https://img.shields.io/github/license/xiaomaitangjiang/KiCad_Forge?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/blob/master/LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-665A8A?style=flat-square)](#下载) [![Bugs](https://img.shields.io/github/issues/xiaomaitangjiang/KiCad_Forge/bug?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/issues?q=is%3Aopen+is%3Aissue+label%3Abug)
+ [![Version](https://img.shields.io/github/v/release/xiaomaitangjiang/KiCad_Forge?style=flat-square&label=release&color=45658D)](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) [![License](https://img.shields.io/github/license/xiaomaitangjiang/KiCad_Forge?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/blob/main/LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-665A8A?style=flat-square)](#下载) [![Bugs](https://img.shields.io/github/issues/xiaomaitangjiang/KiCad_Forge/bug?style=flat-square)](https://github.com/xiaomaitangjiang/KiCad_Forge/issues?q=is%3Aopen+is%3Aissue+label%3Abug)
 
 Kicad_Forge 是一个现代化的元件库图形管理工具，旨在为 KiCad 多库文件、多元器件管理提供一种更加方便、迅捷、直观的管理工具。
 
@@ -43,7 +43,7 @@ Kicad_Forge 是一个现代化的元件库图形管理工具，旨在为 KiCad �
 
 ### 下载
 
-从 [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) 选择版本和 CPU 架构。当前源码与 CI 已配置下列格式，实际可下载文件以对应 Release 的 **Assets** 为准；尚未上传的文件可从源码构建。
+从 [最新 Release](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest) 下载对应系统和 CPU 架构的安装包。目前最新版本为 [1.1.2](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/tag/v1.1.2)，提供以下格式；历史版本可在 [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) 中查看。
 
 | 平台 | 推荐格式 | 其他下载 |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ Kicad_Forge 是一个现代化的元件库图形管理工具，旨在为 KiCad �
 ### 如何使用
 
 - **Windows**：运行 EXE 安装程序，或解压 ZIP 后运行 `KiCad_Forge.exe`。安装版默认安装到当前用户目录，可从开始菜单打开；桌面快捷方式为可选项。界面使用 WebView2，需要可用的 WebView2 Runtime。
-- **macOS**：打开 DMG，将 `KiCad Forge.app` 复制到“应用程序”后打开；ZIP 解压后得到相同的 `.app`。两种格式均无需安装向导。当前未配置 Developer ID 签名和公证，首次打开可能受到系统安全检查限制。
+- **macOS**：打开 DMG，将左侧的 `KiCad Forge.app` 拖到右侧的 `Applications` 文件夹后打开；ZIP 请在 macOS 上解压，再将 `.app` 移入“应用程序”。升级时替换旧应用，首次打开的安全提示见下方 [macOS 首次打开](#macos-首次打开)。
 - **Linux**：通过系统软件安装器打开 DEB，或在终端使用 `sudo apt install ./文件名.deb`；免安装版解压后运行 `KiCad_Forge`，仍需满足系统库依赖。
 
 macOS、Linux 使用系统浏览器显示界面，需要可用的图形桌面环境；Linux 还需要 `xdg-open`（通常由 `xdg-utils` 提供）。
@@ -89,6 +89,27 @@ EXT_Internal_kicad_Lib
 Windows、Linux 若在程序旁已有 `data/` 目录，会优先使用它；需要便携数据时，可在首次启动前手动创建，并确保可写。免安装版不会自动启用便携数据模式。macOS `.app` 始终使用用户数据目录。
 
 升级前请备份数据库、配置和元件库文件。Windows 当前使用 NSIS 按用户安装；旧 Inno Setup 系统级安装的卸载登记独立，升级后如需移除旧版本，应单独卸载。
+
+### macOS 首次打开
+
+`1.1.2` 修复了 `1.1.1` 的应用签名完整性问题。如果旧版提示“已损坏”，请先下载对应架构的新版，替换 `/Applications/KiCad Forge.app`。
+
+当前 macOS 发行包使用 ad-hoc 签名，尚无 Developer ID 证书和 Apple 公证。签名完整性通过不代表 Gatekeeper 自动信任，首次下载后仍可能被拦截。可先尝试在“系统设置 → 隐私与安全性”中选择“仍要打开”，参见 [Apple 的说明](https://support.apple.com/zh-cn/102445)。
+
+如果仍提示“已损坏”或没有“仍要打开”，确认应用来自本项目 Release，并已放入“应用程序”后，在终端执行：
+
+```sh
+codesign --verify --deep --strict --verbose=2 "/Applications/KiCad Forge.app" &&
+xattr -dr com.apple.quarantine "/Applications/KiCad Forge.app"
+```
+
+这条命令仅在验签成功后移除该应用的下载隔离标记，是对该应用的手动信任操作，不能修复签名本身。若验签失败，请重新下载；反馈问题时附上完整报错、应用版本、CPU 架构和 macOS 版本。
+
+### Windows 卸载
+
+先退出程序，再从“设置 → 应用”或开始菜单中的卸载入口卸载。卸载程序会清理程序文件、快捷方式和当前用户的注册表登记，并删除空的安装目录；用户数据、便携版 `data/` 和自行放入的其他文件会保留。
+
+如果程序文件被占用导致卸载失败，卸载入口会保留，关闭占用程序后可以重试。用户数据的位置见上方 [数据目录](#数据目录)。
 
 ## 源码构建
 
@@ -175,7 +196,9 @@ xmake pack --autobuild=n -j 1 -o dist/installers
 
 [XPack 配置](packaging/xpack.lua) 会生成下载表中对应平台的全部格式：Windows 使用 NSIS，macOS 使用系统 DMG 工具，Linux 使用原生 dpkg 工具生成 DEB。最终文件位于 `dist/installers/`；`build/` 保存编译产物与依赖，两个目录都不纳入 Git 提交。
 
-[CI 工作流](.github/workflows/ci.yml) 先检查前端与 SDK，再执行四个平台的 Debug / Release，共 8 组原生构建和测试；Release 作业自动打包并上传构建产物。普通 push 和 PR 不发布 Release，只有显式启用 `publish_release` 的手动运行才会在全部检查通过后发布，标签格式为 `v主版本.次版本.修订号`。
+macOS DMG 打包需要可用的 Finder，以保存应用和 `Applications` 快捷方式的拖拽安装布局。应用包会执行 ad-hoc 签名；ZIP 使用系统 `ditto` 保留包内相对链接，并在解压后重新验签。CI 还会检查从 DMG 安装的应用在启动、插件调用和退出后保持签名完整；这些检查不等同于 Apple 公证。
+
+[日常 CI](.github/workflows/ci.yml) 在 main 推送和目标为 main、release 的 PR 上运行四平台 Debug 测试。将带有新 VERSION 的发布 PR 合入 release 后，[发布工作流](.github/workflows/release.yml) 构建四平台发行包并发布对应版本。
 
 ## 项目结构
 
@@ -257,7 +280,7 @@ KiCad_Forge
 | `/api/tasks` | POST | 提交插件动作并创建任务 |
 | `/api/tasks/{task_id}` | GET | 读取任务状态与结果 |
 | `/api/tasks/{task_id}/cancel` | POST | 请求取消可取消的任务 |
-| `/api/classify` | POST | 运行分类规则 |
+| `/api/classify` | POST | 按元件类型匹配配置补齐未分类符号的类型 |
 | `/api/check` | POST | 检查 Symbol↔Footprint↔3D 关联 |
 | `/api/config` | GET/POST | 读写配置 |
 | `/api/component-type-matching` | GET/POST | 读取或保存元件类型匹配规则；保存不执行分类 |

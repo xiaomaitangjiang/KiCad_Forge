@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include "core/io/parser/symbol_lib_parser.h"
+#include "core/io/sexpr/dom/dom_builder.h"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,33 @@ const core::Symbol& inherited_symbol(const core::Library<core::Symbol>& library,
     REQUIRE(found != library.items.end());
     return *found;
 }
+}
+
+TEST_CASE("import projection validates skipped graphics and bounds nested lists")
+{
+    sexpr::DomBuilder builder;
+    auto projected = builder.parse_import(R"sexpr((symbol "X" (polyline # unmatched ) in comment
+      (pts (xy "(\"\\)" 2)) (empty)) (property "K" "V")))sexpr");
+    REQUIRE(projected.has_value());
+    REQUIRE((*projected)->children().size() == 1);
+    CHECK((*projected)->children().front()->property("K") == "V");
+    auto complete = builder.parse_one("(symbol X (polyline (pts)))");
+    REQUIRE(complete.has_value());
+    CHECK((*complete)->children().size() == 1);
+    for (auto malformed : {"(symbol X (polyline ()))", "(symbol X (polyline (pts)",
+                           "(symbol X (polyline \"unterminated))"})
+        CHECK_FALSE(builder.parse_import(malformed).has_value());
+
+    for (bool skipped : {false, true})
+    {
+        auto nested = [skipped](unsigned depth) {
+            std::string text = skipped ? "(symbol X (polyline " : "(symbol X (symbol Y ";
+            for (unsigned i = 2; i < depth; ++i) text += "(symbol Z ";
+            return text + std::string(depth, ')');
+        };
+        CHECK(builder.parse_import(nested(sexpr::Tokenizer::max_import_depth)).has_value());
+        CHECK_FALSE(builder.parse_import(nested(sexpr::Tokenizer::max_import_depth + 1)).has_value());
+    }
 }
 
 TEST_CASE("DERIVED inherits dedicated fields and properties without inheriting identity")

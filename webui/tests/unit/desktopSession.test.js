@@ -4,7 +4,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { startDesktopSession } from '../../src/lib/desktopSession.js'
+import { createStatusModel, startDesktopSession, statusConfirmsReceipt } from '../../src/lib/desktopSession.ts'
 
 function fakeTimers() {
   let nextId = 1
@@ -145,50 +145,11 @@ test('每一拍先中止上一拍的在途请求：stop 之后没有悬挂请求
   assert.equal(timers.count, 0)            // 没有遗留 timer
 })
 
-test('StrictMode 组合：旧会话的在途请求晚 settle 不影响新会话的调度', async () => {
-  const calls = []
+test('StrictMode 重挂后只有新会话继续心跳，旧请求迟到也不影响调度', async () => {
   const resolvers = []
   const timers = fakeTimers()
   const options = {
-    fetchFn: (url) => { calls.push(url); return new Promise(resolve => { resolvers.push(resolve) }) },
-    setTimer: timers.setTimer,
-    clearTimer: timers.clearTimer,
-    windowLike: null,
-    navigatorLike: null,
-  }
-
-  const first = startDesktopSession(options)   // 请求 1 一直挂着
-  first.stop()                                 // StrictMode 的第一次清理
-  const second = startDesktopSession(options)  // 请求 2 也挂着
-  assert.equal(resolvers.length, 2)
-  assert.equal(timers.count, 1)
-
-  // 旧会话的请求晚 settle：不得给旧会话排 timer，也不得动新会话
-  resolvers[0]({ ok: true })
-  await Promise.resolve()
-  await Promise.resolve()
-  assert.equal(timers.count, 1)
-
-  const before = calls.length
-  timers.tick()                                // 只有新会话的下一拍
-  assert.equal(calls.length, before + 1)
-  assert.equal(timers.count, 1)
-
-  resolvers[1]({ ok: true })
-  await Promise.resolve()
-  await Promise.resolve()
-  assert.equal(timers.count, 1)
-
-  second.stop()
-  assert.equal(timers.count, 0)
-  assert.equal(second.active, false)
-})
-
-test('StrictMode 挂载-清理-重挂：新会话继续心跳，旧会话不再影响', () => {
-  const calls = []
-  const timers = fakeTimers()
-  const options = {
-    fetchFn: (url) => { calls.push(url); return Promise.resolve() },
+    fetchFn: () => new Promise(resolve => { resolvers.push(resolve) }),
     setTimer: timers.setTimer,
     clearTimer: timers.clearTimer,
     windowLike: null,
@@ -196,20 +157,28 @@ test('StrictMode 挂载-清理-重挂：新会话继续心跳，旧会话不再�
   }
 
   const first = startDesktopSession(options)
-  first.stop()                       // StrictMode 的第一次清理
+  first.stop()
   const second = startDesktopSession(options)
+  assert.equal(resolvers.length, 2)
+  assert.equal(timers.count, 1)
 
-  const afterRemount = calls.length
-  assert.equal(afterRemount, 2)      // 两个会话各跳了一次
-  assert.equal(timers.count, 1)      // 旧会话的 timer 已被清掉
+  resolvers[0]({ ok: true })
+  await flushMicrotasks()
+  assert.equal(timers.count, 1)
 
   timers.tick()
-  assert.equal(calls.length, afterRemount + 1)
+  assert.equal(resolvers.length, 3)
+  assert.equal(timers.count, 1)
+
+  resolvers[1]({ ok: true })
+  await flushMicrotasks()
   assert.equal(timers.count, 1)
 
   second.stop()
+  assert.equal(timers.count, 0)
+  assert.equal(second.active, false)
   timers.tick()
-  assert.equal(calls.length, afterRemount + 1)
+  assert.equal(resolvers.length, 3)
 })
 
 // ---- 心跳响应发布：把 /api/status 的有效响应体交给统计状态模型 ----
@@ -317,4 +286,115 @@ test('stop 之后晚到的响应不再交给 onStatus', async () => {
   resolveFetch({ ok: true, json: async () => ({ symbols: 4, footprints: 2 }) })
   await flushMicrotasks()
   assert.equal(events.length, 0)
+})
+
+// ---- 阶段 B：SSE 优先会话与降级低频续期 ----
+
+function fakeEventsEmitter(initialConnected = false) {
+  let connected = initialConnected
+  const listeners = new Set()
+  return {
+    isConnected: () => connected,
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+    emit(type) {
+      if (type === 'connected') connected = true
+      if (type === 'disconnected') connected = false
+      for (const fn of [...listeners]) fn({ type })
+    },
+    get subscriberCount() { return listeners.size },
+  }
+}
+
+test('阶段 B：SSE 已连接时不启动 1s 心跳，断线恢复低频 /api/status 续期，重连后立刻停止', () => {
+  const calls = []
+  const signals = []
+  const timers = fakeTimers()
+  const events = fakeEventsEmitter(true)
+
+  const session = startDesktopSession({
+    fetchFn: (url, init) => { calls.push(url); signals.push(init.signal); return new Promise(() => {}) },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    fallbackIntervalMs: 10000,
+    events,
+    windowLike: null,
+    navigatorLike: null,
+  })
+
+  assert.equal(calls.length, 0)
+  assert.equal(timers.count, 0)
+  assert.equal(session.fallbackActive, false)
+
+  // 断线后启动低频续期，并在间隔后发一次 /api/status。
+  events.emit('disconnected')
+  assert.equal(session.fallbackActive, true)
+  assert.deepEqual(timers.intervals(), [10000])
+  timers.tick()
+  assert.deepEqual(calls, ['/api/status'])
+  assert.equal(signals[0].aborted, false)
+  assert.deepEqual(timers.intervals(), [10000])
+
+  // SSE 重连后立刻停止兜底轮询并中止在途续期请求。
+  events.emit('connected')
+  assert.equal(session.fallbackActive, false)
+  assert.equal(timers.count, 0)
+  assert.equal(signals[0].aborted, true)
+  assert.equal(session.active, true)
+
+  session.stop()
+  assert.equal(events.subscriberCount, 0)
+  assert.equal(session.active, false)
+})
+
+test('阶段 B：禁用 SharedWorker / 初始断连时在低频间隔持续续期，避免空闲超时误杀', () => {
+  const calls = []
+  const timers = fakeTimers()
+  const events = fakeEventsEmitter(false)
+
+  const session = startDesktopSession({
+    fetchFn: (url) => { calls.push(url); return Promise.resolve({ ok: true }) },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    fallbackIntervalMs: 10000,
+    events,
+    windowLike: null,
+    navigatorLike: null,
+  })
+
+  assert.equal(calls.length, 0)
+  assert.equal(session.fallbackActive, true)
+  assert.deepEqual(timers.intervals(), [10000])
+
+  timers.tick()
+  assert.deepEqual(calls, ['/api/status'])
+  assert.deepEqual(timers.intervals(), [10000])
+
+  timers.tick()
+  assert.deepEqual(calls, ['/api/status', '/api/status'])
+
+  session.stop()
+  assert.equal(timers.count, 0)
+  assert.equal(session.fallbackActive, false)
+  assert.equal(events.subscriberCount, 0)
+})
+
+test('receipts require healthy same-host counts and reject late revisions and retired hosts', () => {
+  const model = createStatusModel()
+  model.activate()
+  const counts = (instance_id, data_revision, symbols) => ({
+    instance_id, data_revision, symbols, footprints: 0,
+  })
+  const receipt = { instance_id: 'old-host', data_revision: 12 }
+  model.publish(model.beginRead(), counts('old-host', 10, 3))
+  assert.equal(statusConfirmsReceipt(model.getSnapshot(), receipt), false)
+  model.publish(model.beginRead(), { ok: true, busy: true })
+  assert.equal(model.getSnapshot().symbols, 3)
+  model.observeHeartbeat({ token: model.beginHeartbeat(), payload: counts('old-host', 12, 4) })
+  assert.equal(statusConfirmsReceipt(model.getSnapshot(), receipt), true)
+  assert.equal(model.publish(model.beginRead(), counts('old-host', 11, 3)).status, 'superseded')
+  assert.equal(model.getSnapshot().symbols, 4)
+  model.observeHeartbeat({ token: model.beginHeartbeat(), payload: counts('new-host', 1, 8) })
+  assert.equal(statusConfirmsReceipt(model.getSnapshot(), receipt), false)
+  assert.equal(model.publish(model.beginRead(), counts('old-host', 15, 6)).status, 'superseded')
+  assert.equal(model.getSnapshot().symbols, 8)
 })

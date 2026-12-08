@@ -5,6 +5,8 @@
 #include "interface/service/import/source_path.h"
 #include "util/config_store.h"
 #include "util/logger.h"
+#include "util/stacktrace.h"
+#include <cpptrace/from_current.hpp>
 #include "util/result.h"
 
 #include <chrono>
@@ -120,8 +122,25 @@ ImportOrchestrator::ProgressSnapshot ImportOrchestrator::progress_snapshot() con
 
 void ImportOrchestrator::update_progress(const std::string& phase, int completed, int total)
 {
+    ProgressObserver observer;
+    const ProgressSnapshot snapshot{phase, completed, total};
+    {
+        std::lock_guard lock(progress_mutex_);
+        progress_ = snapshot;
+        observer = progress_observer_;
+    }
+    if (observer)
+    {
+        const bool importing = phase != "done" && phase != "failed" && phase != "cancelled" && phase != "idle";
+        try { observer(snapshot, importing); }
+        catch (...) { /* A stream failure does not stop importing. */ }
+    }
+}
+
+void ImportOrchestrator::set_progress_observer(ProgressObserver observer)
+{
     std::lock_guard lock(progress_mutex_);
-    progress_ = {phase, completed, total};
+    progress_observer_ = std::move(observer);
 }
 
 void ImportOrchestrator::finish_progress(const services::ImportPipeline::Result& result)
@@ -133,26 +152,28 @@ void ImportOrchestrator::start()
 {
     std::unique_lock execution(execution_mutex_, std::try_to_lock);
     if (!execution.owns_lock()) return;
-    if (running_.load(std::memory_order_relaxed))
+    if (running_.load(std::memory_order_acquire))
     {
         return;
     }
 
     if (import_thread_.joinable()) import_thread_.join();
 
-    running_ = true;
     cancel_ = false;  // reset after a previous stop()
     sym_count_ = 0;
     fp_count_ = 0;
     update_progress("scanning", 0, 0);
+    running_.store(true, std::memory_order_release);
 
     try
     {
         import_thread_ = std::thread(
             [this]()
             {
-                try
-                {
+#ifndef _WIN32
+                util::install_thread_altstack();
+#endif
+                cpptrace::try_catch([&] {
                     auto result = run_import(*db_, config_, &cancel_, matching_store_, /*force=*/false,
                         services::progress{[this](const auto& phase, int completed, int total)
                         {
@@ -164,10 +185,8 @@ void ImportOrchestrator::start()
                     log_result(result, "Auto-import");
                     if (result.ok())
                     {
-                        // In-process signal: MgrHolder watches this to refresh the
-                        // SymbolBindingManager in-memory index after each import.
+                        // 完成信号与各写事务发布的数据版本独立。
                         import_seq_.fetch_add(1, std::memory_order_relaxed);
-                        db_->bump_data_version();
                         if (committed_something(result))
                             services::note_successful_edit();
                         kforge::util::log_info{}(
@@ -179,28 +198,27 @@ void ImportOrchestrator::start()
                     {
                         // 部分提交：数据确实变了，刷新信号不能因为报错被吞掉
                         import_seq_.fetch_add(1, std::memory_order_relaxed);
-                        db_->bump_data_version();
                         services::note_successful_edit();
                     }
                     finish_progress(result);
-                }
-                catch (const std::exception& e)
-                {
+                    running_.store(false, std::memory_order_release);
+                }, [&](const std::exception& e) {
+                    util::report_current_exception();
                     update_progress("failed", 0, 0);
+                    running_.store(false, std::memory_order_release);
                     kforge::util::log_error{}("Auto-import exception: {}", e.what());
-                }
-                catch (...)
-                {
+                }, [&] {
+                    util::report_current_exception();
                     update_progress("failed", 0, 0);
+                    running_.store(false, std::memory_order_release);
                     kforge::util::log_error{}("Auto-import unknown exception");
-                }
-                running_ = false;
+                });
             });
     }
     catch (...)
     {
         update_progress("failed", 0, 0);
-        running_ = false;
+        running_.store(false, std::memory_order_release);
         throw;
     }
 }
@@ -239,7 +257,7 @@ services::ImportPipeline::Result ImportOrchestrator::run_now(bool force)
     sym_count_ = 0;
     fp_count_ = 0;
     update_progress("scanning", 0, 0);
-    running_ = true;
+    running_.store(true, std::memory_order_release);
     try
     {
         auto result = run_import(*db_, config_, &cancel_, matching_store_, force,
@@ -254,18 +272,17 @@ services::ImportPipeline::Result ImportOrchestrator::run_now(bool force)
         {
             // 完成信号只反映真实提交（成功完成或部分提交）；整体失败不推进
             import_seq_.fetch_add(1, std::memory_order_relaxed);
-            db_->bump_data_version();
             if (committed_something(result))
                 services::note_successful_edit();
         }
         finish_progress(result);
-        running_ = false;
+        running_.store(false, std::memory_order_release);
         return result;
     }
     catch (...)
     {
         update_progress("failed", 0, 0);
-        running_ = false;
+        running_.store(false, std::memory_order_release);
         throw;
     }
 }

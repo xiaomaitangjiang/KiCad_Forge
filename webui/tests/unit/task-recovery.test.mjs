@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createTaskOverview } from '../../src/plugin-host/task-overview.js'
-import { recoverTasks, resetTaskRecovery } from '../../src/plugin-host/task-recovery.js'
+import { createTaskOverview } from '../../src/plugin-host/task-overview.ts'
+import { recoverTasks, resetTaskRecovery } from '../../src/plugin-host/task-recovery.ts'
 
 function reply(body, ok = true, status = 200) {
   return { ok, status, async json() { return body } }

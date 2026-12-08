@@ -4,6 +4,7 @@
 #include <vector>
 #include <optional>
 #include <string>
+#include <utility>
 #include <unordered_map>
 
 struct sqlite3;
@@ -19,6 +20,48 @@ struct sqlite3_stmt;
 #include "util/error.h"
 
 namespace kforge::storage {
+
+struct SymbolQueryFilter {
+    std::string keyword;
+    std::string library_id;
+    std::string component_library_id;
+    std::string type_id;
+};
+
+struct SymbolScope {
+    std::string component_library_id;
+    std::string library_id;
+
+    util::Result<void> validate(const DbSession& session) const;
+    bool contains(const std::string& package, const std::string& library) const;
+};
+
+struct ClassificationCounts {
+    int total{};
+    int protected_count{};
+};
+
+struct ClassificationRow {
+    core::Symbol symbol;
+    std::string component_library_id;
+};
+
+struct DuplicateSymbolRow {
+    std::string id, name, library_id, library_name, component_library_id, component_library_name;
+    std::filesystem::path file_path;
+    std::string mpn, manufacturer, lcsc_id, footprint, pins;
+    int pin_count{};
+};
+
+struct SymbolSummaryRow {
+    core::Symbol symbol;
+    bool locked{};
+};
+
+struct SymbolMembership {
+    core::Uuid id;
+    bool locked{};
+};
 
 // ============================================================
 // LibraryRepository — CRUD for libraries
@@ -59,14 +102,37 @@ public:
                                                        const std::string& new_type_id);
     util::Result<void> remove(const core::Uuid& id);
     util::Result<core::Symbol> find_by_id(const core::Uuid& id);
+    util::Result<ClassificationCounts> classification_counts(const SymbolScope& scope);
+    util::Result<std::vector<ClassificationRow>> classification_rows(
+        const SymbolScope& scope, bool unclassified_only, std::size_t limit,
+        const std::optional<std::pair<std::string, std::string>>& after = {});
+    util::Result<ClassificationRow> classification_row(const core::Uuid& id);
+    util::Result<std::vector<DuplicateSymbolRow>> duplicate_scan_rows(
+        const SymbolScope& scope, const std::string& after_id, std::size_t limit);
     util::Result<bool> is_library_locked(const core::Uuid& id) const;
     util::Result<core::Symbol> find_by_name(const std::string& name);
     util::Result<std::vector<core::Symbol>> find_by_library(const core::Uuid& lib_id);
+    struct ImportIdentity {
+        std::string id, component_type_id, package_type_id, kf_id, pre_kf_id;
+    };
+    util::Result<std::unordered_map<std::string, ImportIdentity>> import_identities_by_name(
+        const core::Uuid& library_id);
     util::Result<std::vector<core::Symbol>> find_all();
     /// 列表页只读显示字段：跳过 properties_json（80MB 级）与描述/KF ID，
     /// 其余字段与 find_all/search 完全一致（pin_count 由列回填）。
     util::Result<std::vector<core::Symbol>> find_summaries(const std::string& keyword,
                                                            const core::Uuid& library_id = "");
+    util::Result<int64_t> count_summaries(const SymbolQueryFilter& filter) const;
+    util::Result<std::vector<SymbolSummaryRow>> page_summaries(const SymbolQueryFilter& filter,
+                                                             int64_t offset, int64_t limit) const;
+    util::Result<std::vector<core::Uuid>> page_ids(const SymbolQueryFilter& filter,
+                                                  int64_t offset, int64_t limit) const;
+    util::Result<std::vector<SymbolMembership>> match_ids(const SymbolQueryFilter& filter,
+                                                         const std::vector<core::Uuid>& ids) const;
+    util::Result<std::optional<int64_t>> locate_summary(const SymbolQueryFilter& filter,
+                                                       const core::Uuid& id) const;
+    util::Result<std::vector<std::pair<std::string, int64_t>>> count_summary_types(
+        const SymbolQueryFilter& filter) const;
     /// 对应关系检查只读身份/名称/封装引用/电源标记，跳过属性 JSON 与引脚定义。
     util::Result<std::vector<core::Symbol>> find_all_for_check();
     /// 自动匹配候选：只读判分所需字段，并在 SQL 层截断。
@@ -86,9 +152,8 @@ public:
     /// 引用某个元件类型 ID 的符号数（删除类型前的引用检查）。
     /// 查询失败返回错误 —— 绝不能当成 0 引用放行删除。
     util::Result<int> count_by_component_type(const std::string& type_id) const;
-    /// 引用某个封装类型 ID 的符号数（symbols.package_type 也是包类型的引用）
-    util::Result<int> count_by_package_type(const std::string& type_id) const;
     int count() const;
+    util::Result<int> count_checked() const;
 
 private:
     core::Symbol row_to_symbol(sqlite3_stmt* stmt) const;
@@ -122,10 +187,9 @@ public:
     /// limit == 0 表示不截断；排序与 find_all 一致（name）。
     util::Result<std::vector<core::Footprint>> find_for_matching(size_t limit);
     util::Result<std::vector<core::Footprint>> search(const std::string& keyword);
-    /// 引用某个封装类型 ID 的封装数（删除类型前的引用检查）。
     /// 查询失败返回错误 —— 绝不能当成 0 引用放行删除。
-    util::Result<int> count_by_package_type(const std::string& type_id) const;
     int count() const;
+    util::Result<int> count_checked() const;
 
 private:
     core::Footprint row_to_footprint(sqlite3_stmt* stmt) const;

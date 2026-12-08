@@ -17,6 +17,30 @@ def same_path(left, right):
     return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
 
 
+class GitLaunchDiagnosticsTest(unittest.TestCase):
+    def test_windows_git_launcher_resolution(self):
+        with tempfile.TemporaryDirectory() as root:
+            launcher = os.path.join(root, "cmd", "git.exe")
+            native = os.path.join(root, "mingw64", "bin", "git.exe")
+            os.makedirs(os.path.dirname(native))
+            with mock.patch.object(plugin.os, "name", "nt"), mock.patch.object(plugin.shutil, "which", return_value=launcher):
+                self.assertEqual(plugin.resolve_git_executable(), "git")
+                open(native, "wb").close()
+                self.assertEqual(plugin.resolve_git_executable(), native)
+
+    def test_wrapper_launch_failure_identifies_the_program_and_exit_code(self):
+        with mock.patch.object(plugin, "GIT_EXECUTABLE", "fixture-git.exe"), \
+                mock.patch.object(plugin.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            run.return_value.stdout = b""
+            run.return_value.stderr = b"error launching git:\n"
+            code, out, error = plugin._git_bytes(["version"])
+            self.assertEqual((code, out), (1, b""))
+            self.assertIn("fixture-git.exe", error)
+            self.assertIn("exit 1", error)
+            self.assertIn("error launching git:", error)
+
+
 class GraphHistoryTest(unittest.TestCase):
     def setUp(self):
         self.repo = GitFixture()

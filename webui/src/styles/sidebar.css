@@ -1,0 +1,38 @@
+/* ========================================
+   Sidebar — VS Code-style workbench
+   ======================================== */
+
+.sidebar {
+  --activity-bg: var(--bg);
+  --activity-fg: var(--text2);
+  --activity-fg-active: var(--text);
+  --activity-indicator: var(--accent);
+  --panel-bg: var(--panel);
+  --panel-fg: var(--text);
+  --panel-muted: var(--text2);
+  --panel-hover: var(--hover);
+  --panel-active: var(--accent-soft);
+  --panel-active-fg: var(--accent);
+  --panel-border: var(--sep);
+  --panel-input-bg: var(--input);
+  --panel-input-border: var(--sep);
+  --panel-badge-bg: rgba(37, 42, 45, 0.06);
+  --panel-badge-fg: var(--text2);
+
+  position: relative;
+  width: 280px;
+  min-width: 280px;
+  padding: 0 0 0 48px;
+  background: var(--panel-bg);
+  color: var(--panel-fg);
+  border-right: 1px solid var(--panel-border);
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+  z-index: 10;
+  overflow: hidden;
+}
+.dark .sidebar {
+  --panel-badge-bg: rgba(255, 255, 255, 0.1);
+  --panel-badge-fg: var(--text);
+}

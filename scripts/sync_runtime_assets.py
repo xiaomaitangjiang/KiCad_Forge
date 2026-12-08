@@ -24,7 +24,7 @@ PROTECTED_ROOTS = (
     "webui", "plugins", "config", "resources", "src", "scripts", "tests",
     "docs", "dependencies", ".git", ".agents", ".codex", ".github", ".vscode",
 )
-CACHE_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", "fetched", "staging", "node_modules")
+CACHE_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".kiforge-cli-*", "fetched", "staging", "node_modules")
 
 
 @dataclass(frozen=True)

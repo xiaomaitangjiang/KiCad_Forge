@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from scripts.stage_distribution import REQUIRED_LICENSES
 from unittest import mock
 
 from scripts import build_installer as installer
@@ -18,11 +19,11 @@ class InstallerBuildTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.source = self.root / "完成的 Windows bundle"
-        for name in ("KiCad_Forge.exe", "runtime.dll", "webui/index.html",
-                     "config/component_types.json", "config/package_types.json",
+        for name in ("KiCad_Forge.exe", "kiforge-cli.exe", "runtime.dll", "webui/index.html",
+                     "config/component_types.json",
                      "config/component_type_matching.json", "plugins/git_version/manifest.json",
                      "plugins/git_version/plugin.py", "plugins/lcsc_import/manifest.json",
-                     "plugins/lcsc_import/plugin.py", "licenses/pcre2-LICENCE.md", "licenses/sljit-LICENSE.txt"):
+                     "plugins/lcsc_import/plugin.py", *(f"licenses/{name}" for name in REQUIRED_LICENSES)):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"build asset")
@@ -51,7 +52,7 @@ class InstallerBuildTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_missing_build_assets_fail_before_compiler_runs(self):
-        for name in ("KiCad_Forge.exe", "runtime.dll", "webui/index.html",
+        for name in ("KiCad_Forge.exe", "kiforge-cli.exe", "runtime.dll", "webui/index.html",
                      "config/component_type_matching.json", "plugins/lcsc_import/plugin.py",
                      "licenses/pcre2-LICENCE.md", "runtime/python/python.exe", "kforge-distribution.json"):
             path = self.source / name

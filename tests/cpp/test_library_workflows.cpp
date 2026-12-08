@@ -1,7 +1,5 @@
 #include <doctest/doctest.h>
 #include "../support/test_environment.h"
-#include "classifier/rule_engine.h"
-#include "classifier/rule_loader.h"
 #include "classifier/type_matching.h"
 #include "core/db/database.h"
 #include "core/db/source_key.h"
@@ -29,12 +27,14 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <expected>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -86,9 +86,7 @@ int audit_scalar_int(storage::Database& db, const std::string& sql);
 struct RegistrySnapshot
 {
     std::vector<core::TypeEntry> components = core::TypeRegistry::instance().component_types();
-    std::vector<core::TypeEntry> packages = core::TypeRegistry::instance().package_types();
     std::string component_path = core::TypeRegistry::instance().component_types_path();
-    std::string package_path = core::TypeRegistry::instance().package_types_path();
     ~RegistrySnapshot()
     {
         auto dump = [](const std::vector<core::TypeEntry>& entries)
@@ -101,7 +99,6 @@ struct RegistrySnapshot
                 item["name"] = entry.name;
                 item["icon"] = entry.icon;
                 item["color"] = entry.color;
-                item["category"] = entry.category;
                 array.push_back(std::move(item));
             }
             nlohmann::json root;
@@ -110,9 +107,7 @@ struct RegistrySnapshot
         };
         auto& registry = core::TypeRegistry::instance();
         registry.load_component_types_json(dump(components));
-        registry.load_package_types_json(dump(packages));
         registry.bind_component_types_path(component_path);
-        registry.bind_package_types_path(package_path);
     }
 };
 
@@ -132,7 +127,7 @@ struct LibraryFixture
         // 完整内置元件表显式来自内存：默认种子引用的类型必须在案，
         // 不依赖前序用例或用户数据目录里的注册表状态（RegistrySnapshot 负责还原）。
         u04a_load_full_registry();
-        write(matching_config, classifier::default_matching_config_json());
+        write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
         REQUIRE(matching_store.load(matching_config.string()).has_value());
         REQUIRE(matching_store.acquire_business_snapshot().has_value());
         auto opened = storage::Database::open(temp.path() / "test.db");
@@ -647,6 +642,87 @@ TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE unchanged correct imported relationsh
     CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
 }
 
+TEST_CASE_FIXTURE(LibraryFixture, "clean link reconciliation skips relationship reads and retries after direct changes")
+{
+    const auto sym = symbol();
+    const auto fp = footprint_in("Pkg.pretty", "Old", true, true);
+    auto run = [&](bool force = false) {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store, force);
+        return pipe | services::execute;
+    };
+    REQUIRE(run().ok());
+    REQUIRE(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+    auto deny_link_reads = [&] {
+        auto session = db->session();
+        sqlite3_set_authorizer(session.handle(),
+            [](void*, int action, const char* table, const char*, const char*, const char*) {
+                return action == SQLITE_READ && table && std::string_view(table) == "symbol_footprint_links"
+                           ? SQLITE_DENY : SQLITE_OK;
+            }, nullptr);
+    };
+    auto allow_reads = [&] {
+        auto session = db->session();
+        sqlite3_set_authorizer(session.handle(), nullptr, nullptr);
+    };
+    deny_link_reads();
+    auto clean = run();
+    allow_reads();
+    CHECK(clean.ok());
+
+    deny_link_reads();
+    auto forced = run(true);
+    allow_reads();
+    REQUIRE_FALSE(forced.ok());
+    CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state") == 1);
+    REQUIRE(run().ok());
+    CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state") == 0);
+
+    REQUIRE(db->execute("DELETE FROM symbol_footprint_links").has_value());
+    deny_link_reads();
+    auto failed = run();
+    allow_reads();
+    CHECK_FALSE(failed.ok());
+    db.reset();
+    auto reopened = storage::Database::open(temp.path() / "test.db");
+    REQUIRE(reopened.has_value());
+    db = std::move(*reopened);
+    REQUIRE(run().ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "reconciliation notices a returning legacy file and late candidate writes")
+{
+    symbol();
+    auto candidate = footprint_in("Pkg.pretty", "Old", true, false);
+    auto run = [&] {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::execute;
+    };
+    REQUIRE(run().ok());
+    const auto path = fs::path(candidate.library_path());
+    const auto bytes = read(path);
+    fs::remove(path);
+    REQUIRE(run().ok());
+    REQUIRE(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 0);
+    write(path, bytes);
+    REQUIRE(run().ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+
+    auto writer = storage::Database::open(temp.path() / "test.db");
+    REQUIRE(writer.has_value());
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    bool changed = false;
+    pipe | services::progress{[&](const std::string& phase, int, int) {
+        if (phase == "linking")
+            changed = (*writer)->execute("UPDATE footprints SET name='Renamed'").has_value();
+    }};
+    auto result = pipe | services::execute;
+    REQUIRE(changed);
+    REQUIRE(result.ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 0);
+    CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state") == 0);
+}
+
 TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE cancelled footprint parse does not start every source")
 {
     const auto directory = temp.path() / "Bounded.pretty";
@@ -1023,17 +1099,102 @@ TEST_CASE_FIXTURE(LibraryFixture, "source mutation rolls the file back when the 
     CHECK(read(target) == "original");           // 文件回到原状
     CHECK(count_rows(*db, "file_mutations") == 0);  // 日志不留残渣
 
-    // 业务成功：文件替换 + 日志转 applied
-    auto ok = [](storage::DbSession&) -> util::Result<void> { return {}; };
-    REQUIRE(mutations.apply({io::FileChange{.path = target,
-                                            .content = "changed",
-                                            .expected_digest = io::content_digest("original")}},
-                            ok)
-                .has_value());
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "committed source mutations finalize or leave a retryable applied record")
+{
+    const auto target = temp.path() / "symbols" / "finalize.kicad_sym";
+    write(target, "original");
+    {
+        auto session = db->session();
+        core::LibraryMeta meta;
+        meta.name = "finalize";
+        meta.file_path = target;
+        REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+    }
+
+    io::SourceMutationService mutations(*db);
+    bool deferred = false;
+    bool block_artifact_cleanup = false;
+    SUBCASE("clean success cannot conflict with later edits") {}
+    SUBCASE("failed log deletion can be retried after artifacts are gone")
+    {
+        REQUIRE(db->execute("CREATE TRIGGER block_finalize BEFORE DELETE ON file_mutations "
+            "WHEN OLD.state='applied' BEGIN SELECT RAISE(ABORT, 'blocked finalize'); END;").has_value());
+        deferred = true;
+    }
+    SUBCASE("artifact cleanup failure leaves a committed change and journal")
+    {
+        deferred = true;
+        block_artifact_cleanup = true;
+    }
+    SUBCASE("failure to mark the journal applied rolls back business data and the file")
+    {
+        REQUIRE(db->execute("CREATE TRIGGER block_applied BEFORE UPDATE OF state ON file_mutations "
+            "WHEN NEW.state='applied' BEGIN SELECT RAISE(ABORT, 'blocked applied transition'); END;").has_value());
+        auto failed = mutations.apply({io::FileChange{.path = target, .content = "changed",
+            .expected_digest = io::content_digest("original")}}, [&](storage::DbSession& session) -> util::Result<void> {
+            core::LibraryMeta written;
+            written.name = "rolled-back-business-library";
+            written.file_path = target.parent_path() / "rolled-back.kicad_sym";
+            auto result = storage::LibraryRepository(session).insert(written);
+            if (!result) return std::unexpected(result.error());
+            return {};
+        });
+        CHECK_FALSE(failed.has_value());
+        CHECK(read(target) == "original");
+        CHECK(count_rows(*db, "libraries") == 1);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        return;
+    }
+    fs::path blocked;
+    REQUIRE(mutations.apply({io::FileChange{.path = target, .content = "changed",
+        .expected_digest = io::content_digest("original")}},
+        [&](storage::DbSession&) -> util::Result<void> {
+            if (block_artifact_cleanup)
+            {
+                for (const auto& entry : fs::directory_iterator(target.parent_path()))
+                {
+                    if (entry.path().extension() == ".bak")
+                    {
+                        blocked = entry.path();
+                        break;
+                    }
+                }
+                REQUIRE_FALSE(blocked.empty());
+                REQUIRE(fs::remove(blocked));
+                REQUIRE(fs::create_directory(blocked));
+            }
+            return {};
+        }).has_value());
     CHECK(read(target) == "changed");
-    CHECK(count_rows(*db, "file_mutations") == 1);
-    // 备份/临时文件都清理干净
-    CHECK_FALSE(fs::exists(fs::path(target.string() + ".bak")));
+    CHECK(count_rows(*db, "file_mutations") == (deferred ? 1 : 0));
+    for (const auto& entry : fs::directory_iterator(target.parent_path()))
+    {
+        CHECK((entry.path().extension() != ".bak" || entry.path() == blocked));
+        CHECK(entry.path().extension() != ".tmp");
+    }
+    if (deferred)
+    {
+        if (block_artifact_cleanup)
+        {
+            CHECK(mutations.recover().conflicts == 1);
+            CHECK(count_rows(*db, "file_mutations") == 1);
+            REQUIRE(fs::remove(blocked));
+        }
+        else
+        {
+            REQUIRE(db->execute("DROP TRIGGER block_finalize").has_value());
+        }
+        CHECK(mutations.recover().finalized == 1);
+    }
+    write(target, "later user edit");
+    for (int restart = 0; restart < 2; ++restart)
+    {
+        CHECK(mutations.recover().conflicts == 0);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        CHECK(read(target) == "later user edit");
+    }
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "source mutation refuses to overwrite an externally edited file")
@@ -3167,7 +3328,7 @@ std::string fix02_insert_symbol(storage::Database& db, const std::string& librar
     return inserted->id();
 }
 
-/// 给符号补 n 个引脚（分类规则会看引脚数）
+/// 给符号补 n 个引脚（构造真实符号形态；类型匹配不看引脚数）
 void fix02_add_pins(core::Symbol& part, int count)
 {
     for (int i = 1; i <= count; ++i)
@@ -5573,7 +5734,6 @@ std::string fix04_types_json(const std::vector<core::TypeEntry>& entries)
         item["name"] = entry.name;
         item["icon"] = entry.icon;
         item["color"] = entry.color;
-        item["category"] = entry.category;
         array.push_back(std::move(item));
     }
     return array.dump();
@@ -5600,109 +5760,102 @@ void fix04_run_together(First first, Second second)
 }
 }  // namespace
 
+TEST_CASE_FIXTURE(LibraryFixture, "Legacy package types survive ordinary symbol and footprint edits")
+{
+    const auto sym = symbol();
+    auto session = db->session();
+    storage::SymbolRepository symbols(session);
+    auto row = symbols.find_by_id(sym.id());
+    REQUIRE(row.has_value());
+    row->package_type_id = "legacy:through-hole";
+    REQUIRE(symbols.update(*row).has_value());
+    row = symbols.find_by_id(sym.id());
+    REQUIRE(row.has_value());
+    CHECK(row->package_type_id == "legacy:through-hole");
+    row->set_description("Edited symbol");
+    REQUIRE(symbols.update(*row).has_value());
+    CHECK(symbols.find_by_id(sym.id())->package_type_id == "legacy:through-hole");
+
+    storage::FootprintRepository footprints(session);
+    core::Footprint footprint;
+    footprint.set_name("ExistingPackage");
+    footprint.package_type_id = "legacy:smd";
+    auto inserted = footprints.insert(footprint);
+    REQUIRE(inserted.has_value());
+    auto saved = footprints.find_by_id(inserted->id());
+    REQUIRE(saved.has_value());
+    CHECK(saved->package_type_id == "legacy:smd");
+    saved->set_description("Edited footprint");
+    REQUIRE(footprints.update(*saved).has_value());
+    CHECK(footprints.find_by_id(saved->id())->package_type_id == "legacy:smd");
+}
+
 TEST_CASE_FIXTURE(LibraryFixture, "FIX04 a blocked type file write fails without touching memory or the file")
 {
     RegistrySnapshot restore;
     auto& reg = core::TypeRegistry::instance();
     auto comp = temp.path() / "fix04_fault_comp.json";
-    auto pkg = temp.path() / "fix04_fault_pkg.json";
     write(comp, R"({"types":[{"id":"CompKeep","name":"CompKeep","icon":"c","color":"#111"}]})");
-    write(pkg, R"({"types":[{"id":"PkgKeep","name":"PkgKeep","category":"Other"}]})");
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
 
     std::string comp_bytes = read(comp);
-    std::string pkg_bytes = read(pkg);
     std::string comp_json = fix04_types_json(reg.component_types());
-    std::string pkg_json = fix04_types_json(reg.package_types());
 
     SUBCASE("the temp file path is occupied")
     {
         fs::create_directories(comp.string() + ".tmp");
-        fs::create_directories(pkg.string() + ".tmp");
     }
     SUBCASE("the target path is a directory")
     {
         auto blocked = temp.path() / "fix04_blocked_dir";
         fs::create_directories(blocked);
         reg.bind_component_types_path(blocked.string());
-        reg.bind_package_types_path(blocked.string());
     }
 
-    // 故障态：六种持久化变更都要报错，且内存与磁盘一个字节都不动
+    // 故障态：三种持久化变更都要报错，且内存与磁盘一个字节都不动
     core::TypeEntry new_comp;
     new_comp.name = "FaultComp";
-    core::TypeEntry new_pkg;
-    new_pkg.name = "FaultPkg";
-    new_pkg.category = "Other";
     core::TypePatch rename_comp;
     rename_comp.name = "CompRenamed";
-    core::TypePatch rename_pkg;
-    rename_pkg.name = "PkgRenamed";
 
     CHECK_FALSE(reg.add_component_type_persistent(new_comp).has_value());
     CHECK_FALSE(reg.update_component_type_persistent("CompKeep", rename_comp).has_value());
     CHECK_FALSE(reg.remove_component_type_persistent("CompKeep").has_value());
-    CHECK_FALSE(reg.add_package_type_persistent(new_pkg).has_value());
-    CHECK_FALSE(reg.update_package_type_persistent("PkgKeep", rename_pkg).has_value());
-    CHECK_FALSE(reg.remove_package_type_persistent("PkgKeep").has_value());
 
     CHECK(fix04_types_json(reg.component_types()) == comp_json);
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
     CHECK(read(comp) == comp_bytes);
-    CHECK(read(pkg) == pkg_bytes);
     // 索引与定义一致：失败后没有半新半旧的 map
     CHECK(reg.find_component("CompKeep").has_value());
-    CHECK(reg.find_package("PkgKeep").has_value());
     CHECK_FALSE(reg.find_component("FaultComp").has_value());
     CHECK_FALSE(reg.find_component("CompRenamed").has_value());
     CHECK_FALSE(reg.component_by_name("CompRenamed").has_value());
     CHECK(reg.component_by_name("CompKeep").has_value());
-    CHECK_FALSE(reg.find_package("PkgRenamed").has_value());
 
     // 解除故障：同样的操作必须成功并真的落盘
     if (fs::exists(comp.string() + ".tmp"))
     {
         fs::remove_all(comp.string() + ".tmp");
-        fs::remove_all(pkg.string() + ".tmp");
     }
     reg.bind_component_types_path(comp.string());
-    reg.bind_package_types_path(pkg.string());
 
     auto added_comp = reg.add_component_type_persistent(new_comp);
     REQUIRE(added_comp.has_value());
-    auto added_pkg = reg.add_package_type_persistent(new_pkg);
-    REQUIRE(added_pkg.has_value());
     REQUIRE(reg.update_component_type_persistent("CompKeep", rename_comp).has_value());
-    REQUIRE(reg.update_package_type_persistent("PkgKeep", rename_pkg).has_value());
     REQUIRE(reg.remove_component_type_persistent(*added_comp).has_value());
-    REQUIRE(reg.remove_package_type_persistent(*added_pkg).has_value());
 
     CHECK(read(comp) != comp_bytes);
-    CHECK(read(pkg) != pkg_bytes);
     std::string expected_comp = fix04_types_json(reg.component_types());
-    std::string expected_pkg = fix04_types_json(reg.package_types());
 
     // 重启等价：换掉内存再从文件读回来，必须一致
     reg.load_component_types_json(R"({"types":[{"name":"Reset"}]})");
-    reg.load_package_types_json(R"({"types":[{"name":"ResetPkg"}]})");
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
     CHECK(fix04_types_json(reg.component_types()) == expected_comp);
-    CHECK(fix04_types_json(reg.package_types()) == expected_pkg);
-    // CompRenamed/PkgRenamed 是 name：改名只动名字，ID 仍是原来的 CompKeep/PkgKeep
     auto renamed_comp = reg.find_component("CompKeep");
     REQUIRE(renamed_comp.has_value());
     CHECK(renamed_comp->name == "CompRenamed");
     CHECK(reg.component_by_name("CompRenamed").has_value());
     CHECK_FALSE(reg.component_by_name("CompKeep").has_value());
-    auto renamed_pkg = reg.find_package("PkgKeep");
-    REQUIRE(renamed_pkg.has_value());
-    CHECK(renamed_pkg->name == "PkgRenamed");
-    CHECK(reg.package_by_name("PkgRenamed").has_value());
-    CHECK_FALSE(reg.package_by_name("PkgKeep").has_value());
     CHECK_FALSE(reg.find_component("FaultComp").has_value());
-    CHECK_FALSE(reg.find_package("FaultPkg").has_value());
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "FIX04 a type update distinguishes omitted fields from explicit empty")
@@ -5765,12 +5918,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 concurrent persistent type mutations ke
 {
     RegistrySnapshot restore;
     auto& reg = core::TypeRegistry::instance();
-    auto comp = temp.path() / "fix04_thread_comp.json";
-    auto pkg = temp.path() / "fix04_thread_pkg.json";
+    const auto comp = temp.path() / "fix04_thread_comp.json";
     write(comp, R"({"types":[{"name":"CompBase"}]})");
-    write(pkg, R"({"types":[{"name":"PkgBase","category":"Other"}]})");
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
 
     // RaceOne/RaceTwo 是 name；真实的 ID 由持久化入口生成（make_custom_id），
     // 断言必须用返回的 ID，不能拿名字当 ID 查
@@ -5811,52 +5961,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 concurrent persistent type mutations ke
     CHECK(race_two->name == "RaceTwo");
     CHECK(reg.component_by_name("RaceOne").has_value());
     CHECK(reg.component_by_name("RaceTwo").has_value());
-
-    // 两种 kind 各自并发：两份文件都要留下各自的条目（同样按返回的 ID 查）
-    std::string thread_comp_id;
-    std::string thread_pkg_id;
-    fix04_run_together(
-        [&]
-        {
-            core::TypeEntry entry;
-            entry.name = "ThreadComp";
-            auto added = reg.add_component_type_persistent(entry);
-            first_ok = added.has_value();
-            if (added) thread_comp_id = *added;
-        },
-        [&]
-        {
-            core::TypeEntry entry;
-            entry.name = "ThreadPkg";
-            entry.category = "Other";
-            auto added = reg.add_package_type_persistent(entry);
-            second_ok = added.has_value();
-            if (added) thread_pkg_id = *added;
-        });
-    CHECK(first_ok);
-    CHECK(second_ok);
-    CHECK_FALSE(thread_comp_id.empty());
-    CHECK_FALSE(thread_pkg_id.empty());
-
-    reg.load_component_types_json(R"({"types":[{"name":"Reset"}]})");
-    reg.load_package_types_json(R"({"types":[{"name":"ResetPkg"}]})");
-    REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
-    for (const auto& id : {race_one_id, race_two_id, thread_comp_id})
-    {
-        auto found = reg.find_component(id);
-        REQUIRE(found.has_value());
-    }
-    auto thread_comp = reg.find_component(thread_comp_id);
-    REQUIRE(thread_comp.has_value());
-    CHECK(thread_comp->name == "ThreadComp");
-    CHECK(reg.component_by_name("RaceOne").has_value());
-    CHECK(reg.component_by_name("RaceTwo").has_value());
-    CHECK(reg.component_by_name("ThreadComp").has_value());
-    auto thread_pkg = reg.find_package(thread_pkg_id);
-    REQUIRE(thread_pkg.has_value());
-    CHECK(thread_pkg->name == "ThreadPkg");
-    CHECK(reg.package_by_name("ThreadPkg").has_value());
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "FIX04 malformed type files are rejected whole and never become the save target")
@@ -5868,7 +5972,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 malformed type files are rejected whole
     REQUIRE(reg.load_component_types(good.string()));
     std::string good_bytes = read(good);
     std::string comp_json = fix04_types_json(reg.component_types());
-    std::string pkg_json = fix04_types_json(reg.package_types());
 
     // 字段类型不对：整份文件拒绝，不能只丢这一条（旧实现直接抛出/悄悄丢条目）
     auto broken = temp.path() / "fix04_broken.json";
@@ -5881,11 +5984,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 malformed type files are rejected whole
     CHECK(reg.component_types_path() == good.string());
     CHECK(read(broken) == broken_bytes);
 
-    auto bad_pkg = temp.path() / "fix04_bad_pkg.json";
-    write(bad_pkg, R"({"types":[{"name":"P1","category":"Other"},{"id":"P2","name":"P2","category":9}]})");
-    CHECK_FALSE(reg.load_package_types(bad_pkg.string()));
-    CHECK_FALSE(reg.find_package("P1").has_value());
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
 
     // 文件缺失：记住路径（首次保存要能落在那里），内存保持不动
     auto fresh = temp.path() / "fix04_missing.json";
@@ -5913,57 +6011,34 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 a directory instead of a type file keep
     RegistrySnapshot restore;
     auto& reg = core::TypeRegistry::instance();
     auto good_comp = temp.path() / "fix04_dir_good_comp.json";
-    auto good_pkg = temp.path() / "fix04_dir_good_pkg.json";
     write(good_comp, R"({"types":[{"id":"CompKeep","name":"CompKeep","icon":"c","color":"#111"}]})");
-    write(good_pkg, R"({"types":[{"id":"PkgKeep","name":"PkgKeep","category":"Other"}]})");
     REQUIRE(reg.load_component_types(good_comp.string()));
-    REQUIRE(reg.load_package_types(good_pkg.string()));
     std::string comp_bytes = read(good_comp);
-    std::string pkg_bytes = read(good_pkg);
     std::string comp_json = fix04_types_json(reg.component_types());
-    std::string pkg_json = fix04_types_json(reg.package_types());
 
     // 目录冒充类型文件：读取失败不是「文件缺失」，保存目标必须留在原来的好文件上
     auto bad_comp = temp.path() / "fix04_dir_bad_comp.json";
-    auto bad_pkg = temp.path() / "fix04_dir_bad_pkg.json";
     fs::create_directories(bad_comp);
-    fs::create_directories(bad_pkg);
     CHECK_FALSE(reg.load_component_types(bad_comp.string()));
-    CHECK_FALSE(reg.load_package_types(bad_pkg.string()));
     CHECK(reg.component_types_path() == good_comp.string());
-    CHECK(reg.package_types_path() == good_pkg.string());
     CHECK(fix04_types_json(reg.component_types()) == comp_json);
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
 
     // 保存仍落旧 good 文件，两个坏目录一个字节都不动
     core::TypeEntry comp_entry;
     comp_entry.name = "AfterDirComp";
     auto comp_id = reg.add_component_type_persistent(comp_entry);
     REQUIRE(comp_id.has_value());
-    core::TypeEntry pkg_entry;
-    pkg_entry.name = "AfterDirPkg";
-    pkg_entry.category = "Other";
-    auto pkg_id = reg.add_package_type_persistent(pkg_entry);
-    REQUIRE(pkg_id.has_value());
 
     CHECK(read(good_comp) != comp_bytes);
-    CHECK(read(good_pkg) != pkg_bytes);
     CHECK(fs::is_directory(bad_comp));
-    CHECK(fs::is_directory(bad_pkg));
     CHECK(fs::is_empty(bad_comp));
-    CHECK(fs::is_empty(bad_pkg));
 
     // 重载 old good 文件：新条目按生成 ID 与名字都能查到，旧条目仍在
     reg.load_component_types_json(R"({"types":[{"name":"Reset"}]})");
-    reg.load_package_types_json(R"({"types":[{"name":"ResetPkg"}]})");
     REQUIRE(reg.load_component_types(good_comp.string()));
-    REQUIRE(reg.load_package_types(good_pkg.string()));
     CHECK(reg.find_component(*comp_id).has_value());
     CHECK(reg.component_by_name("AfterDirComp").has_value());
-    CHECK(reg.find_package(*pkg_id).has_value());
-    CHECK(reg.package_by_name("AfterDirPkg").has_value());
     CHECK(reg.find_component("CompKeep").has_value());
-    CHECK(reg.find_package("PkgKeep").has_value());
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced types and a failed reference query")
@@ -5971,11 +6046,8 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced ty
     RegistrySnapshot restore;
     auto& reg = core::TypeRegistry::instance();
     auto comp = temp.path() / "fix04_del_comp.json";
-    auto pkg = temp.path() / "fix04_del_pkg.json";
     write(comp, R"({"types":[{"name":"CompBase"}]})");
-    write(pkg, R"({"types":[{"name":"PkgBase","category":"Other"}]})");
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
     // 小注册表重载后，局部匹配配置也换成合法的空表并重载：
     // 种子规则引用的内置类型已不在案，删除入口传入的 store 必须与当前注册表一致。
     // u04a_config 定义在文件后段，这里直接写符合 schema 的 JSON。
@@ -5986,25 +6058,10 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced ty
     comp_entry.name = "Deletable";
     auto comp_id = reg.add_component_type_persistent(comp_entry);
     REQUIRE(comp_id.has_value());
-    core::TypeEntry pkg_entry;
-    pkg_entry.name = "DeletablePkg";
-    pkg_entry.category = "Other";
-    auto pkg_id = reg.add_package_type_persistent(pkg_entry);
-    REQUIRE(pkg_id.has_value());
 
     auto sym = symbol();
-    {
-        auto session = db->session();
-        storage::SymbolRepository repo(session);
-        auto row = repo.find_by_id(sym.id());
-        REQUIRE(row.has_value());
-        row->package_type_id = *pkg_id;
-        REQUIRE(repo.update(*row).has_value());
-    }
     std::string comp_bytes = read(comp);
-    std::string pkg_bytes = read(pkg);
     std::string comp_json = fix04_types_json(reg.component_types());
-    std::string pkg_json = fix04_types_json(reg.package_types());
 
     // 引用查询被打断：这是错误，不是"0 引用"，必须拒绝删除
     static int progress_calls = 0;
@@ -6019,25 +6076,17 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced ty
                                  },
                                  &progress_calls);
     }
-    auto interrupted = api::remove_package_type(*db, *pkg_id);
+    auto interrupted = api::remove_component_type(*db, *comp_id, &matching_store);
     {
         auto session = db->session();
         sqlite3_progress_handler(session.handle(), 0, nullptr, nullptr);
     }
     CHECK(progress_calls > 0);
     CHECK_FALSE(interrupted.has_value());
-    CHECK(reg.find_package(*pkg_id).has_value());
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
-    CHECK(read(pkg) == pkg_bytes);
 
-    // symbols.package_type 引用（footprints 里没有）：照样拒删，并回报引用数
-    auto referenced = api::remove_package_type(*db, *pkg_id);
-    REQUIRE(referenced.has_value());
-    CHECK_FALSE(referenced->removed);
-    CHECK(referenced->references == 1);
-    CHECK(reg.find_package(*pkg_id).has_value());
-    CHECK(fix04_types_json(reg.package_types()) == pkg_json);
-    CHECK(read(pkg) == pkg_bytes);
+    CHECK(reg.find_component(*comp_id).has_value());
+    CHECK(fix04_types_json(reg.component_types()) == comp_json);
+    CHECK(read(comp) == comp_bytes);
 
     // 元件类型看 symbols.component_type
     {
@@ -6068,25 +6117,17 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced ty
         auto row = repo.find_by_id(sym.id());
         REQUIRE(row.has_value());
         row->component_type_id.clear();
-        row->package_type_id.clear();
         REQUIRE(repo.update(*row).has_value());
     }
     auto comp_removed = api::remove_component_type(*db, *comp_id, &matching_store);
     REQUIRE(comp_removed.has_value());
     CHECK(comp_removed->removed);
     CHECK(comp_removed->references == 0);
-    auto pkg_removed = api::remove_package_type(*db, *pkg_id);
-    REQUIRE(pkg_removed.has_value());
-    CHECK(pkg_removed->removed);
     CHECK_FALSE(reg.find_component(*comp_id).has_value());
-    CHECK_FALSE(reg.find_package(*pkg_id).has_value());
 
     std::string comp_after = fix04_types_json(reg.component_types());
-    std::string pkg_after = fix04_types_json(reg.package_types());
     REQUIRE(reg.load_component_types(comp.string()));
-    REQUIRE(reg.load_package_types(pkg.string()));
     CHECK(fix04_types_json(reg.component_types()) == comp_after);
-    CHECK(fix04_types_json(reg.package_types()) == pkg_after);
 }
 
 // ============================================================
@@ -6302,6 +6343,58 @@ TEST_CASE_FIXTURE(LibraryFixture, "LCSCSUB new child name chooses its own file a
     CHECK(replayed->value("replayed", false));
     parsed->request.operation_id = "lcscsub-new-collision";
     CHECK_FALSE(importer.run(parsed->request).has_value());
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "LCSCSUB preflight checks the confirmed target and preserves staging baselines")
+{
+    if (!audit_python_available()) return;
+    const auto root = temp.path() / "lcsc_preflight";
+    const auto symbols = root / "symbols";
+    const auto footprint = root / "footprints";
+    const auto chosen = symbols / "Target.kicad_sym";
+    const std::string new_content = "(kicad_symbol_lib (version 20231120) (generator changed))\n";
+    write(chosen, "(kicad_symbol_lib (version 20231120))\n");
+    const auto owner = lcsc01_register_package(*db, "Preflight", symbols.string(), footprint.string());
+    auto plugins = lcsc01_plugins(temp.path() / "lcsc_preflight_plugins");
+    api::StagedImporter importer(*db, *plugins, &matching_store);
+    auto request = lcsc01_request(owner, "C901", "lcsc-preflight");
+    request.symbol_library_mode = "existing";
+    request.symbol_library_path = "Target.kicad_sym";
+    request.expected_target = api::StagedImporter::TargetSnapshot{
+        "Outdated", symbols.string(), footprint.string(), true, false, false};
+    int stages = 0;
+    api::StagedImporter::RunHooks hooks;
+    hooks.on_phase = [&](const std::string& phase) {
+        if (phase == "staging")
+        {
+            ++stages;
+            write(chosen, new_content);
+        }
+    };
+    auto rejected = importer.run(request, hooks);
+    REQUIRE(rejected.has_value());
+    CHECK((*rejected)["code"] == "target_changed");
+    CHECK((*rejected)["current_target"]["name"] == "Preflight");
+    CHECK(stages == 0);
+
+    request.expected_target->name = "Preflight";
+    const auto previous_revision = db->data_version();
+    auto drift = importer.run(request, hooks);
+    REQUIRE(drift.has_value());
+    CHECK((*drift)["code"] == "symbol_changed");
+    CHECK(read(chosen) == new_content);
+    CHECK(db->data_version() == previous_revision);
+
+    auto committed = importer.run(request);
+    REQUIRE(committed.has_value());
+    REQUIRE(committed->value("ok", false));
+    CHECK((*committed)["data_revision"] == db->data_version());
+    request.expected_target->name = "Old name after commit";
+    auto replayed = importer.run(request, hooks);
+    REQUIRE(replayed.has_value());
+    CHECK(replayed->value("replayed", false));
+    CHECK((*replayed)["data_revision"] == (*committed)["data_revision"]);
+    CHECK(stages == 1);
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "LCSCSUB listing includes physical empty and unregistered nested files")
@@ -7135,10 +7228,8 @@ TEST_CASE_FIXTURE(LibraryFixture, "LCSC01 a failed commit restores the file and 
     CHECK(count_rows(*db, "symbols") == 1);
     CHECK(count_rows(*db, "import_sources") == 1);
     CHECK(count_rows(*db, "import_operations") == 1);
-    // 失败那次变更自己的日志必须撤掉；剩下的 1 条是首次成功导入留下的 applied
-    // 记录（既有语义：applied 行由 recover() 收尾，见 source mutation 回归）。
-    // 关键断言：不能留下任何 prepared（未决）行。
-    CHECK(count_rows(*db, "file_mutations") == 1);
+    // 首次导入已结案，失败的操作也已移除 prepared 记录。
+    CHECK(count_rows(*db, "file_mutations") == 0);
     CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM file_mutations WHERE state='prepared'") ==
           0);
     CHECK_FALSE(fs::exists(sym_dir / "LCSC.pretty"));
@@ -7188,8 +7279,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "LCSC01 component library mode propagates sour
     CHECK(count_rows(*db, "symbols") == 1);
     CHECK(count_rows(*db, "import_sources") == 1);
     CHECK(count_rows(*db, "import_operations") == 1);
-    // 同 -F：只剩首次成功导入的 applied 行，不能留 prepared 未决行
-    CHECK(count_rows(*db, "file_mutations") == 1);
+    CHECK(count_rows(*db, "file_mutations") == 0);
     CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM file_mutations WHERE state='prepared'") ==
           0);
     CHECK(fs::exists(fp_dir / "LCSC.pretty" / "STUBFP.kicad_mod"));
@@ -10303,7 +10393,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
     auto& registry = core::TypeRegistry::instance();
     registry.bind_component_types_path((temp.path() / "component_types.json").string());
     auto added = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Field", "", "", ""});
+        core::TypeEntry{"", "U04B2Field", "", ""});
     REQUIRE(added.has_value());
     const std::string custom = *added;
 
@@ -10484,7 +10574,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
     auto& registry = core::TypeRegistry::instance();
     registry.bind_component_types_path((temp.path() / "component_types.json").string());
     auto added = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Update", "", "", ""});
+        core::TypeEntry{"", "U04B2Update", "", ""});
     REQUIRE(added.has_value());
     const std::string custom = *added;
 
@@ -10695,10 +10785,10 @@ TEST_CASE_FIXTURE(LibraryFixture,
     registry.bind_component_types_path((temp.path() / "component_types.json").string());
     // 两个不同的 custom：一个作为受保护类型，一个作为规则命中的 matched_target
     auto kept = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Keep", "", "", ""});
+        core::TypeEntry{"", "U04B2Keep", "", ""});
     REQUIRE(kept.has_value());
     auto aim = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Aim", "", "", ""});
+        core::TypeEntry{"", "U04B2Aim", "", ""});
     REQUIRE(aim.has_value());
 
     std::string script = LCSC01_STUB_PLUGIN_PY;
@@ -11014,7 +11104,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
                                  "WHERE id = 'u04-b2-health-first'") == op1_json);
 
     // ---- 5. 恢复配置：重试同 op（红：旧错误提交只能被回放，replayed=true） ----
-    write(matching_config, classifier::default_matching_config_json());
+    write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
     auto healed = matching_store.load(matching_config.string());
     if (!healed)
         MESSAGE("config restore load failed: ", healed.error().format_message());
@@ -11577,6 +11667,39 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A oversized source fields are refused instea
     CHECK(snapshot->evaluate(other).status == MatchStatus::InputTooLong);
 }
 
+TEST_CASE_FIXTURE(U04AFixture, "Matching seed is read only when the user config is missing")
+{
+    const auto seed = temp.path() / "seed.json";
+    const auto good = u04a_config(nlohmann::json::array(), nlohmann::json::array(), 3);
+    TypeMatchingStore store;
+    CHECK_FALSE(store.load(config.string(), seed.string()).has_value());
+    CHECK(store.load_error().find(seed.string()) != std::string::npos);
+    CHECK_FALSE(store.current());
+
+    write(seed, "{broken");
+    CHECK_FALSE(store.load(config.string(), seed.string()).has_value());
+    CHECK(store.load_error().find(seed.string()) != std::string::npos);
+    write(seed, good);
+    REQUIRE(store.load(config.string(), seed.string()).has_value());
+    CHECK_FALSE(fs::exists(config));
+
+    write(config, "{broken user config");
+    CHECK_FALSE(store.load(config.string(), seed.string()).has_value());
+    CHECK(store.load_error().find(config.string()) != std::string::npos);
+    REQUIRE(store.current());
+    CHECK(store.current()->revision() == 3);
+    CHECK_FALSE(store.acquire_business_snapshot().has_value());
+
+    fs::remove(config);
+    REQUIRE(store.load(config.string(), seed.string()).has_value());
+    REQUIRE(store.save(store.current()->config(), 3).has_value());
+    CHECK(read(seed) == good);
+    fs::remove(seed);
+    TypeMatchingStore reopened;
+    REQUIRE(reopened.load(config.string(), seed.string()).has_value());
+    CHECK(reopened.current()->revision() == 4);
+}
+
 TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable seed and binds the save target")
 {
     TypeMatchingStore store;
@@ -11584,7 +11707,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable see
     CHECK(store.load_error().empty());
     CHECK_FALSE(fs::exists(config));  // 缺文件：加载不写盘
 
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(store.load_error().empty());
     CHECK(store.has_snapshot());
     CHECK(store.path() == config.string());
@@ -11594,11 +11717,24 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable see
     REQUIRE(snapshot != nullptr);
     CHECK(snapshot->revision() == 0);
 
-    // 种子就是分发的那份可编辑位号规则：没有任何私有隐藏映射
+    // 种子就是分发的那份可编辑分类规则：没有任何私有隐藏映射
     const std::vector<std::string> expected_types = {
-        "Capacitor", "Connector", "Crystal",     "Diode",        "FerriteBead",    "Fuse",
-        "Inductor",  "Jumper",    "LED",         "MountingHole", "Relay",          "Resistor",
-        "Switch",    "TestPoint", "Transformer", "Transistor",   "VoltageRegulator"};
+        "ADC",             "AnalogIC",       "AnalogSwitch",   "AudioVideo",
+        "BOOST",           "BUCK",           "BUCKBOOST",      "Battery",
+        "Capacitor",       "Comparator",     "Connector",      "Crystal",
+        "DAC",             "Diode",          "Display",
+        "Driver",          "ESD",            "FPGA",           "FerriteBead",
+        "Filter",          "Fuse",           "Graphic",       "Inductor",
+        "Interface",       "Isolator",       "JFET",           "Jumper",
+        "LDO",             "LED",            "LINREG",        "LogicGate",
+        "MOSFET",          "Mechanical",     "Memory",        "Microcontroller",
+        "Motor",           "MountingHole",   "OPTO",          "OpAmp",
+        "Oscillator",      "POT",            "PWRMOD",        "Photodiode",
+        "Phototransistor", "PowerManagement","PowerSymbol",    "Processor",
+        "RF",              "Relay",          "Resistor",      "SCR",
+        "Sensor",          "Simulation",     "Switch",        "TRIAC",
+        "TestPoint",       "Thermistor",     "Timer",         "Transformer",
+        "Transistor",      "VREF",           "Varistor"};
     CHECK(snapshot->referenced_type_ids() == expected_types);
 
     auto classify = [&](const std::string& reference)
@@ -11618,7 +11754,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable see
     CHECK(classify("FB1").type_id == "FerriteBead");
     CHECK(classify("JP1").type_id == "Jumper");
     CHECK(classify("TP1").type_id == "TestPoint");
-    CHECK(classify("VR3").type_id == "VoltageRegulator");
+    CHECK(classify("VR3").type_id == "PowerManagement");
     CHECK(classify("Q1").type_id == "Transistor");
     CHECK(classify("J1").type_id == "Connector");
     CHECK(classify("X1").type_id == "Crystal");
@@ -11676,7 +11812,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a missing config installs the editable see
 TEST_CASE_FIXTURE(U04AFixture, "U04-A a failed save keeps the file bytes and the published snapshot")
 {
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const std::string good = u04a_config(
         nlohmann::json::array({u04a_rule("r", "reference", "^R", "Resistor")}), nlohmann::json::array(), 0);
     REQUIRE(store.save(good, 0).has_value());
@@ -11744,7 +11880,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a failed save keeps the file bytes and the
 TEST_CASE_FIXTURE(U04AFixture, "U04-A a bound target that is no longer a regular file fails the save")
 {
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store
                 .save(u04a_config(nlohmann::json::array({u04a_rule("r", "reference", "^R", "Resistor")}),
                                   nlohmann::json::array(), 0),
@@ -11773,7 +11909,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a bad file is never silently replaced by t
     // 初始就是坏文件：没有快照、没有绑定目标、错误明确，普通保存被拒
     write(config, "{ not json");
     TypeMatchingStore store;
-    auto first = store.load(config.string());
+    auto first = store.load(config.string(), u04a_project_seed_path().string());
     REQUIRE_FALSE(first.has_value());
     MESSAGE("initial load error: ", first.error().format_message());
     CHECK(store.load_error().find("invalid JSON") != std::string::npos);
@@ -11786,7 +11922,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a bad file is never silently replaced by t
     const std::string good = u04a_config(
         nlohmann::json::array({u04a_rule("only-r", "reference", "^R", "Resistor")}), nlohmann::json::array(), 3);
     write(config, good);
-    auto recovered = store.load(config.string());
+    auto recovered = store.load(config.string(), u04a_project_seed_path().string());
     if (!recovered)
         MESSAGE("reload failed: ", recovered.error().format_message());
     REQUIRE(recovered.has_value());
@@ -11800,7 +11936,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a bad file is never silently replaced by t
     REQUIRE(published != nullptr);
     write(config,
           u04a_config(nlohmann::json::array({u04a_rule("x", "reference", "^R", "custom:not-registered")})));
-    auto rejected = store.load(config.string());
+    auto rejected = store.load(config.string(), u04a_project_seed_path().string());
     REQUIRE_FALSE(rejected.has_value());
     MESSAGE("reload rejection: ", rejected.error().format_message());
     CHECK(store.load_error().find("not a loaded component type") != std::string::npos);
@@ -11814,7 +11950,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a bad file is never silently replaced by t
 
     // 再次修好并重载：错误清除，保存重新可用
     write(config, good);
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(store.load_error().empty());
     CHECK(store.acquire_reference_guard().has_value());
     auto saved = store.save(good, 3);
@@ -11861,10 +11997,10 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A type references are checked against the lo
     // 缺文件时的默认种子引用了一堆不在表里的类型：明确报缺失 ID，不静默过滤种子规则，
     // 也不把路径绑成保存目标 —— 普通保存不会把种子写到用户文件上
     TypeMatchingStore store;
-    auto loaded = store.load(config.string());
+    auto loaded = store.load(config.string(), u04a_project_seed_path().string());
     REQUIRE_FALSE(loaded.has_value());
     MESSAGE("seed rejection: ", loaded.error().format_message());
-    CHECK(store.load_error().find("Capacitor") != std::string::npos);
+    CHECK(store.load_error().find("Simulation") != std::string::npos);
     CHECK_FALSE(store.has_snapshot());
     CHECK(store.path().empty());
     CHECK_FALSE(store.save(u04a_config(nlohmann::json::array(), nlohmann::json::array(), 0), 0).has_value());
@@ -11872,7 +12008,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A type references are checked against the lo
 
     // 用户恢复/注册缺失类型之后再加载同一个路径就恢复：错误可见，但不是死局
     u04a_load_full_registry();
-    auto recovered = store.load(config.string());
+    auto recovered = store.load(config.string(), u04a_project_seed_path().string());
     if (!recovered)
         MESSAGE("reload after registry repair failed: ", recovered.error().format_message());
     REQUIRE(recovered.has_value());
@@ -11892,7 +12028,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A the revision limit refuses to wrap around"
     write(config, at_limit);
 
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(store.current()->revision() == maximum);
 
     const std::string before = read(config);
@@ -11916,13 +12052,13 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a held snapshot keeps its type references 
 {
     // 注册一个自定义类型：没有推荐库规则的类型也能被引用
     auto added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04Selector", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04Selector", "", ""});
     REQUIRE(added.has_value());
     const std::string selector = *added;
     CHECK(selector.starts_with("custom:"));
 
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const std::string first = u04a_config(
         nlohmann::json::array({u04a_rule("selector", "name", "^SPECIAL_", selector),
                                u04a_rule("off", "reference", "^C", "Capacitor", 0, false)}),
@@ -11979,7 +12115,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a held snapshot keeps its type references 
 
     // 后来坏掉的加载：guard 必须报错，不能把未知配置当成 0 引用
     write(config, "{ broken");
-    REQUIRE_FALSE(store.load(config.string()).has_value());
+    REQUIRE_FALSE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK_FALSE(store.acquire_reference_guard().has_value());
 
     // 一开始就是坏文件时同样拒绝
@@ -12049,7 +12185,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A a DTO whose field is not one of the four k
     {
         candidate.revision = 1;  // 与仓储当前 revision 一致：唯一缺陷就是 field
         TypeMatchingStore store;
-        REQUIRE(store.load(target.string()).has_value());
+        REQUIRE(store.load(target.string(), u04a_project_seed_path().string()).has_value());
         const std::string baseline =
             u04a_config(nlohmann::json::array({u04a_rule("only-r", "reference", "^R[0-9?]*$", "Resistor")}),
                         nlohmann::json::array(), 0);
@@ -12076,17 +12212,17 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A exception only type references are protect
 {
     // 两个自定义类型只被 exceptions 引用：规则里一个都不出现，所以保护只能来自特例
     auto enabled_added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04ExceptionOnly", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04ExceptionOnly", "", ""});
     REQUIRE(enabled_added.has_value());
     const std::string enabled_only = *enabled_added;
     auto disabled_added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04DisabledOnly", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04DisabledOnly", "", ""});
     REQUIRE(disabled_added.has_value());
     const std::string disabled_only = *disabled_added;
     CHECK(enabled_only != disabled_only);
 
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store
                 .save(u04a_config(nlohmann::json::array({u04a_rule("r", "reference", "^R[0-9?]*$", "Resistor")}),
                                   nlohmann::json::array(
@@ -12157,12 +12293,12 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A exception only type references are protect
 TEST_CASE_FIXTURE(U04AFixture, "U04-A repeated snapshot leases expire on their own when dropped")
 {
     auto added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04DroppedLease", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04DroppedLease", "", ""});
     REQUIRE(added.has_value());
     const std::string custom = *added;
 
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store
                 .save(u04a_config(nlohmann::json::array({u04a_rule("custom", "name", "^ONLY_", custom)}),
                                   nlohmann::json::array(), 0),
@@ -12245,7 +12381,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A business snapshot acquisition is atomic wi
 
     // 正常临时 load：可以取得快照，并且这次领取登记了 lease
     auto added =
-        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04Business", "", "", ""});
+        core::TypeRegistry::instance().add_component_type(core::TypeEntry{"", "U04Business", "", ""});
     REQUIRE(added.has_value());
     const std::string business = *added;
     const std::string first = u04a_config(
@@ -12253,7 +12389,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A business snapshot acquisition is atomic wi
                                u04a_rule("off", "reference", "^C", "Capacitor", 0, false)}),
         nlohmann::json::array({u04a_exception("off-exception", "name", "KEY", "Capacitor", false)}), 0);
     write(config, first);
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     auto lease = store.acquire_business_snapshot();
     if (!lease)
         MESSAGE("business acquisition failed: ", lease.error().format_message());
@@ -12280,7 +12416,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A business snapshot acquisition is atomic wi
     // 坏 reload：current 仍只读展示最后有效内容，但业务领取必须拒绝 ——
     // 坏/未知配置不能靠「还有旧快照」继续跑业务，也不能当成 0 引用放行
     write(config, "{ broken");
-    REQUIRE_FALSE(store.load(config.string()).has_value());
+    REQUIRE_FALSE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK_FALSE(store.load_error().empty());
     REQUIRE(store.current() != nullptr);
     CHECK(store.current()->revision() == 1);
@@ -12294,7 +12430,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A business snapshot acquisition is atomic wi
     write(config,
           u04a_config(nlohmann::json::array({u04a_rule("only-r", "reference", "^R", "Resistor")}),
                       nlohmann::json::array(), 1));
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(store.load_error().empty());
     auto recovered = store.acquire_business_snapshot();
     if (!recovered)
@@ -12337,8 +12473,8 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A an explicitly empty read function falls ba
     TypeMatchingStore plain;
 
     // 缺文件：两边都安装同一份内存种子并绑定同一个保存目标
-    REQUIRE(fallback.load(config.string()).has_value());
-    REQUIRE(plain.load(config.string()).has_value());
+    REQUIRE(fallback.load(config.string(), u04a_project_seed_path().string()).has_value());
+    REQUIRE(plain.load(config.string(), u04a_project_seed_path().string()).has_value());
     CHECK(fallback.load_error().empty());
     CHECK(fallback.path() == config.string());
     CHECK(plain.path() == config.string());
@@ -12530,6 +12666,27 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A the work budget cuts off a catastrophic pa
     CHECK(snapshot->evaluate(plain).type_id == "Resistor");
     // 重复求值互不影响：计数按次重置，再一次同样的恶例仍然确定地超限
     CHECK(snapshot->evaluate(heavy).status == MatchStatus::EvaluationLimit);
+    classifier::RegexSession reused;
+    for (const auto* sample : {&heavy, &light, &normal, &plain, &heavy})
+    {
+        const auto expected = snapshot->evaluate(*sample);
+        const auto actual = snapshot->evaluate(*sample, reused);
+        CHECK(actual.status == expected.status);
+        CHECK(actual.type_id == expected.type_id);
+        CHECK(actual.reason == expected.reason);
+        REQUIRE(actual.evidence.size() == expected.evidence.size());
+        for (std::size_t i = 0; i < actual.evidence.size(); ++i)
+        {
+            const auto& got = actual.evidence[i];
+            const auto& want = expected.evidence[i];
+            CHECK(got.source == want.source);
+            CHECK(got.id == want.id);
+            CHECK(got.field == want.field);
+            CHECK(got.text == want.text);
+            CHECK(got.priority == want.priority);
+            CHECK(got.type_id == want.type_id);
+        }
+    }
 }
 
 TEST_CASE_FIXTURE(U04AFixture, "U04-A the work budget accumulates over start positions and rules")
@@ -12792,40 +12949,24 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A capacity is counted in utf-8 bytes and eac
     CHECK(too_many_exceptions.error().message().find("too many exceptions") != std::string::npos);
 }
 
-TEST_CASE_FIXTURE(U04AFixture, "U04-A the distributed seed file is the same editable config as the built-in default")
+TEST_CASE_FIXTURE(U04AFixture, "Distributed matching seed loads through the store and uses generic fields")
 {
-    // 只读项目里的分发种子：路径由编译期项目根唯一确定；找不到就明确失败，
-    // 不静默跳过，也不碰用户数据目录。
     const fs::path seed = u04a_project_seed_path();
-    if (seed.empty())
-        MESSAGE("distributed seed not found under ", KFORGE_TEST_PROJECT_ROOT);
     REQUIRE_FALSE(seed.empty());
-    MESSAGE("distributed seed: ", seed.string());
-    CHECK(seed.parent_path().filename() == "config");
-    CHECK(seed.filename() == "component_type_matching.json");
-
-    auto from_file = classifier::parse_matching_config_json(read(seed));
-    if (!from_file)
-        MESSAGE("distributed seed rejected: ", from_file.error().format_message());
-    REQUIRE(from_file.has_value());
-    const auto from_default = classifier::parse_matching_config_json(
-        classifier::default_matching_config_json());
-    REQUIRE(from_default.has_value());
-
-    // 规范序列化逐字节相同 = 同一份可编辑配置，没有隐藏的第二套映射
-    CHECK(classifier::matching_config_to_json(*from_file) ==
-          classifier::matching_config_to_json(*from_default));
-    CHECK(from_file->rules.size() == from_default->rules.size());
-    CHECK(from_file->exceptions.size() == from_default->exceptions.size());
-
-    // 分发文件也必须能被真实仓储装进快照（引用的类型都在完整注册表里）
     TypeMatchingStore store;
-    REQUIRE(store.load(seed.string()).has_value());
-    CHECK(store.load_error().empty());
+    REQUIRE(store.load(config.string(), seed.string()).has_value());
+    CHECK_FALSE(fs::exists(config));
     CHECK(store.current()->revision() == 0);
-    const auto default_snapshot = u04a_snapshot(classifier::default_matching_config_json());
-    CHECK(store.current()->referenced_type_ids() == default_snapshot->referenced_type_ids());
     CHECK_FALSE(store.current()->referenced_type_ids().empty());
+    for (const auto& rule : store.current()->config().rules)
+    {
+        CAPTURE(rule.id);
+        CHECK((rule.field == classifier::MatchField::Reference ||
+               rule.field == classifier::MatchField::Description ||
+               rule.field == classifier::MatchField::Keywords ||
+               rule.field == classifier::MatchField::Name ||
+               rule.field == classifier::MatchField::Model));
+    }
     MatchSample sample;
     sample.reference = "R?";
     CHECK(store.current()->evaluate(sample).type_id == "Resistor");
@@ -12855,7 +12996,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A the distributed seed file is the same edit
 TEST_CASE_FIXTURE(U04AFixture, "U04-A a serialization failure is a save error and publishes nothing")
 {
     TypeMatchingStore store;
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const std::string baseline = u04a_config(
         nlohmann::json::array({u04a_rule("only-r", "reference", "^R[0-9?]*$", "Resistor")}),
         nlohmann::json::array(), 0);
@@ -12903,7 +13044,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A load-race a stale good read must not roll 
 
     ReadGate gate;
     TypeMatchingStore store(classifier::registry_has_component_type, u04a_gated_reader());
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store.current() != nullptr);
     CHECK(store.current()->revision() == 1);
 
@@ -12954,7 +13095,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A load-race a stale failed read must not ove
 
     ReadGate gate;
     TypeMatchingStore store(classifier::registry_has_component_type, u04a_gated_reader());
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     REQUIRE(store.current() != nullptr);
 
     // 磁盘换成坏内容：旧读取拿到的就是这份真实的坏字节，然后停在锁外
@@ -13002,7 +13143,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A load-race a stale good read must not clear
     ReadGate crossing_gate;
     ReadGate after_failure_gate;
     TypeMatchingStore store(classifier::registry_has_component_type, u04a_gated_reader());
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const auto published = store.current();
     REQUIRE(published != nullptr);
 
@@ -13059,7 +13200,7 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A load-race a failed save does not make an i
 
     ReadGate gate;
     TypeMatchingStore store(classifier::registry_has_component_type, u04a_gated_reader());
-    REQUIRE(store.load(config.string()).has_value());
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
     const std::string before = read(config);
     const auto published = store.current();
     REQUIRE(published != nullptr);
@@ -13295,7 +13436,10 @@ struct U04B1Library
 // 回调里不执行 SQL、不碰应用 Database/session、不抛异常；所有清理走 RAII。
 struct U04B1SourceRace
 {
+    enum class TracePoint { BeforeWrite, AfterReadPage };
+
     storage::Database& db;
+    TracePoint point;
     fs::path db_path;
     std::string worker_sql;
     sqlite3* main_handle = nullptr;
@@ -13318,22 +13462,27 @@ struct U04B1SourceRace
 
     static int on_trace(unsigned mask, void* context, void* stmt_ptr, void* expanded)
     {
-        if ((mask & SQLITE_TRACE_STMT) == 0 || context == nullptr)
+        if (context == nullptr)
             return 0;
         auto* self = static_cast<U04B1SourceRace*>(context);
+        const bool reading = self->point == TracePoint::AfterReadPage;
+        if ((mask & (reading ? SQLITE_TRACE_PROFILE : SQLITE_TRACE_STMT)) == 0)
+            return 0;
         try
         {
             // 语句原文：sqlite3_sql 给原始 SQL；sqlite3_exec 的展开文本作为兜底
             const char* text =
                 stmt_ptr ? sqlite3_sql(static_cast<sqlite3_stmt*>(stmt_ptr)) : nullptr;
-            if (text == nullptr)
+            if (text == nullptr && !reading)
                 text = static_cast<const char*>(expanded);
             if (text == nullptr)
                 return 0;
             std::unique_lock lock(self->mutex);
             if (!self->armed)
                 return 0;
-            if (std::string_view(text).find("BEGIN IMMEDIATE") == std::string_view::npos)
+            const auto marker = reading ? " IN ('', 'Unknown') ORDER BY s.name, s.id LIMIT"
+                                        : "BEGIN IMMEDIATE";
+            if (std::string_view(text).find(marker) == std::string_view::npos)
                 return 0;
             self->armed = false;
             self->begin_seen = true;
@@ -13350,13 +13499,15 @@ struct U04B1SourceRace
         return 0;
     }
 
-    U04B1SourceRace(storage::Database& database, const fs::path& path, std::string sql)
-        : db(database), db_path(path), worker_sql(std::move(sql))
+    U04B1SourceRace(storage::Database& database, const fs::path& path, std::string sql,
+                    TracePoint trace_point = TracePoint::BeforeWrite)
+        : db(database), point(trace_point), db_path(path), worker_sql(std::move(sql))
     {
         {
             auto session = db.session();   // 只借连接装 trace，随即释放（不跨线程用）
             main_handle = session.handle();
-            REQUIRE(sqlite3_trace_v2(main_handle, SQLITE_TRACE_STMT, &U04B1SourceRace::on_trace,
+            const auto trace = point == TracePoint::AfterReadPage ? SQLITE_TRACE_PROFILE : SQLITE_TRACE_STMT;
+            REQUIRE(sqlite3_trace_v2(main_handle, trace, &U04B1SourceRace::on_trace,
                                      this) == SQLITE_OK);
         }
         try
@@ -13438,6 +13589,9 @@ struct U04B1SourceRace
                     error = raw_error ? std::string(raw_error) : sqlite3_errmsg(conn);
             }
         }
+        // The second connection bypasses the primary connection's temporary
+        // revision triggers. Publish its commit as a host-visible test revision.
+        if (ok && point == TracePoint::AfterReadPage) db.bump_data_version();
         {
             std::lock_guard lock(mutex);
             worker_ok = ok;
@@ -13491,12 +13645,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 classification uses the matching confi
                 decision.reason);
     REQUIRE(decision.status == classifier::MatchStatus::Matched);
     REQUIRE(decision.type_id == "custom:selector");
-
-    // 对照证据：旧的推荐库引擎对这个输入没有结论（0 pins 不会被偷偷当成 2 pins）
-    classifier::RuleEngine legacy(classifier::RuleLoader::default_rules());
-    const auto legacy_results = legacy.evaluate_symbol(before);
-    MESSAGE("legacy recommendations: ", legacy_results.size());
-    REQUIRE(legacy_results.empty());   // 前提：旧推荐库对这个输入没有结论
 
     services::ClassificationService service(db.get(), &matching_store);
 
@@ -13772,7 +13920,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a bad matching config blocks classific
     CHECK(fix02_stored_type(*db, symbol_id) == "Unknown");
 
     // 修复文件并 reload 后，同一个 service 恢复正常分类
-    write(matching_config, classifier::default_matching_config_json());
+    write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
     REQUIRE(matching_store.load(matching_config.string()).has_value());
     REQUIRE(matching_store.acquire_business_snapshot().has_value());
     auto fixed = service.classify_all();
@@ -13853,7 +14001,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a bad matching config blocks ordinary 
     }
 
     // 修复配置 reload：完全相同的源、不改 mtime 也要能重试成功
-    write(matching_config, classifier::default_matching_config_json());
+    write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
     REQUIRE(matching_store.load(matching_config.string()).has_value());
     services::ImportPipeline retry(*db, nullptr, false, &matching_store);
     auto retried = retry | services::symbols_from{lib.symbol_dir.string(), ""} | services::execute;
@@ -13899,6 +14047,18 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a concurrent source change is not over
         plan_sql = "UPDATE symbols SET mpn = 'm2'";
         plan_expect_field = "model";
         plan_expect_value = "m2";
+    }
+    SUBCASE("description")
+    {
+        plan_sql = "UPDATE symbols SET description = 'Precision OpAmp'";
+        plan_expect_field = "description";
+        plan_expect_value = "Precision OpAmp";
+    }
+    SUBCASE("keywords")
+    {
+        plan_sql = "UPDATE symbols SET properties_json = json_set(properties_json, '$.keywords', 'opamp')";
+        plan_expect_field = "keywords";
+        plan_expect_value = "opamp";
     }
     SUBCASE("missing reference becomes explicit empty")
     {
@@ -13970,8 +14130,12 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a concurrent source change is not over
         CHECK(after.name() == plan_expect_value);
     else if (plan_expect_field == "value")
         CHECK(after.default_value() == plan_expect_value);
-    else
+    else if (plan_expect_field == "model")
         CHECK(after.mpn() == plan_expect_value);
+    else if (plan_expect_field == "description")
+        CHECK(after.description() == plan_expect_value);
+    else
+        CHECK(after.property("keywords") == std::optional<std::string>(plan_expect_value));
     CHECK(after.component_type_id == "Unknown");       // 红：当前写 Resistor
 
     REQUIRE(summary.has_value());
@@ -14713,16 +14877,16 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
 {
     enum class Plan
     {
-        Description,
+        Datasheet,
         Properties,
         KnownBuiltin,
         KnownCustom,
         KnownRaw,
         Deleted,
     };
-    Plan plan = Plan::Description;
+    Plan plan = Plan::Datasheet;
     std::string known_type;
-    SUBCASE("description and datasheet only") { plan = Plan::Description; }
+    SUBCASE("datasheet only") { plan = Plan::Datasheet; }
     SUBCASE("unrelated properties key only") { plan = Plan::Properties; }
     SUBCASE("concurrent known builtin type")
     {
@@ -14758,9 +14922,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
     std::string worker_sql;
     switch (plan)
     {
-        case Plan::Description:
+        case Plan::Datasheet:
             worker_sql =
-                "UPDATE symbols SET description = 'race-desc', datasheet = 'https://example.invalid/race'";
+                "UPDATE symbols SET datasheet = 'https://example.invalid/race'";
             break;
         case Plan::Properties:
             worker_sql = "UPDATE symbols SET properties_json = json_set(properties_json, "
@@ -14804,12 +14968,12 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
         return;
     }
 
-    if (plan == Plan::Description)
+    if (plan == Plan::Datasheet)
     {
         CHECK(summary->type_updated == 1);   // 绿：无关字段不能被当成来源变化
         CHECK(fix02_stored_type(*db, symbol_id) == "Resistor");
         const core::Symbol after = lib.read(symbol_id);
-        CHECK(after.description() == "race-desc");      // 新元数据保留
+        CHECK(after.description().empty());
         CHECK(after.datasheet() == "https://example.invalid/race");
     }
     else if (plan == Plan::Properties)
@@ -14819,10 +14983,12 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
         const core::Symbol after = lib.read(symbol_id);
         const classifier::MatchSample before_sample = classifier::MatchSample::from_symbol(before);
         const classifier::MatchSample after_sample = classifier::MatchSample::from_symbol(after);
-        CHECK(after_sample.name == before_sample.name);          // 四字段完全相等
+        CHECK(after_sample.name == before_sample.name);          // 六字段完全相等
         CHECK(after_sample.value == before_sample.value);
         CHECK(after_sample.model == before_sample.model);
         CHECK(after_sample.reference == before_sample.reference);
+        CHECK(after_sample.description == before_sample.description);
+        CHECK(after_sample.keywords == before_sample.keywords);
         REQUIRE(after.property("unrelated_key").has_value());
         CHECK(*after.property("unrelated_key") == "race-value");
     }
@@ -14831,13 +14997,14 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 unrelated source changes keep classifi
         CHECK(summary->type_updated == 0);   // 绿：原值 CAS 继续有效
         CHECK(fix02_stored_type(*db, symbol_id) == known_type);
         const core::Symbol after = lib.read(symbol_id);
-        CHECK(after.description() == "race-known");     // 无关元数据保留
+        CHECK(after.description() == "race-known");     // description 是来源列但竞态前已切为 known_type
         const classifier::MatchSample before_sample = classifier::MatchSample::from_symbol(before);
         const classifier::MatchSample after_sample = classifier::MatchSample::from_symbol(after);
-        CHECK(after_sample.name == before_sample.name);          // 四输入不变
+        CHECK(after_sample.name == before_sample.name);
         CHECK(after_sample.value == before_sample.value);
         CHECK(after_sample.model == before_sample.model);
         CHECK(after_sample.reference == before_sample.reference);
+        CHECK(after_sample.keywords == before_sample.keywords);
     }
 }
 
@@ -15117,7 +15284,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 a bad config force import preserves ca
         CHECK(parked_kept);   // 被拒的 force 不得消费旧快照
 
         // 修复配置 reload 后：同一来源、不改 mtime，非 force 必须按缓存跳过
-        write(matching_config, classifier::default_matching_config_json());
+        write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
         REQUIRE(matching_store.load(matching_config.string()).has_value());
         REQUIRE(matching_store.acquire_business_snapshot().has_value());
         auto resumed = manager.import_all({});
@@ -15655,14 +15822,11 @@ std::vector<std::string> u04b2_registry_type_ids(const std::vector<core::TypeEnt
 }  // namespace
 
 TEST_CASE_FIXTURE(LibraryFixture,
-                  "U04-B2 deletion: unhealthy and unloaded config blocks component deletion but "
-                  "leaves package deletion independent")
+                  "U04-B2 deletion: unhealthy and unloaded config blocks component deletion")
 {
     auto& reg = core::TypeRegistry::instance();
     const fs::path comp_file = temp.path() / "u04b2_sick_comp_types.json";
-    const fs::path pkg_file = temp.path() / "u04b2_sick_pkg_types.json";
     reg.bind_component_types_path(comp_file.string());
-    reg.bind_package_types_path(pkg_file.string());
 
     core::TypeEntry comp_entry;
     comp_entry.name = "U04B2SickComp";
@@ -15672,17 +15836,9 @@ TEST_CASE_FIXTURE(LibraryFixture,
     REQUIRE(comp_added.has_value());
     const std::string comp_id = *comp_added;
 
-    core::TypeEntry pkg_entry;
-    pkg_entry.name = "U04B2SickPkg";
-    auto pkg_added = reg.add_package_type_persistent(pkg_entry);
-    if (!pkg_added)
-        MESSAGE("add package failed: ", pkg_added.error().format_message());
-    REQUIRE(pkg_added.has_value());
-    const std::string pkg_id = *pkg_added;
 
     // 前提：目标真实在案（不能用失效路径/不存在的 type 产生假绿）、DB 层零符号引用
     REQUIRE(reg.find_component(comp_id).has_value());
-    REQUIRE(reg.find_package(pkg_id).has_value());
     {
         auto session = db->session();
         auto symbols = storage::SymbolRepository(session).count_by_component_type(comp_id);
@@ -15718,9 +15874,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
     if (fs::exists(bad_config))
         bad_bytes = read(bad_config);
     const std::string comp_bytes_before = read(comp_file);
-    const std::string pkg_bytes_before = read(pkg_file);
     const std::string comp_json_before = fix04_types_json(reg.component_types());
-    const std::string pkg_json_before = fix04_types_json(reg.package_types());
 
     // 坏/未 load 配置不能被当成「0 引用」放行删除：真实入口必须 Result error 且理由指明匹配配置
     auto blocked = api::remove_component_type(*db, comp_id, &sick_store);
@@ -15744,40 +15898,13 @@ TEST_CASE_FIXTURE(LibraryFixture,
         CHECK(*symbols == 0);
     }
 
-    // 同一个坏状态下，封装类型删除不依赖匹配配置健康度：真实成功并持久移除
-    auto pkg_removed = api::remove_package_type(*db, pkg_id);
-    if (!pkg_removed)
-        MESSAGE("remove package failed: ", pkg_removed.error().format_message());
-    REQUIRE(pkg_removed.has_value());
-    CHECK(pkg_removed->removed);
-    CHECK(pkg_removed->references == 0);
-    CHECK_FALSE(pkg_removed->matching_referenced);
-
-    CHECK_FALSE(reg.find_package(pkg_id).has_value());
-    CHECK(read(pkg_file) != pkg_bytes_before);
-    auto pkg_file_ids = u04b2_file_type_ids(pkg_file);
-    CHECK(std::find(pkg_file_ids.begin(), pkg_file_ids.end(), pkg_id) == pkg_file_ids.end());
-    auto pkg_registry_ids = u04b2_registry_type_ids(reg.package_types());
-    std::sort(pkg_file_ids.begin(), pkg_file_ids.end());
-    std::sort(pkg_registry_ids.begin(), pkg_registry_ids.end());
-    CHECK(pkg_file_ids == pkg_registry_ids);
-
-    // 封装删除同样不碰元件侧与匹配配置
-    CHECK(reg.find_component(comp_id).has_value());
-    CHECK(read(comp_file) == comp_bytes_before);
-    if (!good_bytes.empty())
-        CHECK(read(good_config) == good_bytes);
-    if (!bad_bytes.empty())
-        CHECK(read(bad_config) == bad_bytes);
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 deletion: healthy unreferenced custom types remain deletable")
 {
     auto& reg = core::TypeRegistry::instance();
     const fs::path comp_file = temp.path() / "u04b2_free_comp_types.json";
-    const fs::path pkg_file = temp.path() / "u04b2_free_pkg_types.json";
     reg.bind_component_types_path(comp_file.string());
-    reg.bind_package_types_path(pkg_file.string());
 
     core::TypeEntry comp_entry;
     comp_entry.name = "U04B2FreeComp";
@@ -15787,13 +15914,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 deletion: healthy unreferenced custom 
     REQUIRE(comp_added.has_value());
     const std::string comp_id = *comp_added;
 
-    core::TypeEntry pkg_entry;
-    pkg_entry.name = "U04B2FreePkg";
-    auto pkg_added = reg.add_package_type_persistent(pkg_entry);
-    if (!pkg_added)
-        MESSAGE("add package failed: ", pkg_added.error().format_message());
-    REQUIRE(pkg_added.has_value());
-    const std::string pkg_id = *pkg_added;
 
     // 前提：当前配置健康且不含 custom 引用（guard 直接确认，无引用目标的旧租约）、DB 零符号引用
     {
@@ -15802,7 +15922,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 deletion: healthy unreferenced custom 
             MESSAGE("guard failed: ", guard.error().format_message());
         REQUIRE(guard.has_value());
         CHECK_FALSE(guard->references(comp_id));
-        CHECK_FALSE(guard->references(pkg_id));
     }
     {
         auto session = db->session();
@@ -15830,22 +15949,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 deletion: healthy unreferenced custom 
     std::sort(comp_file_ids.begin(), comp_file_ids.end());
     std::sort(comp_registry_ids.begin(), comp_registry_ids.end());
     CHECK(comp_file_ids == comp_registry_ids);
-
-    auto pkg_removed = api::remove_package_type(*db, pkg_id);
-    if (!pkg_removed)
-        MESSAGE("remove package failed: ", pkg_removed.error().format_message());
-    REQUIRE(pkg_removed.has_value());
-    CHECK(pkg_removed->removed);
-    CHECK(pkg_removed->references == 0);
-    CHECK_FALSE(pkg_removed->matching_referenced);
-
-    CHECK_FALSE(reg.find_package(pkg_id).has_value());
-    auto pkg_file_ids = u04b2_file_type_ids(pkg_file);
-    CHECK(std::find(pkg_file_ids.begin(), pkg_file_ids.end(), pkg_id) == pkg_file_ids.end());
-    auto pkg_registry_ids = u04b2_registry_type_ids(reg.package_types());
-    std::sort(pkg_file_ids.begin(), pkg_file_ids.end());
-    std::sort(pkg_registry_ids.begin(), pkg_registry_ids.end());
-    CHECK(pkg_file_ids == pkg_registry_ids);
 
     // 健康删除路径不能动匹配配置原文
     CHECK(read(matching_config) == config_bytes_before);
@@ -16228,7 +16331,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 bridges and the manager surface a bad 
     // 目录不存在同样是真实错误，不是「没有可导入的文件」。
     // 前提：先把配置恢复成健康状态（execute 的健康门先于目录检查，这是正确顺序，
     // 不能为了迁就夹具把目录检查挪到健康门之前）。
-    write(matching_config, classifier::default_matching_config_json());
+    write(matching_config, read(fs::path(KFORGE_TEST_PROJECT_ROOT) / "config/component_type_matching.json"));
     REQUIRE(matching_store.load(matching_config.string()).has_value());
     REQUIRE(matching_store.acquire_business_snapshot().has_value());
     auto missing = manager.import_directory((temp.path() / "no_such_dir").string());
@@ -17880,6 +17983,29 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B1 apply publishes the real write status 
         CHECK(fix02_stored_type(*db, row) == "Capacitor");   // 并发写的值保留，没有被覆盖
     }
 
+    SUBCASE("a candidate moved to another symbol library is skipped at write time")
+    {
+        U04B1Library before(*db, matching_store, temp.path(), "ScopeBefore");
+        U04B1Library after(*db, matching_store, temp.path(), "ScopeAfter");
+        const auto row = before.insert(u04b1_part("U04B1WSMove", "U", std::string("U")));
+        U04B1SourceRace race(*db, db->path(),
+            "UPDATE symbols SET library_id = " + u04b1_sql_literal(after.library_id)
+            + " WHERE id = " + u04b1_sql_literal(row));
+        services::ClassificationService service(db.get(), &matching_store);
+        auto applied = service.apply_all({}, {.library_id = before.library_id});
+        race.finish_join();
+        REQUIRE(race.worker_ok);
+        REQUIRE(applied.has_value());
+        REQUIRE_FALSE(applied->error.has_value());
+        CHECK(applied->summary.type_updated == 0);
+        CHECK(applied->summary.would_update == 1);
+        CHECK(applied->summary.out_of_scope == 1);
+        CHECK(applied->summary.results.front().write_status ==
+              services::ClassificationService::WriteStatus::OutOfScope);
+        CHECK(after.read(row).library_id() == after.library_id);
+        CHECK(after.read(row).component_type_id == "Unknown");
+    }
+
     SUBCASE("a concurrently deleted row is reported as deleted")
     {
         U04B1Library lib(*db, matching_store, temp.path(), "WriteDeletedRace");
@@ -18954,7 +19080,7 @@ TEST_CASE_FIXTURE(LibraryFixture,
     auto& registry = core::TypeRegistry::instance();
     registry.bind_component_types_path((temp.path() / "component_types.json").string());
     auto added = registry.add_component_type_persistent(
-        core::TypeEntry{"", "U04B2Noop", "", "", ""});
+        core::TypeEntry{"", "U04B2Noop", "", ""});
     REQUIRE(added.has_value());
     const std::string custom = *added;
     REQUIRE(matching_store.save(u04a_config(nlohmann::json::array()), 0).has_value());
@@ -19356,7 +19482,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API sample preview preserves optional 
     const auto trimmed = api::type_matching_preview(context, {{"sample", {{"value", "10kµF"}}}});
     REQUIRE(trimmed.value("ok", false));
     CHECK(trimmed.at("status") == "unmatched");
-    for (const auto* field : {"name", "value", "model", "reference"})
+    for (const auto* field : {"name", "value", "model", "reference", "description", "keywords"})
         for (const auto& invalid : nlohmann::json::array({nullptr, 7, false}))
             u04b2_api_error(api::type_matching_preview(context,
                 {{"sample", nlohmann::json{{field, invalid}}}}));
@@ -19386,6 +19512,91 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API sample preview preserves optional 
     CHECK(u04b2_api_row(*db, id) == row_before);
     CHECK(read(lib.target) == file_before);
     u04b1_check_snapshots_equal(snapshots_before, u04b1_imported_map(*db));
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "Classification retries the entire cursor scan after a revision change")
+{
+    U04B1Library lib(*db, matching_store, temp.path(), "CursorRevision");
+    std::vector<std::string> ids;
+    for (int i = 0; i < 520; ++i)
+    {
+        char name[32];
+        std::snprintf(name, sizeof(name), "Cursor_%03d", i);
+        ids.push_back(lib.insert(u04b1_part(name, "R", std::string("R"))));
+    }
+    const auto initial_revision = db->data_version();
+    U04B1SourceRace race(*db, db->path(),
+        "BEGIN; UPDATE symbols SET name = 'Z_Renamed' WHERE id = " + u04b1_sql_literal(ids[0])
+        + "; DELETE FROM symbols WHERE id = " + u04b1_sql_literal(ids[1])
+        + "; UPDATE symbols SET component_type = 'Capacitor' WHERE id = " + u04b1_sql_literal(ids[2])
+        + "; INSERT INTO symbols(id,library_id,name,lib_id,properties_json)"
+          " VALUES('cursor-new'," + u04b1_sql_literal(lib.library_id)
+        + ",'A_New','A_New','{\"reference\":\"R\"}'); COMMIT;",
+        U04B1SourceRace::TracePoint::AfterReadPage);
+
+    services::ClassificationService service(db.get(), &matching_store);
+    auto preview = service.preview_all({}, 100, {.library_id = lib.library_id});
+    race.finish_join();
+    REQUIRE_FALSE(race.handshake_timeout);
+    REQUIRE(race.worker_ok);
+    REQUIRE(preview.has_value());
+    CHECK(preview->data_revision > initial_revision);
+    CHECK(preview->total == 520);
+    CHECK(preview->matched == 519);
+    CHECK(preview->protected_count == 1);
+    REQUIRE(preview->results.size() == 100);
+    CHECK(preview->results.front().symbol_id == "cursor-new");
+    CHECK(preview->results[1].symbol_id == ids[2]);
+    CHECK(preview->results[1].is_protected);
+    CHECK(!u04b1_detail(*preview, ids[0]));
+    CHECK(!u04b1_detail(*preview, ids[1]));
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "Classification checks registered UUID scopes and reports the committed revision")
+{
+    U04B1Library first(*db, matching_store, temp.path() / "a", "SameName");
+    U04B1Library second(*db, matching_store, temp.path() / "b", "SameName");
+    U04B1Library empty(*db, matching_store, temp.path() / "c", "Empty");
+    const auto a = first.insert(u04b1_part("SamePart", "R", std::string("R")));
+    const auto b = second.insert(u04b1_part("SamePart", "R", std::string("R")));
+    const auto protected_id = first.insert(u04b1_part("Existing", "R", std::string("R"),
+                                                     "v", "m", "LegacyType"));
+    const auto package = [&](const std::string& lib_id) {
+        auto session = db->session();
+        auto found = storage::LibraryRepository(session).find_all();
+        REQUIRE(found.has_value());
+        for (const auto& lib : *found)
+            if (lib.id == lib_id) return lib.component_library_id;
+        return std::string{};
+    };
+    const auto first_package = package(first.library_id);
+    const auto second_package = package(second.library_id);
+    REQUIRE_FALSE(first_package.empty());
+    REQUIRE(first_package != second_package);
+    api::TypeMatchingContext context(*db, matching_store, matching_config.string());
+    const auto preview = api::type_matching_preview(context, {{"component_library_id", first_package}});
+    REQUIRE(preview.value("ok", false));
+    CHECK(preview.at("summary").at("total") == 2);
+    CHECK(preview.at("summary").at("protected_count") == 1);
+    CHECK(preview.at("data_revision") == db->data_version());
+    CHECK(api::type_matching_preview(context, {{"library_id", empty.library_id}})
+              .at("summary").at("total") == 0);
+    CHECK(api::type_matching_preview(context, nlohmann::json::object()).at("summary").at("total") == 3);
+    for (const auto& invalid : nlohmann::json::array({"", "unknown", nullptr, 12}))
+        u04b2_api_error(api::type_matching_classify(context, {{"library_id", invalid}}));
+    u04b2_api_error(api::type_matching_preview(context,
+        {{"library_id", first.library_id}, {"component_library_id", second_package}}));
+    u04b2_api_error(api::type_matching_preview(context,
+        {{"library_id", first.library_id}, {"sample", nlohmann::json::object()}}));
+    const auto applied = api::type_matching_apply(context, {{"expected_revision", 0},
+        {"library_id", first.library_id}, {"component_library_id", first_package}});
+    REQUIRE(applied.value("ok", false));
+    CHECK(applied.at("summary").at("type_updated") == 1);
+    CHECK(applied.at("instance_id") == storage::Database::instance_id());
+    CHECK(applied.at("data_revision") == db->data_version());
+    CHECK(first.read(a).component_type_id == "Resistor");
+    CHECK(second.read(b).component_type_id == "Unknown");
+    CHECK(first.read(protected_id).component_type_id == "LegacyType");
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API database preview reports full counts and caps only its details")
@@ -19428,7 +19639,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API database preview reports full coun
         {"unmatched", 1}, {"conflicts", 0}, {"input_too_long", 0},
         {"evaluation_limited", 0}, {"evaluation_errors", 0}, {"would_update", 106},
         {"unchanged", 0}, {"type_updated", 0}, {"source_changed", 0}, {"cas_skipped", 0},
-        {"deleted", 0}, {"rolled_back", 0}, {"not_attempted", 0}};
+        {"deleted", 0}, {"out_of_scope", 0}, {"rolled_back", 0}, {"not_attempted", 0}};
     CHECK(report.at("summary") == expected_summary);
     REQUIRE(report.at("details").size() == 100);
     for (const auto& id : {builtin, custom, legacy})
@@ -19447,7 +19658,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API database preview reports full coun
     CHECK(rich_detail->at("raw_type_id") == "Unknown");
     CHECK(rich_detail->at("sample") == nlohmann::json({
         {"name", "API_003_Rich"}, {"reference", " R? "},
-        {"value", " 10kµF "}, {"model", "MPN-Ω-1"}}));
+        {"value", " 10kµF "}, {"model", "MPN-Ω-1"}, {"description", ""}}));
     CHECK(rich_detail->at("type_id") == "custom:api-rich");
     CHECK(rich_detail->at("candidate_type_id") == "custom:api-rich");
     CHECK(rich_detail->at("would_update") == true);
@@ -19569,7 +19780,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API apply uses saved revision and chan
         CHECK(report.at("type_updated") == 2);
         CHECK(report.at("results") == report.at("details"));
         for (const auto& result : report.at("results"))
-            for (const auto* key : {"name", "library", "type_id", "type", "confidence"})
+            for (const auto* key : {"name", "type_id", "type"})
                 CHECK(result.contains(key));
     }
     CHECK(read(matching_config) == config_before);
@@ -19615,7 +19826,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API apply and legacy classify retain a
         {"unmatched", 0}, {"conflicts", 0}, {"input_too_long", 0},
         {"evaluation_limited", 0}, {"evaluation_errors", 0}, {"would_update", 1001},
         {"unchanged", 0}, {"type_updated", 500}, {"source_changed", 0}, {"cas_skipped", 0},
-        {"deleted", 0}, {"rolled_back", 500}, {"not_attempted", 1}};
+        {"deleted", 0}, {"out_of_scope", 0}, {"rolled_back", 500}, {"not_attempted", 1}};
     CHECK(report.at("summary") == expected_summary);
     REQUIRE(report.at("details").size() == 100);
     for (const auto& detail : report.at("details"))
@@ -19634,7 +19845,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API apply and legacy classify retain a
         CHECK(report.at("type_updated") == 500);
         CHECK(report.at("results") == report.at("details"));
         for (const auto& result : report.at("results"))
-            for (const auto* key : {"name", "library", "type_id", "type", "confidence"})
+            for (const auto* key : {"name", "type_id", "type"})
                 CHECK(result.contains(key));
     }
     CHECK(u04b1_count_symbols(*db, "component_type = 'Resistor'") == 500);
@@ -19983,6 +20194,84 @@ TEST_CASE_FIXTURE(LibraryFixture, "import progress cancellation stops before sou
     CHECK(u04b1_imported_files(*db) == 0);
 }
 
+TEST_CASE_FIXTURE(LibraryFixture, "import retries sources removed after parsing without consuming a snapshot")
+{
+    fs::path source;
+    std::string phase;
+    SUBCASE("symbol library")
+    {
+        source = file;
+        phase = "symbols_parse";
+    }
+    SUBCASE("footprint")
+    {
+        source = temp.path() / "Pkg.pretty" / "X.kicad_mod";
+        write(source, "(footprint X)");
+        phase = "footprints_parse";
+    }
+    const auto bytes = read(source);
+    auto run = [&](bool remove) {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        pipe | services::progress{[&](const std::string& current, int completed, int) {
+            if (remove && current == phase && completed == 1) fs::remove(source);
+        }};
+        if (phase == "symbols_parse") pipe | services::symbols_from{source.string(), ""};
+        else pipe | services::footprints_from{source.parent_path().string()};
+        return pipe | services::execute;
+    };
+    auto failed = run(true);
+    CHECK_FALSE(failed.ok());
+    CHECK(u04b1_imported_files(*db) == 0);
+    CHECK(count_rows(*db, "symbols") == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+    write(source, bytes);
+    REQUIRE(run(false).ok());
+    CHECK(u04b1_imported_files(*db) == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "changed footprint bytes cannot consume the replacement file timestamp")
+{
+    const auto dir = temp.path() / "Replaced.pretty";
+    const auto path = dir / "One.kicad_mod";
+    write(path, "(footprint One)");
+    const auto stamp = fs::last_write_time(path);
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int completed, int) {
+        if (phase == "footprints_parse" && completed == 1)
+        {
+            std::ofstream replacement(path, std::ios::binary);
+            replacement << "(footprint Two)";
+            replacement.close();
+            fs::last_write_time(path, stamp + std::chrono::seconds(2));
+        }
+    }};
+    auto stale = pipe | services::footprints_from{dir.string()} | services::execute;
+    CHECK_FALSE(stale.ok());
+    CHECK(stale.failed_files == 1);
+    CHECK(u04b1_imported_files(*db) == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+    services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+    REQUIRE((retry | services::footprints_from{dir.string()} | services::execute).ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='Two'") == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "cancelling after the first footprint write rolls back the uncommitted batch")
+{
+    auto dir = temp.path() / "Cancel.pretty";
+    write(dir / "One.kicad_mod", "(footprint One)");
+    write(dir / "Two.kicad_mod", "(footprint Two)");
+    std::atomic<bool> cancel = false;
+    services::ImportPipeline pipe(*db, &cancel, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int completed, int) {
+        if (phase == "footprints" && completed == 1) cancel = true;
+    }};
+    auto result = pipe | services::footprints_from{dir.string()} | services::execute;
+    REQUIRE(cancel.load());
+    CHECK(result.footprints == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+    CHECK(u04b1_imported_files(*db) == 0);
+}
+
 TEST_CASE_FIXTURE(LibraryFixture, "import progress synchronous snapshots remain readable while database is busy")
 {
     group();
@@ -20200,4 +20489,854 @@ TEST_CASE_FIXTURE(LibraryFixture, "DERIVED import and reimport inherit metadata 
     REQUIRE(links.size() == 1);
     CHECK(links.front().footprint_id == footprint_id("B"));
     CHECK(links.front().link_type == "imported");
+}
+
+TEST_CASE_FIXTURE(U04AFixture,
+                  "U04-A description and keywords participate in matching, byte limits and sample JSON")
+{
+    using classifier::MatchField;
+    using classifier::MatchSample;
+    using classifier::MatchStatus;
+
+    const std::string json = u04a_config(nlohmann::json::array({
+        u04a_rule("by-name", "name", "^SIX_N$", "Resistor"),
+        u04a_rule("by-value", "value", "^SIX_V$", "Capacitor"),
+        u04a_rule("by-model", "model", "^SIX_M$", "Inductor"),
+        u04a_rule("by-ref", "reference", "^U[0-9?]*$", "Diode"),
+        u04a_rule("by-desc", "description", "I2C sensor", "Sensor"),
+        u04a_rule("by-kw", "keywords", "flash memory", "Memory"),
+    }));
+    const auto snapshot = u04a_snapshot(json);
+
+    core::Symbol symbol;
+    symbol.set_name("SIX_N");
+    symbol.set_default_value("SIX_V");
+    symbol.set_mpn("SIX_M");
+    symbol.set_property("reference", "U1");
+    symbol.set_description("Low-power I2C sensor");
+    symbol.set_property("keywords", "SPI Flash Memory");
+
+    const MatchSample sample = MatchSample::from_symbol(symbol);
+    REQUIRE(sample.description.has_value());
+    CHECK(*sample.description == "Low-power I2C sensor");
+    REQUIRE(sample.keywords.has_value());
+    CHECK(*sample.keywords == "SPI Flash Memory");
+
+    const auto conflict = snapshot->evaluate(sample);
+    REQUIRE(conflict.status == MatchStatus::Conflict);
+    CHECK(conflict.evidence.size() == 6);
+
+    // 缺失 keywords 与显式空串不同
+    core::Symbol no_kw;
+    no_kw.set_name("BarePart");
+    const MatchSample no_kw_sample = MatchSample::from_symbol(no_kw);
+    CHECK_FALSE(no_kw_sample.keywords.has_value());
+    REQUIRE(no_kw_sample.description.has_value());
+    CHECK(no_kw_sample.description->empty());
+
+    const auto empty_kw_snap = u04a_snapshot(
+        u04a_config(nlohmann::json::array({u04a_rule("empty-kw", "keywords", "^$", "Memory")})));
+    CHECK(empty_kw_snap->evaluate(no_kw_sample).status == MatchStatus::Unmatched);
+    MatchSample explicit_empty_kw;
+    explicit_empty_kw.keywords = std::string("");
+    CHECK(empty_kw_snap->evaluate(explicit_empty_kw).type_id == "Memory");
+
+    // description / keywords 同样受 4096 字节长度保护
+    MatchSample long_desc;
+    long_desc.description = std::string(classifier::kMaxSourceFieldBytes + 1, 'a');
+    CHECK(snapshot->evaluate(long_desc).status == MatchStatus::InputTooLong);
+    MatchSample long_kw;
+    long_kw.keywords = std::string(classifier::kMaxSourceFieldBytes + 1, 'k');
+    CHECK(snapshot->evaluate(long_kw).status == MatchStatus::InputTooLong);
+
+    // API sample 解析与回显支持六个字段并拒绝非字符串 description / keywords
+    const auto parsed_sample = api::type_matching_detail::sample({
+        {"name", "N1"},
+        {"value", "V1"},
+        {"model", "M1"},
+        {"reference", "U1"},
+        {"description", "Low-power I2C sensor"},
+        {"keywords", ""},
+    });
+    REQUIRE(parsed_sample.has_value());
+    CHECK(parsed_sample->description == std::optional<std::string>("Low-power I2C sensor"));
+    CHECK(parsed_sample->keywords == std::optional<std::string>(""));
+    const nlohmann::json echoed = api::type_matching_sample_json(*parsed_sample);
+    CHECK(echoed.at("description") == "Low-power I2C sensor");
+    CHECK(echoed.at("keywords") == "");
+    CHECK_FALSE(api::type_matching_detail::sample({{"description", 42}}).has_value());
+    CHECK_FALSE(api::type_matching_detail::sample({{"keywords", nullptr}}).has_value());
+}
+
+TEST_CASE("U04 TypeRegistry::ensure_builtin_component_types adds the current built-ins while load remains strict")
+{
+    RegistrySnapshot registry_restore;
+    test_support::TempDirectory temp;
+    const fs::path types_file = temp.path() / "component_types.json";
+
+    // Legacy built-ins through SCR + one user custom type + Unknown.
+    nlohmann::json legacy_types = nlohmann::json::array();
+    for (int idx = 0; idx <= static_cast<int>(core::ComponentType::SCR); ++idx)
+    {
+        const auto ct = static_cast<core::ComponentType>(idx);
+        const char* id = core::builtin_component_id(ct);
+        legacy_types.push_back({{"id", id}, {"name", id}, {"icon", "o"}, {"color", "#8E8E93"}});
+    }
+    legacy_types.push_back({{"id", "custom:legacy"}, {"name", "Legacy Custom"}, {"icon", "*"}, {"color", "#123456"}});
+    legacy_types.push_back({{"id", "Unknown"}, {"name", "Unknown"}, {"icon", "○"}, {"color", "#8E8E93"}});
+    write(types_file, nlohmann::json{{"types", legacy_types}}.dump(2));
+
+    auto& reg = core::TypeRegistry::instance();
+    REQUIRE(reg.load_component_types(types_file.string()));
+    CHECK(reg.component_types().size() == 33);
+    CHECK(reg.find_component("Microcontroller").has_value());
+    CHECK_FALSE(reg.find_component("PowerManagement").has_value());
+
+    CHECK(reg.ensure_builtin_component_types());
+    CHECK_FALSE(reg.ensure_builtin_component_types());
+    CHECK(reg.component_types().size() == 64);  // 63 current built-ins + custom:legacy
+    CHECK(reg.find_component("PowerManagement").has_value());
+    CHECK(reg.find_component("Simulation").has_value());
+    CHECK(reg.find_component("OPTO").has_value());
+    CHECK(reg.find_component("ADC").has_value());
+    CHECK(reg.find_component("BUCKBOOST").has_value());
+    CHECK(reg.find_component("custom:legacy").has_value());
+    CHECK(reg.component_types().back().id == "Unknown");
+
+    // Reload persisted file directly to confirm ensure_builtin_component_types wrote it out
+    core::TypeRegistry::instance().load_component_types_json(R"({"types":[]})");
+    REQUIRE(reg.load_component_types(types_file.string()));
+    CHECK(reg.component_types().size() == 64);
+    CHECK(reg.find_component("PowerManagement").has_value());
+}
+
+TEST_CASE("TypeRegistry retires DataConverter and VoltageRegulator entries during builtin upgrade")
+{
+    RegistrySnapshot registry_restore;
+    struct WorkspaceTempDirectory
+    {
+        fs::path path;
+        ~WorkspaceTempDirectory()
+        {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    };
+    const fs::path temp_root = fs::path(KFORGE_TEST_PROJECT_ROOT) / "build" / "type-registry-migration-tests";
+    fs::create_directories(temp_root);
+    WorkspaceTempDirectory temp{temp_root / std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count())};
+    REQUIRE(fs::create_directory(temp.path));
+    const fs::path types_file = temp.path / "component_types.json";
+    nlohmann::json types = nlohmann::json::array();
+    for (int idx = 0; idx <= static_cast<int>(core::ComponentType::Simulation); ++idx)
+    {
+        const std::string id = core::builtin_component_id(static_cast<core::ComponentType>(idx));
+        types.push_back({{"id", id}, {"name", id}, {"icon", "o"}, {"color", "#8E8E93"}});
+    }
+    // Historical built-in IDs are accepted from the old file so the upgrade can remove them.
+    types.push_back({{"id", "DataConverter"}, {"name", "CONV"}, {"icon", "d"}, {"color", "#112233"}});
+    types.push_back({{"id", "VoltageRegulator"}, {"name", "VREG"}, {"icon", "v"}, {"color", "#445566"}});
+    types.push_back({{"id", "custom:legacy"}, {"name", "Legacy Custom"},
+                     {"icon", "*"}, {"color", "#123456"}});
+    types.push_back({{"id", "Unknown"}, {"name", "Unknown"}, {"icon", "○"},
+                     {"color", "#8E8E93"}});
+    write(types_file, nlohmann::json{{"types", types}}.dump(2));
+
+    auto& registry = core::TypeRegistry::instance();
+    REQUIRE(registry.load_component_types(types_file.string()));
+    REQUIRE(registry.ensure_builtin_component_types());
+    const auto custom = registry.find_component("custom:legacy");
+    REQUIRE(custom.has_value());
+    CHECK_FALSE(registry.find_component("DataConverter").has_value());
+    CHECK_FALSE(registry.find_component("VoltageRegulator").has_value());
+    CHECK_FALSE(core::is_builtin_component_id("DataConverter"));
+    CHECK_FALSE(core::is_builtin_component_id("VoltageRegulator"));
+    CHECK(registry.component_types().size() == 64);
+    CHECK(registry.find_component("AnalogIC").has_value());
+    CHECK(registry.find_component("PowerManagement").has_value());
+    CHECK(custom->name == "Legacy Custom");
+
+    const auto persisted = nlohmann::json::parse(read(types_file));
+    const auto has_id = [&](std::string_view id) {
+        for (const auto& entry : persisted.at("types"))
+            if (entry.at("id") == id) return true;
+        return false;
+    };
+    CHECK_FALSE(has_id("DataConverter"));
+    CHECK_FALSE(has_id("VoltageRegulator"));
+    CHECK(has_id("AnalogIC"));
+    CHECK(has_id("PowerManagement"));
+    CHECK(has_id("custom:legacy"));
+    CHECK_FALSE(registry.ensure_builtin_component_types());
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "KICAD default matching rules classify representative symbols and survive SQLite import round-trip")
+{
+    const auto snapshot = matching_store.current();
+    REQUIRE(snapshot != nullptr);
+
+    // Representative KiCad symbols across semantic description/keywords/reference rules
+    struct SampleExpectation
+    {
+        const char* name;
+        const char* ref;
+        const char* desc;
+        const char* kw;
+        const char* expected_type;
+    };
+    const SampleExpectation cases[] = {
+        {"STM32F405RGTx", "U", "ARM Cortex-M4 MCU, 1MB Flash, 192KB RAM, LQFP-64", "ARM Cortex-M4 STM32F4 STM32", "Microcontroller"},
+        {"NE555P", "U", "Precision Timers, 555 compatible, PDIP-8", "single timer 555", "Timer"},
+        {"ADS1115IDGS", "U", "Ultra-Small, Low-Power, I2C-Compatible, 860-SPS, 16-Bit ADC, VSSOP-10", "ADC 16bit I2C", "ADC"},
+        {"DAC81416RHAR", "U", "16-Bit, Quad-Channel, SPI-Interface DAC", "DAC, voltage output", "DAC"},
+        {"PC817A", "U", "Photocoupler, transistor output", "Optocoupler", "OPTO"},
+        {"TPD4E05U06DQAR", "D", "4-Channel ESD Protection Array", "ESD, TVS", "ESD"},
+        {"LMZ31710RVQR", "U", "10-A Power Module", "DC/DC power module", "PWRMOD"},
+        {"TPL0102-100PWR", "U", "Dual Digital Potentiometer", "Digital Potentiometer", "POT"},
+        {"TLV1117-33CDCYR", "U", "Low-Dropout Linear Regulator", "LDO", "LDO"},
+        {"L7805CV", "U", "5V Linear Regulator", "Linear Regulator", "LINREG"},
+        {"TPS56A37RPAR", "U", "Synchronous Buck Converter", "Buck regulator", "BUCK"},
+        {"MT3608", "U", "Boost Converter", "Step-up regulator", "BOOST"},
+        {"TPS63070RNMR", "U", "Buck-Boost Converter", "Buck-boost regulator", "BUCKBOOST"},
+        {"REF5025AIDR", "U", "Precision Voltage Reference", "Voltage reference", "VREF"},
+        {"W25Q128JVS", "U", "128Mb Serial Flash Memory, Standard/Dual/Quad SPI, SOIC-8", "SPI Flash", "Memory"},
+        {"MAX485E", "U", "Half-Duplex RS-485/RS-422, 2.5Mbps, Slew-Rate-Limited Transceiver, SOIC-8", "RS485 RS422", "Interface"},
+        {"ADuM1201ARZ", "U", "Dual-Channel Digital Isolator, 2500 Vrms, SOIC-8", "Digital Isolator", "Isolator"},
+        {"BME280", "U", "3-in-1 environmental sensor: humidity, barometric pressure, ambient temperature", "humidity pressure temperature sensor", "Sensor"},
+        {"IRLML6344", "Q", "30V Vds, 5A Id, N-Channel MOSFET, SOT-23", "N-Channel MOSFET", "MOSFET"},
+        {"+3V3", "#PWR", "Power symbol creates a global label with name \"+3V3\"", "power-flag", "PowerSymbol"},
+        {"MountingHole_Pad", "H", "Mounting Hole with connection", "mounting hole", "MountingHole"},
+        {"R_SPICE", "R", "Resistor model for simulation", "simulation", "Simulation"},
+    };
+    for (const auto& item : cases)
+    {
+        classifier::MatchSample sample;
+        sample.name = item.name;
+        sample.value = item.name;
+        sample.reference = item.ref;
+        sample.description = item.desc;
+        sample.keywords = item.kw;
+        const auto decision = snapshot->evaluate(sample);
+        if (decision.status != classifier::MatchStatus::Matched || decision.type_id != item.expected_type)
+            MESSAGE("Unexpected classification for ", item.name, ": status=",
+                    classifier::match_status_name(decision.status), " type=", decision.type_id,
+                    " reason=", decision.reason);
+        CHECK(decision.status == classifier::MatchStatus::Matched);
+        CHECK(decision.type_id == item.expected_type);
+    }
+
+    // Bare U / IC without semantic fields still remain unmatched (no guessing)
+    for (const char* generic_name : {"LM358", "CD4011", "R123", "LEDdriver", "CustomPart"})
+    {
+        classifier::MatchSample bare;
+        bare.name = generic_name;
+        bare.value = generic_name;
+        bare.reference = "U";
+        bare.description = "";
+        CHECK(snapshot->evaluate(bare).status == classifier::MatchStatus::Unmatched);
+    }
+
+    // Real .kicad_sym -> ImportPipeline -> SQLite -> ClassificationService round-trip (including extends)
+    const fs::path kicad_dir = temp.path() / "kicad_roundtrip";
+    fs::create_directories(kicad_dir);
+    const fs::path kicad_file = kicad_dir / "SampleLib.kicad_sym";
+    write(kicad_file, R"KICAD((kicad_symbol_lib (version 20231120)
+  (symbol "STM32F103C8Tx"
+    (property "Reference" "U")
+    (property "Value" "STM32F103C8Tx")
+    (property "Description" "ARM Cortex-M3 MCU, 64KB flash, 20KB RAM, LQFP-48")
+    (property "ki_keywords" "ARM Cortex-M3 STM32F1 STM32")
+  )
+  (symbol "STM32F103CBTx" (extends "STM32F103C8Tx")
+    (property "Value" "STM32F103CBTx")
+    (property "Description" "ARM Cortex-M3 MCU, 128KB flash, 20KB RAM, LQFP-48")
+  )
+))KICAD");
+
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    auto imported = pipe | services::symbols_from{kicad_dir.string(), ""} | services::execute;
+    REQUIRE(imported.ok());
+    CHECK(imported.symbols == 1);
+
+    auto session = db->session();
+    storage::SymbolRepository repo(session);
+    auto parent = repo.find_by_name("STM32F103C8Tx");
+    REQUIRE(parent.has_value());
+    CHECK(parent->description() == "ARM Cortex-M3 MCU, 64KB flash, 20KB RAM, LQFP-48");
+    CHECK(parent->property("keywords") == std::optional<std::string>("ARM Cortex-M3 STM32F1 STM32"));
+    CHECK(parent->component_type_id == "Microcontroller");
+
+    auto child = repo.find_by_name("STM32F103CBTx");
+    REQUIRE(child.has_value());
+    CHECK(child->description() == "ARM Cortex-M3 MCU, 128KB flash, 20KB RAM, LQFP-48");
+    CHECK(child->property("keywords") == std::optional<std::string>("ARM Cortex-M3 STM32F1 STM32"));
+    CHECK(child->component_type_id == "Microcontroller");
+}
+
+TEST_CASE_FIXTURE(U04AFixture, "Distributed generic rules classify engineering terms without part-number shortcuts")
+{
+    TypeMatchingStore store;
+    REQUIRE(store.load(config.string(), u04a_project_seed_path().string()).has_value());
+    const auto snapshot = store.current();
+    for (const auto& [text, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"Three-terminal Off-line PWM Switch", "PowerManagement"},
+             {"Energy-Efficient, Accurate CV/CC Switcher for Adapters and Chargers", "PowerManagement"},
+             {"Automatic Capacitor Discarger", "PowerManagement"},
+             {"2048x9 CMOS Asynchronous FIFO, DIP-28", "Memory"},
+             {"Full Speed Quad Channel USB UART/FIFO", "Interface"},
+             {"Single Board Computer", "Microcontroller"},
+             {"100kHz to 1GHz RF Power Detector", "RF"},
+             {"Current/power/voltage monitor", "Sensor"},
+             {"Programmable cmos slic/codec with ringing/battery voltage generation", "Interface"},
+             {"Programmable Delay Block, Noise Discriminator", "Timer"},
+             {"X capacitor discharge IC", "PowerManagement"}})
+    {
+        CAPTURE(text);
+        MatchSample description;
+        description.description = text;
+        MatchSample keyword;
+        keyword.keywords = text;
+        const auto decision = snapshot->evaluate(description);
+        const auto keyword_decision = snapshot->evaluate(keyword);
+        CHECK((decision.type_id == expected || keyword_decision.type_id == expected));
+    }
+    MatchSample name_only;
+    name_only.name = "MAX9031AU";
+    name_only.reference = "U";
+    CHECK(snapshot->evaluate(name_only).type_id == "Comparator");
+
+    // Comprehensive manufacturer coverage across TI, ADI, ST, HPM, WCH, 3PEAK, GM (共模半导体)
+    struct VendorPartCase
+    {
+        const char* vendor;
+        const char* part;
+        const char* expected_type;
+    };
+    const VendorPartCase vendor_cases[] = {
+        // TI (Texas Instruments)
+        {"TI", "OPA180IDBVR", "OpAmp"},
+        {"TI", "OPA2188AIDR", "OpAmp"},
+        {"TI", "THS3491IRGTR", "OpAmp"},
+        {"TI", "INA240A1PW", "OpAmp"},
+        {"TI", "LMH6644MTX/NOPB", "OpAmp"},
+        {"TI", "TLV7034RTER", "Comparator"},
+        {"TI", "TLV3501AIDBVR", "Comparator"},
+        {"TI", "LM393DR", "Comparator"},
+        {"TI", "TPS56A37RPAR", "BUCK"},
+        {"TI", "TPS63710DRR", "BUCKBOOST"},
+        {"TI", "TPS7A2033PDBVR", "LDO"},
+        {"TI", "TLV1117-33CDCYR", "LDO"},
+        {"TI", "UCC256404BDDBR", "PowerManagement"},
+        {"TI", "REF5025AIDR", "VREF"},
+        {"TI", "LMZ31710RVQR", "PWRMOD"},
+        {"TI", "BQ25792RQMR", "PowerManagement"},
+        {"TI", "TPS259260DRCR", "PowerManagement"},
+        {"TI", "TPS22919DCKR", "PowerManagement"},
+        {"TI", "TPS3823-33DBVR", "PowerManagement"},
+        {"TI", "TPS65987DDHRSHR", "PowerManagement"},
+        {"TI", "LM74700QDBVRQ1", "PowerManagement"},
+        {"TI", "ADS1115IDGSR", "ADC"},
+        {"TI", "ADS41B49IRGZR", "ADC"},
+        {"TI", "DAC81416RHAR", "DAC"},
+        {"TI", "DAC904E/2K5", "DAC"},
+        {"TI", "TMUX7212RUMR", "AnalogSwitch"},
+        {"TI", "TMUX9616PTR", "AnalogSwitch"},
+        {"TI", "TS5A3159ADBVR", "AnalogSwitch"},
+        {"TI", "HD3SS3220IRNHR", "AnalogSwitch"},
+        {"TI", "TXS0108ERKSR", "Interface"},
+        {"TI", "SN74LVC1T45DBVR", "Interface"},
+        {"TI", "TCAN1042HGVDR", "Interface"},
+        {"TI", "THVD1450DR", "Interface"},
+        {"TI", "TUSB8041RGCR", "Interface"},
+        {"TI", "DP83867IRRGZR", "Interface"},
+        {"TI", "TCA9548APWR", "Interface"},
+        {"TI", "ISO7721FDR", "Isolator"},
+        {"TI", "ISOW7841FDWER", "Isolator"},
+        {"TI", "AMC1301DWVR", "Isolator"},
+        {"TI", "UCC27511ADBVR", "Driver"},
+        {"TI", "UCC21520ADWR", "Driver"},
+        {"TI", "DRV8301DCAR", "Driver"},
+        {"TI", "TPS92515HVQDGQRQ1", "Driver"},
+        {"TI", "ULN2003ADR", "Driver"},
+        {"TI", "TMP117AIDRVR", "Sensor"},
+        {"TI", "INA226AIDGSR", "Sensor"},
+        {"TI", "HDC2080DMBR", "Sensor"},
+        {"TI", "OPT3001DNPR", "Sensor"},
+        {"TI", "DRV5055A1QDBZR", "Sensor"},
+        {"TI", "IWR6843ISK", "Sensor"},
+        {"TI", "CDCM61002RHBR", "Timer"},
+        {"TI", "LMK04828BISQE", "Timer"},
+        {"TI", "TPL5010DDCR", "Timer"},
+        {"TI", "NE555DR", "Timer"},
+        {"TI", "MSP430FR5994IPNR", "Microcontroller"},
+        {"TI", "MSPM0G3507SPTR", "Microcontroller"},
+        {"TI", "TMS320F28379DZWTT", "Microcontroller"},
+        {"TI", "TM4C1294NCPDTI3", "Microcontroller"},
+        {"TI", "CC2652R1FRGZ", "Microcontroller"},
+        {"TI", "AM3358BZCZ100", "Processor"},
+        {"TI", "AM6442BSFFHAALV", "Processor"},
+        {"TI", "TDA4VM88T5BALF", "Processor"},
+        {"TI", "TMS320C6678ACYP25", "Processor"},
+        {"TI", "CC1101RGPR", "RF"},
+        {"TI", "TRF7970ARHBR", "RF"},
+        {"TI", "TPA3116D2DAD", "AudioVideo"},
+        {"TI", "PCM5102APWR", "AudioVideo"},
+        {"TI", "TLV320AIC3104IRHBR", "AudioVideo"},
+        {"TI", "TPL0102-100PWR", "POT"},
+        {"TI", "XTR111AIDGQR", "AnalogIC"},
+        {"TI", "SN74LVC1G08DCKR", "LogicGate"},
+        {"TI", "CD4011BE", "LogicGate"},
+        {"TI", "CSD18540Q5B", "MOSFET"},
+        {"TI", "LMG3410R050", "MOSFET"},
+        {"TI", "TPD4E05U06DQAR", "ESD"},
+        {"TI", "TVS3300DRVR", "ESD"},
+
+        // ADI (Analog Devices, incl. LT/LTC/LTM, Maxim MAX/DS, Hittite HMC, Trinamic TMC)
+        {"ADI", "ADA4870ACPZ", "OpAmp"},
+        {"ADI", "AD8605ARTZ-REEL7", "OpAmp"},
+        {"ADI", "OP37GSZ", "OpAmp"},
+        {"ADI", "AD620ARZ", "OpAmp"},
+        {"ADI", "LT6231CS8", "OpAmp"},
+        {"ADI", "LTC2057HVIMS8", "OpAmp"},
+        {"ADI", "MAX44248ASA+", "OpAmp"},
+        {"ADI", "ADCMP601BRJZ", "Comparator"},
+        {"ADI", "LT1719CS8", "Comparator"},
+        {"ADI", "MAX9031AUK+T", "Comparator"},
+        {"ADI", "AD7616BSTZ", "ADC"},
+        {"ADI", "AD5542ARZ", "DAC"},
+        {"ADI", "AD9783BCPZ", "DAC"},
+        {"ADI", "HMCAD1520", "ADC"},
+        {"ADI", "LTC2378IMS-20", "ADC"},
+        {"ADI", "MAX11100EUB+", "ADC"},
+        {"ADI", "ADP7118AUJZ-5.0-R7", "LDO"},
+        {"ADI", "ADM7150ARDZ-3.3", "LDO"},
+        {"ADI", "ADR4525BRZ", "VREF"},
+        {"ADI", "LT3045EDD", "LDO"},
+        {"ADI", "LT3081ER#PBF", "LDO"},
+        {"ADI", "LTM4644IY", "PWRMOD"},
+        {"ADI", "MAX17504ATP+", "BUCK"},
+        {"ADI", "ADM809LARTZ", "PowerManagement"},
+        {"ADI", "LTC4282IUFD", "PowerManagement"},
+        {"ADI", "LTC6811IG-1", "PowerManagement"},
+        {"ADI", "ADBMS6830B", "PowerManagement"},
+        {"ADI", "MAX17048G+T10", "PowerManagement"},
+        {"ADI", "ADG1219BRJZ-REEL7", "AnalogSwitch"},
+        {"ADI", "MAX4617CUE+", "AnalogSwitch"},
+        {"ADI", "ADuM1201ARZ", "Isolator"},
+        {"ADI", "ADM2587EBRWZ", "Isolator"},
+        {"ADI", "LTM2881IV-3", "Isolator"},
+        {"ADI", "MAX14483AAP+", "Isolator"},
+        {"ADI", "ADM3485EARZ", "Interface"},
+        {"ADI", "LTC2875HS8", "Interface"},
+        {"ADI", "MAX3232ESE+", "Interface"},
+        {"ADI", "MAX485ESA+", "Interface"},
+        {"ADI", "ADXL345BCCZ", "Sensor"},
+        {"ADI", "ADT7420UCPZ", "Sensor"},
+        {"ADI", "AD5940BCBZ", "Sensor"},
+        {"ADI", "ADE7953ACPZ", "Sensor"},
+        {"ADI", "MAX30102EFD+", "Sensor"},
+        {"ADI", "DS18B20+", "Sensor"},
+        {"ADI", "ADF4351BCPZ", "RF"},
+        {"ADI", "ADL5511ACPZ", "RF"},
+        {"ADI", "AD9361BBCZ", "RF"},
+        {"ADI", "HMC8410LP2FE", "RF"},
+        {"ADI", "AD9528BCPZ", "Timer"},
+        {"ADI", "AD9833BRMZ", "Timer"},
+        {"ADI", "LTC6992CS6-1", "Timer"},
+        {"ADI", "DS3231SN#", "Timer"},
+        {"ADI", "AD5272BRMZ-20", "POT"},
+        {"ADI", "AD637ARZ", "AnalogIC"},
+        {"ADI", "ADAU1701JSTZ", "AudioVideo"},
+        {"ADI", "ADV7611BSWZ", "AudioVideo"},
+        {"ADI", "MAX98357AETE+", "AudioVideo"},
+        {"ADI", "TMC2209-LA", "Driver"},
+        {"ADI", "ADuM4135BRWZ", "Driver"},
+        {"ADI", "MAX7219CWG+", "Driver"},
+        {"ADI", "ADuCM360BCPZ128", "Microcontroller"},
+        {"ADI", "MAX32660GTP+", "Microcontroller"},
+        {"ADI", "ADSP-BF533SKBC600", "Processor"},
+        {"ADI", "ADSP-21489KSWZ-4B", "Processor"},
+        {"ADI", "LTC1563-2CGN", "Filter"},
+        {"ADI", "DS2431+T&R", "Memory"},
+
+        // ST (STMicroelectronics)
+        {"ST", "STM32F405RGT6", "Microcontroller"},
+        {"ST", "STM32H743VIT6", "Microcontroller"},
+        {"ST", "STM32G474RET6", "Microcontroller"},
+        {"ST", "STM32U575ZIT6Q", "Microcontroller"},
+        {"ST", "STM8S103F3P6", "Microcontroller"},
+        {"ST", "SPC560B50L5", "Microcontroller"},
+        {"ST", "STM32MP157AAC3", "Processor"},
+        {"ST", "STSAFE-A110", "Processor"},
+        {"ST", "TSV912AIDT", "OpAmp"},
+        {"ST", "TSZ122IST", "OpAmp"},
+        {"ST", "TSC2011IST", "OpAmp"},
+        {"ST", "TS391ILT", "Comparator"},
+        {"ST", "TS3021ILT", "Comparator"},
+        {"ST", "TS881ILT", "Comparator"},
+        {"ST", "LD1117S33TR", "LDO"},
+        {"ST", "LD39200DPUR", "LDO"},
+        {"ST", "L7805CV", "LINREG"},
+        {"ST", "L6981C33DR", "BUCK"},
+        {"ST", "ST1S10PHR", "BUCK"},
+        {"ST", "VIPER26LD", "PowerManagement"},
+        {"ST", "TS431AILT", "VREF"},
+        {"ST", "STM809LTR", "PowerManagement"},
+        {"ST", "STEF01FTR", "PowerManagement"},
+        {"ST", "STUSB4500QTR", "PowerManagement"},
+        {"ST", "STPMIC1APQR", "PowerManagement"},
+        {"ST", "VND5050AJTR-E", "PowerManagement"},
+        {"ST", "STSPIN220", "Driver"},
+        {"ST", "STDRIVE101", "Driver"},
+        {"ST", "STGAP2S", "Driver"},
+        {"ST", "L6234PD", "Driver"},
+        {"ST", "L298N", "Driver"},
+        {"ST", "VNH5019ATR-E", "Driver"},
+        {"ST", "STP16CP05MTR", "Driver"},
+        {"ST", "ST3485EBDR", "Interface"},
+        {"ST", "ST3232EBDR", "Interface"},
+        {"ST", "ST2378ETTR", "Interface"},
+        {"ST", "STISO621W", "Isolator"},
+        {"ST", "STG3157CTR", "AnalogSwitch"},
+        {"ST", "LIS2DH12TR", "Sensor"},
+        {"ST", "LSM6DSOXTR", "Sensor"},
+        {"ST", "LPS22HBTR", "Sensor"},
+        {"ST", "VL53L1CXV0FY/1", "Sensor"},
+        {"ST", "MP34DT05TR-A", "Sensor"},
+        {"ST", "M24C64-WMN6TP", "Memory"},
+        {"ST", "M95256-WMN6TP", "Memory"},
+        {"ST", "M41T62LC6F", "Timer"},
+        {"ST", "ST25R3916-AQWT", "RF"},
+        {"ST", "BLUENRG-M2SP", "RF"},
+        {"ST", "BALF-NRG-02D3", "RF"},
+        {"ST", "TDA7297", "AudioVideo"},
+        {"ST", "TS4990IST", "AudioVideo"},
+        {"ST", "EMIF02-USB03F2", "Filter"},
+        {"ST", "STP55NF06L", "MOSFET"},
+        {"ST", "SCT040N65G2V", "MOSFET"},
+        {"ST", "MASTERGAN1", "MOSFET"},
+        {"ST", "STGW40H65DFB", "Transistor"},
+        {"ST", "STPS20H100CT", "Diode"},
+        {"ST", "USBLC6-2SC6", "ESD"},
+        {"ST", "SMBJ33A-TR", "ESD"},
+        {"ST", "BTA16-600BWRG", "TRIAC"},
+        {"ST", "TYN612TRG", "SCR"},
+
+        // HPM (HPMicro / 先楫半导体)
+        {"HPM", "HPM6750IVM1", "Microcontroller"},
+        {"HPM", "HPM6360IPA1", "Microcontroller"},
+        {"HPM", "HPM6280IPA1", "Microcontroller"},
+        {"HPM", "HPM5361ICY1", "Microcontroller"},
+        {"HPM", "HPM6880IVM1", "Microcontroller"},
+        {"HPM", "HPM6E80IVM1", "Microcontroller"},
+
+        // WCH (沁恒微电子)
+        {"WCH", "CH32V003F4P6", "Microcontroller"},
+        {"WCH", "CH32V203C8T6", "Microcontroller"},
+        {"WCH", "CH32V307VCT6", "Microcontroller"},
+        {"WCH", "CH32F103C8T6", "Microcontroller"},
+        {"WCH", "CH32X035G8U6", "Microcontroller"},
+        {"WCH", "CH32L103C8T6", "Microcontroller"},
+        {"WCH", "CH573F", "Microcontroller"},
+        {"WCH", "CH582M", "Microcontroller"},
+        {"WCH", "CH592F", "Microcontroller"},
+        {"WCH", "CH552G", "Microcontroller"},
+        {"WCH", "CH569W", "Microcontroller"},
+        {"WCH", "CH641P", "Microcontroller"},
+        {"WCH", "CH340G", "Interface"},
+        {"WCH", "CH341A", "Interface"},
+        {"WCH", "CH343P", "Interface"},
+        {"WCH", "CH347T", "Interface"},
+        {"WCH", "CH9102F", "Interface"},
+        {"WCH", "CH9121", "Interface"},
+        {"WCH", "CH9141K", "Interface"},
+        {"WCH", "CH9344L", "Interface"},
+        {"WCH", "CH334R", "Interface"},
+        {"WCH", "CH376S", "Interface"},
+        {"WCH", "CH395Q", "Interface"},
+        {"WCH", "CH182H", "Interface"},
+        {"WCH", "CH382L", "Interface"},
+        {"WCH", "CH438Q", "Interface"},
+        {"WCH", "CH442E", "AnalogSwitch"},
+        {"WCH", "CH446Q", "AnalogSwitch"},
+        {"WCH", "CH483M", "AnalogSwitch"},
+        {"WCH", "CH224K", "PowerManagement"},
+        {"WCH", "CH217K", "PowerManagement"},
+        {"WCH", "CH455G", "Driver"},
+        {"WCH", "CH423S", "Driver"},
+
+        // 3PEAK (思瑞浦)
+        {"3PEAK", "TPA1864", "OpAmp"},
+        {"3PEAK", "TPH2504-TR", "OpAmp"},
+        {"3PEAK", "TP27-SR", "OpAmp"},
+        {"3PEAK", "TP5552-VR", "OpAmp"},
+        {"3PEAK", "TP181A1-CR", "OpAmp"},
+        {"3PEAK", "TPA132Q-SR", "OpAmp"},
+        {"3PEAK", "TPA5562Q", "OpAmp"},
+        {"3PEAK", "TPA9361", "OpAmp"},
+        {"3PEAK", "TPCMP231Q", "Comparator"},
+        {"3PEAK", "TP1941-TR", "Comparator"},
+        {"3PEAK", "TP2021A", "Comparator"},
+        {"3PEAK", "TPA2031Q", "Comparator"},
+        {"3PEAK", "TPC5120Q", "AnalogIC"},
+        {"3PEAK", "TPC6160SQ", "AnalogIC"},
+        {"3PEAK", "TPAFE51760", "AnalogIC"},
+        {"3PEAK", "3PD5651E", "AnalogIC"},
+        {"3PEAK", "3PA1030", "AnalogIC"},
+        {"3PEAK", "TPL8031Q-S", "PowerManagement"},
+        {"3PEAK", "TPL51200-S", "PowerManagement"},
+        {"3PEAK", "TPL910A", "PowerManagement"},
+        {"3PEAK", "TPR33-SO1R", "PowerManagement"},
+        {"3PEAK", "TPR7025", "PowerManagement"},
+        {"3PEAK", "TPP362070Q", "PowerManagement"},
+        {"3PEAK", "TPQ50551Q", "PowerManagement"},
+        {"3PEAK", "TPE15017", "PowerManagement"},
+        {"3PEAK", "TPM6501Q", "PowerManagement"},
+        {"3PEAK", "TPV809-L", "PowerManagement"},
+        {"3PEAK", "TPV6823Q", "PowerManagement"},
+        {"3PEAK", "TPK1031", "PowerManagement"},
+        {"3PEAK", "TPS42S40Q", "PowerManagement"},
+        {"3PEAK", "TPS14P50", "PowerManagement"},
+        {"3PEAK", "TPS65R01Q", "PowerManagement"},
+        {"3PEAK", "TPW20400QQ", "PowerManagement"},
+        {"3PEAK", "TPB4056B", "PowerManagement"},
+        {"3PEAK", "TPB76116-QP5R", "PowerManagement"},
+        {"3PEAK", "TPB79818Q", "PowerManagement"},
+        {"3PEAK", "TPW4053-SR", "AnalogSwitch"},
+        {"3PEAK", "TPW3157A", "AnalogSwitch"},
+        {"3PEAK", "TPT1051H", "Interface"},
+        {"3PEAK", "TPT1042VQ", "Interface"},
+        {"3PEAK", "TPT1021Q", "Interface"},
+        {"3PEAK", "TPT485E", "Interface"},
+        {"3PEAK", "TPT75176H", "Interface"},
+        {"3PEAK", "TPT29606", "Interface"},
+        {"3PEAK", "TPT7660F-SOFR", "Isolator"},
+        {"3PEAK", "TPT7720-SOBR", "Isolator"},
+        {"3PEAK", "TPA8001", "Isolator"},
+        {"3PEAK", "TPA8101", "Isolator"},
+        {"3PEAK", "TPM27524Q", "Driver"},
+        {"3PEAK", "TPM8837C", "Driver"},
+        {"3PEAK", "TPM2003C", "Driver"},
+        {"3PEAK", "TPTMP75-SO1R", "Sensor"},
+        {"3PEAK", "TPA626", "Sensor"},
+        {"3PEAK", "TPAFE411", "Sensor"},
+        {"3PEAK", "TPF632", "Filter"},
+        {"3PEAK", "TPAEF0040", "Filter"},
+        {"3PEAK", "TPL0401A", "POT"},
+        {"3PEAK", "T74L1G08Q", "LogicGate"},
+        {"3PEAK", "TPR8200", "Resistor"},
+        {"3PEAK", "TPZS012N10S-TO1R", "MOSFET"},
+        {"3PEAK", "TPZT3400", "MOSFET"},
+
+        // GM (共模半导体 / GONGMOSEMI)
+        {"GM", "GM1200ACPZ", "LDO"},
+        {"GM", "GM1203AACPZ-1-R7", "LDO"},
+        {"GM", "GM1206AUJZ-R7", "LDO"},
+        {"GM", "GM1301ACPZ-R7", "LDO"},
+        {"GM", "GM1402AUJZ-R7", "LDO"},
+        {"GM", "GM1415ACPZ-R7", "LDO"},
+        {"GM", "GM1501ACPZ", "LDO"},
+        {"GM", "GM2400ACPZ-R7", "BUCK"},
+        {"GM", "GM24061WBACP-1-R7", "BUCK"},
+        {"GM", "GM2500ACPZ-R7", "BUCK"},
+        {"GM", "GM2506ACPZ", "BUCK"},
+        {"GM", "GM62002", "PWRMOD"},
+        {"GM", "GM6403A", "PWRMOD"},
+        {"GM", "GM6503L", "PWRMOD"},
+        {"GM", "GM7210", "VREF"},
+        {"GM", "GM7400", "VREF"},
+        {"GM", "GM7401", "VREF"},
+        {"GM", "GM3501", "ADC"},
+        {"GM", "GM5201", "DAC"},
+        {"GM", "GM4500", "OpAmp"},
+        {"GM", "GM45002", "OpAmp"},
+        {"GM", "GM45012", "OpAmp"},
+        {"GM", "GM358", "OpAmp"},
+        {"GM", "GM393", "Comparator"},
+        {"GM", "GM809", "PowerManagement"},
+    };
+    for (const auto& vc : vendor_cases)
+    {
+        const std::string captured_vendor = vc.vendor;
+        const std::string captured_part = vc.part;
+        const std::string captured_expected_type = vc.expected_type;
+        CAPTURE(captured_vendor);
+        CAPTURE(captured_part);
+        CAPTURE(captured_expected_type);
+        MatchSample by_name;
+        by_name.name = vc.part;
+        by_name.reference = "U";
+        const auto name_decision = snapshot->evaluate(by_name);
+        CAPTURE(name_decision.type_id);
+        CHECK(name_decision.status == MatchStatus::Matched);
+        CHECK(name_decision.type_id == vc.expected_type);
+
+        MatchSample by_model;
+        by_model.name = "CustomSymbolName";
+        by_model.model = vc.part;
+        by_model.reference = "U";
+        const auto model_decision = snapshot->evaluate(by_model);
+        CAPTURE(model_decision.type_id);
+        CHECK(model_decision.status == MatchStatus::Matched);
+        CHECK(model_decision.type_id == vc.expected_type);
+    }
+    for (const auto& rule : snapshot->config().rules)
+    {
+        auto pattern = rule.pattern;
+        std::transform(pattern.begin(), pattern.end(), pattern.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        for (const auto* term : {"capzero", "greenpak", "spartan", "onion", "sla7042m",
+                 "icoupler", "nexfet", "hexfet", "omnifet", "vipower", "proslic", "enc ethernet",
+                 "ezradiopro", "trupwr", "twelite", "fv-1", "timerblox", "smartrectifier",
+                 "linkswitch", "tinyswitch", "topswitch", "silent switcher"})
+        {
+            CAPTURE(rule.id);
+            CAPTURE(term);
+            CHECK(pattern.find(term) == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE_FIXTURE(U04AFixture, "U04-A retired matching target IDs map to current fallback categories")
+{
+    const std::string legacy = u04a_config(
+        nlohmann::json::array({u04a_rule("legacy-converter", "name", "^MIXED$", "DataConverter"),
+                               u04a_rule("legacy-regulator", "name", "^REG$", "VoltageRegulator")}),
+        nlohmann::json::array({u04a_exception("legacy-converter-ex", "name", "OLD_CONV", "DataConverter"),
+                               u04a_exception("legacy-regulator-ex", "name", "OLD_VREG", "VoltageRegulator")}),
+        0);
+
+    auto parsed = classifier::parse_matching_config_json(legacy);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->rules.size() == 2);
+    REQUIRE(parsed->exceptions.size() == 2);
+    CHECK(parsed->rules[0].type_id == "AnalogIC");
+    CHECK(parsed->rules[1].type_id == "PowerManagement");
+    CHECK(parsed->exceptions[0].type_id == "AnalogIC");
+    CHECK(parsed->exceptions[1].type_id == "PowerManagement");
+
+    const std::string saved = classifier::matching_config_to_json(*parsed);
+    CHECK(saved.find("DataConverter") == std::string::npos);
+    CHECK(saved.find("VoltageRegulator") == std::string::npos);
+    auto compiled = classifier::compile_matching_config(*parsed, classifier::registry_has_component_type);
+    REQUIRE(compiled.has_value());
+
+    MatchSample sample;
+    sample.name = "OLD_CONV";
+    CHECK((*compiled)->evaluate(sample).type_id == "AnalogIC");
+    sample.name = "OLD_VREG";
+    CHECK((*compiled)->evaluate(sample).type_id == "PowerManagement");
+}
+
+TEST_CASE("KICAD official symbol library full audit meets generic rule coverage with zero conflicts and zero PCRE2 limits")
+{
+    const char* env_dir = std::getenv("KFORGE_KICAD_SYMBOLS_DIR");
+    if (env_dir == nullptr || *env_dir == '\0')
+        return;
+
+    const fs::path sym_dir(env_dir);
+    REQUIRE(fs::exists(sym_dir));
+    REQUIRE(fs::is_directory(sym_dir));
+
+    u04a_load_full_registry();
+    test_support::TempDirectory temp;
+    classifier::TypeMatchingStore store;
+    REQUIRE(store.load((temp.path() / "matching.json").string(), u04a_project_seed_path().string()).has_value());
+    const auto snapshot = store.current();
+
+    std::vector<fs::path> lib_files;
+    for (const auto& entry : fs::directory_iterator(sym_dir))
+    {
+        if (entry.is_regular_file() && entry.path().extension() == ".kicad_sym")
+            lib_files.push_back(entry.path());
+    }
+    std::sort(lib_files.begin(), lib_files.end());
+    REQUIRE_FALSE(lib_files.empty());
+
+    std::size_t total = 0;
+    std::size_t matched = 0;
+    std::size_t unmatched = 0;
+    std::size_t documented = 0;
+    std::size_t documented_unmatched = 0;
+    std::size_t conflicts = 0;
+    std::size_t eval_limit = 0;
+    std::size_t eval_error = 0;
+    std::size_t too_long = 0;
+    std::map<std::string, std::size_t> type_counts;
+
+    const auto start = std::chrono::steady_clock::now();
+    for (const auto& lib_path : lib_files)
+    {
+        auto parsed = parser::SymbolLibParser::parse(lib_path);
+        if (!parsed)
+        {
+            MESSAGE("Parse failed for ", lib_path.string(), ": ", parsed.error().format_message());
+            REQUIRE(parsed.has_value());
+        }
+        const std::string lib_stem = lib_path.stem().string();
+        for (const auto& sym : parsed->items)
+        {
+            ++total;
+            const bool has_text = !sym.description().empty() ||
+                !sym.property("keywords").value_or("").empty();
+            documented += has_text;
+            const auto decision = snapshot->evaluate(classifier::MatchSample::from_symbol(sym));
+            switch (decision.status)
+            {
+                case classifier::MatchStatus::Matched:
+                    ++matched;
+                    ++type_counts[decision.type_id];
+                    break;
+                case classifier::MatchStatus::Unmatched:
+                    ++unmatched;
+                    documented_unmatched += has_text;
+                    MESSAGE((std::string_view(has_text ? "[UNMATCHED_TEXT] " : "[UNMATCHED] ")), lib_stem, "/", sym.name(),
+                                " ref=", sym.property("reference").value_or("<none>"),
+                                " desc=", sym.description(),
+                                " kw=", sym.property("keywords").value_or(""));
+                    break;
+                case classifier::MatchStatus::Conflict:
+                    ++conflicts;
+                    if (conflicts <= 20)
+                        MESSAGE("[CONFLICT] ", lib_stem, "/", sym.name(), " -> ", decision.reason);
+                    break;
+                case classifier::MatchStatus::EvaluationLimit:
+                    ++eval_limit;
+                    MESSAGE("[EVAL_LIMIT] ", lib_stem, "/", sym.name(), " -> ", decision.reason);
+                    break;
+                case classifier::MatchStatus::EvaluationError:
+                    ++eval_error;
+                    MESSAGE("[EVAL_ERROR] ", lib_stem, "/", sym.name(), " -> ", decision.reason);
+                    break;
+                case classifier::MatchStatus::InputTooLong:
+                    ++too_long;
+                    MESSAGE("[TOO_LONG] ", lib_stem, "/", sym.name(), " -> ", decision.reason);
+                    break;
+            }
+        }
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+            .count();
+    const double pct = total > 0 ? (static_cast<double>(matched) * 100.0 / static_cast<double>(total)) : 0.0;
+    std::printf("[KICAD_AUDIT] files=%zu total=%zu matched=%zu (%.3f%%) unmatched=%zu "
+                "conflicts=%zu limit=%zu err=%zu too_long=%zu elapsed_ms=%lld\n",
+                lib_files.size(), total, matched, pct, unmatched, conflicts, eval_limit, eval_error,
+                too_long, static_cast<long long>(elapsed_ms));
+    for (const auto& [tid, cnt] : type_counts)
+        std::printf("[KICAD_TYPE] %-20s %zu\n", tid.c_str(), cnt);
+    std::fflush(stdout);
+
+    std::printf("[KICAD_AUDIT] documented=%zu documented_unmatched=%zu\n", documented, documented_unmatched);
+    REQUIRE(lib_files.size() == 222);
+    REQUIRE(total == 22776);
+    REQUIRE(documented > 0);
+    CHECK(conflicts == 0);
+    CHECK(eval_limit == 0);
+    CHECK(eval_error == 0);
+    CHECK(too_long == 0);
+    CHECK(matched * 1000 >= total * 985);
+    CHECK(documented_unmatched * 1000 <= documented);
 }

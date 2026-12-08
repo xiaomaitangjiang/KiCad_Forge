@@ -2,6 +2,10 @@
 // 仓储只接受 session 提供的连接，服务不得跨请求缓存裸 sqlite3*。
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -13,24 +17,45 @@
 namespace kforge::storage
 {
 
+class DataRevision
+{
+public:
+    using Observer = std::function<void(int64_t)>;
+    util::Result<void> install(sqlite3* db);
+    void close() noexcept;
+    void publish_committed() noexcept;
+
+    [[nodiscard]] int64_t value() const { return value_.load(std::memory_order_relaxed); }
+    void bump() { value_.fetch_add(1, std::memory_order_relaxed); }
+    std::shared_ptr<const Observer> observer;
+
+private:
+    sqlite3_stmt* read_pending_{};
+    int64_t last_published_{};
+    std::atomic<int64_t> value_{};
+};
+
 /// 一次完整的数据库操作。构造时取得进程内独占锁，析构时释放；
 /// 期间对连接的访问一律经 handle()。事务由 begin()/commit() 显式管理，
 /// 析构时仍有未提交事务则回滚 —— 未提交状态不会留给下一个 session。
 class DbSession
 {
 public:
-    DbSession(sqlite3* db, std::timed_mutex& mutex) : lock_(mutex), db_(db)
+    DbSession(sqlite3* db, std::timed_mutex& mutex, DataRevision& revision)
+        : lock_(mutex), db_(db), revision_(&revision), initial_revision_(revision.value())
     {
     }
 
     /// 已持锁的会话：由 Database::try_session 在限时取锁成功后移交
-    DbSession(sqlite3* db, std::unique_lock<std::timed_mutex> lock)
-        : lock_(std::move(lock)), db_(db)
+    DbSession(sqlite3* db, std::unique_lock<std::timed_mutex> lock, DataRevision& revision)
+        : lock_(std::move(lock)), db_(db), revision_(&revision), initial_revision_(revision.value())
     {
     }
 
     DbSession(DbSession&& other) noexcept
         : lock_(std::move(other.lock_)), db_(std::exchange(other.db_, nullptr)),
+          revision_(std::exchange(other.revision_, nullptr)),
+          initial_revision_(other.initial_revision_),
           in_transaction_(std::exchange(other.in_transaction_, false))
     {
     }
@@ -42,6 +67,18 @@ public:
     {
         if (in_transaction_ && db_)
             sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        if (db_ && sqlite3_get_autocommit(db_))
+        {
+            revision_->publish_committed();
+            const auto current = revision_->value();
+            auto observer = revision_->observer;
+            lock_.unlock();
+            if (observer && current != initial_revision_)
+            {
+                try { (*observer)(current); }
+                catch (...) { /* The committed write does not depend on delivery. */ }
+            }
+        }
     }
 
     [[nodiscard]] sqlite3* handle() const { return db_; }
@@ -52,6 +89,7 @@ public:
     {
         if (in_transaction_)
             return {};
+        revision_->publish_committed();
         if (sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK)
             return fail("BEGIN IMMEDIATE");
         in_transaction_ = true;
@@ -68,6 +106,7 @@ public:
         if (sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK)
             return fail("COMMIT");
         in_transaction_ = false;
+        revision_->publish_committed();
         return {};
     }
 
@@ -101,6 +140,8 @@ private:
 
     std::unique_lock<std::timed_mutex> lock_;
     sqlite3* db_{nullptr};
+    DataRevision* revision_{nullptr};
+    int64_t initial_revision_{};
     bool in_transaction_{false};
 };
 

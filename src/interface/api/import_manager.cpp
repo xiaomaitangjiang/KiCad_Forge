@@ -22,17 +22,18 @@ ImportManager::~ImportManager() = default;
 // ---- Launcher 服务接口 ----
 util::Result<void> ImportManager::build(storage::DbService& db, util::ConfigStore& cfg)
 {
-    auto& self = kforge::launcher::util::instance_store<ImportManager>().value();
-    self.db_ = &db.database();
-    self.config_ = &cfg;
-    self.orch_ = std::make_unique<ImportOrchestrator>(*self.db_, self.config_, self.matching_store_);
+    db_ = &db.database();
+    config_ = &cfg;
+    orch_ = std::make_unique<ImportOrchestrator>(*db_, config_, matching_store_);
     return {};
 }
 
 util::Result<void> ImportManager::destroy()
 {
-    auto& self = kforge::launcher::util::instance_store<ImportManager>().value();
-    self.stop_async();
+    stop_async();
+    orch_.reset();
+    db_ = nullptr;
+    config_ = nullptr;
     return {};
 }
 

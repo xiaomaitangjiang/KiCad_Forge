@@ -17,7 +17,7 @@
 }
 .plugin-tabs button.active {
   color: var(--text);
-  border-bottom-color: var(--red);
+  border-bottom-color: var(--accent);
 }
 .plugin-context-menu {
   z-index: 80;
@@ -50,7 +50,7 @@
 }
 .context-menu-title {
   padding: 6px 9px;
-  font-size: 10.5px;
+  font-size: var(--fs-xs, 11px);
   letter-spacing: 0.4px;
   text-transform: uppercase;
   color: var(--text2);
@@ -72,7 +72,7 @@
   cursor: pointer;
 }
 .context-menu-item:hover:not(.disabled) { background: var(--hover); }
-.context-menu-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.context-menu-item:focus-visible { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: -2px; }
 .context-menu-item.disabled { color: var(--text3); cursor: default; }
 .context-menu-shortcut { color: var(--text3); font-family: var(--mono); font-size: 11px; }
 .context-menu-separator { height: 1px; margin: 4px 6px; background: var(--sep); }

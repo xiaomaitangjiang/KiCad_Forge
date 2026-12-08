@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createTasksApi, createImportsApi } from '../../src/plugin-host/tasks-api.js'
+import { createTasksApi, createImportsApi } from '../../src/plugin-host/tasks-api.ts'
 
 function fakeFetch(handler) {
   const calls = []
@@ -17,6 +17,135 @@ function fakeFetch(handler) {
   }
   return { fetchImpl, calls }
 }
+
+test('a terminal short read cancel receipt fetches its result before ending the subscription', async (t) => {
+  let cancelled = false
+  const events = { isConnected: () => true, subscribe: () => () => {} }
+  const { fetchImpl } = fakeFetch(path => {
+    if (path === '/api/tasks') return { status: 201, body: {
+      task_id: 'short', state: 'queued', result_retention: 'short_read',
+    } }
+    if (path.endsWith('/cancel')) {
+      cancelled = true
+      return { status: 200, body: { task_id: 'short', status: 'terminal', state: 'succeeded', result_omitted: true } }
+    }
+    return { status: 200, body: cancelled
+      ? { task_id: 'short', state: 'succeeded', result: { ok: true } }
+      : { task_id: 'short', state: 'running' } }
+  })
+  const tasks = createTasksApi('fixture', fetchImpl, { events })
+  t.after(() => tasks.dispose())
+  const handle = await tasks.run('changed_items')
+  await handle.cancel()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual((await handle.done).result, { ok: true })
+})
+
+test('an evicted short read task settles and reports result expiry', async (t) => {
+  const { fetchImpl } = fakeFetch(path => path === '/api/tasks'
+    ? { status: 201, body: { task_id: 'short', state: 'queued', result_retention: 'short_read' } }
+    : { status: 404, body: { error_code: 'task_not_found' } })
+  const tasks = createTasksApi('fixture', fetchImpl, { events: { isConnected: () => true, subscribe: () => () => {} } })
+  t.after(() => tasks.dispose())
+  const handle = await tasks.run('item_source')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal((await handle.done).resultExpired, true)
+})
+
+test('SSE reconciles early task events and reads the complete terminal result', async (t) => {
+  let listener
+  const events = { isConnected: () => true, subscribe(fn) { listener = fn; return () => { listener = null } } }
+  let complete = false, failOnce = true
+  const { fetchImpl, calls } = fakeFetch(path => {
+    if (path === '/api/tasks') return { status: 201, body: { task_id: 'sse-task', state: 'queued' } }
+    if (complete && failOnce) { failOnce = false; return { status: 503, body: {} } }
+    return { status: 200, body: complete
+      ? { task_id: 'sse-task', state: 'succeeded', result: { ok: true }, event_revision: 3 }
+      : { task_id: 'sse-task', state: 'running', event_revision: 2 } }
+  })
+  const tasks = createTasksApi('owner', fetchImpl, { events })
+  t.after(() => tasks.dispose())
+  const handle = await tasks.run('import', {})
+  await new Promise(resolve => setTimeout(resolve, 320))
+  assert.equal(handle.getSnapshot().state, 'running')
+  assert.equal(calls.length, 2, 'healthy SSE does not keep polling after the one reconciliation')
+  complete = true
+  listener({ type: 'task.updated', data: { task_id: 'sse-task', state: 'succeeded', revision: 3 } })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(handle.getSnapshot().state, 'running', 'terminal summary must not release the handle')
+  const terminal = await Promise.race([handle.done, new Promise(resolve => setTimeout(() => resolve(null), 2000))])
+  assert.equal(terminal?.state, 'succeeded')
+  assert.deepEqual(terminal.result, { ok: true })
+  assert.equal(listener, null)
+})
+
+test('SSE reconciles an early terminal task even when event raced ahead of POST /api/tasks', async (t) => {
+  let listener
+  const events = { isConnected: () => true, subscribe(fn) { listener = fn; return () => { listener = null } } }
+  const { fetchImpl, calls } = fakeFetch(path => {
+    if (path === '/api/tasks') return { status: 201, body: { task_id: 'fast-task', state: 'queued' } }
+    return { status: 200, body: { task_id: 'fast-task', state: 'succeeded', result: { ok: true, fast: 1 }, event_revision: 4 } }
+  })
+  const tasks = createTasksApi('owner', fetchImpl, { events })
+  t.after(() => tasks.dispose())
+  const handle = await tasks.run('import', {})
+  const terminal = await Promise.race([handle.done, new Promise(resolve => setTimeout(() => resolve(null), 1000))])
+  assert.equal(terminal?.state, 'succeeded')
+  assert.deepEqual(terminal?.result, { ok: true, fast: 1 })
+  assert.equal(calls.filter(c => c.path === '/api/tasks/fast-task').length, 1)
+  assert.equal(listener, null)
+})
+
+test('SSE disconnect falls back to 250ms polling and reconnect reconciles missed terminal result', async (t) => {
+  let listener
+  let connected = true
+  const events = { isConnected: () => connected, subscribe(fn) { listener = fn; return () => { listener = null } } }
+  let serverState = 'running'
+  const { fetchImpl, calls } = fakeFetch(path => {
+    if (path === '/api/tasks') return { status: 201, body: { task_id: 'drop-task', state: 'running' } }
+    return {
+      status: 200,
+      body: serverState === 'succeeded'
+        ? { task_id: 'drop-task', state: 'succeeded', result: { ok: true, recovered: true }, event_revision: 5 }
+        : { task_id: 'drop-task', state: 'running', event_revision: 1 },
+    }
+  })
+  const tasks = createTasksApi('owner', fetchImpl, { events })
+  t.after(() => tasks.dispose())
+  const handle = await tasks.run('import', {})
+  await new Promise(resolve => setTimeout(resolve, 60))
+  const beforeDisconnect = calls.length
+  connected = false
+  listener({ type: 'disconnected' })
+  await new Promise(resolve => setTimeout(resolve, 560))
+  assert.ok(calls.length > beforeDisconnect + 1, 'disconnected SSE must fall back to 250ms polling')
+  serverState = 'succeeded'
+  connected = true
+  listener({ type: 'connected' })
+  const terminal = await Promise.race([handle.done, new Promise(resolve => setTimeout(() => resolve(null), 1000))])
+  assert.equal(terminal?.state, 'succeeded')
+  assert.deepEqual(terminal?.result, { ok: true, recovered: true })
+  assert.equal(listener, null)
+})
+
+test('non-terminal SSE update normalizes empty phase without extra GETs', async (t) => {
+  let listener
+  const events = { isConnected: () => true, subscribe(fn) { listener = fn; return () => { listener = null } } }
+  const { fetchImpl, calls } = fakeFetch(path => {
+    if (path === '/api/tasks') return { status: 201, body: { task_id: 'phase-task', state: 'queued' } }
+    return { status: 200, body: { task_id: 'phase-task', state: 'running', event_revision: 1 } }
+  })
+  const tasks = createTasksApi('owner', fetchImpl, { events })
+  t.after(() => tasks.dispose())
+  const handle = await tasks.run('status', {})
+  await new Promise(resolve => setTimeout(resolve, 50))
+  const getsBefore = calls.filter(c => c.path === '/api/tasks/phase-task').length
+  listener({ type: 'task.updated', data: { task_id: 'phase-task', state: 'running', phase: '', cancelable: true, revision: 2 } })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(handle.getSnapshot().phase, undefined)
+  assert.equal(handle.getSnapshot().cancelable, true)
+  assert.equal(calls.filter(c => c.path === '/api/tasks/phase-task').length, getsBefore)
+})
 
 test('task client injects the owning plugin identity and never accepts another id', async (t) => {
   const { fetchImpl, calls } = fakeFetch(() => ({ status: 200, body: { ok: true, task_id: 't1' } }))

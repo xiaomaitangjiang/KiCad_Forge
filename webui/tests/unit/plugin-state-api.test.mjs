@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createPluginStateApi } from '../../src/plugin-host/plugin-state-api.js'
+import { createPluginStateApi } from '../../src/plugin-host/plugin-state-api.ts'
 
 function fakeFetch(handler) {
   const calls = []

@@ -10,29 +10,26 @@
 namespace kforge::classifier {
 
 // ============================================================
-// 匹配引擎适配层：正则引擎收敛在这一个模块里，核心（type_matching）不直接碰它的头/API。
+// PCRE2 正则适配层
+// 隔离 PCRE2 头文件与 API，上层（type_matching）不直接接触 PCRE2。
 //
-// 方言与字节语义（API/README 必须保持一致的说法）：
-//   * 语法是 PCRE2，不是 ECMAScript/JavaScript —— 本模块不做语法翻译，也不假装等价。
-//     支持 lookaround、反向引用等 PCRE2 能力；不做禁词过滤，也不自研语法校验器，
-//     合法性完全由 PCRE2 编译结果说了算。
-//   * 8-bit 库、按字节求值：模式与输入都是原始字节串（显式长度，允许内嵌 NUL），
-//     UTF-8 文本只是恰好可用；不启用 UTF/UCP（PCRE2_NEVER_UTF | PCRE2_NEVER_UCP），
-//     所以 `.` 与字符类按单字节算，中文是多字节序列而不是一个字符。
-//   * ^$ 是整段文本边界：PCRE2_DOLLAR_ENDONLY 且不开 multiline/dotall —— `$` 只匹配
-//     主题末尾，不会在结尾换行之前提前成功；用户要子串匹配就自己写锚。
-//   * 换行约定 ANYCRLF：点号不匹配 CR/LF。\R 沿用 PCRE2 自身的 BSR 默认值，本模块不覆盖。
-//   * case_sensitive=false 走 PCRE2_CASELESS，只做 ASCII 大小写折叠；不承诺 Unicode 折叠。
-//   * 不启用 JIT，也不设置任何 JIT 相关选项。
+// 匹配规则：
+//   * 原生 PCRE2 语法：支持 lookaround、反向引用等，
+//     不做语法转换或黑名单过滤，合法性以 PCRE2 编译结果为准。
+//   * 按原始字节匹配：显式长度，允许内嵌 '\0'。
+//     UTF-8 文本按字节序列处理，`.` 和字符类都匹配单字节，中文不视为单个字符。
+//   * 默认子串搜索（regex_search）：需要全串匹配时在模式里自己写 `^` 和 `$`。
+//     启用 PCRE2_DOLLAR_ENDONLY，不启用 multiline / dotall，`^` `$` 只匹配整段输入首尾，
+//     `$` 不会在末尾换行符前提前匹配。
+//   * 换行按 ANYCRLF 处理：`.` 不匹配 CR / LF；`\R` 沿用 PCRE2 默认行为。
+//   * case_sensitive=false 走 PCRE2_CASELESS，只忽略 ASCII 大小写，不管 Unicode。
 //
-// 工作量限制（不是墙钟超时，也不是「所有内部指令」的计数）：
-//   * 编译时打开 PCRE2_AUTO_CALLOUT；一次 RegexSession 的 callout 计数在所有规则、
-//     所有起点上共享，达到上限后回调返回负值中止整次匹配 —— 是显式的超限结果，
-//     不会被当成普通的不匹配。PCRE2 自己的优化会跳过一部分 callout，所以这个计数是
-//     工作量的下界估计，不是精确的指令数。
-//   * 解释器另外设 match/depth/heap 限额与编译期括号嵌套上限；限额触发与引擎报错是
-//     两种可区分的状态，调用方不能把它们吞成 unmatched。
-//   * 这些限额都是本文件里的常量，配置里没有让用户调大的开关。
+// 限额与错误区分（常量见下方，不开放给用户配置）：
+//   * 每次 RegexSession 在所有规则与起点间共享 callout 计数（PCRE2_AUTO_CALLOUT），
+//     超限后回调返回负值直接中止匹配（PCRE2 优化会跳过部分 callout）。
+//   * 另设运行期 match / depth / heap 与编译期括号嵌套上限。
+//   * 只有未命中才返回 NoMatch；超限（LimitExceeded）和引擎报错（EngineError）是独立状态，
+//     调用方不要把它们吞成不匹配。
 // ============================================================
 
 /// 一次 evaluate 允许消耗的 callout 数（跨全部规则与全部起点累计）。
@@ -46,7 +43,7 @@ inline constexpr std::uint32_t kRegexHeapLimitKib = 1024;
 /// 编译期的括号嵌套上限。
 inline constexpr std::uint32_t kRegexParensNestLimit = 256;
 
-enum class RegexOutcome
+enum class RegexOutcome :std::uint8_t
 {
     Matched,        // 命中
     NoMatch,        // 普通不匹配（只有 PCRE2_ERROR_NOMATCH 会走到这里）
@@ -104,12 +101,15 @@ public:
     /// match context 与限额都设置成功才可用；不可用时 search 返回 EngineError。
     bool valid() const;
 
+    /// 开始新样本；保留该线程的匹配缓冲区，重新计算跨规则的预算。
+    void reset_budget();
+
     /// regex_search 语义：不写锚就是从任意起点开始找。text 用显式长度，允许内嵌 NUL。
     RegexMatchResult search(const RegexProgram& program, std::string_view text);
 
 private:
     struct Scratch;
-    std::unique_ptr<Scratch> scratch_;
+    mutable std::unique_ptr<Scratch> scratch_;
 };
 
 }  // namespace kforge::classifier

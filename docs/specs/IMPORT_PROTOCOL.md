@@ -14,7 +14,7 @@
 
 不存在与 SDK 方法同名的 `/api/imports/analyze`、`/api/imports/commit`、`/api/imports/cancel` 路由。当前旧 execute 路由与上一轮删除决定的差异见 [索引](README.md#当前源码与既有决定的差异)；新增客户端不依赖该路由。
 
-实现：[SDK 类型](../../webui/packages/plugin-sdk/src/index.ts)、[tasks-api](../../webui/src/plugin-host/tasks-api.js)、[loader 提供者解析](../../webui/src/plugin-host/loader.js)、[HTTP 路由](../../src/interface/api/routes.cpp)。
+实现：[SDK 类型](../../webui/packages/plugin-sdk/src/index.ts)、[tasks-api](../../webui/src/plugin-host/tasks-api.ts)、[loader 提供者解析](../../webui/src/plugin-host/loader.ts)、[HTTP 路由](../../src/interface/api/routes.cpp)。
 
 ## 一次明确导入的请求
 
@@ -85,7 +85,7 @@ stateDiagram-v2
 | IP-034 | 任务终态记录默认最多保留 256 条，活跃任务不淘汰；进程重启后任务内存状态不持久。操作结果存在数据库，与任务保留策略不同；当前未定义按时间自动过期策略。 |
 | IP-035 | 提交成功后列表刷新失败只允许重读；禁止用新 operation_id 重发同一导入来“修复刷新”。任务结果未知时先保留原意图、查询任务/操作，再决定重试。 |
 | IP-036 | 幂等重放和相同内容 noop 分开：replayed 是历史结果，noop 是新操作经当前文件/身份校验确认无须修改。旧成功结果不能当成当前文件仍完整的证明。 |
-| IP-037 | 当前 SDK 每次任务读取结束后等待 250ms 再读取；读取错误保留上次快照并继续尝试，不自动发明 failed/cancelled。任务 404、服务重启或持续断连没有自动恢复终态的保证，客户端应允许退出等待并凭原 operation_id 核对结果。 |
+| IP-037 | SDK 订阅事件后读取任务快照。终态推送只触发 GET 对账，从 GET 获取完整结果后才发布终态。断线时每次读取结束后等待 250ms 再读取，恢复连接后停止轮询并对账。读失败保留上次快照，瞬时终态读取失败可重试。任务 404、服务重启或持续断连时，应允许退出等待并凭原 operation_id 核对结果。 |
 
 ## 容量与错误
 

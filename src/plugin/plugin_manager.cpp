@@ -1039,8 +1039,9 @@ std::vector<std::filesystem::path> default_search_paths()
 }  // namespace
 
 PluginManager::PluginManager(const std::vector<std::filesystem::path>& paths,
-                             const ExecutionOptions& execution_options)
-    : execution_options_(execution_options), search_paths_(paths)
+                             const ExecutionOptions& execution_options,
+                             std::vector<std::filesystem::path> dev_dirs)
+    : execution_options_(execution_options), search_paths_(paths), dev_dirs_(std::move(dev_dirs))
 {
 }
 
@@ -1067,7 +1068,18 @@ void PluginManager::set_api_port(int port)
 
 std::unique_ptr<PluginManager> PluginManager::create_default()
 {
-    auto mgr = std::make_unique<PluginManager>(default_search_paths());
+    return create_default({});
+}
+
+bool PluginManager::is_dev_plugin(const std::string& id) const
+{
+    std::lock_guard lock(mutex_);
+    return dev_plugins_.contains(id);
+}
+
+std::unique_ptr<PluginManager> PluginManager::create_default(const std::vector<std::filesystem::path>& dev_dirs)
+{
+    auto mgr = std::make_unique<PluginManager>(default_search_paths(), ExecutionOptions{}, dev_dirs);
     mgr->discover();
     int loaded = 0;
     for (auto& m : mgr->available_plugins())
@@ -1137,65 +1149,83 @@ void PluginManager::discover()
              error.format_message()});
     };
 
-    for (auto& base : search_paths_)
+    dev_plugins_.clear();
+    auto discover_bundle = [&](const std::filesystem::directory_entry& entry, bool dev)
     {
-        if (!std::filesystem::exists(base))
-            continue;
-        for (const auto& entry : std::filesystem::directory_iterator(base))
+        const auto manifest_path = entry.path() / "manifest.json";
+        if (!std::filesystem::is_regular_file(manifest_path)) return;
+        // One bad manifest must never abort discovery of the others —
+        // skip it with a warning/diagnostic and continue.
+        try
         {
-            if (!entry.is_directory())
-                continue;
-            auto manifest_path = entry.path() / "manifest.json";
-            if (!std::filesystem::exists(manifest_path))
-                continue;
-
-            // One bad manifest must never abort discovery of the others —
-            // skip it with a warning/diagnostic and continue.
-            try
+            // filesystem::path goes straight to the parser: non-ASCII
+            // plugin directories survive on Windows (no ANSI narrowing).
+            auto m = PluginManifest::from_file(manifest_path);
+            if (m && !m->id.empty() && !m->name.empty())
             {
-                // filesystem::path goes straight to the parser: non-ASCII
-                // plugin directories survive on Windows (no ANSI narrowing).
-                auto m = PluginManifest::from_file(manifest_path);
-                if (m && !m->id.empty() && !m->name.empty())
+                auto id = m->id;
+                // 先扫描到的路径优先（内置插件目录在前）：同名 ID 的用户插件
+                // 不能顶掉内置项 —— 声明宿主协议的 action 只认受控来源
+                if (available_.contains(id))
                 {
-                    auto id = m->id;
-                    // 先扫描到的路径优先（内置插件目录在前）：同名 ID 的用户插件
-                    // 不能顶掉内置项 —— 声明宿主协议的 action 只认受控来源
-                    if (available_.contains(id))
+                    if (!dev && dev_plugins_.contains(id))
                     {
-                        diagnostics_.push_back(
-                            {"plugin/duplicate-id", id,
-                             "Duplicate plugin id " + id + " at " + path_display(entry.path()) +
-                                 " (already discovered at " + path_display(plugin_dirs_[id]) +
-                                 ")"});
-                        kforge::util::log_warn{}(
-                            "[plugin] Ignoring duplicate plugin id {} at {} (already loaded from {})",
-                            id, path_display(entry.path()), path_display(plugin_dirs_[id]));
-                        continue;
+                        kforge::util::log_warn{}("[plugin] Dev plugin {} at {} overrides {}", id,
+                                                 path_display(plugin_dirs_[id]), path_display(entry.path()));
+                        return;
                     }
-                    kforge::util::log_info{}("[plugin] Discovered: {} v{} ({}) at {}", m->name,
-                                             m->version, id, path_display(entry.path()));
-                    available_[id] = std::move(*m);
-                    plugin_dirs_[id] = entry.path();
+                    diagnostics_.push_back(
+                        {"plugin/duplicate-id", id,
+                         "Duplicate plugin id " + id + " at " + path_display(entry.path()) +
+                             " (already discovered at " + path_display(plugin_dirs_[id]) +
+                             ")"});
+                    kforge::util::log_warn{}(
+                        "[plugin] Ignoring duplicate plugin id {} at {} (already loaded from {})",
+                        id, path_display(entry.path()), path_display(plugin_dirs_[id]));
+                    return;
                 }
-                else if (!m)
-                {
-                    record_manifest_failure(m.error(), manifest_path, entry.path());
-                    kforge::util::log_warn{}("[plugin] Skipping {}: {}",
-                                             path_display(entry.path()),
-                                             m.error().format_message());
-                }
+                kforge::util::log_info{}("[plugin] Discovered: {} v{} ({}) at {}", m->name,
+                                         m->version, id, path_display(entry.path()));
+                available_[id] = std::move(*m);
+                plugin_dirs_[id] = entry.path();
+                if (dev) dev_plugins_.insert(id);
             }
-            catch (const std::exception& e)
+            else if (!m)
             {
-                diagnostics_.push_back({"manifest/invalid",
-                                        path_display(entry.path().filename()),
-                                        "Malformed manifest: " + std::string(e.what())});
-                kforge::util::log_warn{}("[plugin] Skipping {}: malformed manifest ({})",
-                                         path_display(entry.path()), e.what());
+                record_manifest_failure(m.error(), manifest_path, entry.path());
+                kforge::util::log_warn{}("[plugin] Skipping {}: {}",
+                                         path_display(entry.path()),
+                                         m.error().format_message());
             }
         }
-    }
+        catch (const std::exception& e)
+        {
+            diagnostics_.push_back({"manifest/invalid",
+                                    path_display(entry.path().filename()),
+                                    "Malformed manifest: " + std::string(e.what())});
+            kforge::util::log_warn{}("[plugin] Skipping {}: malformed manifest ({})",
+                                     path_display(entry.path()), e.what());
+        }
+    };
+    auto scan = [&](const std::filesystem::path& base, bool dev)
+    {
+        std::error_code error;
+        if (!std::filesystem::is_directory(base, error))
+        {
+            if (dev) kforge::util::log_warn{}("[plugin] Missing dev directory {}", path_display(base));
+            return;
+        }
+        if (dev) kforge::util::log_info{}("[plugin] Mounted dev directory {}", path_display(base));
+        if (dev && std::filesystem::is_regular_file(base / "manifest.json", error))
+        {
+            discover_bundle(std::filesystem::directory_entry(base), true);
+            return;
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(base))
+            if (entry.is_directory()) discover_bundle(entry, dev);
+    };
+    for (const auto& base : dev_dirs_) scan(base, true);
+    for (const auto& base : search_paths_) scan(base, false);
 }
 
 // ============================================================
@@ -1439,6 +1469,7 @@ void PluginManager::shutdown_all()
     //    directory behind made load() dereference available_.end().
     std::lock_guard lock(mutex_);
     loaded_.clear();
+    dev_plugins_.clear();
     available_.clear();
     plugin_dirs_.clear();
     diagnostics_.clear();  // the stopped manager exposes no diagnostics either
@@ -1625,6 +1656,13 @@ util::Result<std::vector<PluginAction>> parse_actions(const nlohmann::json& doc,
                     "manifest.json " + field + " entries: cancelable must be a boolean"));
             }
             action.cancelable = item["cancelable"].get<bool>();
+        }
+        if (item.contains("result_retention"))
+        {
+            if (item["result_retention"] != "short_read" || !action.cancelable || !action.protocol.empty())
+                return std::unexpected(manifest_error(
+                    "manifest.json " + field + " entries: short_read retention requires a generic cancelable action"));
+            action.short_read_result = true;
         }
         if (item.contains("schema"))
         {

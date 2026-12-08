@@ -9,10 +9,12 @@ import subprocess
 import sys
 
 if __package__:
+    from .app_version import read_version, validate_version
     from .stage_distribution import validated_source, validate_output, validate_runtime
     from .prepare_packaging import PREPARED, verify_prepared
     from .sync_runtime_assets import check_directory_chain
 else:
+    from app_version import read_version, validate_version
     from stage_distribution import validated_source, validate_output, validate_runtime
     from prepare_packaging import PREPARED, verify_prepared
     from sync_runtime_assets import check_directory_chain
@@ -32,7 +34,7 @@ def parser():
     result.add_argument("--source", type=Path, default=PROJECT / "build/mingw/x86_64/release")
     result.add_argument("--output", type=Path, default=PROJECT / "dist/installers")
     result.add_argument("--name", default="KiCad_Forge_Setup")
-    result.add_argument("--version", default="1.1.2")
+    result.add_argument("--version")
     result.add_argument("--nsis", type=Path, help="Optional explicit makensis.exe; otherwise use the locked prepared compiler")
     result.add_argument("--dry-run", action="store_true")
     return result
@@ -51,8 +53,10 @@ def make_plan(args):
             or name.split(".")[0].upper() in ("CON", "PRN", "AUX", "NUL", *(
                 prefix + str(n) for prefix in ("COM", "LPT") for n in range(1, 10)))):
         raise ValueError("--name must be one Windows filename without the .exe extension")
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version) or any(int(n) > 65535 for n in args.version.split(".")):
-        raise ValueError("--version must be a Windows-compatible major.minor.patch")
+    marker_version = json.loads((source / "kforge-distribution.json").read_text(encoding="utf-8")).get("version")
+    version = validate_version(args.version or marker_version or read_version())
+    if marker_version is not None and version != marker_version:
+        raise ValueError("Installer version differs from staged distribution")
     if args.nsis is None:
         compiler_root = PREPARED / "mingw/x86_64/nsis"
         verify_prepared(compiler_root, "x86_64")
@@ -63,7 +67,7 @@ def make_plan(args):
         raise FileNotFoundError("NSIS compiler missing; run scripts/prepare_packaging.py first")
     artifact = output / (name + ".exe")
     definitions = {"KFORGE_SOURCE": source, "KFORGE_OUTPUT": artifact,
-                   "KFORGE_VERSION": args.version, "KFORGE_LICENSE": PROJECT / "LICENSE",
+                   "KFORGE_VERSION": version, "KFORGE_LICENSE": PROJECT / "LICENSE",
                    "KFORGE_ICON": PROJECT / "resources/icons/app.ico"}
     for value in definitions.values():
         if any(c in str(value) for c in ('"', '$', '\r', '\n')):

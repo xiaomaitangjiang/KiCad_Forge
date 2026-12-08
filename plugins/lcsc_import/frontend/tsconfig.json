@@ -1,16 +1,15 @@
 {
+  "extends": "@kiforge/plugin-cli/tsconfig.base.json",
   "compilerOptions": {
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "lib": ["ES2022", "DOM"],
-    "jsx": "react-jsx",
-    "strict": true,
-    "noEmit": true,
-    "allowJs": true,
-    "checkJs": false,
-    "skipLibCheck": true,
-    "types": ["react"]
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "allowJs": false,
+    "types": [
+      "react"
+    ]
   },
-  "include": ["src"]
+  "include": [
+    "src"
+  ]
 }

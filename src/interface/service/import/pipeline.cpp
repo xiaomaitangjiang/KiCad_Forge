@@ -1,4 +1,3 @@
-#include "classifier/rule_engine.h"
 #include "core/model/footprint.h"
 #include "core/model/symbol.h"
 #include "correspondence/checker.h"
@@ -264,6 +263,16 @@ ImportPipeline::Result ImportPipeline::execute_steps()
     // hit memory instead of one SQLite query per file
     {
         auto session = db_->session();
+        if (force_reimport_)
+        {
+            auto mark = exec_control(session.handle(),
+                "UPDATE import_link_state SET dirty=1 WHERE id=1 AND dirty=0");
+            if (!mark)
+            {
+                report_error(r, "link phase: " + mark.error().format_message());
+                return r;
+            }
+        }
         storage::ImportedFilesRepository ifr(session);
         if (auto snapshots = ifr.all())
         {
@@ -340,6 +349,11 @@ ImportPipeline::Result ImportPipeline::execute_steps()
                 fp_by_source_.emplace(key, std::move(f));
             }
         }
+        else
+        {
+            report_error(r, "cannot load footprint pool: " + fps.error().format_message());
+            return r;
+        }
         storage::Model3DRepository mr(session);
         if (auto models = mr.find_all())
         {
@@ -347,6 +361,11 @@ ImportPipeline::Result ImportPipeline::execute_steps()
             {
                 models_by_path_.emplace(m.file_path().string(), std::move(m));
             }
+        }
+        else
+        {
+            report_error(r, "cannot load model pool: " + models.error().format_message());
+            return r;
         }
     }
 
@@ -387,18 +406,66 @@ ImportPipeline::Result ImportPipeline::execute_steps()
     // 候选按「来源库/封装名」与「裸封装名」两种键聚合，多行不能互相覆盖；
     // 只有唯一候选才自动关联，歧义/缺失一律不猜。
     //
-    // 每次未取消的 execute 都要重新核对：上一轮若在写关系时失败，文件快照
-    // 可能已经被消费（文件与 mtime 都没变），按「本轮是否导入过文件」来决定
-    // 是否核对会让这类失败永远补不回来。核对本身是幂等的 —— 依据是库里
-    // 已提交的符号引用与已加载的封装池，不会因为重复执行而漂移。
     if (!cancelled())
     {
         // 关联处理的是数据库行，没有可对应的来源文件总数，只发布阶段。
         report_progress("linking", 0, 0);
+        if (cancelled()) return r;
+        auto session = db_->session();
+        auto read_flag = [&](const char* sql) -> util::Result<bool>
+        {
+            bool result = false;
+            if (sqlite3_exec(session.handle(), sql, [](void* out, int, char** values, char**) {
+                    *static_cast<bool*>(out) = values[0] && values[0][0] == '1';
+                    return 0;
+                }, &result, nullptr) != SQLITE_OK)
+                return std::unexpected(util::Error::make<util::Error::Kind::DbError>(
+                    sqlite3_errmsg(session.handle())));
+            return result;
+        };
+        if (!force_reimport_ && r.ok())
+        {
+            auto clean = read_flag("SELECT dirty=0 AND NOT EXISTS(SELECT 1 FROM footprints "
+                "WHERE COALESCE(source_key,'')='' AND COALESCE(library_path,'')<>'') "
+                "FROM import_link_state WHERE id=1");
+            if (!clean) { report_error(r, "link phase: " + clean.error().format_message()); return r; }
+            if (*clean) return r;
+        }
+        // Persist the retry obligation before the transaction that may roll back.
+        if (auto mark = exec_control(session.handle(),
+                "UPDATE import_link_state SET dirty=1 WHERE id=1 AND dirty=0"); !mark)
+        {
+            report_error(r, "link phase: " + mark.error().format_message());
+            return r;
+        }
+        if (!r.ok())
+        {
+            // An earlier batch failed. Preserve its retry flag and avoid starting
+            // a write transaction when no relationship can be added or removed.
+            auto empty = read_flag("SELECT NOT EXISTS(SELECT 1 FROM symbol_footprint_links) AND "
+                "(NOT EXISTS(SELECT 1 FROM footprints) OR NOT EXISTS(SELECT 1 FROM symbols))");
+            if (!empty) { report_error(r, "link phase: " + empty.error().format_message()); return r; }
+            if (*empty) return r;
+        }
+        if (auto begun = session.begin(); !begun)
+        {
+            report_error(r, "link phase: " + begun.error().format_message());
+            return r;
+        }
+        auto footprints = storage::FootprintRepository(session).find_all_for_index();
+        if (!footprints)
+        {
+            report_error(r, "link phase: " + footprints.error().format_message());
+            return r;
+        }
+        std::unordered_set<std::string> sources;
         std::unordered_map<std::string, std::vector<core::Uuid>> fp_ids_by_ref;
         std::unordered_map<std::string, std::vector<core::Uuid>> fp_ids_by_name;
-        for (auto& [key, fp] : fp_by_source_)
+        for (const auto& fp : *footprints)
         {
+            auto key = fp.source_key();
+            if (key.empty()) key = storage::existing_source_key(fp.library_path());
+            if (key.empty() || !sources.insert(std::move(key)).second) continue;
             fp_ids_by_ref[fp.footprint_lib_name() + "/" + fp.name()].push_back(fp.id());
             fp_ids_by_name[fp.name()].push_back(fp.id());
         }
@@ -434,7 +501,6 @@ ImportPipeline::Result ImportPipeline::execute_steps()
             return candidates;
         };
 
-        auto session = db_->session();
         storage::RelationshipRepository rr(session);
 
         // 关系逐行读取：同一符号的多条关联不会被单值 map 覆盖
@@ -523,61 +589,65 @@ ImportPipeline::Result ImportPipeline::execute_steps()
             }
         }
 
-        if (!pending.empty() && !cancelled())
+        // A failed source phase leaves the durable retry flag set. With no
+        // relationship changes there is nothing to commit in this transaction.
+        if (pending.empty() && !r.ok()) return r;
+        bool failed = false;
+        for (auto& item : pending)
         {
-            if (auto begun = session.begin(); !begun)
+            if (cancelled()) break;
+            for (const auto& fp_id : item.remove_ids)
             {
-                // 事务根本开不起来 = 这一轮一条关系都重算不了：必须是可见的错误，
-                // 不能只写日志后返回一个「看起来成功」的结果（后台会误报 done）
-                kforge::util::log_error{}("Import link phase: {}", begun.error().format_message());
-                report_error(r, "link phase: " + begun.error().format_message());
-                return r;
-            }
-            bool failed = false;
-            for (auto& item : pending)
-            {
-                for (const auto& fp_id : item.remove_ids)
+                if (auto unlinked = rr.unlink_symbol_footprint(item.symbol_id, fp_id);
+                    !unlinked)
                 {
-                    if (auto unlinked = rr.unlink_symbol_footprint(item.symbol_id, fp_id);
-                        !unlinked)
-                    {
-                        kforge::util::log_error{}("Import link phase: {}",
-                                                  unlinked.error().format_message());
-                        report_error(r, "link phase: " + unlinked.error().format_message());
-                        failed = true;
-                        break;
-                    }
-                }
-                if (failed)
+                    kforge::util::log_error{}("Import link phase: {}",
+                                              unlinked.error().format_message());
+                    report_error(r, "link phase: " + unlinked.error().format_message());
+                    failed = true;
                     break;
-                if (!item.add_id.empty())
-                {
-                    if (auto linked =
-                            rr.link_symbol_to_footprint(item.symbol_id, item.add_id,
-                                                        "imported", 1.0);
-                        !linked)
-                    {
-                        kforge::util::log_error{}("Import link phase: {}",
-                                                  linked.error().format_message());
-                        report_error(r, "link phase: " + linked.error().format_message());
-                        failed = true;
-                        break;
-                    }
                 }
             }
             if (failed)
+                break;
+            if (!item.add_id.empty())
             {
-                (void) session.rollback();  // 失败保留原关系，不提交半截
+                if (auto linked =
+                        rr.link_symbol_to_footprint(item.symbol_id, item.add_id,
+                                                    "imported", 1.0);
+                    !linked)
+                {
+                    kforge::util::log_error{}("Import link phase: {}",
+                                              linked.error().format_message());
+                    report_error(r, "link phase: " + linked.error().format_message());
+                    failed = true;
+                    break;
+                }
             }
-            else if (cancelled())
+        }
+        if (failed)
+        {
+            (void) session.rollback();  // 失败保留原关系，不提交半截
+        }
+        else if (cancelled())
+        {
+            (void) session.rollback();  // 取消同样不能提交半截关系
+            kforge::util::log_warn{}("Import link phase: cancelled, links left unchanged");
+        }
+        else
+        {
+            if (r.ok())
             {
-                (void) session.rollback();  // 取消同样不能提交半截关系
-                kforge::util::log_warn{}("Import link phase: cancelled, links left unchanged");
+                auto clear = exec_control(session.handle(), "UPDATE import_link_state SET dirty=0 WHERE id=1");
+                if (!clear)
+                {
+                    report_error(r, "link phase: " + clear.error().format_message());
+                    return r;
+                }
             }
-            else if (auto committed = session.commit(); !committed)
+            if (cancelled()) return r;
+            if (auto committed = session.commit(); !committed)
             {
-                kforge::util::log_error{}("Import link phase: {}",
-                                          committed.error().format_message());
                 report_error(r, "link phase commit: " + committed.error().format_message());
             }
         }
@@ -601,6 +671,17 @@ IMP_Result ImportPipeline::import_symbol_library(const std::string& path_str,
     return write_symbol_library(**lib, comp_lib_id, snapshot, counts);
 }
 
+util::Result<ImportPipeline::SourceStamp> ImportPipeline::source_stamp(const fs::path& path)
+{
+    std::error_code error;
+    auto modified = fs::last_write_time(path, error);
+    auto key = storage::existing_source_key(path);
+    if (error || key.empty())
+        return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+            "cannot identify import source: " + path.string()));
+    return SourceStamp{modified, std::move(key)};
+}
+
 util::Result<std::optional<ImportPipeline::ParsedSymbolLib>> ImportPipeline::parse_symbol_library(
     const std::string& path_str)
 {
@@ -612,7 +693,9 @@ util::Result<std::optional<ImportPipeline::ParsedSymbolLib>> ImportPipeline::par
         return std::nullopt;
     }
 
-    auto result = parser::SymbolLibParser::parse(path);
+    auto stamp = source_stamp(path);
+    if (!stamp) return std::unexpected(stamp.error());
+    auto result = parser::SymbolLibParser::parse_import(path);
     if (!result)
     {
         kforge::util::log_warn{}("SYM PARSE FAIL: {} -> {}", path_str,
@@ -622,6 +705,7 @@ util::Result<std::optional<ImportPipeline::ParsedSymbolLib>> ImportPipeline::par
 
     ParsedSymbolLib lib;
     lib.path = path;
+    lib.stamp = std::move(*stamp);
     lib.lib_name = result->name.empty() ? path.stem().string() : result->name;
     lib.items = std::move(result->items);
     return std::optional<ParsedSymbolLib>(std::move(lib));
@@ -641,10 +725,11 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
     if (snapshot != nullptr && lib.decisions.size() != lib.items.size())
     {
         lib.decisions.clear();
+        classifier::RegexSession regex;
         lib.decisions.reserve(lib.items.size());
         for (const auto& item : lib.items)
             lib.decisions.push_back(
-                snapshot->evaluate(classifier::MatchSample::from_symbol(item)));
+                snapshot->evaluate(classifier::MatchSample::from_symbol(item), regex));
     }
 
     // 决策计数先攒在局部，只有整库事务真的提交成功才对外发布
@@ -681,34 +766,14 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
         }
 
         storage::SymbolRepository repo(session);
-        std::unordered_set<std::string> seen;
         // 库里已有行：更新时只写文件里有依据的字段，库内元数据（类型 ID 等）
         // 从旧行带回 —— 文件里根本没有这些信息，覆盖就等于丢数据
-        struct Existing
+        auto existing_by_name = repo.import_identities_by_name(lib_id);
+        if (!existing_by_name)
         {
-            std::string id;
-            std::string component_type_id;
-            std::string package_type_id;
-            std::string kf_id;
-            std::string pre_kf_id;
-        };
-        std::unordered_map<std::string, Existing> existing_by_name;
-        {
-            auto existing = repo.find_by_library(lib_id);
-            if (!existing)
-            {
-                kforge::util::log_error{}("Cannot read library {}: {}", lib_id,
-                                          existing.error().format_message());
-                return imp_failed(existing.error().format_message());
-            }
-            for (auto& s : *existing)
-            {
-                seen.insert(s.name());
-                existing_by_name[s.name()] = Existing{s.id(), s.component_type_id,
-                                                     s.package_type_id,
-                                                     s.Kicad_Forge_ID(),
-                                                     s.Pre_Kicad_Forge_ID()};
-            }
+            kforge::util::log_error{}("Cannot read library {}: {}", lib_id,
+                                      existing_by_name.error().format_message());
+            return imp_failed(existing_by_name.error().format_message());
         }
 
         for (std::size_t item_index = 0; item_index < lib.items.size(); ++item_index)
@@ -724,12 +789,12 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
             if (sym.Kicad_Forge_ID().empty())
                 sym.set_Kicad_Forge_ID(core::Symbol::compute_hash(sym));
 
-            if (seen.contains(sym.name()))
+            if (auto it = existing_by_name->find(sym.name()); it != existing_by_name->end())
             {
                 // File changed since last import — refresh the existing row.
                 // 文件里没有类型信息：库内已有的分类结果（含认不出的 ID）原样带回；
                 // 只有原本就没有类型（NULL/空串）才采用配置候选。
-                const auto& previous = existing_by_name[sym.name()];
+                const auto& previous = it->second;
                 sym.set_id(previous.id);
                 // Version chain lives in the DB, not in whatever property the
                 // source file happened to carry: seed the old fingerprint and
@@ -750,7 +815,6 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
                 imported++;
                 continue;
             }
-            seen.insert(sym.name());
             // 新行：Matched 候选才落类型，其余落 "Unknown" 占位（未分类）。
             // 类型唯一来源是配置（精确特例 → 配置正则），不按位号/名字猜。
             sym.component_type_id =
@@ -779,20 +843,18 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
 
         // 快照与符号行同一事务记账（A04）：先写库，提交成功后发布到内存
         {
-            std::error_code ec;
-            auto ft = fs::last_write_time(path, ec);
-            if (!ec)
+            auto current = source_stamp(path);
+            if (!current || current->key != lib.stamp.key || current->modified != lib.stamp.modified)
+                return imp_failed("symbol source changed after parsing: " + path.string());
+            snapshot_mtime = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::file_clock::to_sys(lib.stamp.modified).time_since_epoch())
+                                 .count();
+            storage::ImportedFilesRepository ifr(session);
+            if (auto snapshot = ifr.upsert(path.string(), *snapshot_mtime); !snapshot)
             {
-                snapshot_mtime = std::chrono::duration_cast<std::chrono::seconds>(
-                                     std::chrono::file_clock::to_sys(ft).time_since_epoch())
-                                     .count();
-                storage::ImportedFilesRepository ifr(session);
-                if (auto snapshot = ifr.upsert(path.string(), *snapshot_mtime); !snapshot)
-                {
-                    kforge::util::log_error{}("Cannot record import snapshot for {}: {}",
-                                              path.string(), snapshot.error().format_message());
-                    return imp_failed(snapshot.error().format_message());
-                }
+                kforge::util::log_error{}("Cannot record import snapshot for {}: {}",
+                                          path.string(), snapshot.error().format_message());
+                return imp_failed(snapshot.error().format_message());
             }
         }
 
@@ -920,7 +982,7 @@ void ImportPipeline::publish_pending(PendingPublish&& pending)
     }
 }
 
-util::Result<std::optional<core::Footprint>> ImportPipeline::parse_footprint_file(const fs::path& path)
+util::Result<std::optional<ImportPipeline::ParsedFootprint>> ImportPipeline::parse_footprint_file(const fs::path& path)
 {
     // Per-file mtime snapshot — skip parsing entirely when unchanged
     if (file_unchanged(path))
@@ -928,22 +990,24 @@ util::Result<std::optional<core::Footprint>> ImportPipeline::parse_footprint_fil
         return std::nullopt;
     }
 
-    auto result = parser::FootprintParser::parse(path);
+    auto stamp = source_stamp(path);
+    if (!stamp) return std::unexpected(stamp.error());
+    auto result = parser::FootprintParser::parse_import(path);
     if (!result)
     {
         return std::unexpected(result.error());  // not recorded — retried next run
     }
-    return std::optional<core::Footprint>(std::move(*result));
+    return ParsedFootprint{std::move(*result), std::move(*stamp)};
 }
 
 IMP_Result ImportPipeline::write_footprint(const storage::DbSession& session, const fs::path& path,
-                                           const core::Footprint& fp_in, PendingPublish& batch,
+                                           const ParsedFootprint& parsed, PendingPublish& batch,
                                            PendingPublish& local)
 {
-    core::Footprint fp = fp_in;  // mutable copy for id assignment
+    core::Footprint fp = parsed.footprint;  // mutable copy for id assignment
     fp.set_library_path(path.string());
     // 来源身份：规范路径 + .pretty 库名（同名不同目录靠它区分）
-    fp.set_source_key(storage::existing_source_key(path));
+    fp.set_source_key(parsed.stamp.key);
     if (fp.footprint_lib_name().empty() && has_library_extension(path.parent_path(), ".pretty"))
     {
         fp.set_footprint_lib_name(path.parent_path().stem().string());
@@ -1008,7 +1072,9 @@ IMP_Result ImportPipeline::write_footprint(const storage::DbSession& session, co
             local.footprints.insert_or_assign(ins->source_key(), *ins);
         }
     }
-    kforge::util::log_info{}("FP: {} -> {}", path.filename().string(), fp.name());
+    auto logger = spdlog::default_logger();
+    if (logger && logger->should_log(spdlog::level::trace))
+        logger->trace("FP: {} -> {}", path.filename().string(), fp.name());
 
     // Link 3D models: resolve explicit reference paths and import the file
     // if it is not in the DB yet — no stem fallback (user requirement)
@@ -1077,16 +1143,21 @@ IMP_Result ImportPipeline::write_footprint(const storage::DbSession& session, co
             model_linked++;
         }
     }
-    if (model_refs > 0)
+    if (model_refs > 0 && logger && logger->should_log(spdlog::level::trace))
     {
-        kforge::util::log_info{}("FP 3D: {} refs, {} linked for {}", model_refs, model_linked,
-                                 fp.name());
+        logger->trace("FP 3D: {} refs, {} linked for {}", model_refs, model_linked, fp.name());
     }
-    if (auto recorded = record_file(session, path, local); !recorded)
+    auto current = source_stamp(path);
+    if (!current || current->key != parsed.stamp.key || current->modified != parsed.stamp.modified)
+        return imp_failed("footprint source changed after parsing: " + path.string());
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::file_clock::to_sys(current->modified).time_since_epoch()).count();
+    if (auto recorded = storage::ImportedFilesRepository(session).upsert(path.string(), seconds); !recorded)
     {
         return imp_failed("Record footprint snapshot failed for " + path.filename().string()
                           + ": " + recorded.error().format_message());
     }
+    local.mtimes.insert_or_assign(path.string(), seconds);
     return imp_added();
 }
 
@@ -1199,11 +1270,12 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
                             // 有独立 scratch/预算，可以在工作线程里并行求值
                             if (snapshot != nullptr)
                             {
+                                classifier::RegexSession regex;
                                 lib.decisions.reserve(lib.items.size());
                                 for (const auto& item : lib.items)
                                     lib.decisions.push_back(
                                         snapshot->evaluate(
-                                            classifier::MatchSample::from_symbol(item)));
+                                            classifier::MatchSample::from_symbol(item), regex));
                             }
                             std::lock_guard lock(parsed_mtx);
                             parsed_libs.push_back(std::move(lib));
@@ -1274,7 +1346,7 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
         struct Pending
         {
             fs::path path;
-            core::Footprint fp;
+            ParsedFootprint fp;
         };
         std::vector<Pending> pending;
         ImportCounts local;
@@ -1414,6 +1486,13 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
                     report_error(local, "footprint import ROLLBACK: "
                                             + rolled.error().format_message());
                 }
+                return local;
+            }
+            if (cancelled())
+            {
+                local.failed_files += failed_files;
+                if (auto rolled = session.rollback(); !rolled)
+                    report_error(local, "footprint import ROLLBACK: " + rolled.error().format_message());
                 return local;
             }
             if (auto committed = session.commit(); !committed)

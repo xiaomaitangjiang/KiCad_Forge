@@ -1,6 +1,7 @@
 """Small throw-away Git repositories for the read-only graph tests."""
 import datetime
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,8 @@ import tempfile
 PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PLUGIN_DIR not in sys.path:
     sys.path.insert(0, PLUGIN_DIR)
+
+import plugin
 
 _BASE_TIME = datetime.datetime(2020, 1, 1, 3, 4, 5)
 
@@ -45,13 +48,13 @@ class GitFixture:
         if env:
             environment.update(env)
         completed = subprocess.run(
-            ["git"] + list(args), cwd=self.path, input=input_text,
+            [plugin.GIT_EXECUTABLE] + list(args), cwd=self.path, input=input_text,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             encoding="utf-8", errors="replace", env=environment)
         if check and completed.returncode != 0:
             raise AssertionError(
-                "git %r failed (%s)\nstdout: %s\nstderr: %s"
-                % (args, completed.returncode, completed.stdout, completed.stderr))
+                "%s %r failed (%s)\nstdout: %s\nstderr: %s"
+                % (shutil.which(plugin.GIT_EXECUTABLE), args, completed.returncode, completed.stdout, completed.stderr))
         return completed
 
     def out(self, *args):

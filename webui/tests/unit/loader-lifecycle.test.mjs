@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createPluginLoader } from '../../src/plugin-host/loader.js'
-import { createSlotHost } from '../../src/plugin-host/slot-host.js'
+import { createPluginLoader } from '../../src/plugin-host/loader.ts'
+import { createSlotHost } from '../../src/plugin-host/slot-host.ts'
 
 let sequence = 0
 function deferred() {
@@ -19,7 +19,7 @@ async function until(predicate) {
   assert.fail('Fixture did not reach the expected asynchronous boundary')
 }
 
-function fixture(t, { delayImport = false, configGates = [], stateApi = null, enabled = true, apply = '', externalDependency = false } = {}) {
+function fixture(t, { delayImport = false, configGates = [], stateApi = null, enabled = true, apply = '', externalDependency = false, definition, sibling = false } = {}) {
   const key = `__kfLifecycle${++sequence}`
   const state = { applied: 0, disposed: 0, contexts: [], configs: 0, requests: [], importGate: deferred(), applyGate: deferred() }
   globalThis[key] = state
@@ -33,22 +33,27 @@ function fixture(t, { delayImport = false, configGates = [], stateApi = null, en
   } })
   const source = `const state = globalThis[${JSON.stringify(key)}];
     ${delayImport ? 'await state.importGate.promise;' : ''}
-    export default { name: '${key}', apply(ctx) {
+    export default ${definition ?? `{ name: '${key}', apply(ctx) {
       state.applied++; state.contexts.push(ctx);
       ctx.on('dispose', () => state.disposed++);
       ${apply}
-    } }; // `
+    } }`}; // `
   const manifest = { id: key, name: key, version: '1.0.0', enabled, engines: { sdk: '^1.0.0' },
     icon_url: `/api/plugins/${key}/icon/icon.svg`,
     frontend: { entry_url: `data:text/javascript,${encodeURIComponent(source)}`, styles: ['/fixture.css'],
       requires: externalDependency ? [{ contract: 'community.lifecycle', range: '^1.0.0' }] : [] } }
+  const manifests = [manifest]
+  if (sibling) {
+    const other = `export default { apply(ctx) { ctx.on('dispose', () => globalThis['${key}'].otherDisposed = true) } }; //`
+    manifests.push({ ...manifest, id: 'sibling', frontend: { entry_url: `data:text/javascript,${encodeURIComponent(other)}` } })
+  }
   const host = createSlotHost()
   const off = host.registerShell()
   const loader = createPluginLoader({ host, stateApi, fetchImpl: async (url, options = {}) => {
     state.requests.push({ url, options })
     let body
     if (url === '/api/plugin-diagnostics') body = []
-    else if (url === '/api/plugins') body = [manifest]
+    else if (url === '/api/plugins') body = manifests
     else if (url.startsWith('/api/plugin-config/')) {
       const index = state.configs++
       if (configGates[index]) await configGates[index].promise
@@ -329,4 +334,112 @@ test('network failure cannot publish a successful local enable state', async (t)
   await assert.rejects(f.loader.setEnabled(f.id, false), /Failed to fetch/)
   assert.equal(f.record().enabled, true)
   assert.equal(f.record().status, 'active')
+})
+
+test('disabling a plugin only calls its own dispose listeners', async t => {
+  const f = fixture(t, { sibling: true })
+  await f.loading
+  await f.loader.setEnabled(f.id, false)
+  assert.equal(f.state.disposed, 1)
+  assert.equal(f.state.otherDisposed, undefined)
+  await f.loader.setEnabled('sibling', false)
+  assert.equal(f.state.otherDisposed, true)
+})
+
+test('function default export registers scoped contributions', async t => {
+  const f = fixture(t, { definition: "ctx => { ctx.contracts.provide('probe', '1.0.0', 42) }" })
+  await f.loading
+  assert.equal(f.loader.contracts.get('probe'), 42)
+  await f.loader.setEnabled(f.id, false)
+  assert.equal(f.loader.contracts.resolve('probe'), null)
+})
+
+for (const asyncKeyword of ['', 'async']) {
+  test(`cleanup returned by ${asyncKeyword || 'synchronous'} apply runs once`, async t => {
+    const f = fixture(t, { definition: `{ ${asyncKeyword} apply() { return () => state.disposed++ } }` })
+    await f.loading
+    await f.loader.setEnabled(f.id, false)
+    await f.loader.setEnabled(f.id, false)
+    assert.equal(f.state.disposed, 1)
+  })
+}
+
+test('late apply cannot publish contributions and its returned cleanup still runs', async t => {
+  const f = fixture(t, { definition: `{ async apply(ctx) {
+    state.applied++
+    await state.applyGate.promise
+    ctx.slots.register({ name: 'demo.prototype.aux', kind: 'list' }, { id: 'late', render: () => null })
+    ctx.contracts.provide('late', '1.0.0', {})
+    return () => state.disposed++
+  } }` })
+  await until(() => f.state.applied === 1)
+  await f.loader.setEnabled(f.id, false)
+  f.state.applyGate.resolve()
+  await f.loading
+  assert.equal(f.host.entries('demo.prototype.aux').length, 0)
+  assert.equal(f.loader.contracts.resolve('late'), null)
+  assert.equal(f.host.diagnostics.filter(item => item.code === 'plugin/inactive-context').length, 2)
+  assert.equal(f.record().status, 'disabled')
+  assert.equal(f.state.disposed, 1)
+})
+
+test('legacy inject waits for a contract and reactivates with one warning', async t => {
+  const f = fixture(t, { definition: "{ inject: ['probe'], apply(ctx) { ctx.provide('old', 1) } }" })
+  await f.loading
+  assert.equal(f.record().status, 'waiting')
+  for (let i = 0; i < 2; i++) {
+    const off = f.loader.contracts.provide({ id: 'provider' }, 'probe', '1.0.0', {})
+    await until(() => f.record().status === 'active')
+    assert.equal(f.loader.contracts.resolve('old').version, '0.0.0')
+    off()
+    await until(() => f.record().status === 'waiting')
+    assert.equal(f.loader.contracts.resolve('old'), null)
+  }
+  assert.equal(f.host.diagnostics.filter(item => item.code === 'sdk/deprecated-api').length, 1)
+})
+
+test('a throwing disposer still releases styles and reports plugin identity', async t => {
+  const f = fixture(t, { apply: "ctx.on('dispose', () => { throw Error('bad cleanup') })" })
+  await f.loading
+  await f.loader.setEnabled(f.id, false)
+  assert.equal(f.record().status, 'disabled')
+  assert.equal(f.styles.size, 0)
+  assert.ok(f.host.diagnostics.some(item => item.code === 'plugin/dispose-error' &&
+    item.plugin === f.id && item.severity === 'warning' && item.message.includes('bad cleanup')))
+})
+
+test('loader exposes only the public snapshot fields and no root context', async t => {
+  const f = fixture(t)
+  await f.loading
+  assert.equal('root' in f.loader, false)
+  assert.deepEqual(Object.keys(f.record()).sort(), ['enabled', 'error', 'id', 'name', 'status', 'version'])
+})
+
+test('a dependency withdrawn during config load prevents apply', async t => {
+  const config = deferred()
+  const f = fixture(t, { externalDependency: true, configGates: [config] })
+  await until(() => f.state.configs === 1)
+  f.withdraw()
+  config.resolve()
+  await f.loading
+  assert.equal(f.record().status, 'waiting')
+  assert.equal(f.state.applied, 0)
+})
+
+test('withdrawing the provider can stop a resumed consumer while its async apply is pending', async t => {
+  const f = fixture(t, { definition: `{ inject: ['probe'], async apply(ctx) {
+    ctx.on('dispose', () => state.disposed++)
+    state.applied++
+    await state.applyGate.promise
+    ctx.contracts.provide('late', '1.0.0', {})
+  } }` })
+  await f.loading
+  const off = f.loader.contracts.provide({ id: 'provider' }, 'probe', '1.0.0', {})
+  await until(() => f.state.applied === 1)
+  off()
+  await until(() => f.record().status === 'waiting')
+  assert.equal(f.state.disposed, 1)
+  f.state.applyGate.resolve()
+  await until(() => f.host.diagnostics.some(item => item.code === 'plugin/inactive-context'))
+  assert.equal(f.loader.contracts.resolve('late'), null)
 })

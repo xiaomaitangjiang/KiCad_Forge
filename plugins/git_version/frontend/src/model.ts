@@ -1,16 +1,17 @@
 import type {
-  ComponentLibrary, LibrariesContract, ModelApi, TaskHandle, TaskSnapshot, TasksContract,
+  ComponentLibrary, GraphicsContract, LibrariesContract, ModelApi, TaskHandle, TaskSnapshot, TasksContract,
 } from '@kiforge/plugin-sdk'
 import { translate } from './i18n-text.ts'
+import { createGraphicModel } from './graphic-model.ts'
 
 // ---------------------------------------------------------------------------
 // Wire payloads (locked with backend-git, task-5)
 // ---------------------------------------------------------------------------
 
-export interface GitStatusFile { status: string; path: string }
+export interface GitStatusFile { status: string; path: string; old_path?: string }
 export interface GitStatusResult {
   ok?: boolean; initialized?: boolean; root?: string; branch?: string
-  last_commit?: string; changes?: string; files?: GitStatusFile[]; ahead?: string; error?: string
+  last_commit?: string; head_oid?: string | null; changes?: string; files?: GitStatusFile[]; ahead?: string; error?: string
 }
 
 export type GitTab = 'changes' | 'history' | 'diff'
@@ -335,10 +336,11 @@ interface ChannelOptions {
  * Every result is bound to the generation, target and query that requested it,
  * so late replies for an abandoned repository or filter are dropped.
  */
-export function createGitModel({ createStore, librariesApi, tasks }: {
+export function createGitModel({ createStore, librariesApi, tasks, graphics }: {
   createStore: ModelApi['createStore']
   librariesApi: LibrariesContract
   tasks: TasksContract
+  graphics?: GraphicsContract
 }) {
   const store = createStore<GitSnapshot>({
     libraries: [], target: '', loadError: '', message: '', task: null,
@@ -365,6 +367,8 @@ export function createGitModel({ createStore, librariesApi, tasks }: {
 
   const snapshot = () => store.getSnapshot()
   const patch = (values: Partial<GitSnapshot>) => store.update((previous) => ({ ...previous, ...values }))
+  const graphic = graphics ? createGraphicModel(createStore, tasks, graphics, snapshot) : null
+  const offGraphic = graphic ? store.subscribe(() => graphic.sync()) : undefined
 
   function touch() {
     if (disposed) return
@@ -598,7 +602,7 @@ export function createGitModel({ createStore, librariesApi, tasks }: {
     if (current.tab === 'history'
       && (force || current.history.phase === 'idle' || current.history.phase === 'stale' || !current.history.data)) {
       loadHistory()
-    } else if (current.tab === 'diff'
+    } else if (current.tab === 'diff' && (!graphic || graphic.getSnapshot().worktreeMode === 'text')
       && (force || current.diff.phase === 'idle' || current.diff.phase === 'stale' || current.diff.data === null)) {
       loadDiff()
     }
@@ -864,6 +868,7 @@ export function createGitModel({ createStore, librariesApi, tasks }: {
       selectedOid: null,
       parentIndex: 0,
     })
+    graphic?.invalidate()
   }
 
   function finishAction(task: TaskSnapshot, generationAtStart: number, targetAtStart: string) {
@@ -945,6 +950,7 @@ export function createGitModel({ createStore, librariesApi, tasks }: {
     historyEpoch++
     for (const channel of [...channels.keys()]) dropChannel(channel, true)
     detailCache.clear()
+    graphic?.resetRepository()
     patch({
       target,
       task: null,
@@ -984,7 +990,7 @@ export function createGitModel({ createStore, librariesApi, tasks }: {
     patch({ tab })
     if (!snapshot().target) return
     if (tab === 'history') loadHistory()
-    else if (tab === 'diff') loadDiff()
+    else if (tab === 'diff' && (!graphic || graphic.getSnapshot().worktreeMode === 'text')) loadDiff()
     else if (snapshot().status.phase === 'idle' || snapshot().status.phase === 'stale') loadStatus()
   }
 
@@ -1168,6 +1174,8 @@ export function createGitModel({ createStore, librariesApi, tasks }: {
   function dispose() {
     if (disposed) return
     disposed = true
+    offGraphic?.()
+    graphic?.dispose()
     for (const request of channels.values()) {
       request.off?.()
       request.off = null
@@ -1181,6 +1189,7 @@ export function createGitModel({ createStore, librariesApi, tasks }: {
   }
 
   return {
+    graphic,
     getSnapshot: () => store.getSnapshot(),
     subscribe: (listener: () => void) => store.subscribe(listener),
     start,

@@ -1,11 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createContractRegistry } from '../../src/plugin-host/contracts.js'
+import { createContractRegistry } from '../../src/plugin-host/contracts.ts'
 import {
   checkManifestCompatibility,
   inspectContractRequirements,
   orderPluginsByContracts,
-} from '../../src/plugin-host/manifest-check.js'
+} from '../../src/plugin-host/manifest-check.ts'
 
 const SDK = '1.0.0'
 
@@ -104,4 +104,16 @@ test('contract dependency cycle is reported and does not drop plugins', () => {
   const ordered = orderPluginsByContracts(records, (item) => reports.push(item))
   assert.equal(ordered.length, 2)
   assert.equal(reports[0].code, 'contract/dependency-cycle')
+})
+
+test('legacy requirements fill in missing names and preserve manifest version ranges', () => {
+  const { contracts } = setup()
+  const explicit = { contract: 'demo.supplier', range: '^2.0.0' }
+  const extra = { contract: 'old', range: '*' }
+  const result = inspectContractRequirements({
+    descriptor: { frontend: { requires: [explicit] } }, contracts,
+    extraRequires: [{ contract: explicit.contract, range: '*' }, extra, extra],
+  })
+  assert.deepEqual(result.missing, [extra])
+  assert.deepEqual(result.incompatible.map(item => item.range), ['^2.0.0'])
 })

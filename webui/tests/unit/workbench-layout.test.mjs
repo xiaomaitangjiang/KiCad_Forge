@@ -8,7 +8,7 @@ import {
   parseWorkbenchLayout,
   resolveWorkbenchLayout,
   serializeWorkbenchLayout,
-} from '../../src/workbench/layout.js'
+} from '../../src/workbench/layout.ts'
 
 const defaultLayout = () => createDefaultWorkbenchLayout()
 
@@ -24,6 +24,7 @@ test('default workbench layout keeps all panels in documented ranges', () => {
       tree: { type: 'group', groupId: 'g1', size: 100 },
       groups: [{ id: 'g1', pages: ['kf:symbols'], active: 'kf:symbols', size: 100 }],
     },
+    compactRows: false,
   })
 })
 
@@ -63,6 +64,7 @@ test('parseWorkbenchLayout accepts a complete version 1 snapshot', () => {
       tree: { type: 'group', groupId: 'g1', size: 100 },
       groups: [{ id: 'g1', pages: ['kf:symbols'], active: 'kf:symbols', size: 100 }],
     },
+    compactRows: false,
   })
   assert.equal(parsed.recovered, false)
 })
@@ -200,9 +202,27 @@ test('serializeWorkbenchLayout clamps every dimension and coerces flags', () => 
       tree: { type: 'group', groupId: 'g1', size: 100 },
       groups: [{ id: 'g1', pages: ['kf:symbols'], active: 'kf:symbols', size: 100 }],
     },
+    compactRows: false,
   })
   assert.equal(serializeWorkbenchLayout(null).includes('"version":2'), true)
   assert.ok(serializeWorkbenchLayout(null).length <= 64 * 1024)
+})
+
+test('parseWorkbenchLayout round-trips compactRows and recovers invalid values', () => {
+  const valid = parseWorkbenchLayout(JSON.stringify({
+    ...defaultLayout(),
+    compactRows: true,
+  }))
+  assert.equal(valid.recovered, false)
+  assert.equal(valid.layout.compactRows, true)
+  assert.equal(JSON.parse(serializeWorkbenchLayout(valid.layout)).compactRows, true)
+
+  const invalid = parseWorkbenchLayout(JSON.stringify({
+    ...defaultLayout(),
+    compactRows: 'yes',
+  }))
+  assert.equal(invalid.recovered, true)
+  assert.equal(invalid.layout.compactRows, false)
 })
 
 test('resolveWorkbenchLayout keeps 280px sidebars and a 360px center at desktop sizes', () => {

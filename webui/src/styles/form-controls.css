@@ -1,0 +1,29 @@
+/* Shared button baseline: list retry and clear-selection used bare .btn before */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 1px solid var(--sep);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--text);
+  font: 12px var(--font);
+  cursor: pointer;
+}
+.btn:hover { border-color: var(--accent); color: var(--accent); }
+.btn:disabled { opacity: .5; cursor: default; }
+
+/* Form controls: one focus ring and a real read-only look (ED-013).
+   Selects own their ring in ui/controls.css so it stays inside clipped panes. */
+input:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+input[readonly], textarea[readonly] {
+  background: var(--sep);
+  color: var(--text2);
+  cursor: default;
+}
+button:disabled { cursor: default; }

@@ -8,7 +8,7 @@ import {
   hasSelection,
   isEditSnapshotUnchanged,
   supportsTextSelection,
-} from '../../src/lib/editingContext.js'
+} from '../../src/lib/editingContext.ts'
 import {
   COMMANDS,
   commandState,
@@ -17,8 +17,8 @@ import {
   matchShortcut,
   normalizeSnapshot,
   shortcutLabel,
-} from '../../src/editing/command-service.js'
-import { MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_ITEMS, checkCapacity } from '../../src/editing/limits.js'
+} from '../../src/editing/command-service.ts'
+import { MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_ITEMS, checkCapacity } from '../../src/editing/limits.ts'
 
 function fakeInput(overrides = {}) {
   const element = {
@@ -202,6 +202,10 @@ test('commandState for object lists reflects selection, clipboard, history and b
   assert.equal(commandState(objectSnapshot({ count: 0 }), 'copy').reason, 'noObjectSelection')
   assert.equal(commandState(objectSnapshot({ count: 0 }), 'selectAll').disabled, false)
   assert.equal(commandState(objectSnapshot({ total: 0 }), 'selectAll').reason, 'noResults')
+  assert.equal(commandState(objectSnapshot({ total: 200 }), 'selectAll').disabled, false)
+  assert.equal(commandState(objectSnapshot({ total: 201 }), 'selectAll').reason, 'resultTooLarge')
+  assert.equal(commandState(objectSnapshot({ total: 200, resultsComplete: false }), 'selectAll').reason,
+    'resultsIncomplete')
   assert.equal(commandState(objectSnapshot({ clipboard: null }), 'paste').reason, 'clipboardEmpty')
   assert.equal(objectSnapshot({ writable: false }) && commandState(objectSnapshot({ writable: false }), 'cut').reason, 'readOnly')
   assert.equal(commandState(objectSnapshot({ writable: false }), 'copy').disabled, false)

@@ -74,6 +74,7 @@ using CompileContextPtr = std::unique_ptr<pcre2_compile_context, CompileContextD
 struct RegexProgram::Compiled
 {
     pcre2_code* code = nullptr;
+    std::uint32_t captures = 0;
 
     ~Compiled()
     {
@@ -132,6 +133,9 @@ util::Result<RegexProgram> RegexProgram::compile(std::string_view pattern, bool 
                                        pcre2_error_text(error_code)));
     }
 
+    if (pcre2_pattern_info(compiled->code, PCRE2_INFO_CAPTURECOUNT, &compiled->captures) != 0)
+        return std::unexpected(invalid(where + ".pattern: cannot read PCRE2 capture count"));
+
     RegexProgram program;
     program.compiled_ = std::move(compiled);
     return program;
@@ -140,17 +144,33 @@ util::Result<RegexProgram> RegexProgram::compile(std::string_view pattern, bool 
 struct RegexSession::Scratch
 {
     pcre2_match_context* context = nullptr;
+    pcre2_match_data* data = nullptr;
+    std::uint32_t captures = 0;
     CalloutBudget budget;
 
     ~Scratch()
     {
+        pcre2_match_data_free(data);
         if (context != nullptr)
             pcre2_match_context_free(context);
     }
 };
 
-RegexSession::RegexSession()
+RegexSession::RegexSession() = default;
+RegexSession::~RegexSession() = default;
+
+void RegexSession::reset_budget()
 {
+    if (scratch_ && scratch_->context)
+        scratch_->budget.used = 0;
+    else
+        scratch_.reset();
+}
+
+bool RegexSession::valid() const
+{
+    if (scratch_)
+        return scratch_->context != nullptr;
     auto scratch = std::make_unique<Scratch>();
     scratch->context = pcre2_match_context_create(nullptr);
     if (scratch->context != nullptr)
@@ -167,13 +187,7 @@ RegexSession::RegexSession()
         }
     }
     scratch_ = std::move(scratch);
-}
-
-RegexSession::~RegexSession() = default;
-
-bool RegexSession::valid() const
-{
-    return scratch_ != nullptr && scratch_->context != nullptr;
+    return scratch_->context != nullptr;
 }
 
 RegexMatchResult RegexSession::search(const RegexProgram& program, std::string_view text)
@@ -187,20 +201,24 @@ RegexMatchResult RegexSession::search(const RegexProgram& program, std::string_v
         return result;
     }
 
-    // match data 每次搜索独立：不在并发搜索之间共享可变状态。
-    pcre2_match_data* data = pcre2_match_data_create_from_pattern(program.compiled_->code, nullptr);
-    if (data == nullptr)
+    if (!scratch_->data || scratch_->captures < program.compiled_->captures)
     {
-        result.outcome = RegexOutcome::EngineError;
-        result.error_message = "cannot allocate PCRE2 match data";
-        return result;
+        auto* larger = pcre2_match_data_create_from_pattern(program.compiled_->code, nullptr);
+        if (!larger)
+        {
+            result.outcome = RegexOutcome::EngineError;
+            result.error_message = "cannot allocate PCRE2 match data";
+            return result;
+        }
+        pcre2_match_data_free(scratch_->data);
+        scratch_->data = larger;
+        scratch_->captures = program.compiled_->captures;
     }
 
     // 起点 0、不带给任何选项 = PCRE2 的 regex_search：逐个起点尝试直到命中或穷尽。
     const int rc = pcre2_match(program.compiled_->code,
                                reinterpret_cast<PCRE2_SPTR>(text_data(text)), text.size(), 0, 0,
-                               data, scratch_->context);
-    pcre2_match_data_free(data);
+                               scratch_->data, scratch_->context);
 
     result.error_code = rc;
     result.callouts = scratch_->budget.used;
@@ -211,14 +229,14 @@ RegexMatchResult RegexSession::search(const RegexProgram& program, std::string_v
         return result;
     }
 
+    if (rc == PCRE2_ERROR_NOMATCH)
+    {
+        result.outcome = RegexOutcome::NoMatch;
+        return result;
+    }
     result.error_message = pcre2_error_text(rc);
     switch (rc)
     {
-        case PCRE2_ERROR_NOMATCH:
-            // 只有这一种负值才是普通的不匹配，其余负值一律不能被吞成 unmatched。
-            result.outcome = RegexOutcome::NoMatch;
-            result.error_message.clear();
-            break;
         case PCRE2_ERROR_CALLOUT:
         case PCRE2_ERROR_MATCHLIMIT:
         case PCRE2_ERROR_DEPTHLIMIT:

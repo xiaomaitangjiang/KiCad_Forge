@@ -200,13 +200,39 @@ public:
     /// grips in WM_NCHITTEST.
     static LRESULT CALLBACK frameless_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     {
+        if (msg == WM_WINDOWPOSCHANGING && IsZoomed(hwnd))
+        {
+            const LRESULT result = original_proc_
+                ? CallWindowProcW(original_proc_, hwnd, msg, wparam, lparam)
+                : DefWindowProcW(hwnd, msg, wparam, lparam);
+            MONITORINFO monitor{};
+            monitor.cbSize = sizeof(monitor);
+            auto& pos = *reinterpret_cast<WINDOWPOS*>(lparam);
+            RECT proposed{};
+            GetWindowRect(hwnd, &proposed);
+            if (!(pos.flags & SWP_NOMOVE))
+                OffsetRect(&proposed, pos.x - proposed.left, pos.y - proposed.top);
+            if (!(pos.flags & SWP_NOSIZE))
+            {
+                proposed.right = proposed.left + pos.cx;
+                proposed.bottom = proposed.top + pos.cy;
+            }
+            if (GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &monitor))
+            {
+                pos.x = monitor.rcWork.left;
+                pos.y = monitor.rcWork.top;
+                pos.cx = monitor.rcWork.right - pos.x;
+                pos.cy = monitor.rcWork.bottom - pos.y;
+            }
+            return result;
+        }
         if (msg == WM_NCCALCSIZE && wparam != 0) return 0;
         if (msg == WM_NCHITTEST)
         {
             const LRESULT hit = original_proc_
                 ? CallWindowProcW(original_proc_, hwnd, msg, wparam, lparam)
                 : DefWindowProcW(hwnd, msg, wparam, lparam);
-            if (hit != HTCLIENT) return hit;
+            if (hit != HTCLIENT || IsZoomed(hwnd)) return hit;
             POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             ScreenToClient(hwnd, &pt);
             RECT rc{};

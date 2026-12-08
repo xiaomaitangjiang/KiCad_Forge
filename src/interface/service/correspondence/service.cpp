@@ -23,12 +23,14 @@ util::Result<std::vector<correspondence::Issue>> CorrespondenceService::check_al
         storage::RelationshipRepository rr(session);
 
         auto loaded_syms = sr.find_all_for_check();
+        if (!loaded_syms) return std::unexpected(loaded_syms.error());
         auto loaded_fps = fr.find_all_for_index();
+        if (!loaded_fps) return std::unexpected(loaded_fps.error());
         // 批量取关联（替代每行点查）
         auto loaded_sym_to_fp = rr.find_all_symbol_links();
+        if (!loaded_sym_to_fp) return std::unexpected(loaded_sym_to_fp.error());
         auto loaded_fp_to_models = rr.find_all_model_links();
-        if (!loaded_syms || !loaded_fps || !loaded_sym_to_fp || !loaded_fp_to_models)
-            return std::vector<correspondence::Issue>{};
+        if (!loaded_fp_to_models) return std::unexpected(loaded_fp_to_models.error());
 
         syms = std::move(*loaded_syms);
         fps = std::move(*loaded_fps);
@@ -57,9 +59,9 @@ CorrespondenceService::suggest_matches() {
         storage::FootprintRepository fr(session);
 
         auto loaded_syms = sr.find_for_matching(MAX_SYMS);
+        if (!loaded_syms) return std::unexpected(loaded_syms.error());
         auto loaded_fps = fr.find_for_matching(MAX_FPS);
-        if (!loaded_syms || !loaded_fps)
-            return std::vector<correspondence::MatchSuggestion>{};
+        if (!loaded_fps) return std::unexpected(loaded_fps.error());
         syms = std::move(*loaded_syms);
         fps = std::move(*loaded_fps);
     }  // 判分是纯 CPU，先放掉 DB 会话

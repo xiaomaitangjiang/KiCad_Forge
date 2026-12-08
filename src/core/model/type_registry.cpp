@@ -1,5 +1,6 @@
 #include "core/model/type_registry.h"
 
+#include <algorithm>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <random>
@@ -15,25 +16,18 @@ namespace kforge::core {
 
 constexpr const char* kBuiltinComponentIds[] = {
     "Resistor", "Capacitor", "Inductor", "Diode", "LED", "Transistor", "MOSFET", "JFET",
-    "VoltageRegulator", "OpAmp", "Comparator", "LogicGate", "Microcontroller", "FPGA",
+    "OpAmp", "Comparator", "LogicGate", "Microcontroller", "FPGA",
     "Memory", "Connector", "Switch", "Fuse", "Crystal", "Oscillator", "Transformer",
     "Relay", "Jumper", "TestPoint", "MountingHole", "FerriteBead", "Varistor",
-    "Thermistor", "Photodiode", "Phototransistor", "TRIAC", "SCR", "Unknown",
+    "Thermistor", "Photodiode", "Phototransistor", "TRIAC", "SCR",
+    "PowerManagement", "Sensor", "Interface", "Isolator", "Driver",
+    "AnalogSwitch", "AnalogIC", "RF", "Filter", "AudioVideo", "Display", "Timer",
+    "Processor", "Motor", "Battery", "PowerSymbol", "Mechanical", "Graphic",
+    "Simulation", "OPTO", "ESD", "PWRMOD", "POT", "ADC", "DAC", "LINREG", "LDO",
+    "BUCK", "BOOST", "BUCKBOOST", "VREF", "Unknown",
 };
 static_assert(std::size(kBuiltinComponentIds) ==
               static_cast<std::size_t>(ComponentType::Unknown) + 1);
-
-constexpr const char* kBuiltinPackageIds[] = {
-    "SMD_0201", "SMD_0402", "SMD_0603", "SMD_0805", "SMD_1206", "SMD_1210", "SMD_1812",
-    "SMD_2010", "SMD_2512", "SOT_23", "SOT_223", "SOT_363", "SOIC_8", "SOIC_14", "SOIC_16",
-    "SOIC_20", "SOIC_24", "SOIC_28", "SSOP", "TSSOP", "MSOP", "QFP_32", "QFP_44", "QFP_64",
-    "QFP_100", "QFP_144", "QFN_16", "QFN_20", "QFN_24", "QFN_32", "QFN_48", "QFN_64", "BGA",
-    "LGA", "PLCC", "THT_Axial", "THT_Radial", "THT_DIP", "DIP_8", "DIP_14", "DIP_16",
-    "DIP_20", "DIP_24", "DIP_28", "DIP_40", "USB_A", "USB_C", "USB_Micro", "USB_Mini",
-    "RJ45", "RJ11", "PinHeader", "PinSocket", "TerminalBlock", "Custom", "Unknown",
-};
-static_assert(std::size(kBuiltinPackageIds) ==
-              static_cast<std::size_t>(PackageType::Unknown) + 1);
 
 const char* builtin_component_id(ComponentType type) {
     auto index = static_cast<std::size_t>(type);
@@ -41,21 +35,8 @@ const char* builtin_component_id(ComponentType type) {
     return kBuiltinComponentIds[index];
 }
 
-const char* builtin_package_id(PackageType type) {
-    auto index = static_cast<std::size_t>(type);
-    if (index >= std::size(kBuiltinPackageIds)) return "Unknown";
-    return kBuiltinPackageIds[index];
-}
-
 bool is_builtin_component_id(std::string_view id) {
     for (const char* candidate : kBuiltinComponentIds) {
-        if (id == candidate) return true;
-    }
-    return false;
-}
-
-bool is_builtin_package_id(std::string_view id) {
-    for (const char* candidate : kBuiltinPackageIds) {
         if (id == candidate) return true;
     }
     return false;
@@ -80,7 +61,6 @@ static const char* DEFAULT_COMPONENT_TYPES = R"JSON({
     {"name":"Transistor","icon":"△","color":"#FF3B30"},
     {"name":"MOSFET","icon":"△","color":"#FF3B30"},
     {"name":"JFET","icon":"△","color":"#FF3B30"},
-    {"name":"VoltageRegulator","icon":"▦","color":"#5856D6"},
     {"name":"OpAmp","icon":"▷","color":"#FF9500"},
     {"name":"Comparator","icon":"≽","color":"#FF9500"},
     {"name":"LogicGate","icon":"⊡","color":"#5856D6"},
@@ -102,70 +82,40 @@ static const char* DEFAULT_COMPONENT_TYPES = R"JSON({
     {"name":"Thermistor","icon":"◎","color":"#FF9500"},
     {"name":"Photodiode","icon":"☀","color":"#FFCC00"},
     {"name":"Phototransistor","icon":"☀","color":"#FFCC00"},
-    {"name":"TRIAC","icon":"△","color":"#FF3B30"},
-    {"name":"SCR","icon":"△","color":"#FF3B30"},
-    {"name":"Unknown","icon":"○","color":"#8E8E93"}
-  ]}
-)JSON";
-
-static const char* DEFAULT_PACKAGE_TYPES = R"JSON({
-  "types": [
-    {"name":"SMD_0201","category":"SMD Chip"},
-    {"name":"SMD_0402","category":"SMD Chip"},
-    {"name":"SMD_0603","category":"SMD Chip"},
-    {"name":"SMD_0805","category":"SMD Chip"},
-    {"name":"SMD_1206","category":"SMD Chip"},
-    {"name":"SMD_1210","category":"SMD Chip"},
-    {"name":"SMD_1812","category":"SMD Chip"},
-    {"name":"SMD_2010","category":"SMD Chip"},
-    {"name":"SMD_2512","category":"SMD Chip"},
-    {"name":"SOT_23","category":"SMD IC"},
-    {"name":"SOT_223","category":"SMD IC"},
-    {"name":"SOT_363","category":"SMD IC"},
-    {"name":"SOIC_8","category":"SMD IC"},
-    {"name":"SOIC_14","category":"SMD IC"},
-    {"name":"SOIC_16","category":"SMD IC"},
-    {"name":"SOIC_20","category":"SMD IC"},
-    {"name":"SOIC_24","category":"SMD IC"},
-    {"name":"SOIC_28","category":"SMD IC"},
-    {"name":"SSOP","category":"SMD IC"},
-    {"name":"TSSOP","category":"SMD IC"},
-    {"name":"MSOP","category":"SMD IC"},
-    {"name":"QFP_32","category":"SMD IC"},
-    {"name":"QFP_44","category":"SMD IC"},
-    {"name":"QFP_64","category":"SMD IC"},
-    {"name":"QFP_100","category":"SMD IC"},
-    {"name":"QFP_144","category":"SMD IC"},
-    {"name":"QFN_16","category":"SMD IC"},
-    {"name":"QFN_20","category":"SMD IC"},
-    {"name":"QFN_24","category":"SMD IC"},
-    {"name":"QFN_32","category":"SMD IC"},
-    {"name":"QFN_48","category":"SMD IC"},
-    {"name":"QFN_64","category":"SMD IC"},
-    {"name":"BGA","category":"SMD IC"},
-    {"name":"LGA","category":"SMD IC"},
-    {"name":"PLCC","category":"SMD IC"},
-    {"name":"THT_Axial","category":"Through-hole"},
-    {"name":"THT_Radial","category":"Through-hole"},
-    {"name":"THT_DIP","category":"Through-hole"},
-    {"name":"DIP_8","category":"Through-hole"},
-    {"name":"DIP_14","category":"Through-hole"},
-    {"name":"DIP_16","category":"Through-hole"},
-    {"name":"DIP_20","category":"Through-hole"},
-    {"name":"DIP_24","category":"Through-hole"},
-    {"name":"DIP_28","category":"Through-hole"},
-    {"name":"DIP_40","category":"Through-hole"},
-    {"name":"USB_A","category":"Connector"},
-    {"name":"USB_C","category":"Connector"},
-    {"name":"USB_Micro","category":"Connector"},
-    {"name":"USB_Mini","category":"Connector"},
-    {"name":"RJ45","category":"Connector"},
-    {"name":"RJ11","category":"Connector"},
-    {"name":"PinHeader","category":"Connector"},
-    {"name":"PinSocket","category":"Connector"},
-    {"name":"TerminalBlock","category":"Connector"},
-    {"name":"Custom","category":"Other"},
-    {"name":"Unknown","category":"Other"}
+    {"id":"TRIAC","name":"TRIAC","icon":"△","color":"#FF3B30"},
+    {"id":"SCR","name":"SCR","icon":"△","color":"#FF3B30"},
+    {"id":"PowerManagement","name":"PowerManagement","icon":"⚡","color":"#5856D6"},
+    {"id":"Sensor","name":"Sensor","icon":"◎","color":"#30B0C7"},
+    {"id":"Interface","name":"Interface","icon":"⇄","color":"#5856D6"},
+    {"id":"Isolator","name":"Isolator","icon":"⫼","color":"#AF52DE"},
+    {"id":"Driver","name":"Driver","icon":"▶","color":"#FF9500"},
+    {"id":"AnalogSwitch","name":"AnalogSwitch","icon":"⏣","color":"#5856D6"},
+    {"id":"AnalogIC","name":"AnalogIC","icon":"∿","color":"#FF9500"},
+    {"id":"RF","name":"RF","icon":"◈","color":"#AF52DE"},
+    {"id":"Filter","name":"Filter","icon":"≋","color":"#34C759"},
+    {"id":"AudioVideo","name":"AudioVideo","icon":"♫","color":"#FF2D55"},
+    {"id":"Display","name":"Display","icon":"▤","color":"#FFCC00"},
+    {"id":"Timer","name":"Timer","icon":"◷","color":"#AF52DE"},
+    {"id":"Processor","name":"Processor","icon":"⬢","color":"#007AFF"},
+    {"id":"Motor","name":"Motor","icon":"⚙","color":"#8E8E93"},
+    {"id":"Battery","name":"Battery","icon":"▮","color":"#34C759"},
+    {"id":"PowerSymbol","name":"PowerSymbol","icon":"⏚","color":"#FF3B30"},
+    {"id":"Mechanical","name":"Mechanical","icon":"⬚","color":"#8E8E93"},
+    {"id":"Graphic","name":"Graphic","icon":"✦","color":"#8E8E93"},
+    {"id":"Simulation","name":"Simulation","icon":"∑","color":"#30B0C7"},
+    {"id":"OPTO","name":"OPTO","icon":"⫼","color":"#AF52DE"},
+    {"id":"ESD","name":"ESD","icon":"⚡","color":"#FF9500"},
+    {"id":"PWRMOD","name":"PWRMOD","icon":"▦","color":"#5856D6"},
+    {"id":"POT","name":"POT","icon":"◉","color":"#34C759"},
+    {"id":"ADC","name":"ADC","icon":"⇢","color":"#007AFF"},
+    {"id":"DAC","name":"DAC","icon":"⇠","color":"#007AFF"},
+    {"id":"LINREG","name":"LINREG","icon":"↔","color":"#5856D6"},
+    {"id":"LDO","name":"LDO","icon":"↓","color":"#5856D6"},
+    {"id":"BUCK","name":"BUCK","icon":"↓","color":"#5856D6"},
+    {"id":"BOOST","name":"BOOST","icon":"↑","color":"#5856D6"},
+    {"id":"BUCKBOOST","name":"BUCKBOOST","icon":"↕","color":"#5856D6"},
+    {"id":"VREF","name":"VREF","icon":"◇","color":"#5856D6"},
+    {"id":"Unknown","name":"Unknown","icon":"○","color":"#8E8E93"}
   ]}
 )JSON";
 
@@ -311,7 +261,6 @@ util::Result<void> apply_patch(TypeStore& store, std::string_view id, const Type
         if (auto valid = validate_color(*patch.color); !valid) return valid;
         updated.color = *patch.color;
     }
-    if (patch.category) updated.category = *patch.category;
 
     // 只在真的改名时查重：历史文件里可能本来就有重名条目，
     // 那种文件改图标不该被名字校验挡住
@@ -329,9 +278,9 @@ util::Result<void> apply_patch(TypeStore& store, std::string_view id, const Type
     return {};
 }
 
-util::Result<void> remove_entry(TypeStore& store, std::string_view id, bool package)
+util::Result<void> remove_entry(TypeStore& store, std::string_view id)
 {
-    bool builtin = package ? is_builtin_package_id(id) : is_builtin_component_id(id);
+    bool builtin = is_builtin_component_id(id);
     if (builtin)
         return std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(
             "Built-in types cannot be deleted"));
@@ -344,8 +293,8 @@ util::Result<void> remove_entry(TypeStore& store, std::string_view id, bool pack
     return {};
 }
 
-/// 与旧 save_types 完全相同的 JSON 形状：id/name 必写，空 icon/color/category 省略
-util::Result<void> serialize_types(const std::vector<TypeEntry>& entries, bool package,
+/// 与旧 save_types 完全相同的 JSON 形状：id/name 必写，空 icon/color 省略
+util::Result<void> serialize_types(const std::vector<TypeEntry>& entries,
                                    std::string& out)
 {
     nlohmann::json array = nlohmann::json::array();
@@ -356,7 +305,6 @@ util::Result<void> serialize_types(const std::vector<TypeEntry>& entries, bool p
         item["name"] = entry.name;
         if (!entry.icon.empty()) item["icon"] = entry.icon;
         if (!entry.color.empty()) item["color"] = entry.color;
-        if (package && !entry.category.empty()) item["category"] = entry.category;
         array.push_back(std::move(item));
     }
     nlohmann::json root;
@@ -367,7 +315,7 @@ util::Result<void> serialize_types(const std::vector<TypeEntry>& entries, bool p
 
 /// 序列化 + 原子替换。任何异常都变成带路径的 IoError，绝不半写。
 util::Result<void> persist_types(const std::string& path, const std::vector<TypeEntry>& entries,
-                                 bool package, const char* kind)
+                                 const char* kind)
 {
     if (path.empty())
         return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
@@ -375,7 +323,7 @@ util::Result<void> persist_types(const std::string& path, const std::vector<Type
     try
     {
         std::string text;
-        if (auto encoded = serialize_types(entries, package, text); !encoded)
+        if (auto encoded = serialize_types(entries, text); !encoded)
             return encoded;
         util::replace_file(path, text);
     }
@@ -456,9 +404,50 @@ util::Result<void> TypeRegistry::build() {
 
     if (!r.load_component_types(resolve("component_types.json")))
         kforge::util::log_warn{}("component_types.json not found — using built-in defaults");
-    if (!r.load_package_types(resolve("package_types.json")))
-        kforge::util::log_warn{}("package_types.json not found — using built-in defaults");
+    else
+        r.ensure_builtin_component_types();
     return {};
+}
+
+bool TypeRegistry::ensure_builtin_component_types() {
+    std::vector<TypeEntry> defaults;
+    std::string error;
+    if (!parse_types(DEFAULT_COMPONENT_TYPES, defaults, error))
+        return false;
+
+    std::lock_guard lock(mutex_);
+    std::vector<TypeEntry> missing;
+    for (const auto& entry : defaults) {
+        if (!comp_id_map_.contains(entry.id))
+            missing.push_back(entry);
+    }
+    TypeStore candidate{component_types_, comp_id_map_, comp_name_map_};
+    const auto is_retired_type = [](std::string_view id) {
+        return id == "DataConverter" || id == "VoltageRegulator";
+    };
+    const auto previous_size = candidate.entries.size();
+    std::erase_if(candidate.entries, [&](const TypeEntry& entry) {
+        return is_retired_type(entry.id);
+    });
+    const bool changed = !missing.empty() || candidate.entries.size() != previous_size;
+
+    if (!changed)
+        return false;
+
+    const std::string unknown_id = builtin_component_id(ComponentType::Unknown);
+    auto insert_pos = std::find_if(candidate.entries.begin(), candidate.entries.end(),
+                                   [&](const TypeEntry& e) { return e.id == unknown_id; });
+    candidate.entries.insert(insert_pos, missing.begin(), missing.end());
+    candidate.reindex();
+
+    if (!comp_json_path_.empty()) {
+        if (auto saved = persist_types(comp_json_path_, candidate.entries, "component"); !saved) {
+            kforge::util::log_warn{}("Cannot persist upgraded built-in component types to {}: {}",
+                                     comp_json_path_, saved.error().format_message());
+        }
+    }
+    publish(component_types_, comp_id_map_, comp_name_map_, candidate);
+    return true;
 }
 
 TypeRegistry::TypeRegistry() {
@@ -467,12 +456,11 @@ TypeRegistry::TypeRegistry() {
 
 void TypeRegistry::init_defaults() {
     load_component_types_json(DEFAULT_COMPONENT_TYPES);
-    load_package_types_json(DEFAULT_PACKAGE_TYPES);
 }
 
 // --------------- json loading ---------------
 
-bool TypeRegistry::parse_types(const std::string& json, bool package,
+bool TypeRegistry::parse_types(const std::string& json,
                                std::vector<TypeEntry>& out, std::string& error)
 {
     nlohmann::json parsed;
@@ -503,7 +491,6 @@ bool TypeRegistry::parse_types(const std::string& json, bool package,
             entry.id = item.value("id", entry.name);
             entry.icon = item.value("icon", "");
             entry.color = item.value("color", "");
-            entry.category = item.value("category", "");
         } catch (const std::exception& e) {
             error = std::string("invalid field type: ") + e.what();
             return false;
@@ -524,59 +511,34 @@ bool TypeRegistry::parse_types(const std::string& json, bool package,
         return false;
     }
 
-    // 内置类型不能改名成别的 ID，也不能被自定义 ID 顶掉：
-    // 保留 ID 只要出现就必须对应内置集合里的那个值
-    for (const auto& entry : candidate) {
-        bool builtin = package ? is_builtin_package_id(entry.id) : is_builtin_component_id(entry.id);
-        if (entry.id.starts_with("custom:") || builtin)
-            continue;
-        // 非 custom: 前缀的未知 ID 允许（历史数据可能就是这样），但记录一次
-    }
-
     out = std::move(candidate);
     return true;
 }
 
-bool TypeRegistry::install_types(const std::string& json, bool package,
+bool TypeRegistry::install_types(const std::string& json,
                                  const std::string& source_path) {
     std::vector<TypeEntry> candidate;
     std::string error;
-    if (!parse_types(json, package, candidate, error)) {
-        kforge::util::log_error{}("{} types rejected ({}), keeping current snapshot: {}",
-                                  package ? "package" : "component",
+    if (!parse_types(json, candidate, error)) {
+        kforge::util::log_error{}("component types rejected ({}), keeping current snapshot: {}",
                                   error.empty() ? "invalid" : error,
                                   error.empty() ? json.substr(0, 80) : "");
         return false;
     }
     std::lock_guard lock(mutex_);
-    if (package) {
-        package_types_ = std::move(candidate);
-        pkg_id_map_.clear();
-        pkg_name_map_.clear();
-        for (std::size_t i = 0; i < package_types_.size(); ++i) {
-            pkg_id_map_[package_types_[i].id] = static_cast<int>(i);
-            pkg_name_map_[package_types_[i].name] = static_cast<int>(i);
-        }
-        if (!source_path.empty()) pkg_json_path_ = source_path;
-    } else {
-        component_types_ = std::move(candidate);
-        comp_id_map_.clear();
-        comp_name_map_.clear();
-        for (std::size_t i = 0; i < component_types_.size(); ++i) {
-            comp_id_map_[component_types_[i].id] = static_cast<int>(i);
-            comp_name_map_[component_types_[i].name] = static_cast<int>(i);
-        }
-        if (!source_path.empty()) comp_json_path_ = source_path;
+    component_types_ = std::move(candidate);
+    comp_id_map_.clear();
+    comp_name_map_.clear();
+    for (std::size_t i = 0; i < component_types_.size(); ++i) {
+        comp_id_map_[component_types_[i].id] = static_cast<int>(i);
+        comp_name_map_[component_types_[i].name] = static_cast<int>(i);
     }
+    if (!source_path.empty()) comp_json_path_ = source_path;
     return true;
 }
 
 void TypeRegistry::load_component_types_json(const std::string& json) {
-    install_types(json, false, {});
-}
-
-void TypeRegistry::load_package_types_json(const std::string& json) {
-    install_types(json, true, {});
+    install_types(json, {});
 }
 
 bool TypeRegistry::load_component_types(const std::string& json_path) {
@@ -593,20 +555,7 @@ bool TypeRegistry::load_component_types(const std::string& json_path) {
         return false;
     }
     // 坏内容返回 false 且不重绑路径：否则下一次保存会把用户原本的文件覆盖掉
-    return install_types(content, false, json_path);
-}
-
-bool TypeRegistry::load_package_types(const std::string& json_path) {
-    std::string content;
-    const auto read = read_type_file(json_path, content);
-    if (read != TypeFileRead::Ok) {
-        if (read == TypeFileRead::Missing) {
-            std::lock_guard lock(mutex_);
-            pkg_json_path_ = json_path;
-        }
-        return false;
-    }
-    return install_types(content, true, json_path);
+    return install_types(content, json_path);
 }
 
 // --------------- accessors（一律返回值副本） ---------------
@@ -614,11 +563,6 @@ bool TypeRegistry::load_package_types(const std::string& json_path) {
 std::vector<TypeEntry> TypeRegistry::component_types() const {
     std::lock_guard lock(mutex_);
     return component_types_;
-}
-
-std::vector<TypeEntry> TypeRegistry::package_types() const {
-    std::lock_guard lock(mutex_);
-    return package_types_;
 }
 
 std::optional<TypeEntry> TypeRegistry::find_component(std::string_view id) const {
@@ -645,32 +589,6 @@ std::optional<TypeEntry> TypeRegistry::component_by_name(std::string_view name) 
     auto it = comp_name_map_.find(std::string(name));
     if (it == comp_name_map_.end()) return std::nullopt;
     return component_types_[it->second];
-}
-
-std::optional<TypeEntry> TypeRegistry::find_package(std::string_view id) const {
-    std::lock_guard lock(mutex_);
-    auto it = pkg_id_map_.find(std::string(id));
-    if (it == pkg_id_map_.end()) return std::nullopt;
-    return package_types_[it->second];
-}
-
-std::string TypeRegistry::package_name(std::string_view id) const {
-    std::lock_guard lock(mutex_);
-    auto it = pkg_id_map_.find(std::string(id));
-    if (it == pkg_id_map_.end()) return {};
-    return package_types_[it->second].name;
-}
-
-std::string TypeRegistry::package_display(std::string_view id) const {
-    auto name = package_name(id);
-    return name.empty() ? std::string(id) : name;
-}
-
-std::optional<TypeEntry> TypeRegistry::package_by_name(std::string_view name) const {
-    std::lock_guard lock(mutex_);
-    auto it = pkg_name_map_.find(std::string(name));
-    if (it == pkg_name_map_.end()) return std::nullopt;
-    return package_types_[it->second];
 }
 
 // --------------- mutation ---------------
@@ -719,58 +637,9 @@ bool TypeRegistry::remove_component_type(std::string_view id) {
         return false;  // 内置类型不允许删除
     std::lock_guard lock(mutex_);
     TypeStore candidate{component_types_, comp_id_map_, comp_name_map_};
-    auto removed = remove_entry(candidate, id, false);
+    auto removed = remove_entry(candidate, id);
     if (!removed) return false;
     publish(component_types_, comp_id_map_, comp_name_map_, candidate);
-    return true;
-}
-
-util::Result<std::string> TypeRegistry::add_package_type(const TypeEntry& entry) {
-    TypeEntry value = entry;
-    if (value.name.empty())
-        return std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(
-            "Type name must not be empty"));
-
-    std::lock_guard lock(mutex_);
-    // 同 add_component_type：ID 生成与索引发布同锁，锁外生成会与持久化路径抢 RNG
-    if (value.id.empty()) value.id = make_custom_id();
-    TypeStore candidate{package_types_, pkg_id_map_, pkg_name_map_};
-    auto added = add_entry(candidate, value);
-    if (!added) return added;
-    publish(package_types_, pkg_id_map_, pkg_name_map_, candidate);
-    return *added;
-}
-
-util::Result<void> TypeRegistry::update_package_type(std::string_view id,
-                                                     const TypeEntry& fields) {
-    std::lock_guard lock(mutex_);
-    auto it = pkg_id_map_.find(std::string(id));
-    if (it == pkg_id_map_.end())
-        return std::unexpected(util::Error::make<util::Error::Kind::NotFound>(
-            "Type not found: " + std::string(id)));
-    auto& entry = package_types_[it->second];
-    if (!fields.name.empty() && fields.name != entry.name) {
-        auto clash = pkg_name_map_.find(fields.name);
-        if (clash != pkg_name_map_.end() && clash->second != it->second)
-            return std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(
-                "Type name already exists: " + fields.name));
-        pkg_name_map_.erase(entry.name);
-        entry.name = fields.name;
-        pkg_name_map_[entry.name] = it->second;
-    }
-    if (!fields.category.empty())
-        entry.category = fields.category;
-    return {};
-}
-
-bool TypeRegistry::remove_package_type(std::string_view id) {
-    if (is_builtin_package_id(id))
-        return false;
-    std::lock_guard lock(mutex_);
-    TypeStore candidate{package_types_, pkg_id_map_, pkg_name_map_};
-    auto removed = remove_entry(candidate, id, true);
-    if (!removed) return false;
-    publish(package_types_, pkg_id_map_, pkg_name_map_, candidate);
     return true;
 }
 
@@ -789,7 +658,7 @@ util::Result<std::string> TypeRegistry::add_component_type_persistent(const Type
     TypeStore candidate{component_types_, comp_id_map_, comp_name_map_};
     auto added = add_entry(candidate, value);
     if (!added) return added;
-    if (auto saved = persist_types(comp_json_path_, candidate.entries, false, "component"); !saved)
+    if (auto saved = persist_types(comp_json_path_, candidate.entries, "component"); !saved)
         return std::unexpected(saved.error());
     publish(component_types_, comp_id_map_, comp_name_map_, candidate);
     return *added;
@@ -800,7 +669,7 @@ util::Result<void> TypeRegistry::update_component_type_persistent(std::string_vi
     std::lock_guard lock(mutex_);
     TypeStore candidate{component_types_, comp_id_map_, comp_name_map_};
     if (auto patched = apply_patch(candidate, id, patch); !patched) return patched;
-    if (auto saved = persist_types(comp_json_path_, candidate.entries, false, "component"); !saved)
+    if (auto saved = persist_types(comp_json_path_, candidate.entries, "component"); !saved)
         return std::unexpected(saved.error());
     publish(component_types_, comp_id_map_, comp_name_map_, candidate);
     return {};
@@ -809,48 +678,10 @@ util::Result<void> TypeRegistry::update_component_type_persistent(std::string_vi
 util::Result<void> TypeRegistry::remove_component_type_persistent(std::string_view id) {
     std::lock_guard lock(mutex_);
     TypeStore candidate{component_types_, comp_id_map_, comp_name_map_};
-    if (auto removed = remove_entry(candidate, id, false); !removed) return removed;
-    if (auto saved = persist_types(comp_json_path_, candidate.entries, false, "component"); !saved)
+    if (auto removed = remove_entry(candidate, id); !removed) return removed;
+    if (auto saved = persist_types(comp_json_path_, candidate.entries, "component"); !saved)
         return std::unexpected(saved.error());
     publish(component_types_, comp_id_map_, comp_name_map_, candidate);
-    return {};
-}
-
-util::Result<std::string> TypeRegistry::add_package_type_persistent(const TypeEntry& entry) {
-    TypeEntry value = entry;
-    if (value.name.empty())
-        return std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(
-            "Type name must not be empty"));
-
-    std::lock_guard lock(mutex_);
-    if (value.id.empty()) value.id = make_custom_id();
-    TypeStore candidate{package_types_, pkg_id_map_, pkg_name_map_};
-    auto added = add_entry(candidate, value);
-    if (!added) return added;
-    if (auto saved = persist_types(pkg_json_path_, candidate.entries, true, "package"); !saved)
-        return std::unexpected(saved.error());
-    publish(package_types_, pkg_id_map_, pkg_name_map_, candidate);
-    return *added;
-}
-
-util::Result<void> TypeRegistry::update_package_type_persistent(std::string_view id,
-                                                               const TypePatch& patch) {
-    std::lock_guard lock(mutex_);
-    TypeStore candidate{package_types_, pkg_id_map_, pkg_name_map_};
-    if (auto patched = apply_patch(candidate, id, patch); !patched) return patched;
-    if (auto saved = persist_types(pkg_json_path_, candidate.entries, true, "package"); !saved)
-        return std::unexpected(saved.error());
-    publish(package_types_, pkg_id_map_, pkg_name_map_, candidate);
-    return {};
-}
-
-util::Result<void> TypeRegistry::remove_package_type_persistent(std::string_view id) {
-    std::lock_guard lock(mutex_);
-    TypeStore candidate{package_types_, pkg_id_map_, pkg_name_map_};
-    if (auto removed = remove_entry(candidate, id, true); !removed) return removed;
-    if (auto saved = persist_types(pkg_json_path_, candidate.entries, true, "package"); !saved)
-        return std::unexpected(saved.error());
-    publish(package_types_, pkg_id_map_, pkg_name_map_, candidate);
     return {};
 }
 
@@ -861,19 +692,9 @@ std::string TypeRegistry::component_types_path() const {
     return comp_json_path_;
 }
 
-std::string TypeRegistry::package_types_path() const {
-    std::lock_guard lock(mutex_);
-    return pkg_json_path_;
-}
-
 void TypeRegistry::bind_component_types_path(const std::string& path) {
     std::lock_guard lock(mutex_);
     comp_json_path_ = path;
-}
-
-void TypeRegistry::bind_package_types_path(const std::string& path) {
-    std::lock_guard lock(mutex_);
-    pkg_json_path_ = path;
 }
 
 // --------------- persistence ---------------
@@ -882,12 +703,7 @@ void TypeRegistry::bind_package_types_path(const std::string& path) {
 // 而且固定 .tmp 路径在这种情况下必然撞名。持久化变更请用 *_persistent。
 bool TypeRegistry::save_component_types() {
     std::lock_guard lock(mutex_);
-    return persist_types(comp_json_path_, component_types_, false, "component").has_value();
-}
-
-bool TypeRegistry::save_package_types() {
-    std::lock_guard lock(mutex_);
-    return persist_types(pkg_json_path_, package_types_, true, "package").has_value();
+    return persist_types(comp_json_path_, component_types_, "component").has_value();
 }
 
 }  // namespace kforge::core

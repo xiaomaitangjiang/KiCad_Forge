@@ -2,7 +2,7 @@
 // re-run preflight and never mint a second operation id.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { COMMIT_PHASES, createCommitSession, isUncertainCommitError } from '../../src/editing/paste-commit.js'
+import { COMMIT_PHASES, createCommitSession, isUncertainCommitError } from '../../src/editing/paste-commit.ts'
 
 function request(operationId = 'op-1') {
   return {

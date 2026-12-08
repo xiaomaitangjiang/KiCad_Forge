@@ -1,12 +1,317 @@
 #include <doctest/doctest.h>
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <future>
+#include <nlohmann/json.hpp>
 
+#include "classifier/type_matching.h"
 #include "core/db/database.h"
 #include "core/io/parser/footprint_parser.h"
 #include "core/repo/repositories.h"
+#include "interface/api/symbol_page.h"
+#include "interface/api/status_counts.h"
 #include "interface/service/correspondence/service.h"
+#include "interface/service/classification/duplicates.h"
 #include "../support/test_environment.h"
 
 using namespace kforge;
+
+TEST_CASE("Import repositories use migrated tables and read only identity fields on reimport")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "identities.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    REQUIRE(db.execute("INSERT INTO libraries(id,name,file_path,component_library_id) "
+                       "VALUES('user-lib','User','',NULL)").has_value());
+    int denied = 0;
+    auto session = db.session();
+    storage::SymbolRepository symbols(session);
+    core::Symbol symbol;
+    symbol.set_name("Part");
+    REQUIRE(symbols.insert(symbol).has_value());  // Fresh database, default library.
+    sqlite3_set_authorizer(session.handle(), [](void* denied_count, int action, const char* table,
+                                                const char* column, const char*, const char*) {
+        const std::string_view name = table ? table : "";
+        if (action == SQLITE_CREATE_TABLE || (action == SQLITE_INSERT && name == "libraries")
+            || (action == SQLITE_READ && name == "symbols" && column && std::string_view(column) == "properties_json")) {
+            ++*static_cast<int*>(denied_count);
+            return SQLITE_DENY;
+        }
+        return SQLITE_OK;
+    }, &denied);
+    symbol.set_library_id("user-lib");
+    symbol.set_id("original");
+    symbol.set_Kicad_Forge_ID("kf");
+    symbol.set_Pre_Kicad_Forge_ID("previous");
+    symbol.component_type_id = "legacy:unknown";
+    symbol.package_type_id = "package:unknown";
+    REQUIRE(symbols.insert(symbol).has_value());
+    auto rows = symbols.import_identities_by_name("user-lib");
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    const auto& row = rows->at("Part");
+    CHECK(row.id == "original");
+    CHECK(row.component_type_id == symbol.component_type_id);
+    CHECK(row.package_type_id == symbol.package_type_id);
+    CHECK(row.kf_id == "kf");
+    CHECK(row.pre_kf_id == "previous");
+    storage::ImportedFilesRepository snapshots(session);
+    REQUIRE(snapshots.upsert("source", 42).has_value());
+    auto single = snapshots.find_mtime("source");
+    REQUIRE(single.has_value());
+    CHECK(*single == 42);
+    auto all = snapshots.all();
+    REQUIRE(all.has_value());
+    CHECK(all->at("source") == 42);
+    sqlite3_set_authorizer(session.handle(), nullptr, nullptr);
+    CHECK(denied == 0);
+}
+
+TEST_CASE("SDKQUERY type facets merge NULL and empty before ordering counts")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "facet-types.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    REQUIRE(db.execute("INSERT INTO libraries(id,name,file_path,component_library_id) "
+                       "VALUES('facet-library','Facets','',NULL)").has_value());
+    REQUIRE(db.execute(
+        "WITH fixture(id,t) AS (VALUES('1',NULL),('2',''),('3','B'),('4','B'),('5','A')) "
+        "INSERT INTO symbols(id,library_id,name,lib_id,component_type) "
+        "SELECT id,'facet-library',id,id,t FROM fixture").has_value());
+    auto session = db.session();
+    auto counts = storage::SymbolRepository(session).count_summary_types({});
+    REQUIRE(counts.has_value());
+    const std::vector<std::pair<std::string, int64_t>> expected{{"", 2}, {"B", 2}, {"A", 1}};
+    CHECK(*counts == expected);
+}
+
+TEST_CASE("SDKQUERY pages order ties by UUID and separate the two facet scopes")
+{
+    using nlohmann::json;
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "paging.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository::ComponentLibrary package;
+        package.id = "package-a";
+        package.name = "Package A";
+        package.locked = true;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(package).has_value());
+        storage::LibraryRepository libraries(session);
+        core::LibraryMeta a, b;
+        a.id = "library-a";
+        a.name = "A";
+        a.component_library_id = package.id;
+        b.id = "library-b";
+        b.name = "A";
+        REQUIRE(libraries.insert(a).has_value());
+        REQUIRE(libraries.insert(b).has_value());
+        storage::SymbolRepository symbols(session);
+        for (const auto* id : {"first", "other"})
+        {
+            core::Symbol symbol;
+            const bool other = id == std::string_view("other");
+            symbol.set_id(id);
+            symbol.set_name(other ? "Other" : "Same");
+            symbol.set_mpn("needle");
+            symbol.set_library_id(other ? b.id : a.id);
+            symbol.component_type_id = other ? "Resistor" : "legacy:unknown";
+            REQUIRE(symbols.insert(symbol).has_value());
+        }
+        // Legacy storage allows ties across sublibraries, not inside one physical library.
+        core::LibraryMeta sibling = a;
+        sibling.id = "library-c";
+        sibling.name = "C";
+        REQUIRE(libraries.insert(sibling).has_value());
+        core::Symbol tie;
+        tie.set_id("tie");
+        tie.set_name("Same");
+        tie.set_mpn("needle");
+        tie.set_library_id(sibling.id);
+        tie.component_type_id = "legacy:unknown";
+        REQUIRE(symbols.insert(tie).has_value());
+    }
+
+    api::SymbolPageReader pages(db);
+    api::SymbolPageRequest query;
+    query.filter = {.keyword = "needle", .component_library_id = "package-a", .type_id = "legacy:unknown"};
+    query.limit = 1;
+    query.include_facets = true;
+    auto first = pages.read(query);
+    REQUIRE(first.has_value());
+    REQUIRE(first->at("items").size() == 1);
+    CHECK(first->at("items")[0]["id"] == "first");
+    CHECK(first->at("items")[0]["locked"] == true);
+    CHECK(first->at("total") == 2);
+    CHECK(first->at("facets") == json{{"workspace_total", 2},
+        {"type_counts", json::array({{{"type_id", "legacy:unknown"}, {"count", 2}},
+                                       {{"type_id", "Resistor"}, {"count", 1}}})},
+        {"workspace_type_counts", json::array({{{"type_id", "legacy:unknown"}, {"count", 2}}})}});
+
+    query.filter.library_id = "library-a";
+    auto scoped = pages.read(query);
+    REQUIRE(scoped.has_value());
+    CHECK(scoped->at("facets").at("workspace_type_counts") ==
+        json::array({{{"type_id", "legacy:unknown"}, {"count", 1}}}));
+    query.filter.library_id.clear();
+
+    query.ids_only = true;
+    query.locate_id = "tie";
+    auto located = pages.read(query);
+    REQUIRE(located.has_value());
+    CHECK(located->at("ids") == json::array({"tie"}));
+    CHECK(located->at("offset") == 1);
+    CHECK(located->at("located_index") == 1);
+    CHECK_FALSE(located->contains("items"));
+    query.filter.library_id = "library-a";
+    query.offset = 99;
+    auto absent = pages.read(query);
+    REQUIRE(absent.has_value());
+    CHECK(absent->at("located_index").is_null());
+    CHECK(absent->at("ids").empty());
+    CHECK(absent->at("total") == 1);
+
+    auto verified = pages.verify({query.filter, {"tie", "other", "first"}, "first"});
+    REQUIRE(verified.has_value());
+    CHECK(verified->at("matched_ids") == json::array({"first"}));
+    CHECK(verified->at("anchor_index") == 0);
+    CHECK(verified->at("data_revision") == absent->at("data_revision"));
+}
+
+TEST_CASE("SDKQUERY external file changes can change issue membership without changing total or revision")
+{
+    using nlohmann::json;
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "issues.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    const auto a_file = temp.path() / "A.kicad_mod";
+    const auto b_file = temp.path() / "B.kicad_mod";
+    const auto model_a = temp.path() / "A.step";
+    const auto model_b = temp.path() / "B.step";
+    std::ofstream(a_file) << "(footprint A)";
+    std::ofstream(b_file) << "(footprint B)";
+    std::ofstream(model_a) << "STEP";
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        core::LibraryMeta lib;
+        lib.id = "library";
+        REQUIRE(storage::LibraryRepository(session).insert(lib).has_value());
+        storage::RelationshipRepository relationships(session);
+        for (const auto* name : {"A", "B"})
+        {
+            core::Symbol sym;
+            sym.set_id(name);
+            sym.set_name(name);
+            sym.set_library_id(lib.id);
+            sym.set_footprint(std::string("Pkg:") + name);
+            REQUIRE(storage::SymbolRepository(session).insert(sym).has_value());
+            core::Footprint fp;
+            fp.set_name(name);
+            fp.set_footprint_lib_name("Pkg");
+            fp.set_library_path((temp.path() / (std::string(name) + ".kicad_mod")).string());
+            auto saved = storage::FootprintRepository(session).insert(fp);
+            REQUIRE(saved.has_value());
+            REQUIRE(relationships.link_symbol_to_footprint(name, saved->id(), "explicit", 1.0).has_value());
+            core::Model3D model;
+            model.set_file_path(name == std::string_view("A") ? model_a : model_b);
+            auto saved_model = storage::Model3DRepository(session).insert(model);
+            REQUIRE(saved_model.has_value());
+            REQUIRE(relationships.link_footprint_to_model(saved->id(), saved_model->id()).has_value());
+        }
+        REQUIRE(session.commit().has_value());
+    }
+    api::SymbolPageReader pages(db);
+    const api::SymbolPageRequest query{.issue_only = true, .ids_only = true};
+    auto before = pages.read(query);
+    REQUIRE(before.has_value());
+    CHECK(before->at("ids") == json::array({"B"}));
+
+    REQUIRE(std::filesystem::remove(a_file));
+    std::ofstream(model_b) << "STEP";
+    auto missing_a = pages.read(query);
+    REQUIRE(missing_a.has_value());
+    CHECK(missing_a->at("ids") == json::array({"A"}));
+    CHECK(missing_a->at("data_revision") == before->at("data_revision"));
+    CHECK(missing_a->at("total") == before->at("total"));
+    CHECK(missing_a->at("result_signature") != before->at("result_signature"));
+    auto verified = pages.verify({{}, {"A", "B"}, "B", true});
+    REQUIRE(verified.has_value());
+    CHECK(verified->at("matched_ids") == json::array({"A"}));
+    CHECK(verified->at("anchor_index").is_null());
+    CHECK(verified->at("result_signature") == missing_a->at("result_signature"));
+}
+
+TEST_CASE("SDKQUERY publishes only committed changes before a queued reader can see them")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "revision.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    api::SymbolPageReader pages(db);
+    std::future<util::Result<nlohmann::json>> first_read;
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        core::LibraryMeta library;
+        library.id = "revision-library";
+        REQUIRE(storage::LibraryRepository(session).insert(library).has_value());
+        core::Symbol symbol;
+        symbol.set_id("revision-symbol");
+        symbol.set_name("Revision");
+        symbol.set_library_id(library.id);
+        REQUIRE(storage::SymbolRepository(session).insert(symbol).has_value());
+        first_read = std::async(std::launch::async, [&] { return pages.read({}); });
+        CHECK(db.data_version() == 0);
+        REQUIRE(session.commit().has_value());
+        CHECK(db.data_version() == 1);
+    }
+    auto committed = first_read.get();
+    REQUIRE(committed.has_value());
+    CHECK(committed->at("data_revision") == 1);
+    CHECK(committed->at("total") == 1);
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name=name", nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(session.commit().has_value());
+        REQUIRE(session.begin().has_value());
+        REQUIRE(storage::SymbolRepository(session).remove("revision-symbol").has_value());
+        REQUIRE(session.rollback().has_value());
+    }
+    auto after = pages.read({});
+    REQUIRE(after.has_value());
+    CHECK(after->at("data_revision") == 1);
+    CHECK(after->at("total") == 1);
+
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name='Changed'", nullptr, nullptr, nullptr)
+                == SQLITE_OK);
+        REQUIRE(session.commit().has_value());
+        CHECK(db.data_version() == 2);
+
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "PRAGMA defer_foreign_keys = ON", nullptr, nullptr, nullptr)
+                == SQLITE_OK);
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET library_id='missing-library'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK_FALSE(session.commit().has_value());
+        CHECK(db.data_version() == 2);
+    }
+    auto after_failed_commit = pages.read({});
+    REQUIRE(after_failed_commit.has_value());
+    CHECK(after_failed_commit->at("data_revision") == 2);
+    CHECK(after_failed_commit->at("items")[0]["library_id"] == "revision-library");
+    CHECK(after_failed_commit->at("items")[0]["name"] == "Changed");
+}
 
 TEST_CASE("SDKQUERY search combines text and library filters before returning rows")
 {
@@ -203,4 +508,190 @@ TEST_CASE("SDKQUERY footprint parser keeps positional pad fields")
     CHECK(second.type == "thru_hole");
     CHECK(second.shape == "circle");
     CHECK(second.drill == doctest::Approx(0.6));
+}
+
+
+TEST_CASE("Status count snapshots distinguish failure, zero, and revision changes")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "status.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    api::StatusCountsCache cache;
+    using namespace std::chrono_literals;
+    const auto first = cache.read(db);
+    REQUIRE(first.has_value());
+    REQUIRE(*first);
+    CHECK((*first)->symbols == 0);
+    CHECK((*first)->footprints == 0);
+
+    {
+        auto held = db.session();
+        auto reader = std::async(std::launch::async, [&] { return cache.read(db, 5ms); });
+        REQUIRE(reader.wait_for(1s) == std::future_status::ready);
+        const auto result = reader.get();
+        REQUIRE(result.has_value());
+        CHECK(*result == *first);
+    }
+
+    {
+        auto session = db.session();
+        core::Footprint footprint;
+        footprint.set_name("After initial counts");
+        REQUIRE(storage::FootprintRepository(session).insert(footprint).has_value());
+    }
+    {
+        auto held = db.session();
+        auto reader = std::async(std::launch::async, [&] { return cache.read(db, 5ms); });
+        const auto result = reader.get();
+        REQUIRE(result.has_value());
+        CHECK_FALSE(*result);
+        sqlite3_set_authorizer(held.handle(), [](void*, int op, const char* table,
+                                                const char*, const char*, const char*) {
+            return op == SQLITE_READ && table && std::string_view(table) == "footprints"
+                ? SQLITE_DENY : SQLITE_OK;
+        }, nullptr);
+    }
+    const auto failed = cache.read(db);
+    CHECK_FALSE(failed.has_value());
+    {
+        auto held = db.session();
+        sqlite3_set_authorizer(held.handle(), nullptr, nullptr);
+    }
+    const auto fresh = cache.read(db);
+    REQUIRE(fresh.has_value());
+    REQUIRE(*fresh);
+    CHECK((*fresh)->data_revision > (*first)->data_revision);
+    CHECK((*fresh)->data_revision == db.data_version());
+    CHECK((*fresh)->symbols == 0);
+    CHECK((*fresh)->footprints == 1);
+}
+
+TEST_CASE("Duplicate scan separates material evidence and verifies complete inherited symbol content")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "dup.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    const auto first = temp.path() / "first.kicad_sym";
+    const auto second = temp.path() / "second.kicad_sym";
+    const auto third = temp.path() / "third.kicad_sym";
+    const std::string header = "(kicad_symbol_lib (version 20231120) ";
+    const std::string parent = R"((symbol "Parent" (symbol "Parent_1_1" (rectangle (start 0 0) (end 2 2)))))";
+    const std::string changed_parent = R"((symbol "Parent" (symbol "Parent_1_1" (rectangle (start 0 0) (end 3 3)))))";
+    const auto fixture = [&](const std::filesystem::path& file, const std::string& base, int tag) {
+        std::ofstream(file) << header << base << "\n"
+            << "(symbol \"Shared\" (extends \"Parent\") (property \"Kicad_Forge_ID\" \"" << tag << "\")))";
+    };
+    fixture(first, parent, 1);
+    fixture(second, parent, 2);
+    fixture(third, changed_parent, 3);
+
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository packages(session);
+        for (const std::string id : {"package-a", "package-b"})
+        {
+            storage::ComponentLibraryRepository::ComponentLibrary pkg;
+            pkg.id = id;
+            pkg.name = id;
+            REQUIRE(packages.insert(pkg).has_value());
+        }
+        storage::LibraryRepository libraries(session);
+        storage::SymbolRepository symbols(session);
+        const std::array paths{first, second, third, temp.path() / "missing.kicad_sym"};
+        for (int index = 0; index < 4; ++index)
+        {
+            core::LibraryMeta lib;
+            lib.id = "library-" + std::to_string(index);
+            lib.name = "Child";
+            lib.component_library_id = index == 0 || index == 3 ? "package-a" : "package-b";
+            lib.file_path = paths[index];
+            REQUIRE(libraries.insert(lib).has_value());
+            core::Symbol symbol;
+            symbol.set_id("symbol-" + std::to_string(index));
+            symbol.set_library_id(lib.id);
+            symbol.set_name("Shared");
+            symbol.set_mpn("Model-1A");
+            if (index < 3) symbol.set_property("manufacturer", index == 2 ? "other" : " Vendor ");
+            if (index == 0) symbol.set_property("lcsc_id", " c007 ");
+            if (index == 2) symbol.set_property("lcsc_id", "007");
+            symbol.set_footprint(index == 2 ? "Pkg:B" : "Pkg:A");
+            REQUIRE(symbols.insert(symbol).has_value());
+        }
+    }
+
+    const auto before = db.data_version();
+    auto scan = services::scan_duplicate_symbols(db, {});
+    REQUIRE(scan.has_value());
+    CHECK(db.data_version() == before);
+    CHECK(scan->unchecked_count == 1);
+    const auto group = [&](std::string_view evidence) {
+        return std::find_if(scan->groups.begin(), scan->groups.end(),
+                           [&](const auto& item) { return item.evidence == evidence; });
+    };
+    const auto material = group("lcsc_id");
+    REQUIRE(material != scan->groups.end());
+    CHECK(material->members.size() == 2);
+    CHECK(material->differences.contains("footprint"));
+    const auto maker = group("manufacturer_mpn");
+    REQUIRE(maker != scan->groups.end());
+    CHECK(maker->members.size() == 2);
+    const auto content = group("symbol_content");
+    REQUIRE(content != scan->groups.end());
+    CHECK(content->members.size() == 2);
+    CHECK(services::check_duplicate_scan(db, *scan).has_value());
+
+    auto limited = services::scan_duplicate_symbols(db, {.component_library_id = "package-a"});
+    REQUIRE(limited.has_value());
+    CHECK(limited->groups.size() == 1);
+    CHECK(limited->groups.front().evidence == "unverified");
+    CHECK_FALSE(services::scan_duplicate_symbols(db, {}, [] { return true; }).has_value());
+
+    fixture(second, changed_parent, 2);
+    CHECK_FALSE(services::check_duplicate_scan(db, *scan).has_value());
+    REQUIRE(db.execute("DELETE FROM symbols WHERE id = 'symbol-3'").has_value());
+    CHECK_FALSE(services::check_duplicate_scan(db, *limited).has_value());
+}
+
+
+TEST_CASE("Classification projection preserves property decoding without interpreting pins")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "projection.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    auto session = db.session();
+    core::LibraryMeta lib;
+    lib.id = "library";
+    lib.name = "Projection";
+    REQUIRE(storage::LibraryRepository(session).insert(lib).has_value());
+    storage::SymbolRepository repo(session);
+    core::Symbol symbol;
+    symbol.set_id("projected");
+    symbol.set_name("Sample");
+    symbol.set_library_id(lib.id);
+    REQUIRE(repo.insert(symbol).has_value());
+    sqlite3_stmt* statement{};
+    REQUIRE(sqlite3_prepare_v2(session.handle(),
+        "UPDATE symbols SET properties_json = ? WHERE id = 'projected'",
+        -1, &statement, nullptr) == SQLITE_OK);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> update(statement, sqlite3_finalize);
+    for (auto serialized : {"{}", "{", R"({"reference":"","keywords":17})",
+             R"({"reference":"first","reference":"R\u0000Z","keywords":{"a":2},"_pins_json":"[not pins"})"})
+    {
+        CAPTURE(serialized);
+        REQUIRE(sqlite3_bind_text(statement, 1, serialized, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        REQUIRE(sqlite3_step(statement) == SQLITE_DONE);
+        REQUIRE(sqlite3_reset(statement) == SQLITE_OK);
+        const auto full = repo.find_by_id(symbol.id());
+        const auto light = repo.classification_row(symbol.id());
+        REQUIRE(full.has_value());
+        REQUIRE(light.has_value());
+        const auto old_sample = classifier::MatchSample::from_symbol(*full);
+        const auto new_sample = classifier::MatchSample::from_symbol(light->symbol);
+        CHECK(new_sample.reference == old_sample.reference);
+        CHECK(new_sample.keywords == old_sample.keywords);
+        CHECK_FALSE(light->symbol.property("_pins_json"));
+    }
 }

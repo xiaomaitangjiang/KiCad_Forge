@@ -259,6 +259,35 @@ TEST_CASE_FIXTURE(Fixture, "empty directory")
     CHECK(pm.available_plugins().empty());
 }
 
+TEST_CASE_FIXTURE(Fixture, "dev discovery accepts a bundle or a parent and records the winning source")
+{
+    const auto dev = g_tmp / "dev";
+    write_file(dev / "external" / "manifest.json", MANIFEST_HELLO);
+    for (const auto& mount : {dev, dev / "external"})
+    {
+        kforge::plugin::PluginManager pm({g_scan_a}, {}, {mount});
+        pm.discover();
+        CHECK(pm.is_dev_plugin("hello"));
+        CHECK(pm.plugin_path("hello") == dev / "external");
+        for (const auto& diagnostic : pm.diagnostics())
+            CHECK(diagnostic.code != "plugin/duplicate-id");
+    }
+    write_file(g_scan_a / "manifest.json", MANIFEST_AUTO);
+    kforge::plugin::PluginManager normal({g_scan_a});
+    normal.discover();
+    CHECK_FALSE(normal.is_dev_plugin("hello"));
+    CHECK(normal.plugin_path("hello") == g_scan_a / "hello");
+
+    const auto second = g_tmp / "second";
+    write_file(second / "manifest.json", MANIFEST_HELLO);
+    kforge::plugin::PluginManager duplicate({}, {}, {dev, second});
+    duplicate.discover();
+    CHECK(duplicate.plugin_path("hello") == dev / "external");
+    const auto diagnostics = duplicate.diagnostics();
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics.front().code == "plugin/duplicate-id");
+}
+
 TEST_CASE_FIXTURE(Fixture, "valid plugin discovered + manifest fields parsed")
 {
     kforge::plugin::PluginManager pm(std::vector<fs::path>{g_scan_a});

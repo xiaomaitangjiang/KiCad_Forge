@@ -1,0 +1,200 @@
+import { useState, useEffect, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
+import { api } from '../api.ts'
+import { desktopEvents } from '../lib/desktopEvents.ts'
+import Icon from '../ui/Icon.tsx'
+import { Modal } from './Dialog.tsx'
+
+// ---- Import Progress Modal ----
+const IMPORT_PHASES = new Set([
+  'scanning', 'symbols_parse', 'symbols_import', 'footprints_parse', 'footprints', 'models',
+  'linking', 'done', 'idle', 'failed', 'cancelled',
+])
+interface Progress { phase: string; completed: number; total: number }
+interface ImportStatus { importing: boolean; progress?: Progress }
+interface ImportProblem { key: string; params?: {status: number} }
+const isFileCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+function validImportStatus(value: unknown): value is ImportStatus {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !('importing' in value) || typeof value.importing !== 'boolean') return false
+  if ('progress' in value) {
+    const progress = value.progress
+    if (!progress || typeof progress !== 'object' || Array.isArray(progress)
+      || !('phase' in progress) || typeof progress.phase !== 'string' || !IMPORT_PHASES.has(progress.phase)
+      || !('completed' in progress) || !isFileCount(progress.completed)
+      || !('total' in progress) || !isFileCount(progress.total)
+      || (progress.total > 0 && progress.completed > progress.total)) return false
+  }
+  return true
+}
+
+export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): void; events?: typeof desktopEvents}) {
+  const { t } = useTranslation()
+  const [progress, setProgress] = useState<Progress | null>(null)
+  const [error, setError] = useState<ImportProblem | null>(null)
+  const [hidden, setHidden] = useState(false)
+  const latestOnDone = useRef(onDone)
+  latestOnDone.current = onDone
+
+  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let reading = false
+    let reread = false
+    let generation = 0
+    const controller = new AbortController()
+    function adopt(status: ImportStatus) {
+      if (status.progress) setProgress(status.progress)
+      setError(null)
+      if (status.importing) return
+      stop()
+      setHidden(true)
+      latestOnDone.current?.()
+    }
+    async function read() {
+      if (!active) return
+      clearTimeout(timer)
+      if (reading) { reread = true; return }
+      reading = true
+      const current = generation
+      let problem = null
+      let status: unknown
+      try {
+        const response = await fetch('/api/import-status', { signal: controller.signal, cache: 'no-store' })
+        if (!response.ok) {
+          problem = { key: 'importProgress.httpFailed', params: { status: response.status } }
+        } else {
+          status = await response.json()
+          if (!validImportStatus(status)) {
+            problem = { key: 'importProgress.invalidResponse' }
+          }
+        }
+      } catch {
+        problem = { key: 'importProgress.readFailed' }
+      }
+      reading = false
+      if (active && current === generation) {
+        if (problem) setError(problem)
+        else if (validImportStatus(status)) adopt(status)
+      }
+      if (!active) return
+      if (reread) { reread = false; void read() }
+      else if (!events.isConnected()) timer = setTimeout(read, 2000)
+    }
+    const unsubscribe = events.subscribe((event: {type: string; data?: Record<string, unknown>}) => {
+      if (event.type === 'connected' || event.type === 'disconnected') {
+        generation += 1
+        void read()
+      } else if (event.type === 'import.progress' && event.data) {
+        const { importing, phase, completed, total } = event.data
+        const status = { importing, progress: { phase, completed, total } }
+        if (!validImportStatus(status)) return
+        generation += 1
+        if (reading) reread = true
+        adopt(status)
+      }
+    })
+    function stop() {
+      active = false
+      clearTimeout(timer)
+      controller.abort()
+      unsubscribe()
+    }
+    void read()
+    return stop
+  }, [events])
+
+  if (hidden) return null
+
+  return (
+    <Modal title={t('app.importingTitle')} onClose={() => setHidden(true)}>
+      <div className="import-progress" style={{textAlign:'center',padding:20}}>
+        <p style={{fontSize:14,color:'var(--text2)',marginBottom:16}}>
+          {t('app.importingHint')}
+        </p>
+        <div role="status" aria-live="polite" style={{marginBottom:20}}>
+          <p style={{fontWeight:600,marginBottom:6}}>
+            {progress ? t(`importProgress.phases.${progress.phase}`) : t('importProgress.waitingProgress')}
+          </p>
+          {progress && <>
+            <p style={{fontSize:13,color:'var(--text2)',marginBottom:8}}>
+              {t(progress.total > 0 ? 'importProgress.filesProgress' : 'importProgress.filesProcessed', {
+                completed: progress.completed.toLocaleString(), total: progress.total.toLocaleString(),
+              })}
+            </p>
+            {progress.total > 0
+              ? <progress aria-label={t('importProgress.fileProgress')} max={progress.total} value={progress.completed} style={{width:'100%',maxWidth:360}} />
+              : <progress aria-label={t('importProgress.fileProgress')} style={{width:'100%',maxWidth:360}} />}
+          </>}
+        </div>
+        {error && <p role="alert" style={{fontSize:12,color:'var(--red)',marginTop:12}}>{t(error.key, error.params)}</p>}
+        <p style={{fontSize:11,color:'var(--text3)',marginTop:12}}>
+          {t('app.waitHint')}
+        </p>
+      </div>
+    </Modal>
+  )
+}
+
+// ---- Create Library Modal ----
+export function CreateLibraryModal({ onClose, loadLibraries, toastMsg }: {onClose(): void; loadLibraries(): void; toastMsg(message: string): void}) {
+  const [name, setName] = useState('')
+  const [symPath, setSymPath] = useState('')
+  const [fpPath, setFpPath] = useState('')
+  const { t } = useTranslation()
+
+  async function browse(setter: (value: string) => void) {
+    try {
+      const r = await api.pickFolder()
+      if (r?.path) setter(r.path)
+    } catch (error) {
+      toastMsg(t('settings.browseFailed', { error: error instanceof Error ? error.message : t('toast.failedUnknown') }))
+    }
+  }
+
+  async function create() {
+    if (!name.trim()) { toastMsg(t('toast.required', { label: t('settings.libName') })); return }
+    const r = await api.createLibrary(name.trim())
+    if (r?.ok) {
+      toastMsg(t('toast.added', { name: name.trim() })); loadLibraries(); onClose()
+    } else toastMsg(r?.error || t('toast.failedUnknown'))
+  }
+
+  return (
+    <Modal title={t('sidebar.newLibrary')} onClose={onClose}>
+      <div className="form-group">
+        <label>{t('settings.libName')} *</label>
+        <input value={name} onChange={e => setName(e.target.value)} autoFocus
+          placeholder={t('settings.namePlaceholder')}
+          onKeyDown={e => { if (e.key === 'Enter') create() }} />
+      </div>
+      <div className="form-group">
+        <label>{t('settings.symbolPath')}</label>
+        <div className="settings-path-field">
+          <input value={symPath} onChange={e => setSymPath(e.target.value)} className="is-mono"
+            placeholder="D:\KiCad\Symbols" />
+          <button type="button" className="btn btn-sm settings-browse-btn"
+            onClick={() => browse(setSymPath)}>
+            <Icon name="folder" size={13} />
+            <span>{t('settings.browse')}</span>
+          </button>
+        </div>
+      </div>
+      <div className="form-group">
+        <label>{t('settings.footprintPath')}</label>
+        <div className="settings-path-field">
+          <input value={fpPath} onChange={e => setFpPath(e.target.value)} className="is-mono"
+            placeholder="D:\KiCad\Footprints" />
+          <button type="button" className="btn btn-sm settings-browse-btn"
+            onClick={() => browse(setFpPath)}>
+            <Icon name="folder" size={13} />
+            <span>{t('settings.browse')}</span>
+          </button>
+        </div>
+      </div>
+      <div className="btn-row">
+        <button type="button" className="btn-ghost" onClick={onClose}>{t('plugin.cancel')}</button>
+        <button type="button" className="btn-primary" onClick={create}>{t('types.add')}</button>
+      </div>
+    </Modal>
+  )
+}

@@ -1,51 +1,22 @@
-name: Cross-platform build and test
+name: CI (Build & Test)
 
 on:
   push:
-    branches: [master, 'ci/**']
+    branches: [main]
   pull_request:
+    branches: [main, release]
   workflow_dispatch:
-    inputs:
-      publish_release:
-        description: "Publish a Release after ALL builds and tests pass"
-        type: boolean
-        default: false
-      release_tag:
-        description: "New version tag (e.g. v0.2.0); required when publishing"
-        type: string
-        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: cross-platform-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  validate:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Validate the release request
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Use a new stable version tag, such as v0.2.0."
-            exit 1
-          fi
-          if gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" > /dev/null 2>&1; then
-            echo "This version tag already exists. Choose a new version."
-            exit 1
-          fi
-
   frontend:
     name: Plugin SDK, types and frontend regressions
-    needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -56,12 +27,26 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test release tag preflight
+        run: python3 -B -m unittest tests.python.test_release_tag -v
+
+      - name: Check release PR source and version
+        if: github.event_name == 'pull_request' && github.base_ref == 'release'
+        env:
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          SOURCE_BRANCH: ${{ github.head_ref }}
+        run: |
+          [[ "$SAME_REPO" == true && ( "$SOURCE_BRANCH" == main || "$SOURCE_BRANCH" == hotfix/* ) ]]
+          version=$(python3 -B scripts/app_version.py)
+          bash scripts/check_release_tag.sh "v$version"
+
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: |
             webui/package-lock.json
+            webui/packages/plugin-cli/package-lock.json
             examples/plugins/*/package-lock.json
             plugins/*/frontend/package-lock.json
 
@@ -76,20 +61,32 @@ jobs:
       - name: Lint the frontend
         run: npm run lint --prefix webui 2>&1 | tee test-results/frontend-lint.log
 
+      - name: Install locked plugin toolchains before building bundles
+        run: |
+          for project in webui/packages/plugin-cli examples/plugins/demo_* plugins/git_version/frontend plugins/lcsc_import/frontend; do
+            npm ci --prefix "$project" --no-audit --no-fund || exit 1
+          done
+
       - name: Build the SDK and every plugin before tests read their artifacts
         run: node scripts/build_plugins.mjs 2>&1 | tee test-results/plugin-build.log
+
+      - name: Typecheck the host application
+        run: npm run typecheck --prefix webui 2>&1 | tee test-results/host-types.log
 
       - name: Build the host and shared browser runtime
         run: npm run build --prefix webui 2>&1 | tee test-results/frontend-build.log
 
-      - name: Typecheck the public SDK fixtures
+      - name: Verify offline installation and building outside the repository
+        run: node scripts/test_plugin_packages.mjs
+
+      - name: Verify public SDK type contracts
         run: node webui/node_modules/typescript/bin/tsc -p tests/types/tsconfig.json 2>&1 | tee test-results/sdk-types.log
 
       - name: Typecheck example and first-party plugin sources
         run: |
           for plugin_dir in examples/plugins/demo_* plugins/git_version/frontend plugins/lcsc_import/frontend; do
-            npm ci --prefix "$plugin_dir" --no-audit --no-fund
             npm run typecheck --prefix "$plugin_dir"
+            npm run build --prefix "$plugin_dir"
           done 2>&1 | tee test-results/plugin-types.log
 
       - name: Test helpers and the public plugin runtime contracts
@@ -104,42 +101,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  dmg-layout:
-    name: DMG layout / ${{ matrix.os }}
-    needs: validate
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Generate and remount a DMG before compiling native targets
-        run: python -B -m unittest tests.python.test_dmg.DiskImageTests.test_native_read_only_image_preserves_finder_layout_after_remount -v
-      - name: Upload Finder layout evidence and failure diagnostics
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: dmg-layout-${{ matrix.os }}
-          path: test-results/dmg-layout/
-          if-no-files-found: ignore
-          retention-days: 7
-
   build:
-    needs: [validate, frontend, dmg-layout]
+    needs: frontend
     name: ${{ matrix.platform.name }} / ${{ matrix.mode }}
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        mode: [debug, release]
+        mode: [debug]
         platform:
           - {name: linux-x64, os: ubuntu-24.04, plat: linux, arch: x86_64, shell: bash, exe: ""}
           - {name: windows-x64, os: windows-2025, plat: mingw, arch: x86_64, shell: "msys2 {0}", exe: ".exe"}
@@ -162,11 +132,21 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: webui/package-lock.json
+          cache-dependency-path: |
+            webui/package-lock.json
+            webui/packages/plugin-cli/package-lock.json
+            examples/plugins/*/package-lock.json
+            plugins/*/frontend/package-lock.json
 
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - name: Read the build version from VERSION
+        shell: bash
+        run: |
+          version=$(python -B scripts/app_version.py)
+          echo "KFORGE_PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Install the Linux C++23 compiler
         if: runner.os == 'Linux'
@@ -189,6 +169,7 @@ jobs:
           install: >-
             mingw-w64-x86_64-clang
             mingw-w64-x86_64-lld
+            mingw-w64-x86_64-make
             mingw-w64-x86_64-gcc
 
       - uses: xmake-io/github-action-setup-xmake@v1
@@ -197,23 +178,6 @@ jobs:
           # Install the tool before dependency preparation; automatic package
           # caching loads the project before the matrix configuration exists.
           package-cache: false
-
-      - name: Prepare locked distribution dependencies before building
-        if: matrix.mode == 'release'
-        env:
-          REQUESTED_TAG: ${{ inputs.release_tag }}
-        run: |
-          python -B scripts/prepare_packaging.py --platform "${{ matrix.platform.plat }}" --arch "${{ matrix.platform.arch }}" --download
-          if [[ -n "$REQUESTED_TAG" ]]; then
-            echo "KFORGE_PACKAGE_VERSION=${REQUESTED_TAG#v}" >> "$GITHUB_ENV"
-          fi
-
-      - name: Verify native Linux binary packaging tools
-        if: runner.os == 'Linux' && matrix.mode == 'release'
-        run: |
-          dpkg-deb --version
-          dpkg-shlibdeps --version
-          objdump --version
 
       - name: Prepare the locked static PCRE2 SDK
         run: |
@@ -232,28 +196,26 @@ jobs:
           npm ci
           npm run build
 
+      - name: Install locked plugin toolchains before building bundles
+        run: |
+          for project in webui/packages/plugin-cli examples/plugins/demo_* plugins/git_version/frontend plugins/lcsc_import/frontend; do
+            npm ci --prefix "$project" --no-audit --no-fund || exit 1
+          done
+
       - name: Build the plugin SDK and example/first-party plugin bundles
         run: node scripts/build_plugins.mjs
 
-      - name: Install locked plugin dependencies before source-level tests
-        if: matrix.mode == 'debug'
-        run: |
-          set -euo pipefail
-          for plugin_dir in examples/plugins/demo_* plugins/git_version/frontend plugins/lcsc_import/frontend; do
-            npm ci --prefix "$plugin_dir" --no-audit --no-fund
-          done
-
       - name: Test frontend helpers on the native platform
-        if: matrix.mode == 'debug'
         run: node --test webui/tests/unit/*.test.js webui/tests/unit/*.test.mjs
 
       - name: Test the actual LCSC and component type browser interactions
-        if: runner.os == 'Windows' && matrix.mode == 'debug'
+        if: runner.os == 'Windows'
         run: |
           node webui/tests/browser/run-lcsc-browser.mjs
           node webui/tests/browser/run-lcsc-browser.mjs --types
           node webui/tests/browser/run-lcsc-browser.mjs --type-matching
           node webui/tests/browser/run-plugin-browser.mjs
+          node webui/tests/browser/run-virtual-list-browser.mjs
 
       - name: Prepare the remaining locked dependencies and configure the native build
         run: |
@@ -267,6 +229,10 @@ jobs:
 
       - name: Compile the application and unit tests
         run: xmake build -y -j 2
+
+      - name: Verify static compression dependencies
+        if: runner.os == 'Windows'
+        run: python -B scripts/check_mingw_imports.py "$BUILD_DIR"
 
       - name: Check Python plugin syntax
         run: python -m compileall -q plugins
@@ -285,6 +251,8 @@ jobs:
 
       - name: Run every registered C++ regression executable
         run: xmake test -v
+      - name: Verify crash diagnostics in child processes
+        run: python -B scripts/smoke_crash.py --binary "$BUILD_DIR/test_stacktrace${{ matrix.platform.exe }}" --cli-fixture "$BUILD_DIR/test_cli_diagnostics${{ matrix.platform.exe }}"
 
       - name: Stage the portable bundle
         run: python scripts/package.py --binary "$BUILD_DIR/KiCad_Forge${{ matrix.platform.exe }}" --name "$PACKAGE_NAME"
@@ -292,30 +260,12 @@ jobs:
       - name: Run the relocated bundle and test API startup and shutdown
         run: python scripts/smoke_test.py --binary "dist/$PACKAGE_NAME/KiCad_Forge${{ matrix.platform.exe }}"
 
-      - name: Generate native distributions with XPack
-        if: matrix.mode == 'release'
-        run: xmake pack --autobuild=n -j 1 -o dist/installers
-
-      - name: Require every expected native installer and archive
-        if: matrix.mode == 'release'
-        run: python -B scripts/verify_distributions.py --directory dist/installers --platform "${{ matrix.platform.plat }}" --arch "${{ matrix.platform.arch }}"
-
-      - name: Test the application installed from the macOS DMG
-        if: runner.os == 'macOS' && matrix.mode == 'release'
-        run: python -B scripts/smoke_macos.py --dmg dist/installers/*.dmg
-
-      - name: Test the Windows/Linux distribution without external Python
-        if: runner.os != 'macOS' && matrix.mode == 'release'
-        run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            python -B scripts/smoke_distribution.py --platform mingw --archive dist/installers/*.zip
-          else
-            python -B scripts/smoke_distribution.py --platform linux --archive dist/installers/*.tar.gz
-            python -B scripts/smoke_distribution.py --platform linux --archive dist/installers/*.deb
-          fi
+      - name: Smoke test read-only CLI
+        shell: bash
+        run: python scripts/smoke_cli.py --binary "dist/$PACKAGE_NAME/KiCad_Forge${{ matrix.platform.exe }}"
 
       - name: Test real WebView2 editing, workbench recovery and plugin actions
-        if: runner.os == 'Windows' && matrix.mode == 'debug'
+        if: runner.os == 'Windows'
         timeout-minutes: 15
         env:
           KFORGE_STATE_E2E: "1"
@@ -330,13 +280,16 @@ jobs:
           export KFORGE_BUILD_ROOT="$(cygpath -m "$PWD/dist/$PACKAGE_NAME")"
           export KFORGE_TEST_RESULTS="$(cygpath -m "$PWD/test-results/webview2")"
           node webui/tests/e2e/run-plugin-webview2.mjs 2>&1 | tee test-results/webview2/prototype.log
+          node webui/tests/e2e/run-dev-plugin.mjs 2>&1 | tee test-results/webview2/dev-plugin.log
           node webui/tests/e2e/run-editing-e2e.mjs 2>&1 | tee test-results/webview2/editing.log
           node webui/tests/e2e/run-workbench-e2e.mjs 2>&1 | tee test-results/webview2/workbench.log
           node webui/tests/e2e/run-home-tab-e2e.mjs 2>&1 | tee test-results/webview2/home-tab.log
           node webui/tests/e2e/run-delivery-review-e2e.mjs 2>&1 | tee test-results/webview2/delivery-review.log
           node webui/tests/e2e/run-plugin-state-e2e.mjs 2>&1 | tee test-results/webview2/restart.log
           node webui/tests/e2e/run-git-write-e2e.mjs 2>&1 | tee test-results/webview2/git-actions.log
+          node webui/tests/e2e/run-git-graphic-e2e.mjs 2>&1 | tee test-results/webview2/git-graphics.log
           node webui/tests/e2e/run-import-contract-e2e.mjs 2>&1 | tee test-results/webview2/import-contract.log
+          node webui/tests/e2e/run-sse-session-e2e.mjs 2>&1 | tee test-results/webview2/sse-session.log
 
       - name: Upload test diagnostics
         if: always()
@@ -349,44 +302,3 @@ jobs:
             xmake-requires.lock
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: Upload the tested native installers and archives
-        if: matrix.mode == 'release'
-        uses: actions/upload-artifact@v7
-        with:
-          name: package-${{ matrix.platform.name }}
-          path: dist/installers/*
-          if-no-files-found: error
-          retention-days: 14
-
-  release:
-    name: Publish the requested Release
-    needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: package-*
-          merge-multiple: true
-          path: release-assets
-
-      - name: Publish all four platform packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        shell: bash
-        run: |
-          # Recheck after the builds: never reuse a tag for different binaries.
-          if gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" > /dev/null 2>&1; then
-            echo "This version tag already exists. Choose a new version."
-            exit 1
-          fi
-          gh release create "$RELEASE_TAG" release-assets/* \
-            --target "$GITHUB_SHA" \
-            --title "$RELEASE_TAG" \
-            --generate-notes

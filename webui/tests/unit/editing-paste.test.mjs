@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   conflictNames, pasteBudgetViolation, pasteItems, pasteRequest, unresolvedConflicts,
-} from '../../src/editing/paste-model.js'
+} from '../../src/editing/paste-model.ts'
 
 test('conflict names accept both plan shapes and stay unique/trimmed', () => {
   assert.deepEqual(conflictNames({ conflicts: [{ name: 'A' }, 'B', { name: ' A ' }, null] }), ['A', 'B', 'A'])

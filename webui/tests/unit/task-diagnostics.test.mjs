@@ -6,7 +6,7 @@ import {
   formatTaskDiagnosticTime,
   formatTaskDiagnostics,
   taskDiagnosticFields,
-} from '../../src/lib/task-diagnostics.js'
+} from '../../src/lib/task-diagnostics.ts'
 
 const sample = {
   id: 'task-42',

@@ -6,6 +6,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from scripts.stage_distribution import REQUIRED_LICENSES
 from unittest import mock
 
 from scripts import build_deb as deb
@@ -19,17 +20,18 @@ class DebianInstallerTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
         self.source = self.root / "bundle with spaces"
-        for name in ("webui/index.html", "config/component_types.json", "config/package_types.json",
-                     "config/component_type_matching.json", "plugins/git_version/manifest.json",
+        for name in ("webui/index.html", "config/component_types.json",
+                     "config/component_type_matching.json", "config/package_types.json",
+                     "plugins/git_version/manifest.json",
                      "plugins/git_version/plugin.py", "plugins/lcsc_import/manifest.json",
-                     "plugins/lcsc_import/plugin.py", "licenses/pcre2-LICENCE.md", "licenses/sljit-LICENSE.txt",
+                     "plugins/lcsc_import/plugin.py", *(f"licenses/{name}" for name in REQUIRED_LICENSES),
                      "LICENSE", "README.md", "runtime/python/lib/python3.12/site-packages/certifi/cacert.pem",
                      "data/meta.db", "fetched/private-download"):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"fixture")
         elf = b"\x7fELF\x02\x01" + bytes(12) + struct.pack("<H", 62) + bytes(44)
-        for name in ("KiCad_Forge", "runtime/python/bin/python3", "runtime/python/lib/libpython3.12.so.1.0",
+        for name in ("KiCad_Forge", "kiforge-cli", "runtime/python/bin/python3", "runtime/python/lib/libpython3.12.so.1.0",
                      "runtime/python/lib/libpython3.so"):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -51,7 +53,7 @@ class DebianInstallerTests(unittest.TestCase):
                 " NEEDED $ORIGIN/../lib/libpython3.12.so.1.0\n NEEDED libc.so.6\n NEEDED libpthread.so.0\n", "")
         if command[0] == "dpkg-shlibdeps":
             self.assertNotIn("--ignore-missing-info", command)
-            self.assertEqual(sum(argument.startswith("-e") for argument in command), 3)
+            self.assertEqual(sum(argument.startswith("-e") for argument in command), 4)
             self.assertFalse(any(argument.endswith("libpython3.so") for argument in command))
             return subprocess.CompletedProcess(command, 0, "shlibs:Depends=libc6 (>= 2.38), libstdc++6 (>= 14)\n", "")
         self.assertEqual(command[0], "dpkg-deb")
@@ -59,7 +61,11 @@ class DebianInstallerTests(unittest.TestCase):
         root = Path(command[-2])
         app = root / "opt/kicad-forge"
         self.assertEqual((app / "KiCad_Forge").read_bytes(), (self.source / "KiCad_Forge").read_bytes())
+        self.assertEqual((app / "kiforge-cli").read_bytes(), (self.source / "kiforge-cli").read_bytes())
         self.assertTrue((app / "runtime/python/bin/python3").is_file())
+        self.assertTrue((app / "config/component_types.json").is_file())
+        self.assertTrue((app / "config/component_type_matching.json").is_file())
+        self.assertFalse((app / "config/package_types.json").exists())
         self.assertFalse((app / "data").exists())
         self.assertFalse((app / "fetched").exists())
         control = (root / "DEBIAN/control").read_text()
@@ -69,6 +75,7 @@ class DebianInstallerTests(unittest.TestCase):
         self.assertIn("Depends: libc6 (>= 2.38), libstdc++6 (>= 14), xdg-utils\n", control)
         self.assertNotIn("python3", control.lower())
         self.assertIn("/opt/kicad-forge/KiCad_Forge", (root / "usr/bin/kicad-forge").read_text())
+        self.assertIn("/opt/kicad-forge/kiforge-cli", (root / "usr/bin/kiforge-cli").read_text())
         self.assertTrue((root / "usr/share/pixmaps/kicad-forge.png").is_file())
         self.assertTrue((root / "usr/share/applications/kicad-forge.desktop").is_file())
         Path(command[-1]).write_bytes(b"!<arch>\nfixture")
@@ -179,7 +186,8 @@ class DebianSmokeTests(unittest.TestCase):
             if "--field" in command:
                 return subprocess.CompletedProcess(command, 0, "Package: kicad-forge\nArchitecture: amd64\n", "")
             self.assertEqual(command[1], "--extract")
-            for name in ("opt/kicad-forge/KiCad_Forge", "usr/share/applications/kicad-forge.desktop", "usr/bin/kicad-forge"):
+            for name in ("opt/kicad-forge/KiCad_Forge", "opt/kicad-forge/kiforge-cli",
+                         "usr/share/applications/kicad-forge.desktop", "usr/bin/kicad-forge", "usr/bin/kiforge-cli"):
                 path = self.extracted / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"installed file")

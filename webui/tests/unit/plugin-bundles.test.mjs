@@ -24,3 +24,14 @@ for (const name of bundles) {
     assert.ok(text.length < 20_000, `bundle unexpectedly large: ${text.length} bytes`)
   })
 }
+
+test('all five plugin bundles exclude the Cordis module specifier', () => {
+  const plugins = [
+    ...bundles.map(name => path.join('examples', 'plugins', name)),
+    ...['git_version', 'lcsc_import'].map(name => path.join('plugins', name, 'frontend')),
+  ]
+  for (const plugin of plugins) {
+    const bundle = readFileSync(path.join(repoRoot, plugin, 'dist', 'index.js'), 'utf8')
+    assert.ok(!bundle.includes('@deepseek-ai/cordis'), plugin)
+  }
+})

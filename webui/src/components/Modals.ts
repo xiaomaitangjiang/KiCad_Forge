@@ -1,0 +1,6 @@
+export { Modal, ConfirmDialog } from './Dialog.tsx'
+export { SettingsModal, PluginsModal } from './SettingsDialogs.tsx'
+export { TypeEditorModal, TypeModal } from './TypeDialogs.tsx'
+export { ImportingModal, CreateLibraryModal } from './LibraryDialogs.tsx'
+export { ClassifyScopeModal, ClassifyResultModal, MatchSuggestModal, SymbolMatchModal } from './ClassificationDialogs.tsx'
+export { DeleteLibraryModal } from './DeleteLibraryDialog.tsx'

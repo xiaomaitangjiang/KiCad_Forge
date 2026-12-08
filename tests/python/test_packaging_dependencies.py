@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -44,6 +45,21 @@ class PackagingDependencyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare.extract_zip(archive, self.root / "unpack")
         self.assertFalse((self.root / "escape.txt").exists())
+
+    @unittest.skipIf(os.name == "nt", "Unix executable permissions required")
+    def test_linux_zip_preserves_existing_execute_bits(self):
+        archive = self.root / "linux.zip"
+        with zipfile.ZipFile(archive, "w") as stream:
+            for name, mode in (("app", 0o100755), ("data", 0o100644), ("no-mode", 0)):
+                info = zipfile.ZipInfo(name)
+                info.create_system = 3
+                info.external_attr = mode << 16 or 0x20
+                stream.writestr(info, b"payload")
+        output = self.root / "extract"
+        prepare.extract_zip(archive, output, preserve_permissions=True)
+        self.assertEqual((output / "app").stat().st_mode & 0o777, 0o755)
+        for name in ("data", "no-mode"):
+            self.assertEqual((output / name).stat().st_mode & 0o111, 0)
 
     def test_tar_internal_alias_is_materialized_and_external_alias_is_rejected(self):
         for target, valid in (("python3.12", True), ("../../../escape", False)):
