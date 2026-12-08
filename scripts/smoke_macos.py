@@ -17,12 +17,12 @@ import urllib.request
 
 if __package__:
     from .app_version import read_version
-    from .build_dmg import LAYOUT_SCRIPT
+    from .build_dmg import LAYOUT_SCRIPT, attach_image, detach_image
     from .stage_distribution import cli_executable
     from .sign_macos_bundle import verify_bundle, assessment
 else:
     from app_version import read_version
-    from build_dmg import LAYOUT_SCRIPT
+    from build_dmg import LAYOUT_SCRIPT, attach_image, detach_image
     from stage_distribution import cli_executable
     from sign_macos_bundle import verify_bundle, assessment
 
@@ -193,8 +193,7 @@ def main():
         root = Path(temporary)
         mount = root / "mounted"
         mount.mkdir()
-        subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
-                        str(args.dmg.resolve(strict=True))], check=True, timeout=40)
+        device = attach_image(args.dmg.resolve(strict=True), mount, readwrite=False)
         try:
             check_dmg_layout(mount)
             subprocess.run(["/usr/sbin/screencapture", "-x", "test-results/macos-dmg-layout.png"],
@@ -202,7 +201,7 @@ def main():
             app = root / "Applications/KiCad Forge.app"
             shutil.copytree(mount / "KiCad Forge.app", app, symlinks=True)
         finally:
-            subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=40)
+            detach_image(device)
         home = root / "user home"
         home.mkdir()
         check_app(app, home, Path("test-results"))

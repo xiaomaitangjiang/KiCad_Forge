@@ -47,6 +47,48 @@ def write_background(destination):
                             chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
 
 
+def attach_image(image, mount, readwrite=True):
+    """Attach a disk image at mount and return its /dev/diskN device."""
+    command = ["/usr/bin/hdiutil", "attach", "-readwrite" if readwrite else "-readonly",
+               "-noverify", "-noautoopen", "-nobrowse",
+               "-mountpoint", str(mount), str(image)]
+    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=40)
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if fields and re.fullmatch(r"/dev/disk[0-9]+", fields[0]):
+            return fields[0]
+    raise RuntimeError("hdiutil attach did not report a disk device")
+
+
+def detach_image(target):
+    """Detach an image device, retrying while Finder releases the volume.
+
+    Finder's diskimages helper can keep a freshly styled volume busy, and
+    detaching by mount point then fails even though the device still exists.
+    Retry with backoff and fall back to a forced detach.
+    """
+    target = str(target)
+    last_error = None
+    for attempt in range(5):
+        try:
+            subprocess.run(["/usr/bin/hdiutil", "detach", target],
+                           check=True, capture_output=True, text=True, timeout=40)
+            return
+        except subprocess.CalledProcessError as error:
+            last_error = error
+            if attempt < 4:
+                time.sleep(2 ** attempt)
+    try:
+        subprocess.run(["/usr/bin/hdiutil", "detach", "-force", target],
+                       check=True, capture_output=True, text=True, timeout=40)
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or getattr(last_error, "stderr", "") or "").strip()
+        message = "hdiutil could not detach " + target
+        if detail:
+            message += ": " + detail
+        raise RuntimeError(message) from error
+
+
 def build_dmg(source, output, name, version):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or name.endswith(".dmg"):
         raise ValueError("DMG name must be one filename without the .dmg extension")
@@ -86,8 +128,7 @@ def build_dmg(source, output, name, version):
         subprocess.run(["/usr/bin/hdiutil", "create", "-volname", "KiCad Forge", "-fs", "HFS+",
                         "-size", str((size + 1048575) // 1048576 + 32) + "m",
                         "-srcfolder", str(contents), "-format", "UDRW", str(writable)], timeout=120, **run)
-        subprocess.run(["/usr/bin/hdiutil", "attach", "-readwrite", "-noverify", "-noautoopen", "-nobrowse",
-                        "-mountpoint", str(mount), str(writable)], timeout=40, **run)
+        device = attach_image(writable, mount)
         try:
             subprocess.run(["/usr/bin/osascript", str(LAYOUT_SCRIPT), str(mount), "style"], timeout=60, **run)
             deadline = time.monotonic() + 10
@@ -96,7 +137,7 @@ def build_dmg(source, output, name, version):
             if not (mount / ".DS_Store").is_file():
                 raise RuntimeError("Finder did not save the DMG layout")
         finally:
-            subprocess.run(["/usr/bin/hdiutil", "detach", str(mount)], timeout=40, **run)
+            detach_image(device)
         compressed = work / "installer.dmg"
         subprocess.run(["/usr/bin/hdiutil", "convert", str(writable), "-format", "UDZO",
                         "-o", str(compressed)], timeout=120, **run)

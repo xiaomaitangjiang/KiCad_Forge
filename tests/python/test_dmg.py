@@ -31,6 +31,7 @@ class DiskImageTests(unittest.TestCase):
         self.output = self.root / "installers"
         self.name = "KiCad_Forge-macosx-arm64-1.1.0"
         self.events = []
+        self.commands = []
 
     def build(self):
         return dmg.build_dmg(self.source, self.output, self.name, "1.1.0")
@@ -39,6 +40,8 @@ class DiskImageTests(unittest.TestCase):
         self.assertTrue(kwargs["check"])
         self.assertFalse(kwargs.get("shell", False))
         self.events.append(command[1] if command[0].endswith("hdiutil") else "layout")
+        self.commands.append(command)
+        output = ""
         if command[1] == "create":
             stage = Path(command[command.index("-srcfolder") + 1])
             self.assertTrue((stage / "KiCad Forge.app/Contents/Info.plist").is_file())
@@ -48,13 +51,14 @@ class DiskImageTests(unittest.TestCase):
         elif command[1] == "attach":
             mount = Path(command[command.index("-mountpoint") + 1])
             (mount / "KiCad Forge.app").mkdir()
+            output = "/dev/disk9\tGUID_partition_scheme\n/dev/disk9s1\tApple_HFS\t" + str(mount) + "\n"
         elif command[0].endswith("osascript"):
             self.assertEqual(Path(command[1]), dmg.LAYOUT_SCRIPT)
             self.assertEqual(command[-1], "style")
             (Path(command[-2]) / ".DS_Store").write_bytes(b"Finder layout")
         elif command[1] == "convert":
             Path(command[command.index("-o") + 1]).write_bytes(b"finished compressed DMG")
-        return subprocess.CompletedProcess(command, 0, "", "")
+        return subprocess.CompletedProcess(command, 0, output, "")
 
     def tools(self):
         def link_fixture(path, target, **kwargs):
@@ -69,6 +73,8 @@ class DiskImageTests(unittest.TestCase):
         self.assertEqual(artifact, self.output / (self.name + ".dmg"))
         self.assertEqual(artifact.read_bytes(), b"finished compressed DMG")
         self.assertEqual(self.events, ["create", "attach", "layout", "detach", "convert"])
+        detach = [command for command in self.commands if command[1] == "detach"][0]
+        self.assertEqual(detach[-1], "/dev/disk9")
         self.assertEqual(list(self.source.iterdir()), [self.source / "KiCad Forge.app"])
 
     def test_finder_failure_detaches_image_and_preserves_previous_artifact(self):
@@ -85,6 +91,42 @@ class DiskImageTests(unittest.TestCase):
         self.assertIn("detach", self.events)
         self.assertNotIn("convert", self.events)
         self.assertEqual(artifact.read_bytes(), b"previous DMG")
+
+    def test_busy_detach_is_retried_and_forced(self):
+        detach_commands = []
+        def busy_detach(command, **kwargs):
+            if command[1] == "detach":
+                detach_commands.append(command)
+                if "-force" not in command:
+                    raise subprocess.CalledProcessError(16, command, stderr="Resource busy")
+            return self.fake_tools(command, **kwargs)
+        with self.tools(), mock.patch.object(dmg.time, "sleep") as sleep, \
+                mock.patch.object(dmg.subprocess, "run", side_effect=busy_detach):
+            artifact = self.build()
+        self.assertTrue(artifact.is_file())
+        self.assertEqual(sum("-force" not in command for command in detach_commands), 5)
+        self.assertEqual(sum("-force" in command for command in detach_commands), 1)
+        self.assertEqual(sleep.call_count, 4)
+        self.assertEqual(detach_commands[-1][-1], "/dev/disk9")
+
+    def test_forced_detach_failure_reports_busy_reason_and_device(self):
+        def always_busy(command, **kwargs):
+            if command[1] == "detach":
+                raise subprocess.CalledProcessError(16, command, stderr="Resource busy")
+            return self.fake_tools(command, **kwargs)
+        with self.tools(), mock.patch.object(dmg.time, "sleep"), \
+                mock.patch.object(dmg.subprocess, "run", side_effect=always_busy):
+            with self.assertRaisesRegex(RuntimeError, r"/dev/disk9: Resource busy"):
+                self.build()
+
+    def test_attach_without_a_reported_device_is_rejected(self):
+        def no_device(command, **kwargs):
+            if command[1] == "attach":
+                return subprocess.CompletedProcess(command, 0, "no device\n", "")
+            return self.fake_tools(command, **kwargs)
+        with self.tools(), mock.patch.object(dmg.subprocess, "run", side_effect=no_device):
+            with self.assertRaisesRegex(RuntimeError, "did not report a disk device"):
+                self.build()
 
     def test_unsaved_layout_or_missing_converted_artifact_is_not_published(self):
         for missing in ("layout", "convert"):
@@ -155,8 +197,7 @@ class DiskImageTests(unittest.TestCase):
         artifact = self.build()
         mount = self.root / "remounted read only image"
         mount.mkdir()
-        subprocess.run(["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
-                        "-mountpoint", str(mount), str(artifact)], check=True, timeout=40)
+        device = dmg.attach_image(artifact, mount, readwrite=False)
         try:
             smoke_macos.check_dmg_layout(mount)
             diagnostics = dmg.PROJECT / "test-results/dmg-layout"
@@ -186,7 +227,7 @@ class DiskImageTests(unittest.TestCase):
             subprocess.run(["/usr/sbin/screencapture", "-x", str(diagnostics / "Finder.png")], timeout=10)
             raise
         finally:
-            subprocess.run(["/usr/bin/hdiutil", "detach", str(mount)], check=True, timeout=40)
+            dmg.detach_image(device)
 
 
 if __name__ == "__main__":
