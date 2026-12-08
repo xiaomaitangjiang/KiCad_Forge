@@ -13,7 +13,7 @@ before(async () => {
   globalThis.__kfSymbolSlotTest = fixture
   server = await createServer({
     root: fileURLToPath(new URL('../../', import.meta.url)),
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     plugins: [{
       name: 'symbol-table-slot-fixture', enforce: 'pre',
       transform(source, id) {

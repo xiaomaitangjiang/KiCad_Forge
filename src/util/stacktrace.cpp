@@ -14,7 +14,13 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
+#ifdef __APPLE__
+// macOS 15 SDK gates the deprecated <ucontext.h> routines behind _XOPEN_SOURCE,
+// but the ucontext_t type used here is still available from <sys/ucontext.h>.
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <algorithm>

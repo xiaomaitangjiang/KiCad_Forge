@@ -75,8 +75,8 @@ let SidebarNavigation
 before(async () => {
   server = await createServer({
     root,
-    // 单进程只起一个 Vite 实例：middlewareMode 下 HMR 端口固定，起两个会互相抢端口。
-    server: { middlewareMode: true, hmr: false },
+    // 单进程只起一个 Vite 实例；Vite 8 用 server.ws 控制 WebSocket 端口，禁用后不与其它测试抢 24678。
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: 'custom',
     logLevel: 'error',
     plugins: [statusMockPlugin()],
