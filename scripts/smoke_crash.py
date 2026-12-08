@@ -36,8 +36,15 @@ def check_crashes(binary):
             if mode == "terminate-fallback" and len(lines) != 1:
                 raise RuntimeError("Expected only the minimal terminate header")
             if os.name != "nt":
-                expected = signal.SIGSEGV if mode == "segfault" else signal.SIGABRT
-                if child.returncode != -expected:
+                if mode == "segfault":
+                    # Darwin reports protection faults on anonymous mappings as
+                    # SIGBUS, while Linux uses SIGSEGV. Both are handled by the
+                    # crash handler.
+                    accepted = ((signal.SIGSEGV, signal.SIGBUS) if sys.platform == "darwin"
+                                else (signal.SIGSEGV,))
+                else:
+                    accepted = (signal.SIGABRT,)
+                if child.returncode not in {-sig for sig in accepted}:
                     raise RuntimeError(f"{mode}: unexpected signal {child.returncode}")
                 if mode == "segfault":
                     pc, base = [int(re.search(field + r"=(0x[0-9a-f]+)", header)[1], 16)
