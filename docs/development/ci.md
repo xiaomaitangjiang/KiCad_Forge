@@ -54,6 +54,12 @@ python -B -m unittest discover -s plugins/git_version/tests -v
 Edge 组件交互检查与应用内 WebView2 是两个环境。Windows Debug 在打包后另运行真实 WebView2 插件加载、状态跨重启和 Git 写按钮测试；这些脚本只启动自己的临时应用副本。原生文件夹选择器仍需人工桌面验收。
 Linux/macOS 当前使用系统浏览器，启动图形界面需要相应的桌面会话。
 
+### 核对 PR 的检查结果
+
+在 PR 的 Checks 页打开 `CI (Build & Test)`。先看前端作业，再核对 Linux x64、Windows x64、macOS ARM64 和 macOS x64 四个 Debug 作业。Windows 的 WebView2 用例位于 `windows-x64 / debug` 作业内；如果前端作业失败，四个依赖它的原生作业会跳过。
+
+合并到 `main` 后，在 Actions 页按分支和合并提交 SHA 找到对应的 push 运行。向 `release` 提 PR 时同样查看 Debug 检查；合并到 `release` 后，切到 `Release` 工作流查看该提交的打包、冒烟和附件发布结果。
+
 ## 发布版本
 
 在 `main` 更新根目录 `VERSION`，以 PR 合入 `release`。紧急补丁可从同仓库的 `hotfix/*` 合入，随后同步回 `main`。合并前校验版本 Tag，合并后按该次提交构建。四个平台打包和冒烟通过后，发布安装包、源码、macOS 符号和 `SHA256SUMS.txt`。
