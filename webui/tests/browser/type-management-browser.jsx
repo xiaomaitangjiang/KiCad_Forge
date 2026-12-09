@@ -301,6 +301,14 @@ async function settle(times = 3) {
   }
 }
 
+/// 等两帧并让 React 消化水合：启动期工作区布局在 requestAnimationFrame 里替换中心树，
+/// 不等它落地就点击，会在慢机器上被随后的水合覆盖。
+async function settleFrame() {
+  await act(async () => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+}
+
 /// toast 自己会在 ~2.8s 后清空（真实定时器）。在场景结束前把这段时间留在 act 里，
 /// 让那次状态更新落在受控窗口内 —— 否则它会变成测试噪声，掩盖真正的报错。
 async function flushToast() {
@@ -362,6 +370,8 @@ async function mountApp() {
   await waitUntil(() => countCalls('/api/import-status') > 0 && !$('.modal-overlay'), 6000,
     'ImportingModal 在首次 2s 轮询后撤掉遮罩（GET /api/import-status）')
   await settle(2)
+  await settleFrame()
+  await settle(2)
 }
 
 // ---- 真实 useComponentTypes 的薄外壳 ----
@@ -413,10 +423,19 @@ function inLast(sel) { return lastModal()?.querySelector(sel) }
 function byTestId(id) { return $$(`[data-testid="${id}"]`).at(-1) }
 
 async function openToolsModal(label) {
-  const settings = activityBarItem('设置')
-  assert(settings, '夹具无效：活动栏里没有「设置」入口')
-  click(settings)
-  await waitUntil(() => $('.settings-page'), 4000, '设置页打开')
+  const clickSettings = () => {
+    const settings = activityBarItem('设置')
+    assert(settings, '夹具无效：活动栏里没有「设置」入口')
+    click(settings)
+  }
+  clickSettings()
+  if (!await waitFor(() => $('.settings-page'), 4000)) {
+    // 启动期布局水合若在点击之后才落地，会覆盖刚打开的中心页；落地后重试一次。
+    await settleFrame()
+    await settle(2)
+    clickSettings()
+    await waitUntil(() => $('.settings-page'), 4000, '设置页打开')
+  }
   const utilsTab = $('.settings-page [data-settings-tab="utils"]')
   assert(utilsTab, '夹具无效：设置页里没有「工具」页签')
   click(utilsTab)
