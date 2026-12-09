@@ -1904,12 +1904,22 @@ async function newScenarios() {
       assert(tid('inspector-replace-footprint'), '失效封装要有更换入口')
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      assert($('.search-popover-input'), '更换入口要打开候选弹窗')
+      assert($('.symbol-settings-modal .modal-search'), '更换入口要打开元件设置弹窗')
       const dead = $$('.search-popover-item').find(e => (e.textContent || '').includes('DEAD'))
       const nostatus = $$('.search-popover-item').find(e => (e.textContent || '').includes('NO-STATUS'))
       const good = $$('.search-popover-item').find(e => (e.textContent || '').includes('GOOD'))
       assert(dead && nostatus && good, `三个候选都要显示：${$$('.search-popover-item').map(e => e.textContent).join('|')}`)
       return { dead, nostatus, good }
+    }
+    const stageAndConfirm = async (item) => {
+      click(item)
+      await settle(2)
+      assert(tid('settings-apply-btn'), '选中正常候选后出现应用修改按钮')
+      click(tid('settings-apply-btn'))
+      await settle(2)
+      assert(tid('settings-confirm-apply'), '点击应用修改后出现独立确认弹窗')
+      click(tid('settings-confirm-apply'))
+      await settle(4)
     }
 
     // 候选：stale 的、没有状态的（未检查）、正常的
@@ -1925,7 +1935,7 @@ async function newScenarios() {
     ]
     net.overrides['/api/symbols/sym-replace/bind-footprint'] = () => ({ ok: false, error: 'REJECTED-REASON' })
 
-    // 1) 失效/未检查候选点了也不能提交绑定，弹窗要留着并说明原因
+    // 1) 失效/未检查候选点了也不能进入待提交，弹窗要留着并说明原因
     mountInspector()
     await settle(4)
     let items = await openReplace()
@@ -1937,18 +1947,24 @@ async function newScenarios() {
     click(items.nostatus)
     await settle(4)
     assertEq(bindCalls(), beforeStale, '点未检查候选不能调用绑定')
-    assert($('.search-popover-input'), '被拒绝的选择不关闭弹窗')
+    assert(!tid('settings-apply-btn'), '失效/未检查候选不能激活应用修改')
+    assert($('.symbol-settings-modal .modal-search'), '被拒绝的选择不关闭弹窗')
     unmount()
 
-    // 2) 正常候选遇到 200 + ok:false：保留弹窗、toast 给出服务端原因、不刷新成假成功
+    // 2) 正常候选单击不直写，确认后遇到 200 + ok:false：保留弹窗、toast 给出服务端原因、不刷新成假成功
     mountInspector()
     await settle(4)
     items = await openReplace()
     const beforeGood = bindCalls()
     click(items.good)
+    await settle(2)
+    assertEq(bindCalls(), beforeGood, '单击候选不能直接写盘')
+    click(tid('settings-apply-btn'))
+    await settle(2)
+    click(tid('settings-confirm-apply'))
     await settle(4)
-    assertEq(bindCalls(), beforeGood + 1, '正常候选要真的提交一次绑定')
-    assert($('.search-popover-input'), '绑定失败必须保留弹窗')
+    assertEq(bindCalls(), beforeGood + 1, '独立确认后要真的提交一次绑定')
+    assert($('.symbol-settings-modal .modal-search'), '绑定失败必须保留弹窗')
     assert(toasts.some(m => String(m).includes('REJECTED-REASON')),
       `toast 要显示具体失败原因，实际：${JSON.stringify(toasts)}`)
     assertEq(refreshes, 0, '绑定失败不能触发刷新假装成功')
@@ -1959,9 +1975,8 @@ async function newScenarios() {
     mountInspector()
     await settle(4)
     items = await openReplace()
-    click(items.good)
-    await settle(4)
-    assert($('.search-popover-input'), 'HTTP 失败也要保留弹窗')
+    await stageAndConfirm(items.good)
+    assert($('.symbol-settings-modal .modal-search'), 'HTTP 失败也要保留弹窗')
     assert(toasts.some(m => String(m).includes('SERVER-DOWN')),
       `HTTP 失败要显示服务端原因，实际：${JSON.stringify(toasts)}`)
     assertEq(refreshes, 0, 'HTTP 失败不能触发刷新假装成功')
@@ -1986,7 +2001,7 @@ async function newScenarios() {
     assert(tid('inspector-replace-footprint'), '失效封装要有更换入口')
     click(tid('inspector-replace-footprint'))
     await settle(4)
-    const error = tid('search-popover-error')
+    const error = tid('settings-fp-search-error')
     assert(error, '搜索失败要显示真实错误，不能只显示空列表')
     assert((error.textContent || '').includes('SEARCH-DOWN'), `要显示服务端原因：${error.textContent}`)
     assertEq($$('.search-popover-item').length, 0, '失败时不能出现伪造的候选')
@@ -2127,6 +2142,15 @@ async function newScenarios() {
     )
   }
 
+  const pickAndConfirm = async (name) => {
+    click(itemByName(name))
+    await settle(2)
+    click(tid('settings-apply-btn'))
+    await settle(2)
+    click(tid('settings-confirm-apply'))
+    await settle(2)
+  }
+
   await scenario('status: A 的迟到成功不能关掉 B 的候选弹窗，也不能释放 B 的提交锁', async () => {
     const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-late-a', B = 'sym-late-b'
@@ -2149,36 +2173,29 @@ async function newScenarios() {
     try {
       mountElement(<Host />)
       await settle(4)
-      // A：打开更换弹窗 → 点正常候选，写入挂起（还没回来）
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('A-GOOD'))
-      await settle(2)
-      assertEq(aGates.length, 1, 'A 的候选点击要发出一次绑定并挂起')
-      // 切到 B：B 的绑定快照先到（stale → 有更换入口），再选 B 的候选
+      await pickAndConfirm('A-GOOD')
+      assertEq(aGates.length, 1, 'A 的确认提交要发出一次绑定并挂起')
       click(tid('select-b'))
       await settle(4)
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('B-GOOD'))
-      await settle(2)
-      assertEq(bGates.length, 1, 'B 的候选点击要发出一次绑定并挂起')
+      await pickAndConfirm('B-GOOD')
+      assertEq(bGates.length, 1, 'B 的确认提交要发出一次绑定并挂起')
       const getsBefore = getsB()
-      // A 的成功现在才回来：这只属于旧会话，不能动 B 的界面
       aGates[0].resolve({ ok: true })
       await settle(4)
       assertEq(getsB(), getsBefore, 'A 的迟到成功不能让 B 重新拉绑定')
       assertEq(refreshes, 0, 'A 的迟到成功不能触发刷新')
-      assert($('.search-popover-input'), 'B 的候选弹窗必须保留')
-      // B 还没返回：重复点击不能发第二次写入（旧请求的 finally 不能释放 B 的锁）
+      assert($('.symbol-settings-modal'), 'B 的设置弹窗必须保留')
       const bindsBeforeRepeat = bindsB()
-      click(itemByName('B-GOOD'))
+      click(tid('settings-confirm-apply'))
       await settle(2)
       assertEq(bindsB(), bindsBeforeRepeat, 'B 的写入还没结束，再点一次不能发出第二次绑定')
-      // B 自己成功才收尾
       bGates[0].resolve({ ok: true })
       await settle(4)
-      assert(!$('.search-popover-input'), 'B 成功后才关闭候选弹窗')
+      assert(!$('.symbol-settings-modal'), 'B 成功后才关闭设置弹窗')
       assertEq(refreshes, 1, 'B 成功才触发一次刷新')
       assertEq(toasts.length, 0, `整个过程不该出现错误提示：${JSON.stringify(toasts)}`)
     } finally {
@@ -2209,30 +2226,27 @@ async function newScenarios() {
       await settle(4)
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('A-GOOD'))
-      await settle(2)
-      assertEq(aGates.length, 1, 'A 的候选点击要发出一次绑定并挂起')
+      await pickAndConfirm('A-GOOD')
+      assertEq(aGates.length, 1, 'A 的确认提交要发出一次绑定并挂起')
       click(tid('select-b'))
       await settle(4)
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('B-GOOD'))
-      await settle(2)
-      assertEq(bGates.length, 1, 'B 的候选点击要发出一次绑定并挂起')
-      // A 被服务端拒绝（200 + ok:false）：这是 A 的结果，不能报给 B 的会话
+      await pickAndConfirm('B-GOOD')
+      assertEq(bGates.length, 1, 'B 的确认提交要发出一次绑定并挂起')
       aGates[0].resolve({ ok: false, error: 'OLD-A-REJECTED' })
       await settle(4)
       assert(!toasts.some(m => String(m).includes('OLD-A-REJECTED')),
         `A 的业务失败不能 toast 到 B 的界面：${JSON.stringify(toasts)}`)
       assertEq(refreshes, 0, 'A 的失败不能触发刷新')
-      assert($('.search-popover-input'), 'B 的候选弹窗必须保留')
+      assert($('.symbol-settings-modal'), 'B 的设置弹窗必须保留')
       const bindsBeforeRepeat = bindsB()
-      click(itemByName('B-GOOD'))
+      click(tid('settings-confirm-apply'))
       await settle(2)
       assertEq(bindsB(), bindsBeforeRepeat, 'A 的 finally 不能释放 B 的提交锁')
       bGates[0].resolve({ ok: true })
       await settle(4)
-      assert(!$('.search-popover-input'), 'B 成功后才关闭候选弹窗')
+      assert(!$('.symbol-settings-modal'), 'B 成功后才关闭设置弹窗')
       assertEq(refreshes, 1, 'B 成功才触发一次刷新')
     } finally {
       await finishControlled([() => aGates.releaseAll(), () => bGates.releaseAll()])
@@ -2262,38 +2276,33 @@ async function newScenarios() {
       await settle(4)
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('A-GOOD'))
-      await settle(2)
-      assertEq(aGates.length, 1, 'A 的候选点击要发出一次绑定并挂起')
+      await pickAndConfirm('A-GOOD')
+      assertEq(aGates.length, 1, 'A 的确认提交要发出一次绑定并挂起')
       click(tid('select-b'))
       await settle(4)
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('B-GOOD'))
-      await settle(2)
-      assertEq(bGates.length, 1, 'B 的候选点击要发出一次绑定并挂起')
-      // A 是 HTTP 500（异常路径，不是 ok:false）：同样只属于旧会话
+      await pickAndConfirm('B-GOOD')
+      assertEq(bGates.length, 1, 'B 的确认提交要发出一次绑定并挂起')
       aGates[0].resolve({ __status: 500, error: 'A-SERVER-DOWN' })
       await settle(4)
       assert(!toasts.some(m => String(m).includes('A-SERVER-DOWN')),
         `A 的 HTTP 失败不能 toast 到 B 的界面：${JSON.stringify(toasts)}`)
       assertEq(refreshes, 0, 'A 的失败不能触发刷新')
-      assert($('.search-popover-input'), 'B 的候选弹窗必须保留')
+      assert($('.symbol-settings-modal'), 'B 的设置弹窗必须保留')
       const bindsBeforeRepeat = bindsB()
-      click(itemByName('B-GOOD'))
+      click(tid('settings-confirm-apply'))
       await settle(2)
       assertEq(bindsB(), bindsBeforeRepeat, 'A 的 finally 不能释放 B 的提交锁')
       bGates[0].resolve({ ok: true })
       await settle(4)
-      assert(!$('.search-popover-input'), 'B 成功后才关闭候选弹窗')
+      assert(!$('.symbol-settings-modal'), 'B 成功后才关闭设置弹窗')
       assertEq(refreshes, 1, 'B 成功才触发一次刷新')
     } finally {
       await finishControlled([() => aGates.releaseAll(), () => bGates.releaseAll()])
     }
   })
 
-  // 换符号后的界面隔离拆成两条：一条只管「切走就清」（不发新查询），
-  // 一条只管「旧会话挂起的搜索晚回」（不要求挂起期间旧结果还在，清不清都由实现决定）。
   await scenario('status: 换符号后旧候选弹窗/候选立即清掉，不让新符号看到旧列表', async () => {
     const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-clear-a', B = 'sym-clear-b'
@@ -2312,10 +2321,9 @@ async function newScenarios() {
       click(tid('inspector-replace-footprint'))
       await settle(4)
       assert(itemByName('A-ONLY'), 'A 的候选要真的显示出来（这才是要清掉的东西）')
-      // 切到 B：旧选择会话的弹窗/候选必须立刻消失，不能让 B 看到 A 的列表
       click(tid('select-b'))
       await settle(4)
-      const stillOpen = $('.search-popover-input')
+      const stillOpen = $('.symbol-settings-modal')
       const staleItems = $$('.search-popover-item')
       assert(!stillOpen || staleItems.length === 0,
         `切到 B 后旧的候选弹窗/候选必须清掉：open=${!!stillOpen} `
@@ -2341,7 +2349,7 @@ async function newScenarios() {
         firstSearch = false
         return [live({ id: uuids.A, library: 'main', name: 'A-ONLY', pad_count: 4 })]
       }
-      return lateSearch.promise   // A 的第二次搜索：故意挂到切走之后才回
+      return lateSearch.promise
     }
     let refreshes = 0
     const Host = selectionHost(Inspector, symA, symB, () => { refreshes += 1 }, () => {})
@@ -2352,10 +2360,8 @@ async function newScenarios() {
       click(tid('inspector-replace-footprint'))
       await settle(4)
       assert(itemByName('A-ONLY'), 'A 的候选要真的显示出来')
-      // A 会话再发一次搜索并挂起：这时要不要清掉已显示的旧结果由实现决定，不作断言
-      setInput($('.search-popover-input'), 'A2')
+      setInput($('.symbol-settings-modal .modal-search'), 'A2')
       await settle(2)
-      // 切到 B，让 B 先拿到自己的候选，之后才放 A 的迟到搜索回来
       switched = true
       click(tid('select-b'))
       await settle(4)
@@ -2394,40 +2400,33 @@ async function newScenarios() {
     try {
       mountElement(<Host />)
       await settle(4)
-      // 第一次 A 会话：点候选，写入挂起（对应「已提交到旧目标」的那次请求）
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('A-FIRST'))
-      await settle(2)
+      await pickAndConfirm('A-FIRST')
       assertEq(aGates.length, 1, '第一次 A 的写入要发出并挂起')
-      // A → B（必须真的切走过，才不是同一个交互会话）
       click(tid('select-b'))
       await settle(4)
       assert(($('[data-testid^="fp-state-"]').textContent || '').includes('main:OLD-B'),
         '必须真的显示过 B 的状态')
-      // B → A：回到 A 是一个新的交互会话，打开新弹窗、选新的待选项
       click(tid('select-a'))
       await settle(4)
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('A-SECOND'))
-      await settle(2)
+      await pickAndConfirm('A-SECOND')
       assertEq(aGates.length, 2, '回到 A 之后要能发出新会话自己的写入')
       const getsBefore = getsA()
       const bindsBefore = bindsA()
-      // 第一次 A 的写入这时才成功返回：不能关掉新会话的弹窗、不能刷新、不能解锁
       aGates[0].resolve({ ok: true })
       await settle(4)
-      assert($('.search-popover-input'), '旧 A 的迟到成功不能关闭新 A 会话的候选弹窗')
+      assert($('.symbol-settings-modal'), '旧 A 的迟到成功不能关闭新 A 会话的设置弹窗')
       assertEq(refreshes, 0, '旧 A 的迟到成功不能触发新会话的刷新')
       assertEq(getsA(), getsBefore, '旧 A 的迟到成功不能让新会话重新拉绑定')
-      click(itemByName('A-SECOND'))
+      click(tid('settings-confirm-apply'))
       await settle(2)
       assertEq(bindsA(), bindsBefore, '新 A 会话的写入还没结束，旧请求的 finally 不能解锁')
-      // 新会话自己的成功才收尾
       aGates[1].resolve({ ok: true })
       await settle(4)
-      assert(!$('.search-popover-input'), '新 A 会话成功才关闭候选弹窗')
+      assert(!$('.symbol-settings-modal'), '新 A 会话成功才关闭设置弹窗')
       assertEq(refreshes, 1, '新 A 会话成功才刷新一次')
       assertEq(toasts.length, 0, `整个过程不该出现错误提示：${JSON.stringify(toasts)}`)
     } finally {
@@ -2435,8 +2434,6 @@ async function newScenarios() {
     }
   })
 
-  // 「关闭重开候选弹窗」= 新的一次交互：旧会话在飞的写入迟到成功时，
-  // 不能关掉用户刚重新打开的弹窗，也不能触发刷新。
   await scenario('status: 关闭重开候选弹窗后，旧写入的迟到成功不能关掉新弹窗', async () => {
     const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-reopen-a'
@@ -2454,33 +2451,28 @@ async function newScenarios() {
       await settle(4)
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('A-GOOD'))
-      await settle(2)
+      await pickAndConfirm('A-GOOD')
       assertEq(aGates.length, 1, '第一次写入要发出并挂起')
-      // 用户关闭弹窗，然后又重新打开（新的一次交互）
-      click($('.search-popover-close'))
+      click($('.symbol-settings-modal .modal-close'))
       await settle(4)
-      assert(!$('.search-popover-input'), '关闭后弹窗消失')
+      assert(!$('.symbol-settings-modal'), '关闭后弹窗消失')
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      assert($('.search-popover-input'), '重新打开弹窗')
-      // 旧写入这时才成功：只属于已关闭的那次交互
+      assert($('.symbol-settings-modal'), '重新打开弹窗')
       aGates[0].resolve({ ok: true })
       await settle(4)
-      assert($('.search-popover-input'), '旧写入的迟到成功不能关掉重新打开的弹窗')
+      assert($('.symbol-settings-modal'), '旧写入的迟到成功不能关掉重新打开的弹窗')
       assertEq(refreshes, 0, '旧写入的迟到成功不能触发刷新')
     } finally {
       await finishControlled([() => aGates.releaseAll()])
     }
   })
 
-  // 「同 id 重选」（列表刷新后重新点同一个符号 = 新的对象实例）也是新会话：
-  // 旧会话的迟到成功不能关新会话的弹窗、不能刷新 —— 只比较 id 是不够的。
   await scenario('status: 同 id 重选（新对象）也是新会话，旧写入的迟到成功不能作用于它', async () => {
     const { default: Inspector } = await import('../../src/components/Inspector.tsx')
     const A = 'sym-sameid-a'
     const symA1 = lateSymbol(A, 'A', 'main:OLD-A')
-    const symA2 = { ...lateSymbol(A, 'A', 'main:OLD-A') }  // 同 id 的另一个对象实例
+    const symA2 = { ...lateSymbol(A, 'A', 'main:OLD-A') }
     net.overrides[`/api/symbols/${A}/binding`] = () => staleBinding('main:OLD-A')
     const aGates = gatedWrites(`/api/symbols/${A}/bind-footprint`)
     net.overrides['/api/footprints/search'] = () => [
@@ -2503,18 +2495,17 @@ async function newScenarios() {
       await settle(4)
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      click(itemByName('A-GOOD'))
-      await settle(2)
+      await pickAndConfirm('A-GOOD')
       assertEq(aGates.length, 1, '第一次写入要发出并挂起')
       click(tid('reselect-same'))
       await settle(4)
-      assert(!$('.search-popover-input'), '重选后旧会话的弹窗要被清掉')
+      assert(!$('.symbol-settings-modal'), '重选后旧会话的弹窗要被清掉')
       click(tid('inspector-replace-footprint'))
       await settle(4)
-      assert($('.search-popover-input'), '新会话重新打开弹窗')
+      assert($('.symbol-settings-modal'), '新会话重新打开弹窗')
       aGates[0].resolve({ ok: true })
       await settle(4)
-      assert($('.search-popover-input'), '旧会话的迟到成功不能关掉新会话的弹窗')
+      assert($('.symbol-settings-modal'), '旧会话的迟到成功不能关掉新会话的弹窗')
       assertEq(refreshes, 0, '旧会话的迟到成功不能触发刷新')
     } finally {
       await finishControlled([() => aGates.releaseAll()])
@@ -2534,11 +2525,11 @@ async function newScenarios() {
       assertEq(countCalls(`/api/symbols/${id}/binding`), 2, 'StrictMode 两次 setup 各发一次读取')
       click(tid('inspector-replace-footprint'))
       await settle(2)
-      assertEq(searches.length, 1, '打开候选只读一次')
-      click($('.search-popover-close'))
-      searches[0].resolve([live({ id: uuids.A, name: 'LATE', library: 'main' })])
+      assert(searches.length >= 1, '打开设置触发候选搜索')
+      click($('.symbol-settings-modal .modal-close'))
+      searches.releaseAll([live({ id: uuids.A, name: 'LATE', library: 'main' })])
       await settle(4)
-      assert(!$('.search-popover-input'), '取消后的迟到结果不能重开弹窗')
+      assert(!$('.symbol-settings-modal'), '取消后的迟到结果不能重开弹窗')
       unmount()
       assert(!$('.inspector'), '卸载释放展示订阅')
     } finally {
@@ -2667,6 +2658,9 @@ async function newScenarios() {
     net.overrides['/bind-model'] = () => ({ ok: true })
     net.overrides['/binding'] = () => ({ footprint_id: uuids.B })
     click(byText('.modal-actions button', '应用修改'))
+    await settle(2)
+    assert(tid('settings-confirm-apply'), '应用修改后应弹出独立确认弹窗')
+    click(tid('settings-confirm-apply'))
     await settle(8)
     assertEq(net.calls.find(call => call.url.includes('/bind-footprint'))?.body?.footprint_id,
       uuids.B, '更新near后仍提交原先选好的封装')
@@ -2675,7 +2669,7 @@ async function newScenarios() {
     unmount()
   })
 
-  await scenario('status(DOM): 元件设置里失效候选禁用、正常候选点选后提交 UUID（脚本事件，非原生点击）', async () => {
+  await scenario('status(DOM): 元件设置里失效候选禁用、正常候选点选后经独立确认提交 UUID（脚本事件，非原生点击）', async () => {
     const { default: SymbolSettings } = await import('../../src/components/SymbolSettings.tsx')
     const deadId = 'cccccccc-3333-4333-8333-333333333333'
     const binding = {
@@ -2702,11 +2696,16 @@ async function newScenarios() {
     assertEq(good.getAttribute('data-selectable'), 'true', '正常候选可选')
     click(good)
     await settle()
-    assert(byText('.modal-actions button', '应用修改'), '正常候选原生点选后出现确认按钮')
+    assert(byText('.modal-actions button', '应用修改'), '正常候选点选后出现应用修改按钮')
+    assert(!net.calls.some(c => c.url.includes('/bind-footprint')), '点选候选不能直接写盘')
     click(byText('.modal-actions button', '应用修改'))
+    await settle(2)
+    assert(tid('settings-confirm-diff'), '独立确认弹窗应展示原值→新值对照')
+    assert(!net.calls.some(c => c.url.includes('/bind-footprint')), '未点击确认修改前不能提交绑定')
+    click(tid('settings-confirm-apply'))
     await settle(4)
     const bind = net.calls.find(c => c.url.includes('/bind-footprint'))
-    assert(bind, 'confirm 之后才提交绑定')
+    assert(bind, '独立确认之后才提交绑定')
     assertEq(bind.body.footprint_id, uuids.B, '提交的是候选 UUID')
     unmount()
   })

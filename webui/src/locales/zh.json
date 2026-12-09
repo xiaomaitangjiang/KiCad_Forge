@@ -929,5 +929,22 @@
       "exception": "精确特例",
       "rule": "规则命中"
     }
+  },
+  "symbolSettings": {
+    "allLibraries": "全部封装库",
+    "matchPins": "匹配引脚数",
+    "availableOnly": "仅显示可用",
+    "currentWorkspaceOnly": "仅当前工作库",
+    "allFormats": "全部格式",
+    "selected": "已选",
+    "previewPlaceholder": "选择封装以查看预览",
+    "unchanged": "未修改",
+    "pendingCount": "已选择 {{count}} 项变更",
+    "clearSelection": "撤销选择",
+    "confirmTitle": "确认修改",
+    "discardTitle": "放弃未应用的修改",
+    "discardMessage": "当前有未应用的修改，确定放弃并关闭吗？",
+    "keepEditing": "继续编辑",
+    "discardConfirm": "放弃修改"
   }
 }

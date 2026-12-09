@@ -4,10 +4,11 @@ export type Binding = Omit<Partial<SymbolRow>, 'id'>
 export interface Candidate extends Binding {
   id: string
   name?: string
+  library?: string
   format?: string
   pad_count?: number
 }
-export interface Match extends Binding { footprint_id: string; score?: number }
+export interface Match extends Binding { footprint_id: string; footprint_ref?: string; pad_count?: number; score?: number }
 export interface WriteReceipt { ok: boolean; error?: string }
 
 function object(value: unknown): Record<string, unknown> {

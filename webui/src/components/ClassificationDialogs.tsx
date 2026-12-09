@@ -139,27 +139,83 @@ export function MatchSuggestModal({ matches, onClose }: {matches: SuggestedMatch
   )
 }
 
-// ---- Per-symbol match suggestions (lazy, click to bind; table: footprint | score) ----
-export function SymbolMatchModal({ symbol, matches, onClose, onPick }: {symbol: {name?: string}; matches: Match[]; onClose(): void; onPick(value: Match): void}) {
+// ---- Per-symbol match suggestions (staged selection + independent confirm) ----
+export function SymbolMatchModal({
+  symbol, currentFootprint = '', matches, onClose, onPick,
+}: {
+  symbol: { name?: string }
+  currentFootprint?: string
+  matches: Match[]
+  onClose(): void
+  onPick(value: Match): void
+}) {
   const { t } = useTranslation()
   const rows = matches || []
+  const [staged, setStaged] = useState<Match | null>(null)
+  const [confirmOpen, setConfirmOpen] = useState(false)
+
+  const oldLabel = currentFootprint || t('inspector.notAssigned')
+  const newLabel = staged ? (staged.footprint_ref || staged.footprint || staged.footprint_id) : ''
+
   return (
-    <Modal title={t('inspector.matchFor', { name: symbol.name })} onClose={onClose}>
-      <div className="match-head match-row two-col">
-        <span>{t('inspector.footprint')}</span>
-        <span>{t('inspector.score')}</span>
-      </div>
-      <div className="modal-results">
-        {rows.length === 0 && <div className="search-popover-empty">{t('inspector.noMatches')}</div>}
-        {rows.map((m, i) => (
-          <div key={i} className="search-popover-item match-row two-col" onClick={() => onPick(m)}>
-            <span className="match-col">{m.footprint}</span>
-            <span className="match-col" style={{ textAlign: 'right' }}>
-              {m.score != null ? `${m.score}%` : '—'}
-            </span>
+    <>
+      <Modal title={t('inspector.matchFor', { name: symbol.name })} onClose={onClose}>
+        <div className="match-head match-row two-col">
+          <span>{t('inspector.footprint')}</span>
+          <span>{t('inspector.score')}</span>
+        </div>
+        <div className="modal-results">
+          {rows.length === 0 && <div className="search-popover-empty">{t('inspector.noMatches')}</div>}
+          {rows.map((m, i) => {
+            const selected = staged?.footprint_id === m.footprint_id
+            const label = m.footprint_ref || m.footprint || m.footprint_id
+            return (
+              <div
+                key={m.footprint_id || i}
+                className={`search-popover-item match-row two-col${selected ? ' is-selected' : ''}`}
+                data-testid={`symbol-match-${m.footprint_id}`}
+                aria-selected={selected}
+                onClick={() => setStaged(selected ? null : m)}
+              >
+                <span className="match-col">{label}</span>
+                <span className="match-col" style={{ textAlign: 'right' }}>
+                  {selected ? `${t('symbolSettings.selected')} · ` : ''}
+                  {m.score != null ? `${m.score}%` : '—'}
+                </span>
+              </div>
+            )
+          })}
+        </div>
+        <div className="modal-actions">
+          <button type="button" onClick={onClose}>{t('inspector.close')}</button>
+          <button type="button" className="btn-primary" data-testid="symbol-match-apply"
+            disabled={!staged} onClick={() => setConfirmOpen(true)}>
+            {t('inspector.confirmApply')}
+          </button>
+        </div>
+      </Modal>
+      {confirmOpen && staged && (
+        <Modal title={t('symbolSettings.confirmTitle')} className="settings-confirm-modal"
+          onClose={() => setConfirmOpen(false)}>
+          <div className="settings-diff-list">
+            <div className="settings-diff-row">
+              <span className="settings-diff-label">{t('inspector.bindFootprint')}</span>
+              <span className="settings-diff-old is-mono">{oldLabel}</span>
+              <span className="settings-diff-arrow" aria-hidden="true">→</span>
+              <span className="settings-diff-new is-mono">{newLabel}</span>
+            </div>
           </div>
-        ))}
-      </div>
-    </Modal>
+          <div className="btn-row confirm-actions">
+            <button type="button" className="btn-ghost" onClick={() => setConfirmOpen(false)}>
+              {t('footprintMatch.back')}
+            </button>
+            <button type="button" className="btn-primary" data-testid="symbol-match-confirm"
+              onClick={() => { setConfirmOpen(false); onPick(staged) }}>
+              {t('footprintMatch.confirmApply')}
+            </button>
+          </div>
+        </Modal>
+      )}
+    </>
   )
 }

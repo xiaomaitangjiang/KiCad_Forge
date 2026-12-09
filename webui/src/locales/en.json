@@ -929,5 +929,22 @@
       "exception": "Exception",
       "rule": "Rule"
     }
+  },
+  "symbolSettings": {
+    "allLibraries": "All footprint libraries",
+    "matchPins": "Match pin count",
+    "availableOnly": "Available only",
+    "currentWorkspaceOnly": "Current workspace only",
+    "allFormats": "All formats",
+    "selected": "Selected",
+    "previewPlaceholder": "Select a footprint to preview",
+    "unchanged": "No changes",
+    "pendingCount": "{{count}} change(s) selected",
+    "clearSelection": "Clear selection",
+    "confirmTitle": "Confirm Changes",
+    "discardTitle": "Discard Unapplied Changes",
+    "discardMessage": "You have unapplied changes. Discard them and close?",
+    "keepEditing": "Keep editing",
+    "discardConfirm": "Discard changes"
   }
 }

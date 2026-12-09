@@ -156,6 +156,54 @@ export const api = {
   symbolMatches: (symbolId: string, options?: Options) => request(`/symbols/${encodeURIComponent(symbolId)}/matches`, { ...options, method: 'POST' }),
   bindFootprint: (symbolId: string, fpId: string) => request(`/symbols/${encodeURIComponent(symbolId)}/bind-footprint`, { method: 'POST', body: JSON.stringify({ footprint_id: fpId }) }),
   bindModel: (fpId: string, modelId: string) => request(`/footprints/${encodeURIComponent(fpId)}/bind-model`, { method: 'POST', body: JSON.stringify({ model_id: modelId }) }),
-  searchFootprints: (q: string, near?: string, options?: Options) => request(`/footprints/search?q=${encodeURIComponent(q)}${near ? '&near=' + encodeURIComponent(near) : ''}`, options),
-  searchModels: (q: string, near?: string, options?: Options) => request(`/models/search?q=${encodeURIComponent(q)}${near ? '&near=' + encodeURIComponent(near) : ''}`, options),
+  searchFootprints: (
+    q: string,
+    near?: string,
+    options?: Options & {
+      library?: string
+      component_library_id?: string
+      pad_count?: number
+      pad_tolerance?: number
+      available_only?: boolean
+      limit?: number
+    },
+  ) => {
+    const { library, component_library_id, pad_count, pad_tolerance, available_only, limit, ...fetchOpts } = options || {}
+    const params = new URLSearchParams()
+    params.set('q', q)
+    if (near) params.set('near', near)
+    if (library) params.set('library', library)
+    if (component_library_id) params.set('component_library_id', component_library_id)
+    if (pad_count != null && pad_count > 0) params.set('pad_count', String(pad_count))
+    if (pad_tolerance != null) params.set('pad_tolerance', String(pad_tolerance))
+    if (available_only) params.set('available_only', 'true')
+    if (limit != null) params.set('limit', String(limit))
+    return request(`/footprints/search?${params}`, fetchOpts)
+  },
+  listFootprintLibraries: (componentLibraryId?: string, options?: Options) => {
+    const params = new URLSearchParams()
+    if (componentLibraryId) params.set('component_library_id', componentLibraryId)
+    const qs = params.toString()
+    return request<string[]>(`/footprints/libraries${qs ? `?${qs}` : ''}`, { silent: true, ...options })
+  },
+  searchModels: (
+    q: string,
+    near?: string,
+    options?: Options & {
+      format?: string
+      component_library_id?: string
+      available_only?: boolean
+      limit?: number
+    },
+  ) => {
+    const { format, component_library_id, available_only, limit, ...fetchOpts } = options || {}
+    const params = new URLSearchParams()
+    params.set('q', q)
+    if (near) params.set('near', near)
+    if (format) params.set('format', format)
+    if (component_library_id) params.set('component_library_id', component_library_id)
+    if (available_only) params.set('available_only', 'true')
+    if (limit != null) params.set('limit', String(limit))
+    return request(`/models/search?${params}`, fetchOpts)
+  },
 }

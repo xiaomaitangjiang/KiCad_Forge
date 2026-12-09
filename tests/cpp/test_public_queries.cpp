@@ -15,6 +15,7 @@
 #include "interface/api/status_counts.h"
 #include "interface/service/correspondence/service.h"
 #include "interface/service/classification/duplicates.h"
+#include "interface/service/library/binding.h"
 #include "../support/test_environment.h"
 
 using namespace kforge;
@@ -1177,4 +1178,110 @@ TEST_CASE("FootprintMatchingStore seeds, validates CAS revisions, degrades clean
     CHECK(preview_body.at("ok") == true);
     REQUIRE_FALSE(preview_body.at("matches").empty());
     CHECK(preview_body.at("matches")[0].at("footprint_id") == "fp-r0603");
+}
+
+TEST_CASE("SymbolBindingManager filters footprints by library, pad count, workspace and models by format")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "binding-search.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    const auto pkg_a_fp = temp.path() / "pkg_a" / "footprints";
+    const auto pkg_b_fp = temp.path() / "pkg_b" / "footprints";
+    const auto pkg_a_3d = temp.path() / "pkg_a" / "models";
+    std::filesystem::create_directories(pkg_a_fp / "Resistor_SMD.pretty");
+    std::filesystem::create_directories(pkg_a_fp / "Package_SO.pretty");
+    std::filesystem::create_directories(pkg_b_fp / "Package_QFN.pretty");
+    std::filesystem::create_directories(pkg_a_3d);
+
+    const auto r_file = pkg_a_fp / "Resistor_SMD.pretty" / "R_0603.kicad_mod";
+    const auto so_file = pkg_a_fp / "Package_SO.pretty" / "SOIC-8.kicad_mod";
+    const auto qfn_file = pkg_b_fp / "Package_QFN.pretty" / "QFN-16.kicad_mod";
+    const auto step_file = pkg_a_3d / "R_0603.step";
+    const auto wrl_file = pkg_a_3d / "R_0603.wrl";
+    std::ofstream(r_file) << "(footprint \"R_0603\")\n";
+    std::ofstream(so_file) << "(footprint \"SOIC-8\")\n";
+    std::ofstream(qfn_file) << "(footprint \"QFN-16\")\n";
+    std::ofstream(step_file) << "STEP\n";
+    std::ofstream(wrl_file) << "#VRML\n";
+
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository pkgs(session);
+        storage::ComponentLibraryRepository::ComponentLibrary a;
+        a.id = "pkg-a";
+        a.name = "PkgA";
+        a.footprint_path = pkg_a_fp.string();
+        a.model_3d_path = pkg_a_3d.string();
+        REQUIRE(pkgs.insert(a).has_value());
+
+        storage::ComponentLibraryRepository::ComponentLibrary b;
+        b.id = "pkg-b";
+        b.name = "PkgB";
+        b.footprint_path = pkg_b_fp.string();
+        REQUIRE(pkgs.insert(b).has_value());
+
+        storage::FootprintRepository fps(session);
+        auto add_fp = [&](std::string id, std::string name, std::string lib_name,
+                          const std::filesystem::path& file, int pads) {
+            core::Footprint fp;
+            fp.set_id(std::move(id));
+            fp.set_name(std::move(name));
+            fp.set_footprint_lib_name(std::move(lib_name));
+            fp.set_library_path(file.string());
+            fp.set_property("_pad_count", std::to_string(pads));
+            REQUIRE(fps.insert(fp).has_value());
+        };
+        add_fp("fp-r", "R_0603", "Resistor_SMD", r_file, 2);
+        add_fp("fp-so", "SOIC-8", "Package_SO", so_file, 8);
+        add_fp("fp-qfn", "QFN-16", "Package_QFN", qfn_file, 17);
+
+        storage::Model3DRepository models(session);
+        core::Model3D m_step;
+        m_step.set_id("m-step");
+        m_step.set_file_path(step_file);
+        m_step.set_format("step");
+        REQUIRE(models.insert(m_step).has_value());
+
+        core::Model3D m_wrl;
+        m_wrl.set_id("m-wrl");
+        m_wrl.set_file_path(wrl_file);
+        m_wrl.set_format("wrl");
+        REQUIRE(models.insert(m_wrl).has_value());
+    }
+
+    services::SymbolBindingManager mgr(db);
+
+    auto all_libs = mgr.list_footprint_libraries();
+    REQUIRE(all_libs.has_value());
+    CHECK(*all_libs == std::vector<std::string>{"Package_QFN", "Package_SO", "Resistor_SMD"});
+
+    auto pkg_a_libs = mgr.list_footprint_libraries("pkg-a");
+    REQUIRE(pkg_a_libs.has_value());
+    CHECK(*pkg_a_libs == std::vector<std::string>{"Package_SO", "Resistor_SMD"});
+
+    auto by_lib = mgr.search_footprints({.library = "Package_SO", .limit = 10});
+    REQUIRE(by_lib.has_value());
+    REQUIRE(by_lib->size() == 1);
+    CHECK((*by_lib)[0].id == "fp-so");
+
+    auto by_pads = mgr.search_footprints({.pad_count = 16, .pad_tolerance = 1, .limit = 10});
+    REQUIRE(by_pads.has_value());
+    REQUIRE(by_pads->size() == 1);
+    CHECK((*by_pads)[0].id == "fp-qfn");
+
+    auto by_pkg = mgr.search_footprints({.component_library_id = "pkg-a", .limit = 10});
+    REQUIRE(by_pkg.has_value());
+    CHECK(by_pkg->size() == 2);
+
+    auto step_only = mgr.search_models({.format = "step", .component_library_id = "pkg-a", .limit = 10});
+    REQUIRE(step_only.has_value());
+    REQUIRE(step_only->size() == 1);
+    CHECK((*step_only)[0].id == "m-step");
+
+    auto wrl_only = mgr.search_models({.format = "wrl", .limit = 10});
+    REQUIRE(wrl_only.has_value());
+    REQUIRE(wrl_only->size() == 1);
+    CHECK((*wrl_only)[0].id == "m-wrl");
 }

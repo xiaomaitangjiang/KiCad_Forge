@@ -63,6 +63,16 @@ public:
         double score;         // similarity score (0-1) when anchor is used, else 1.0
         int pad_count;
     };
+    struct FootprintSearchFilter
+    {
+        std::string query;
+        std::string anchor;
+        int limit{20};
+        std::string library;
+        std::string component_library_id;
+        std::optional<int> pad_count;
+        int pad_tolerance{1};
+    };
     // `query` filters by substring; when query is empty and `anchor` is given,
     // returns the Top-N most relevant candidates for that value instead of
     // the first N rows (which would otherwise be a fixed, useless batch)
@@ -70,16 +80,30 @@ public:
     util::Result<std::vector<FootprintRef>> search_footprints(const std::string& query,
                                                               int limit = 20,
                                                               const std::string& anchor = "") const;
+    util::Result<std::vector<FootprintRef>> search_footprints(
+        const FootprintSearchFilter& filter) const;
+    util::Result<std::vector<std::string>> list_footprint_libraries(
+        const std::string& component_library_id = "") const;
 
     struct ModelRef
     {
         std::string id;
         std::string name;
         std::string format;
+        std::string file_path;
         double score;  // similarity score (0-1) when anchor is used, else 1.0
+    };
+    struct ModelSearchFilter
+    {
+        std::string query;
+        std::string anchor;
+        int limit{20};
+        std::string format;
+        std::string component_library_id;
     };
     util::Result<std::vector<ModelRef>> search_models(const std::string& query, int limit = 20,
                                                       const std::string& anchor = "") const;
+    util::Result<std::vector<ModelRef>> search_models(const ModelSearchFilter& filter) const;
 
     struct SymbolRef
     {

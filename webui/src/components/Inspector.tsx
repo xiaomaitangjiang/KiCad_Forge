@@ -1,7 +1,7 @@
 import { createPortal } from 'react-dom'
 import { Modal } from './Dialog.tsx'
 import type { SymbolRow } from '../models/symbol-response.ts'
-import type { Candidate, Match } from '../models/binding-response.ts'
+import type { Match } from '../models/binding-response.ts'
 import type { TypeMap } from '../lib/typeMetadata.ts'
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -9,18 +9,15 @@ import { PluginTabs } from './PluginSlot.tsx'
 import { inspectorService } from '../services/inspector.ts'
 import { loadGraphicPreview } from '../services/graphicPreview.ts'
 import { createInspectorModel } from '../models/inspector.ts'
-import SymbolSettings from './SymbolSettings.tsx'
+import SymbolSettings, { type SettingsSection } from './SymbolSettings.tsx'
 import { SymbolMatchModal } from './Modals.ts'
 import { footprintStatusOf, footprintView, modelStatusOf, modelView } from '../lib/footprintStatus.ts'
 import { typeColorOf, typeLabelOf, typeMetaOf } from '../lib/typeMetadata.ts'
 import Icon from '../ui/Icon.tsx'
 
-import SearchPopover from './inspector/SearchPopover.tsx'
 import RelationCard from './inspector/RelationCard.tsx'
 import InspectorEmptyGuide from './inspector/InspectorEmptyGuide.tsx'
 
-type Picker = 'footprint' | 'model'
-type PickerEvent = React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>
 type DisplayState = { labelKey: string; reasonKey: string; loading?: boolean; failed?: boolean }
 interface InspectorProps {
   selected: SymbolRow | null
@@ -93,21 +90,17 @@ export default function Inspector({
     refresh: () => callbacks.current.onRefresh?.(),
   }))
   const snapshot = useSyncExternalStore(model.subscribe, model.getSnapshot, model.getSnapshot)
-  const [pickerAnchor, setPickerAnchor] = useState<HTMLElement | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const { picker, query: searchQ } = snapshot
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('footprint')
   const bindingRead = snapshot.selected === selected ? snapshot.binding : null
   const binding = bindingRead?.data ?? null
   const bindingError = bindingRead?.error
-  const results = snapshot.search.data || []
-  const searchError = snapshot.search.error
-    ? snapshot.search.error instanceof Error ? snapshot.search.error.message : t('toast.failedUnknown') : ''
   const symMatches = snapshot.matchesOpen && snapshot.matches.status !== 'loading'
     ? snapshot.matches.data || [] : null
 
   useLayoutEffect(() => {
     model.select(selected)
-    setPickerAnchor(null)
+    setSettingsOpen(false)
     // Clear resources, rather than terminally dispose the model: React's
     // StrictMode repeats setup after cleanup on this same component instance.
     return () => { model.select(null) }
@@ -115,7 +108,6 @@ export default function Inspector({
 
   function notify(message: string) {
     if (toastMsg) toastMsg(message)
-    else alert(message)
   }
   function showOutcome(outcome: { status: string; error?: unknown }) {
     if (outcome.status === 'missing-footprint') notify(t('inspector.noFootprintFirst'))
@@ -152,16 +144,10 @@ export default function Inspector({
 
   if (!selected) return <InspectorEmptyGuide />
 
-  function closePicker() {
-    model.closePicker()
-    setPickerAnchor(null)
+  function openSettingsFor(section: SettingsSection) {
+    setSettingsSection(section)
+    setSettingsOpen(true)
   }
-  function openPicker(kind: Picker, event: PickerEvent) {
-    setPickerAnchor(event?.currentTarget || null)
-    model.openPicker(kind)
-  }
-  function onQuery(query: string) { model.search(query) }
-  async function onSelect(item: Candidate) { showOutcome(await model.selectCandidate(item)) }
   async function onSettingsChanged() { showOutcome(await model.refresh()) }
   async function findMatches() { showOutcome(await model.findMatches()) }
   async function pickMatch(item: Match) { showOutcome(await model.pickMatch(item)) }
@@ -244,7 +230,7 @@ export default function Inspector({
             <div className="inspector-source-line" title={sourceLibName}>{sourceLibName}</div>
           ) : null}
         </div>
-        <button type="button" className="inspector-gear" onClick={() => setSettingsOpen(true)} disabled={locked}
+        <button type="button" className="inspector-gear" onClick={() => openSettingsFor('footprint')} disabled={locked}
           aria-label={t('inspector.settings')} title={locked ? t('inspector.lockedHint') : t('inspector.settings')}>
           <Icon name="gear" size={15} />
         </button>
@@ -283,7 +269,7 @@ export default function Inspector({
                 pillText={fpPillText}
                 reasonText={fpReason}
                 locked={locked}
-                onClick={locked ? undefined : (ev) => openPicker('footprint', ev)}
+                onClick={locked ? undefined : () => openSettingsFor('footprint')}
                 testid={`fp-state-${fpState.status}`}
                 dataStatus={fpState.status}
                 clickTitle={t('inspector.clickToChange')}
@@ -298,7 +284,7 @@ export default function Inspector({
                 pillText={modelPillText}
                 reasonText={modelReason}
                 locked={locked}
-                onClick={locked ? undefined : (ev) => openPicker('model', ev)}
+                onClick={locked ? undefined : () => openSettingsFor('model')}
                 testid={`model-state-${modelState.status}`}
                 dataStatus={modelState.status}
                 clickTitle={t('inspector.clickToChange')}
@@ -326,26 +312,13 @@ export default function Inspector({
           </dl>
         </div>
 
-        <SearchPopover
-          open={!!picker}
-          anchorEl={pickerAnchor}
-          query={searchQ}
-          results={results}
-          kind={picker}
-          error={searchError}
-          placeholder={picker === 'footprint' ? t('inspector.searchFootprint') : t('inspector.searchModel')}
-          onQuery={onQuery}
-          onSelect={onSelect}
-          onClose={closePicker}
-        />
-
         {showQuickActions && (
           <div className="inspector-section">
             <h5>{t('inspector.quickActions')}</h5>
             <div className="actions">
               {showReplaceFootprint && (
                 <button type="button" data-testid="inspector-replace-footprint"
-                  onClick={(ev) => openPicker('footprint', ev)}>
+                  onClick={() => openSettingsFor('footprint')}>
                   <Icon name="swap" size={14} />
                   <span>{t('inspector.replaceFootprint')}</span>
                 </button>
@@ -376,10 +349,11 @@ export default function Inspector({
           设置弹窗不能拿列表里的旧 available 快照当结论，也不能丢掉失败原因 */}
       <SymbolSettings open={settingsOpen} symbol={selected} binding={binding}
         bindingLoading={bindingLoading} bindingError={bindingError}
+        initialSection={settingsSection} workspaceId={workspaceId}
         onClose={() => setSettingsOpen(false)} onChanged={onSettingsChanged} toastMsg={notify} />
 
       {symMatches !== null && (
-        <SymbolMatchModal symbol={selected} matches={symMatches}
+        <SymbolMatchModal symbol={selected} currentFootprint={fpValue} matches={symMatches}
           onClose={model.closeMatches} onPick={pickMatch} />
       )}
     </div>

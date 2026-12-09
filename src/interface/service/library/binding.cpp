@@ -1,6 +1,7 @@
 #include "interface/service/library/binding.h"
 
 #include "core/db/database.h"
+#include "core/db/source_key.h"
 #include "core/io/parser/footprint_parser.h"
 #include "core/io/sexpr/path_util.h"
 #include "core/io/sexpr/text_util.h"
@@ -14,8 +15,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <set>
 
 namespace kforge::services
 {
@@ -424,12 +427,49 @@ util::Result<std::vector<SymbolBindingManager::FootprintRef>>
 SymbolBindingManager::search_footprints(const std::string& query, int limit,
                                         const std::string& anchor) const
 {
+    return search_footprints(FootprintSearchFilter{
+        .query = query,
+        .anchor = anchor,
+        .limit = limit,
+    });
+}
+
+util::Result<std::vector<SymbolBindingManager::FootprintRef>>
+SymbolBindingManager::search_footprints(const FootprintSearchFilter& filter) const
+{
     if (auto ready = ensure_index(); !ready)
     {
         return std::unexpected(ready.error());
     }
+
+    std::string pkg_prefix;
+    if (!filter.component_library_id.empty())
+    {
+        auto session = db_->session();
+        auto pkgs = storage::ComponentLibraryRepository(session).find_all();
+        if (!pkgs) return std::unexpected(pkgs.error());
+        bool found_pkg = false;
+        for (const auto& pkg : *pkgs)
+        {
+            if (pkg.id == filter.component_library_id)
+            {
+                found_pkg = true;
+                if (!pkg.footprint_path.empty())
+                {
+                    pkg_prefix = storage::source_key(path_from_utf8(pkg.footprint_path));
+                    if (!pkg_prefix.empty() && pkg_prefix.back() != '/') pkg_prefix.push_back('/');
+                }
+                break;
+            }
+        }
+        if (!found_pkg || pkg_prefix.empty())
+            return std::vector<FootprintRef>{};
+    }
+
     std::shared_lock index_lock(index_mutex_);  // 与索引重建互斥，健康索引共享
     std::vector<FootprintRef> result;
+    const size_t cap = static_cast<size_t>(std::max(1, filter.limit));
+    const int pad_tol = std::max(0, filter.pad_tolerance);
 
     // .pretty library name (parent dir of the .kicad_mod) — callers build "Lib:Name" refs。
     // 库名进的是引用身份，必须按 UTF-8 还原（窄串会把中文库名变成乱码）
@@ -443,48 +483,80 @@ SymbolBindingManager::search_footprints(const std::string& query, int limit,
         return path_to_utf8(path_from_utf8(fp.library_path()).parent_path().stem());
     };
 
-    if (!query.empty())
+    auto passes_filters = [&](const core::Footprint& fp, const std::string& lib_name) -> bool
     {
-        // Keyword filter
-        auto q = to_lower(query);
+        if (!filter.library.empty() && lib_name != filter.library)
+            return false;
+        if (filter.pad_count.has_value() && *filter.pad_count > 0)
+        {
+            const int pads = fp.pad_count();
+            if (pads <= 0 || std::abs(pads - *filter.pad_count) > pad_tol)
+                return false;
+        }
+        if (!pkg_prefix.empty())
+        {
+            if (fp.library_path().empty() && fp.source_key().empty())
+                return false;
+            const auto key = !fp.source_key().empty()
+                                 ? fp.source_key()
+                                 : storage::source_key(path_from_utf8(fp.library_path()));
+            if (!key.starts_with(pkg_prefix))
+                return false;
+        }
+        return true;
+    };
+
+    if (!filter.query.empty())
+    {
+        auto q = to_lower(filter.query);
         for (const auto& fp : footprints_)
         {
-            if (result.size() >= static_cast<size_t>(limit))
+            if (result.size() >= cap)
                 break;
-            if (to_lower(fp.name()).contains(q))
+            auto lib_name = library_of(fp);
+            if (!passes_filters(fp, lib_name))
+                continue;
+            const auto full_ref = lib_name.empty() ? fp.name() : (lib_name + ":" + fp.name());
+            if (to_lower(fp.name()).contains(q) || to_lower(full_ref).contains(q))
             {
                 result.push_back({.id = fp.id(), .name = fp.name(),
-                                  .library = library_of(fp), .score = 1.0,
+                                  .library = std::move(lib_name), .score = 1.0,
                                   .pad_count = fp.pad_count()});
             }
         }
         return result;
     }
 
-    if (anchor.empty())
+    if (filter.anchor.empty())
     {
-        // No keyword and no anchor — first N rows (legacy default)
         for (const auto& fp : footprints_)
         {
-            if (result.size() >= static_cast<size_t>(limit))
+            if (result.size() >= cap)
                 break;
+            auto lib_name = library_of(fp);
+            if (!passes_filters(fp, lib_name))
+                continue;
             result.push_back({.id = fp.id(), .name = fp.name(),
-                              .library = library_of(fp), .score = 1.0,
+                              .library = std::move(lib_name), .score = 1.0,
                               .pad_count = fp.pad_count()});
         }
         return result;
     }
 
     // Relevance: prefilter by token containment, then rank by name similarity
-    auto tokens = extract_tokens(anchor);
+    auto tokens = extract_tokens(filter.anchor);
     struct Scored
     {
         double score;
         const core::Footprint* fp;
+        std::string library;
     };
     std::vector<Scored> scored;
     for (const auto& fp : footprints_)
     {
+        auto lib_name = library_of(fp);
+        if (!passes_filters(fp, lib_name))
+            continue;
         auto lower = to_lower(fp.name());
         bool hit = tokens.empty();
         for (const auto& t : tokens)
@@ -495,14 +567,19 @@ SymbolBindingManager::search_footprints(const std::string& query, int limit,
                 break;
             }
         }
+        if (!hit && !filter.library.empty())
+        {
+            // 当用户显式选择了封装库或按焊盘筛选时，即使名称 token 不同也允许展示候选
+            hit = true;
+        }
         if (!hit)
         {
             continue;
         }
-        double s = correspondence::CorrespondenceChecker::name_similarity(anchor, fp.name());
-        if (s >= 0.3)
+        double s = correspondence::CorrespondenceChecker::name_similarity(filter.anchor, fp.name());
+        if (s >= 0.3 || !filter.library.empty() || filter.pad_count.has_value())
         {
-            scored.push_back({s, &fp});
+            scored.push_back({s, &fp, std::move(lib_name)});
         }
     }
     std::sort(scored.begin(), scored.end(),
@@ -516,57 +593,175 @@ SymbolBindingManager::search_footprints(const std::string& query, int limit,
               });
     for (auto& s : scored)
     {
-        if (result.size() >= static_cast<size_t>(limit))
+        if (result.size() >= cap)
             break;
         result.push_back({.id = s.fp->id(), .name = s.fp->name(),
-                          .library = library_of(*s.fp), .score = s.score,
+                          .library = std::move(s.library), .score = s.score,
                           .pad_count = s.fp->pad_count()});
     }
     return result;
 }
 
+util::Result<std::vector<std::string>> SymbolBindingManager::list_footprint_libraries(
+    const std::string& component_library_id) const
+{
+    if (auto ready = ensure_index(); !ready)
+        return std::unexpected(ready.error());
+
+    std::string pkg_prefix;
+    if (!component_library_id.empty())
+    {
+        auto session = db_->session();
+        auto pkgs = storage::ComponentLibraryRepository(session).find_all();
+        if (!pkgs) return std::unexpected(pkgs.error());
+        bool found_pkg = false;
+        for (const auto& pkg : *pkgs)
+        {
+            if (pkg.id == component_library_id)
+            {
+                found_pkg = true;
+                if (!pkg.footprint_path.empty())
+                {
+                    pkg_prefix = storage::source_key(path_from_utf8(pkg.footprint_path));
+                    if (!pkg_prefix.empty() && pkg_prefix.back() != '/') pkg_prefix.push_back('/');
+                }
+                break;
+            }
+        }
+        if (!found_pkg || pkg_prefix.empty())
+            return std::vector<std::string>{};
+    }
+
+    std::shared_lock index_lock(index_mutex_);
+    std::set<std::string> unique_libs;
+    for (const auto& fp : footprints_)
+    {
+        if (!pkg_prefix.empty())
+        {
+            if (fp.library_path().empty() && fp.source_key().empty())
+                continue;
+            const auto key = !fp.source_key().empty()
+                                 ? fp.source_key()
+                                 : storage::source_key(path_from_utf8(fp.library_path()));
+            if (!key.starts_with(pkg_prefix))
+                continue;
+        }
+        auto lib_name = fp.footprint_lib_name();
+        if (lib_name.empty() && !fp.library_path().empty())
+            lib_name = path_to_utf8(path_from_utf8(fp.library_path()).parent_path().stem());
+        if (!lib_name.empty())
+            unique_libs.insert(std::move(lib_name));
+    }
+    return std::vector<std::string>(unique_libs.begin(), unique_libs.end());
+}
+
 util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::search_models(
     const std::string& query, int limit, const std::string& anchor) const
+{
+    return search_models(ModelSearchFilter{
+        .query = query,
+        .anchor = anchor,
+        .limit = limit,
+    });
+}
+
+util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::search_models(
+    const ModelSearchFilter& filter) const
 {
     if (auto ready = ensure_index(); !ready)
     {
         return std::unexpected(ready.error());
     }
+
+    std::string pkg_prefix;
+    if (!filter.component_library_id.empty())
+    {
+        auto session = db_->session();
+        auto pkgs = storage::ComponentLibraryRepository(session).find_all();
+        if (!pkgs) return std::unexpected(pkgs.error());
+        bool found_pkg = false;
+        for (const auto& pkg : *pkgs)
+        {
+            if (pkg.id == filter.component_library_id)
+            {
+                found_pkg = true;
+                if (!pkg.model_3d_path.empty())
+                {
+                    pkg_prefix = storage::source_key(path_from_utf8(pkg.model_3d_path));
+                    if (!pkg_prefix.empty() && pkg_prefix.back() != '/') pkg_prefix.push_back('/');
+                }
+                break;
+            }
+        }
+        if (!found_pkg || pkg_prefix.empty())
+            return std::vector<ModelRef>{};
+    }
+
     std::shared_lock index_lock(index_mutex_);
     std::vector<ModelRef> result;
+    const size_t cap = static_cast<size_t>(std::max(1, filter.limit));
+    const std::string want_fmt = to_lower(filter.format);
 
-    if (!query.empty())
+    auto matches_format = [&](const core::Model3D& m) -> bool
     {
-        // Keyword filter
-        auto q = to_lower(query);
+        if (want_fmt.empty()) return true;
+        const std::string fmt = to_lower(m.format());
+        std::string ext = to_lower(path_to_utf8(m.file_path().extension()));
+        if (!ext.empty() && ext.front() == '.') ext.erase(ext.begin());
+        if (want_fmt == "step" || want_fmt == "stp")
+            return fmt == "step" || fmt == "stp" || ext == "step" || ext == "stp";
+        if (want_fmt == "wrl" || want_fmt == "vrml")
+            return fmt == "wrl" || fmt == "vrml" || ext == "wrl" || ext == "vrml";
+        return fmt == want_fmt || ext == want_fmt;
+    };
+
+    auto passes_filters = [&](const core::Model3D& m) -> bool
+    {
+        if (!matches_format(m)) return false;
+        if (!pkg_prefix.empty())
+        {
+            if (m.file_path().empty()) return false;
+            const auto key = storage::source_key(m.file_path());
+            if (!key.starts_with(pkg_prefix)) return false;
+        }
+        return true;
+    };
+
+    if (!filter.query.empty())
+    {
+        auto q = to_lower(filter.query);
         for (const auto& m : models_)
         {
-            if (result.size() >= static_cast<size_t>(limit))
+            if (result.size() >= cap)
                 break;
+            if (!passes_filters(m))
+                continue;
             auto stem = path_to_utf8(m.file_path().stem());
             if (to_lower(stem).contains(q))
             {
-                result.push_back({.id = m.id(), .name = stem, .format = m.format(), .score = 1.0});
+                result.push_back({.id = m.id(), .name = std::move(stem), .format = m.format(),
+                                  .file_path = path_to_utf8(m.file_path()), .score = 1.0});
             }
         }
         return result;
     }
 
-    if (anchor.empty())
+    if (filter.anchor.empty())
     {
-        // No keyword and no anchor — first N rows (legacy default)
         for (const auto& m : models_)
         {
-            if (result.size() >= static_cast<size_t>(limit))
+            if (result.size() >= cap)
                 break;
+            if (!passes_filters(m))
+                continue;
             result.push_back({.id = m.id(), .name = path_to_utf8(m.file_path().stem()),
-                              .format = m.format(), .score = 1.0});
+                              .format = m.format(), .file_path = path_to_utf8(m.file_path()),
+                              .score = 1.0});
         }
         return result;
     }
 
-    // Relevance: prefilter by token containment, then rank by name similarity
-    auto tokens = extract_tokens(anchor);
+    auto tokens = extract_tokens(filter.anchor);
     struct Scored
     {
         double score;
@@ -575,6 +770,8 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
     std::vector<Scored> scored;
     for (const auto& m : models_)
     {
+        if (!passes_filters(m))
+            continue;
         auto stem = path_to_utf8(m.file_path().stem());
         auto lower = to_lower(stem);
         bool hit = tokens.empty();
@@ -586,15 +783,13 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
                 break;
             }
         }
+        if (!hit && !want_fmt.empty())
+            hit = true;
         if (!hit)
-        {
             continue;
-        }
-        double s = correspondence::CorrespondenceChecker::name_similarity(anchor, stem);
-        if (s >= 0.3)
-        {
+        double s = correspondence::CorrespondenceChecker::name_similarity(filter.anchor, stem);
+        if (s >= 0.3 || !want_fmt.empty())
             scored.push_back({s, &m});
-        }
     }
     std::sort(scored.begin(), scored.end(),
               [](const Scored& a, const Scored& b)
@@ -608,10 +803,11 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
               });
     for (auto& s : scored)
     {
-        if (result.size() >= static_cast<size_t>(limit))
+        if (result.size() >= cap)
             break;
         result.push_back({.id = s.m->id(), .name = path_to_utf8(s.m->file_path().stem()),
-                          .format = s.m->format(), .score = s.score});
+                          .format = s.m->format(), .file_path = path_to_utf8(s.m->file_path()),
+                          .score = s.score});
     }
     return result;
 }

@@ -1205,29 +1205,73 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                  r.set_content(j.dump(), "application/json");
              });
 
+    srv.Get("/api/footprints/libraries",
+            [](const httplib::Request& req, httplib::Response& r)
+            {
+                const auto pkg_id = req.get_param_value("component_library_id");
+                auto mgr = g_binding_mgr.get();
+                auto libs = mgr->list_footprint_libraries(pkg_id);
+                if (!libs)
+                {
+                    r.status = 500;
+                    r.set_content(json{{"error", libs.error().format_message()}}.dump(),
+                                  "application/json");
+                    return;
+                }
+                r.set_content(json(*libs).dump(), "application/json");
+            });
+
     srv.Get("/api/footprints/search",
             [&db](const httplib::Request& req, httplib::Response& r)
             {
-                auto q = req.get_param_value("q");
-                auto anchor = req.get_param_value("near");  // "near" is a Windows macro
+                services::SymbolBindingManager::FootprintSearchFilter filter;
+                filter.query = req.get_param_value("q");
+                filter.anchor = req.get_param_value("near");  // "near" is a Windows macro
                 int limit = param_limit(req, 20);
+                filter.library = req.get_param_value("library");
+                filter.component_library_id = req.get_param_value("component_library_id");
+                if (req.has_param("pad_count"))
+                {
+                    int64_t parsed = 0;
+                    if (!parse_page_integer(req, "pad_count", parsed) || parsed < 0 || parsed > 4096)
+                    {
+                        send_json(r, {{"error", "Invalid pad_count"}}, 400);
+                        return;
+                    }
+                    if (parsed > 0) filter.pad_count = static_cast<int>(parsed);
+                }
+                if (req.has_param("pad_tolerance"))
+                {
+                    int64_t parsed = 1;
+                    if (!parse_page_integer(req, "pad_tolerance", parsed) || parsed < 0 || parsed > 16)
+                    {
+                        send_json(r, {{"error", "Invalid pad_tolerance"}}, 400);
+                        return;
+                    }
+                    filter.pad_tolerance = static_cast<int>(parsed);
+                }
+                bool available_only = false;
+                if (!parse_page_bool(req, "available_only", available_only))
+                {
+                    send_json(r, {{"error", "Invalid available_only"}}, 400);
+                    return;
+                }
+                filter.limit = available_only ? std::max(limit * 4, 200) : limit;
+
                 auto mgr = g_binding_mgr.get();
-                auto result = mgr->search_footprints(q.empty() ? "" : q, limit, anchor);
+                auto result = mgr->search_footprints(filter);
                 if (!result)
                 {
-                    // 绱㈠紩璇诲け璐ヤ笉鏄€屾病鏈夊€欓€夈€嶏細璁╄皟鐢ㄦ柟鐪嬪埌閿欒
                     r.status = 500;
                     json j;
                     j["error"] = result.error().format_message();
                     r.set_content(j.dump(), "application/json");
                     return;
                 }
-                // 鍊欓€夋槸鍚﹀瓨鍦ㄧ敱缁熶竴 resolver 鍒ゅ畾锛氬け鏁堥」鐓у父鏄剧ず锛堝彲瑙ｉ噴锛夛紝
-                // 浣嗗墠绔細绂佺敤閫夋嫨
                 services::Snapshot snapshot;
                 {
                     auto session = db.session();
-                    auto loaded = services::load_snapshot(session);
+                    auto loaded = services::load_snapshot_light(session);
                     if (!loaded)
                     {
                         r.status = 500;
@@ -1242,24 +1286,29 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                 json arr = json::array();
                 for (auto& fp : *result)
                 {
+                    if (static_cast<int>(arr.size()) >= limit)
+                        break;
                     json f;
                     f["id"] = fp.id;
                     f["name"] = fp.name;
-                    f["library"] = fp.library;  // .pretty lib name 鈥?build "Lib:Name" refs
+                    f["library"] = fp.library;
                     f["score"] = fp.score;
                     f["pad_count"] = fp.pad_count;
+                    bool is_available = false;
                     if (const auto* row = snapshot.footprint(fp.id))
                     {
                         auto resolved = services::inspect_footprint(*row, snapshot, files, false);
+                        is_available = (resolved.status == services::FootprintStatus::Available);
                         api::apply_footprint_candidate_status(f, resolved);
                     }
                     else
                     {
-                        // 绱㈠紩閲屾湁銆佸簱閲屽凡缁忔病鏈夌殑琛岋細涓嶆槸鍙敤鍊欓€?
                         f["footprint_status"] = services::to_string(services::FootprintStatus::Stale);
                         f["footprint_reason"] = services::fp_reason::kMissingFile;
                     }
-                    arr.push_back(f);
+                    if (available_only && !is_available)
+                        continue;
+                    arr.push_back(std::move(f));
                 }
                 r.set_content(arr.dump(), "application/json");
             });
@@ -1267,11 +1316,22 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
     srv.Get("/api/models/search",
             [](const httplib::Request& req, httplib::Response& r)
             {
-                auto q = req.get_param_value("q");
-                auto anchor = req.get_param_value("near");  // "near" is a Windows macro
+                services::SymbolBindingManager::ModelSearchFilter filter;
+                filter.query = req.get_param_value("q");
+                filter.anchor = req.get_param_value("near");  // "near" is a Windows macro
                 int limit = param_limit(req, 20);
+                filter.format = req.get_param_value("format");
+                filter.component_library_id = req.get_param_value("component_library_id");
+                bool available_only = false;
+                if (!parse_page_bool(req, "available_only", available_only))
+                {
+                    send_json(r, {{"error", "Invalid available_only"}}, 400);
+                    return;
+                }
+                filter.limit = available_only ? std::max(limit * 4, 200) : limit;
+
                 auto mgr = g_binding_mgr.get();
-                auto result = mgr->search_models(q.empty() ? "" : q, limit, anchor);
+                auto result = mgr->search_models(filter);
                 if (!result)
                 {
                     r.status = 500;
@@ -1280,15 +1340,38 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                     r.set_content(j.dump(), "application/json");
                     return;
                 }
+                services::FileCheckContext files;
                 json arr = json::array();
                 for (auto& m : *result)
                 {
+                    if (static_cast<int>(arr.size()) >= limit)
+                        break;
+                    services::ModelStatus m_status = services::ModelStatus::Stale;
+                    const char* m_reason = services::fp_reason::kModelFilesMissing;
+                    if (!m.file_path.empty())
+                    {
+                        const auto check = files.check(services::path_from_utf8(m.file_path));
+                        if (check.failed)
+                        {
+                            m_status = services::ModelStatus::CheckFailed;
+                            m_reason = services::fp_reason::kModelCheckFailed;
+                        }
+                        else if (check.regular_file)
+                        {
+                            m_status = services::ModelStatus::Available;
+                            m_reason = services::fp_reason::kOk;
+                        }
+                    }
+                    if (available_only && m_status != services::ModelStatus::Available)
+                        continue;
                     json j;
                     j["id"] = m.id;
                     j["name"] = m.name;
                     j["format"] = m.format;
                     j["score"] = m.score;
-                    arr.push_back(j);
+                    j["model_status"] = services::to_string(m_status);
+                    j["model_reason"] = m_reason;
+                    arr.push_back(std::move(j));
                 }
                 r.set_content(arr.dump(), "application/json");
             });
