@@ -25,8 +25,8 @@ util::Error invalid(std::string message)
     return util::Error::make<util::Error::Kind::ValidationError>(std::move(message));
 }
 
-/// 已移除的旧类别仍可能出现在用户编辑过的匹配配置里；载入时归并到现有的
-/// 通用类别，后续保存自然会写成新 ID。
+/// 已移除的旧类别仍可能出现在用户编辑过的匹配配置里；
+/// 载入时会归并到现有的通用类别，后续保存自然会写成新 ID。
 std::string current_type_id(std::string type_id)
 {
     if (type_id == "DataConverter")
