@@ -8,17 +8,17 @@ interface Props {
   selectionCount: number
   taskCount: number
   totalProblemsCount: number
-  libraryStatsText: string
-  libraryStatsNotice: string
-  libraryTotalsText: string
   errorMessage?: string
+  autoMatch(): void
+  showDuplicates(): void
+  checkCorrespondence(): void
   clearSymbolSelection(): void
   openBottomPanel(panel: 'tasks' | 'problems'): void
 }
 
 export default function AppStatusBar({ resultTotal, workspaceTotal, selectionCount, taskCount,
-  totalProblemsCount, libraryStatsText, libraryStatsNotice, libraryTotalsText,
-  errorMessage, clearSymbolSelection, openBottomPanel }: Props) {
+  totalProblemsCount, errorMessage, clearSymbolSelection, openBottomPanel,
+  autoMatch, showDuplicates, checkCorrespondence }: Props) {
   const { t, i18n } = useTranslation()
   return (
     <div className="statusbar">
@@ -59,11 +59,19 @@ export default function AppStatusBar({ resultTotal, workspaceTotal, selectionCou
           <span>{t('status.problems', { count: formatNumber(totalProblemsCount, i18n.language) })}</span>
         </button>
       </span>
-      {/* 全库统计与上方「当前结果/已选择」分开：未知或过期时保留占位/旧值，并给出可访问说明 */}
-      <span className="statusbar-library-counts" data-testid="status-library-counts" role="status"
-        aria-label={`${t('sidebar.allSymbols')}: ${libraryStatsText}`}
-        title={libraryStatsNotice || libraryTotalsText}>
-        {libraryTotalsText}
+      <span className="statusbar-tools" role="group" aria-label={t('status.tools')}>
+        <button type="button" className="statusbar-button statusbar-tool" data-testid="status-automatch"
+          aria-label={t('status.autoMatch')} title={t('status.autoMatch')} onClick={autoMatch}>
+          <Icon name="footprintMatch" size={14} />
+        </button>
+        <button type="button" className="statusbar-button statusbar-tool" data-testid="status-duplicates"
+          aria-label={t('status.duplicates')} title={t('status.duplicates')} onClick={showDuplicates}>
+          <Icon name="layers" size={14} />
+        </button>
+        <button type="button" className="statusbar-button statusbar-tool" data-testid="status-check"
+          aria-label={t('status.check')} title={t('status.check')} onClick={checkCorrespondence}>
+          <Icon name="shieldCheck" size={14} />
+        </button>
       </span>
     </div>
   )

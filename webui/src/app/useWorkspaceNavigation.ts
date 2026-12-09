@@ -108,6 +108,9 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   ).map<[string, string, number]>(({ type_id, count }) => [type_id, type_id, count]),
   [sidebarTypeScope, symbolPage.sidebarTypeScope, symbolPage.sidebarTypeCounts])
 
+  const unclassifiedCount = useMemo(() => typeList.reduce((total, [id, , count]) =>
+    total + (!id || id === 'Unknown' ? count : 0), 0), [typeList])
+
   // 列表用 UUID 区分同名符号；来源名从当前库快照取，不把展示名写进对象。
   const libraryNames = useMemo(() => {
     const map: Record<string, string> = {}
@@ -161,6 +164,6 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   return { openPluginView, pasteTargets, switchWorkspace, selectLibrary, showDuplicateScan,
     setShowDuplicateScan, locateDuplicate, matchList, setMatchList, checkCorrespondence,
     autoMatch, selectAllSymbols, selectIssues, runAutoMatch, selectType, clearSearch,
-    openSettings, sidebarTypeScope, typeList, libraryNames, bottomProblems, totalProblemsCount,
+    openSettings, sidebarTypeScope, typeList, unclassifiedCount, libraryNames, bottomProblems, totalProblemsCount,
     activeFilters }
 }

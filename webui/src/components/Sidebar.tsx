@@ -13,7 +13,7 @@ import { WORKBENCH_WORKSPACE_VIEW } from '../workbench/layout.ts'
 /// 工作空间视图仍是四组职责（导航 / 工作库 / 类型筛选 / 符号库列表 + 嵌入 sections）。
 interface Props {
   workspace: React.ComponentProps<typeof SidebarWorkspaceSelector>
-  navigation: React.ComponentProps<typeof SidebarNavigation>
+  navigation: React.ComponentProps<typeof SidebarNavigation> & { matchesCount?: number }
   types: React.ComponentProps<typeof SidebarTypeFilter>
   libraries: React.ComponentProps<typeof SidebarLibraryList>
   views?: { items: readonly HostEntry[]; selectedId?: string; onOpenPlugin?(id: string): void; onSelect?(id: string): void } | null

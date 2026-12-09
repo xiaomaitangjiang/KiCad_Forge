@@ -9,11 +9,6 @@ import Icon from '../ui/Icon.tsx'
  * 有无障碍名称与 title，不能只靠可见文字（ED 界面验收：可访问名称不裁剪）。
  */
 interface Props {
-  classify(): void
-  classifyScopeLabel?: string
-  checkCorrespondence(): void
-  autoMatch(): void
-  showDuplicates?(): void
   workspaceId?: string
   status: unknown
   search: string
@@ -25,17 +20,13 @@ interface Props {
 }
 
 export default function Toolbar({
-  classify, classifyScopeLabel, checkCorrespondence, autoMatch, showDuplicates, workspaceId, status,
+  workspaceId, status,
   search, setSearch, loadSymbols, onSearch,
   activeFilters = [], onClearAllFilters,
 }: Props) {
   const { t } = useTranslation()
   const pluginActions = usePluginEntries('toolbar.action')
-  const autoClassifyLabel = t('toolbar.autoClassify')
-  const checkLabel = t('toolbar.check')
-  const autoMatchLabel = t('toolbar.autoMatch')
   const searchLabel = t('toolbar.searchPlaceholder')
-  const duplicatesLabel = t('duplicates.title')
 
   return (
     <div className="toolbar" role="toolbar" aria-label={t('toolbar.label')}>
@@ -77,28 +68,6 @@ export default function Toolbar({
       )}
 
       <div className="toolbar-actions">
-        <button type="button" className="btn-ghost toolbar-action-btn" onClick={classify}
-          aria-label={autoClassifyLabel}
-          title={classifyScopeLabel ? t('classifying.toolbarScope', { scope: classifyScopeLabel }) : autoClassifyLabel}>
-          <Icon name="upload" size={14} />
-          <span className="toolbar-action-label">{autoClassifyLabel}</span>
-        </button>
-        {classifyScopeLabel && <span className="toolbar-classify-scope" title={classifyScopeLabel}>{classifyScopeLabel}</span>}
-        <button type="button" className="btn-ghost toolbar-action-btn" onClick={checkCorrespondence}
-          aria-label={checkLabel} title={checkLabel}>
-          <Icon name="doc" size={14} />
-          <span className="toolbar-action-label">{checkLabel}</span>
-        </button>
-        <button type="button" className="btn-ghost toolbar-action-btn" onClick={autoMatch}
-          aria-label={autoMatchLabel} title={autoMatchLabel}>
-          <Icon name="link" size={14} />
-          <span className="toolbar-action-label">{autoMatchLabel}</span>
-        </button>
-        {showDuplicates && <button type="button" className="btn-ghost toolbar-action-btn"
-          aria-label={duplicatesLabel} title={duplicatesLabel} onClick={showDuplicates}>
-          <Icon name="search" size={14} />
-          <span className="toolbar-action-label">{duplicatesLabel}</span>
-        </button>}
         {pluginActions.length > 0 && <span className="sep" aria-hidden="true" />}
         <PluginSlot slot="toolbar.action" ownerProps={{ workspaceId: workspaceId || null, status }} />
       </div>

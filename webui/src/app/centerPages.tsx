@@ -11,7 +11,6 @@ import type { useWorkspaceNavigation } from './useWorkspaceNavigation.ts'
 import type { useLibraryActions } from './useLibraryActions.ts'
 import type { useMatchingRefresh } from '../hooks/useMatchingRefresh.ts'
 import type { useObjectEditing } from '../hooks/useObjectEditing.ts'
-import type { useSymbolScope } from '../hooks/useSymbolScope.ts'
 import type { useClassification } from '../hooks/useClassification.ts'
 import type { AppData } from './useAppData.ts'
 
@@ -21,7 +20,6 @@ interface Options {
   actions: ReturnType<typeof useLibraryActions>
   matching: ReturnType<typeof useMatchingRefresh>
   pendingCut: ReturnType<typeof useObjectEditing>['pendingCut']
-  classifyScope: ReturnType<typeof useSymbolScope>
   openClassify: ReturnType<typeof useClassification>['openClassify']
   libraryStatsText: string
   libraryStatsNotice: string
@@ -30,7 +28,7 @@ interface Options {
   toastMsg(message: string): void
 }
 
-export function useCenterPages({ data, navigation, actions, matching, pendingCut, classifyScope, openClassify,
+export function useCenterPages({ data, navigation, actions, matching, pendingCut, openClassify,
   libraryStatsText, libraryStatsNotice, dark, toggleDark, toastMsg }: Options) {
   const { center, viewEntries, activeLib, workbench } = data
   const { settings, setSettings } = data.config
@@ -43,9 +41,10 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
   const { refreshSymbols, browser, search, setSearch, loadSymbols, shown, symbols, selection, selectSymbol,
     clearSymbolSelection, symbolPage, resultTotal, symbolPages, filter, issueFilter, targetLib, symbolsLoading,
     symbolsError, scrollRequest } = data.list
-  const { checkCorrespondence, autoMatch, setShowDuplicateScan, activeFilters, selectAllSymbols, libraryNames,
+  const { activeFilters, selectAllSymbols, libraryNames,
     openSettings, clearSearch } = navigation
-  const { showConfirm, setPendingDeleteLib, setShowPlugins, saveComponentType, removeComponentType } = actions
+  const { showConfirm, setPendingDeleteLib, setShowPlugins, saveComponentType, removeComponentType,
+    togglePluginEnabled } = actions
   const { refreshMatchingViews, beginMatchingWrite, endMatchingWrite } = matching
   const { t } = useTranslation()
   const centerPageLabels = useMemo<Record<string, string>>(() => ({
@@ -103,6 +102,7 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
       <SettingsModal inline {...{settings, setSettings, compLibraries, loadCompLibraries,
         onClose: () => center.close(CENTER_SETTINGS), refreshSymbols, loadLibraries, loadStatus, toastMsg, showConfirm,
         onRequestDelete: setPendingDeleteLib, workspaceId: activeLib, dark, onToggleTheme: toggleDark,
+        plugins: data.extensions.plugins, loadPlugins, onTogglePlugin: togglePluginEnabled,
         onOpenTool: (tool) => { const tools: Record<string, () => void> = {
           plugins:   () => { loadPlugins(); setShowPlugins(true) },
           compTypes: () => { loadCompTypes(); center.select(CENTER_TYPES) },
@@ -114,6 +114,7 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
         loading={compTypesLoading} loadError={compTypesError} stale={compTypesStale}
         onRetryLoad={loadCompTypes} canWrite={compTypesWritable}
         onOpenMatching={() => center.select(CENTER_MATCHING)}
+        onClassify={openClassify}
         onSave={saveComponentType} onRemove={removeComponentType} />
     )
     if (key === CENTER_MATCHING) return (
@@ -125,8 +126,7 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
     )
     return (
       <SymbolsPage toolbar={{
-        classify: openClassify, classifyScopeLabel: classifyScope.scope?.label ?? t('matching.scopeUnavailable'),
-        checkCorrespondence, autoMatch, showDuplicates: () => setShowDuplicateScan(true), workspaceId: activeLib, status, search, setSearch, loadSymbols,
+        workspaceId: activeLib, status, search, setSearch, loadSymbols,
         onSearch: (q) => loadSymbols(q, browser.getSnapshot().query.library),
         activeFilters, onClearAllFilters: selectAllSymbols,
       }} table={{

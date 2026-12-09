@@ -1,0 +1,129 @@
+import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useTranslation } from 'react-i18next'
+import Icon from '../../ui/Icon.tsx'
+import { PluginEntry } from '../../plugin-host/slot-host.ts'
+import { appPluginRuntime } from '../../plugin-host/app-host.ts'
+import type { Schema } from '../../plugin-host/plugin-types.ts'
+import type { InstalledPlugin } from '../../models/workspace.ts'
+import type { SettingsProps } from './useSettingsActions.ts'
+
+interface Props extends Pick<SettingsProps, 'settings' | 'workspaceId'> {
+  plugins: InstalledPlugin[]
+  onTogglePlugin?(plugin: InstalledPlugin): void
+  loadPlugins?(): void
+  loader?: typeof appPluginRuntime.loader
+  host?: typeof appPluginRuntime.host
+}
+
+function ConfigForm({ pluginId, schema, loader }: { pluginId: string; schema: Schema; loader: typeof appPluginRuntime.loader }) {
+  const { t } = useTranslation()
+  const configApi = loader.getConfigApi(pluginId)
+  const subscribe = configApi ? (listener: () => void) => configApi.subscribe(listener) : () => () => {}
+  const getSnapshot = () => configApi?.getSnapshot() ?? {}
+  const config = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    void configApi?.load().catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+  }, [configApi])
+  if (!configApi) return null
+  const update = async (key: string, value: unknown) => {
+    setSaving(true)
+    setError('')
+    try { await configApi.set({ [key]: value }) }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setSaving(false) }
+  }
+  return <div className="plugin-config-form" data-testid={`plugin-settings-${pluginId}`} aria-busy={saving}>
+    {Object.entries(schema.properties ?? {}).map(([key, field]) => {
+      const id = `plugin-config-${pluginId}-${key}`
+      const label = field.title || key
+      const value = config[key]
+      return <label className="plugin-config-field" key={key} htmlFor={id}>
+        <span>{label}</span>
+        {field.type === 'boolean' ? (
+          <button id={id} type="button" role="switch" aria-checked={value === true} aria-label={label}
+            className="plugin-toggle" data-testid={`plugin-config-${key}`} disabled={saving}
+            onClick={() => void update(key, value !== true)}>
+            <span className="plugin-toggle-track"><span className="plugin-toggle-thumb" /></span>
+            <span>{value === true ? t('plugin.enabledShort') : t('plugin.disabledShort')}</span>
+          </button>
+        ) : field.enum ? (
+          <select id={id} className="kf-select" value={String(value ?? '')} disabled={saving}
+            onChange={event => void update(key, event.target.value)}>
+            {field.enum.map((option, index) => <option key={index} value={String(option)}>{String(option)}</option>)}
+          </select>
+        ) : <input id={id} type={field.type === 'number' || field.type === 'integer' ? 'number' : 'text'}
+          value={String(value ?? '')} disabled={saving}
+          onChange={event => void update(key, field.type === 'number' || field.type === 'integer'
+            ? Number(event.target.value) : event.target.value)} />}
+        {field.description && <small>{field.description}</small>}
+      </label>
+    })}
+    {error && <p className="settings-error-msg" role="alert">{error}</p>}
+  </div>
+}
+
+export function PluginsPanel({ plugins, onTogglePlugin, loadPlugins, settings, workspaceId,
+  loader = appPluginRuntime.loader, host = appPluginRuntime.host }: Props) {
+  const { t } = useTranslation()
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const runtime = useSyncExternalStore(loader.subscribe, loader.getSnapshot, loader.getSnapshot)
+  useEffect(() => { loadPlugins?.() }, [loadPlugins])
+  const toggle = (plugin: InstalledPlugin) => {
+    setError('')
+    try { Promise.resolve(onTogglePlugin?.(plugin)).catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause))) }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+  }
+  return <div className="plugins-panel">
+    <p className="settings-util-desc">{t('plugin.settingsHint')}</p>
+    {error && <p className="settings-error-msg" role="alert">{error}</p>}
+    {plugins.map(plugin => {
+      const live = runtime.find(item => item.id === plugin.id)
+      const enabled = live?.enabled ?? plugin.enabled !== false
+      const descriptor = loader.getDescriptor(plugin.id)
+      const schema = descriptor?.config?.schema ?? descriptor?.config
+      const custom = schema ? undefined : loader.getSettingsEntry(plugin.id)
+      const hasSettings = Boolean(schema || custom)
+      const open = openId === plugin.id
+      return <article key={plugin.id} className={`plugin-card${enabled ? '' : ' disabled'}`} data-testid={`plugin-card-${plugin.id}`}>
+        <div className="plugin-identity">
+          <div className="plugin-icon">{plugin.icon_url
+            ? <img src={plugin.icon_url} alt="" width="24" height="24" />
+            : <Icon name="package" size={24} />}</div>
+          <div className="plugin-info">
+            <div className="plugin-name">{plugin.name}</div>
+            <div className="plugin-meta">{plugin.id} · v{plugin.version}</div>
+            {plugin.description && <div className="plugin-meta">{plugin.description}</div>}
+            {live?.error && <div className="plugin-meta plugin-error">{live.error}</div>}
+          </div>
+        </div>
+        <div className="plugin-state">
+          <span className={`plugin-status-pill ${enabled ? 'enabled' : 'disabled'}`}>
+            {enabled ? t('plugin.enabledShort') : t('plugin.disabledShort')}
+          </span>
+        </div>
+        <div className="plugin-operations">
+          {onTogglePlugin && <button type="button" role="switch" aria-checked={enabled}
+            aria-label={`${enabled ? t('plugin.disable') : t('plugin.enable')} ${plugin.name}`}
+            className="plugin-toggle" data-testid={`plugin-toggle-${plugin.id}`}
+            onClick={() => toggle(plugin)}>
+            <span className="plugin-toggle-track"><span className="plugin-toggle-thumb" /></span>
+          </button>}
+          {hasSettings && <button type="button" className="btn btn-sm" data-testid={`plugin-open-settings-${plugin.id}`}
+            aria-expanded={open} onClick={() => setOpenId(open ? null : plugin.id)}>{t('plugin.settings')}</button>}
+        </div>
+        {open && <div className="plugin-settings-body">
+          {schema && <ConfigForm pluginId={plugin.id} schema={schema} loader={loader} />}
+          {custom && <PluginEntry host={host} slot="settings.section" entry={custom}
+            ownerProps={{ settings, workspaceId: workspaceId || null }} />}
+        </div>}
+      </article>
+    })}
+    {plugins.length === 0 && <div className="plugins-empty">
+      <Icon name="plugin" size={40} strokeWidth={1.5} />
+      <p>{t('plugin.noPlugins')}</p><p className="settings-util-desc">{t('plugin.pluginHint')}</p>
+    </div>}
+  </div>
+}

@@ -22,6 +22,7 @@ interface TypesProps {
   onRetryLoad?(): void
   canWrite?: boolean
   onOpenMatching?(): void
+  onClassify?(): void
   inline?: boolean
 }
 import { useState, useRef, useCallback } from 'react'
@@ -168,7 +169,7 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
 export function TypeModal({
   title, items, onClose, onRemove, onSave,
   loading, loadError, stale, onRetryLoad, canWrite = true,
-  onOpenMatching, inline = false,
+  onOpenMatching, onClassify, inline = false,
 }: TypesProps) {
   const [query, setQuery] = useState('')
   const [editor, setEditor] = useState<Pick<EditorProps, "mode" | "entry"> | null>(null)   // null | { mode, entry }
@@ -256,6 +257,17 @@ export function TypeModal({
             onClick={() => onRetryLoad?.()}>{t('types.retryLoad')}</button>
         </div>
       )}
+      <div className="types-actions" style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+        {onClassify && <button className="btn-ghost" data-testid="types-auto-classify"
+          disabled={!!pendingRemove || editorBusy} onClick={onClassify}>
+          <Icon name="sparkles" size={13} /> {t('toolbar.autoClassify')}
+        </button>}
+        {onOpenMatching && <button className="btn-ghost" disabled={!!pendingRemove || editorBusy}
+          onClick={onOpenMatching}>{t('classifying.matchingRules')}</button>}
+        <button className="btn-primary" data-testid="type-add-open"
+          style={{ padding: '6px 14px', fontSize: 12 }} disabled={!!pendingRemove || writeBlocked || editorBusy}
+          onClick={() => setEditor({ mode: 'add' })}>{t('types.add')}</button>
+      </div>
       <input className="types-search" type="search" value={query}
         aria-label={t('types.search')} placeholder={t('types.search')}
         onChange={event => setQuery(event.target.value)}
@@ -285,13 +297,6 @@ export function TypeModal({
             <Icon name="close" size={13} />
           </button>
         </div>))}
-      </div>
-      <div style={{display:'flex',gap:8,marginTop:16}}>
-        {onOpenMatching && <button className="btn-ghost" disabled={!!pendingRemove || editorBusy}
-          onClick={onOpenMatching}>{t('classifying.matchingRules')}</button>}
-        <button className="btn-primary" data-testid="type-add-open"
-          style={{padding:'6px 14px',fontSize:12}} disabled={!!pendingRemove || writeBlocked || editorBusy}
-          onClick={()=>setEditor({ mode:'add' })}>{t('types.add')}</button>
       </div>
       <p style={{fontSize:11,color:'var(--text2)',marginTop:8}}>{t('types.saveHint')}</p>
       {editor && (

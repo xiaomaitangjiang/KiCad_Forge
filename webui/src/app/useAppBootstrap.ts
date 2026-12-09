@@ -179,14 +179,9 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
   // 全库统计与当前筛选结果分开：只有完整合法计数才显示数字，未知用 …，过期保留旧数字并说明。
   const libraryStatsKnown = status.known === true
   const formattedSymbolTotal = formatStatusCount(status, 'symbols', i18n.language)
-  const formattedFootprintTotal = formatStatusCount(status, 'footprints', i18n.language)
   const libraryStatsText = t('toolbar.symbolsFootprints', {
     symbols: formattedSymbolTotal,
-    footprints: formattedFootprintTotal,
-  })
-  const libraryTotalsText = t('status.libraryTotals', {
-    symbols: formattedSymbolTotal,
-    footprints: formattedFootprintTotal,
+    footprints: formatStatusCount(status, 'footprints', i18n.language),
   })
   const libraryStatsNotice = !libraryStatsKnown
     ? t('app.loadingSymbols')
@@ -195,5 +190,5 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
         ? t('status.loadFailed', { error: status.error })
         : t('lcsc.refreshReason.status'))
       : '')
-  return { loading, formattedSymbolTotal, libraryStatsText, libraryStatsNotice, libraryTotalsText }
+  return { loading, formattedSymbolTotal, libraryStatsText, libraryStatsNotice }
 }

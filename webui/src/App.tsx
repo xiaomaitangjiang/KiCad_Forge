@@ -10,7 +10,7 @@ import { useDarkMode } from './hooks/useDarkMode.ts'
 import { useSymbolScope } from './hooks/useSymbolScope.ts'
 import TopBar from './components/TopBar.tsx'
 import Workbench from './workbench/Workbench.tsx'
-import { CENTER_HOME } from './workbench/useCenterNavigation.ts'
+import { CENTER_HOME, CENTER_TYPES } from './workbench/useCenterNavigation.ts'
 import { OverlayProvider } from './workbench/overlay.tsx'
 import CenterGroups from './workbench/CenterGroups.tsx'
 import Inspector from './components/Inspector.tsx'
@@ -49,11 +49,12 @@ export default function App() {
     editRefresh, retryEditRefresh, dismissEditRefresh } = editing
   const matching = useMatchingRefresh(browser, data.counts, data.library, editing.editWrites)
   const { refreshMatchingViews, beginMatchingWrite, endMatchingWrite } = matching
-  const { loading, formattedSymbolTotal, libraryStatsText, libraryStatsNotice, libraryTotalsText } = useAppBootstrap(data, matching, toastMsg)
+  const { loading, formattedSymbolTotal, libraryStatsText, libraryStatsNotice } = useAppBootstrap(data, matching, toastMsg)
   const navigation = useWorkspaceNavigation(data, toastMsg)
   const { openPluginView, pasteTargets, switchWorkspace, selectLibrary, showDuplicateScan, setShowDuplicateScan,
-    locateDuplicate, matchList, setMatchList, selectAllSymbols, selectIssues, runAutoMatch, selectType,
-    openSettings, sidebarTypeScope, typeList, libraryNames, bottomProblems, totalProblemsCount } = navigation
+    locateDuplicate, matchList, setMatchList, selectAllSymbols, selectIssues, selectType,
+    openSettings, sidebarTypeScope, typeList, unclassifiedCount, libraryNames, bottomProblems, totalProblemsCount,
+    checkCorrespondence, runAutoMatch } = navigation
   const actions = useLibraryActions(data, editing, toastMsg)
   const { showPlugins, setShowPlugins, pendingDeleteLib, setPendingDeleteLib, confirmState, handleConfirmYes,
     handleConfirmNo, confirmDeleteLib, deleteSymbol, requestDeleteLibrary, togglePluginEnabled } = actions
@@ -61,7 +62,7 @@ export default function App() {
   const {classifyResult, setClassifyResult, showClassifyScope, setShowClassifyScope,
     classifyRefresh, refreshClassifyViews, openClassify, classify, classifyLock, classifyReadLock} =
     useClassification({classifyScope, refreshMatchingViews, status, beginMatchingWrite, endMatchingWrite, toastMsg})
-  const pages = useCenterPages({ data, navigation, actions, matching, pendingCut, classifyScope, openClassify,
+  const pages = useCenterPages({ data, navigation, actions, matching, pendingCut, openClassify,
     libraryStatsText, libraryStatsNotice, dark, toggleDark, toastMsg })
 
   return (
@@ -89,9 +90,11 @@ export default function App() {
               allCountTitle: libraryStatsNotice || undefined,
               allCountLabel: `${t('sidebar.allSymbols')}: ${formattedSymbolTotal}`,
               issuesCount: issues.length, matchesCount: matches.length,
-              onSelectAll: selectAllSymbols, onSelectIssues: selectIssues, onAutoMatch: runAutoMatch,
+              onSelectAll: selectAllSymbols, onSelectIssues: selectIssues,
             },
-            types: { items: typeList, scopeKey: sidebarTypeScope, metadata: typeMap, selectedId: filter, onSelect: selectType },
+            types: { items: typeList, scopeKey: sidebarTypeScope, metadata: typeMap, selectedId: filter,
+              unclassifiedCount, onSelect: selectType, onClassify: openClassify,
+              onOpenTypes: () => { data.types.reload(); center.select(CENTER_TYPES) } },
             libraries: { items: libraries, workspaceId: activeLib, selectedId: targetLib,
                          onSelect: selectLibrary, onDeleteRequest: requestDeleteLibrary },
             views: { items: viewEntries, selectedId: center.active ?? undefined, onSelect: center.selectView,
@@ -109,8 +112,8 @@ export default function App() {
           bottomProblems={bottomProblems}
           bottomProblemsTotal={totalProblemsCount}
           statusbar={(
-            <AppStatusBar {...{ resultTotal, workspaceTotal, totalProblemsCount,
-              libraryStatsText, libraryStatsNotice, libraryTotalsText, clearSymbolSelection }}
+            <AppStatusBar {...{ resultTotal, workspaceTotal, totalProblemsCount, clearSymbolSelection,
+              autoMatch: runAutoMatch, showDuplicates: () => setShowDuplicateScan(true), checkCorrespondence }}
               selectionCount={selection.ids.length} taskCount={taskSnapshot.tasks.length}
               openBottomPanel={workbench.openBottomPanel} errorMessage={(symbolsError || librariesError)?.message} />
           )}
@@ -134,7 +137,8 @@ export default function App() {
           onClose: closePaste,
           onBeforeCommit: beforePasteCommit,
           onCommitted: onPasteCommitted }}
-        plugins={showPlugins ? { plugins, onClose: () => setShowPlugins(false), onTogglePlugin: togglePluginEnabled } : null}
+        plugins={showPlugins ? { plugins, loadPlugins: data.extensions.loadPlugins,
+          onClose: () => setShowPlugins(false), onTogglePlugin: togglePluginEnabled } : null}
         confirm={confirmState.open ? { ...confirmState, title: confirmState.title || t('confirm.title'),
           confirmLabel: confirmState.confirmLabel || t('confirm.ok'), cancelLabel: t('confirm.cancel'),
           onConfirm: handleConfirmYes, onCancel: handleConfirmNo } : null}
