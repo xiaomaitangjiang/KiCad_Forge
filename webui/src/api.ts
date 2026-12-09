@@ -1,7 +1,7 @@
 import type { ConfigPatch, LibraryMutation, TypeMutation, SaveMatchingRequest, PreviewMatchingRequest, ApplyMatchingRequest, LibraryScope } from './models/api-requests.ts'
 import type { PasteBody, MoveBody } from './editing/transfer.ts'
 import type { Envelope, CutReceipt, HistorySnapshot, HistoryReceipt } from './editing/transfer.ts'
-import type { ActionReceipt, AppInfo, DuplicateReport, DuplicateGroup, ComponentLibrary, InstalledPlugin, Issue, SuggestedMatch, SymbolLibrary, WorkspaceSettings } from './models/workspace.ts'
+import type { ActionReceipt, AppInfo, DuplicateReport, DuplicateGroup, ComponentLibrary, FootprintMatchingConfig, FootprintMatchingState, InstalledPlugin, Issue, SuggestedMatch, SymbolLibrary, WorkspaceSettings } from './models/workspace.ts'
 import { readEditReceipt } from './editing/transfer.ts'
 import { parsePage, parseRow, parseVerification } from './models/symbol-response.ts'
 import type { PageRequest, VerifyRequest } from './models/symbol-response.ts'
@@ -110,7 +110,28 @@ export const api = {
     method: 'POST',
     body: JSON.stringify(scope),
   }),
-  autoMatch: () => request<SuggestedMatch[]>('/automatch', { method: 'POST' }),
+  autoMatch: (body: LibraryScope & { limit?: number; min_score?: number } = {}, signal?: AbortSignal) => request<SuggestedMatch[]>('/automatch', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+  }),
+  footprintMatching: (signal?: AbortSignal) => request<FootprintMatchingState>('/footprint-matching', { signal }),
+  saveFootprintMatching: (body: { config: FootprintMatchingConfig; expected_revision: number }) =>
+    request<{ ok: boolean; revision?: number; error?: string }>('/footprint-matching', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  reloadFootprintMatching: (signal?: AbortSignal) => request<FootprintMatchingState>('/footprint-matching/reload', {
+    method: 'POST',
+    body: '{}',
+    signal,
+  }),
+  previewFootprintMatching: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    request<{ ok: boolean; matches: SuggestedMatch[]; error?: string }>('/footprint-matching/preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal,
+    }),
   loadConfig: () => request<WorkspaceSettings>('/config'),
   saveConfig: (s: ConfigPatch, opts: Options = {}) => request<ActionReceipt>('/config', { ...opts, method: 'POST', body: JSON.stringify(s) }),
   compTypes: () => request('/component-types'),

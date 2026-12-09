@@ -38,13 +38,23 @@ struct Issue {
     bool resolved{false};
 };
 
-/// Heuristic matcher for symbol→footprint name similarity.
+/// Heuristic & rule-based matcher suggestion for symbol→footprint binding.
 struct MatchSuggestion {
     core::Uuid symbol_id;
     core::Uuid footprint_id;
     std::string symbol_name;
     std::string footprint_name;
+    std::string footprint_ref;
+    core::Uuid library_id;
+    std::string library_name;
+    core::Uuid component_library_id;
+    int pin_count{0};
+    int pad_count{0};
     double score{0.0};     // 0.0 to 1.0
+    std::string matched_rule_id;
+    std::vector<std::string> reasons;
+    std::string footprint_status{"available"};
+    bool locked{false};
     std::string reason;    // Human-readable explanation
 };
 

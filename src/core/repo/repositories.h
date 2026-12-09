@@ -80,6 +80,14 @@ struct CheckSymbolRow {
     std::string component_library_id;
 };
 
+/// @brief Symbol row returned for rule-based footprint matching.
+struct MatchingSymbolRow {
+    core::Symbol symbol;
+    std::string library_name;
+    std::string component_library_id;
+    bool locked{};
+};
+
 /// @brief Membership result used by bulk selection queries.
 struct SymbolMembership {
     core::Uuid id;
@@ -173,6 +181,9 @@ public:
     /// 自动匹配候选：只读判分所需字段，并在 SQL 层截断。
     /// limit == 0 表示不截断；排序与 find_all 一致（name）。
     util::Result<std::vector<core::Symbol>> find_for_matching(size_t limit);
+    /// 外部 JSON 规则引擎自动封装匹配查询（支持库作用域、读取 ki_fp_filters 与锁定状态）。
+    util::Result<std::vector<MatchingSymbolRow>> find_for_footprint_matching(
+        const SymbolScope& scope = {});
     /// 导入关联核对只需身份与引用，避免载入每个符号的属性 JSON。
     struct FootprintReferenceRow {
         std::string id;

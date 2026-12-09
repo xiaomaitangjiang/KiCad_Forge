@@ -1183,6 +1183,59 @@ util::Result<std::vector<core::Symbol>> SymbolRepository::find_for_matching(size
     return result;
 }
 
+util::Result<std::vector<MatchingSymbolRow>> SymbolRepository::find_for_footprint_matching(
+    const SymbolScope& scope) {
+    const SymbolQueryFilter filter{
+        .library_id = scope.library_id,
+        .component_library_id = scope.component_library_id,
+    };
+    auto stmt = prepare_symbol_query(
+        db_, filter,
+        "s.id, s.library_id, s.name, s.default_value, s.mpn, s.description, "
+        "s.footprint_ref, s.is_power, s.reference_prefix, s.pin_count, s.component_type, "
+        "CASE WHEN s.is_power = 0 AND COALESCE(s.footprint_ref, '') = '' "
+        "AND INSTR(COALESCE(s.properties_json, ''), '_on_board') > 0 "
+        "AND json_valid(s.properties_json) "
+        "THEN COALESCE(json_extract(s.properties_json, '$._on_board'), '') ELSE '' END, "
+        "CASE WHEN INSTR(COALESCE(s.properties_json, ''), 'ki_fp_filters') > 0 "
+        "AND json_valid(s.properties_json) "
+        "THEN COALESCE(json_extract(s.properties_json, '$.ki_fp_filters'), '') ELSE '' END, "
+        "COALESCE(l.name, ''), COALESCE(l.component_library_id, ''), COALESCE(c.locked, 0)",
+        " ORDER BY s.name, s.id", true);
+    if (!stmt) return std::unexpected(stmt.error());
+
+    std::vector<MatchingSymbolRow> result;
+    int rc;
+    while ((rc = sqlite3_step(*stmt)) == SQLITE_ROW) {
+        auto& row = result.emplace_back();
+        auto& sym = row.symbol;
+        sym.set_id(col_text(*stmt, 0));
+        sym.set_library_id(col_text(*stmt, 1));
+        sym.set_name(col_text(*stmt, 2));
+        sym.set_default_value(col_text(*stmt, 3));
+        sym.set_mpn(col_text(*stmt, 4));
+        sym.set_description(col_text(*stmt, 5));
+        sym.set_footprint(col_text(*stmt, 6));
+        sym.set_power(col_int(*stmt, 7) != 0);
+        sym.set_reference_prefix(col_text(*stmt, 8));
+        const int pins = col_int(*stmt, 9);
+        if (pins > 0) sym.set_property("_pin_count", std::to_string(pins));
+        sym.component_type_id = col_text(*stmt, 10);
+        auto on_board = col_text(*stmt, 11);
+        if (!on_board.empty()) sym.set_property("_on_board", std::move(on_board));
+        auto fp_filters = col_text(*stmt, 12);
+        if (!fp_filters.empty()) sym.set_property("ki_fp_filters", std::move(fp_filters));
+        row.library_name = col_text(*stmt, 13);
+        row.component_library_id = col_text(*stmt, 14);
+        row.locked = col_int(*stmt, 15) != 0;
+    }
+    if (rc != SQLITE_DONE) {
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            "Find symbols for footprint matching step: " + std::string(sqlite3_errmsg(db_))));
+    }
+    return result;
+}
+
 util::Result<std::vector<SymbolRepository::FootprintReferenceRow>>
 SymbolRepository::find_footprint_references() {
     std::vector<FootprintReferenceRow> rows;
@@ -1556,7 +1609,7 @@ util::Result<std::vector<core::Footprint>> FootprintRepository::find_all() {
 
 util::Result<std::vector<core::Footprint>> FootprintRepository::find_all_for_index() {
     const char* sql =
-        "SELECT id, name, library_path, source_key, footprint_lib_name "
+        "SELECT id, name, library_path, source_key, footprint_lib_name, pad_count "
         "FROM footprints ORDER BY name";
 
     std::vector<core::Footprint> result;
@@ -1575,6 +1628,8 @@ util::Result<std::vector<core::Footprint>> FootprintRepository::find_all_for_ind
         fp.set_library_path(col_text(stmt, 2));
         fp.set_source_key(col_text(stmt, 3));
         fp.set_footprint_lib_name(col_text(stmt, 4));
+        const int pads = col_int(stmt, 5);
+        if (pads > 0) fp.set_property("_pad_count", std::to_string(pads));
         result.push_back(std::move(fp));
     }
     if (rc != SQLITE_DONE) {

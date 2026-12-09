@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { api, asApiError } from '../api.ts'
 import { symbolQuery, symbolTypeScope } from '../models/symbol-pages.ts'
 import { typeLabelOf } from '../lib/typeMetadata.ts'
-import type { DuplicateMember, SuggestedMatch } from '../models/workspace.ts'
+import type { DuplicateMember } from '../models/workspace.ts'
 import type { BottomProblem } from '../workbench/BottomPanel.tsx'
 import { CENTER_SETTINGS } from '../workbench/useCenterNavigation.ts'
 import type { AppData } from './useAppData.ts'
@@ -17,7 +17,6 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   const { t } = useTranslation()
   const { libraries, loadLibraries } = data.library
   const { issues, loadIssues } = data.problems
-  const { loadMatches } = data.matchesData
   const { setSettings, loadSettings } = data.config
   const { typeMap, error: compTypesError } = data.types
   const { browser, symbolPages, symbolPage, targetLib, filter, issueType, symbolsError,
@@ -78,7 +77,7 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
     }, signal)
   }
 
-  const [matchList, setMatchList] = useState<SuggestedMatch[] | null>(null)
+  const [showAutoMatch, setShowAutoMatch] = useState(false)
 
   function toggleIssues() {
     setIssueFilter(prev => !prev)
@@ -116,18 +115,12 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
     setFilter('')
     clearSymbolSelection()
   }
-  async function autoMatch() {
-    // useRequest.load returns the fresh data — the `matches` state is stale here
-    const list = await loadMatches() || []
-    setMatchList(list)
-  }
-
   function selectAllSymbols() {
     center.ensureHomeOpen()
     void browser.showAll()
   }
   function selectIssues() { center.ensureHomeOpen(); toggleIssues(); clearSymbolSelection() }
-  function runAutoMatch() { autoMatch(); clearSymbolSelection() }
+  function runAutoMatch() { setShowAutoMatch(true); clearSymbolSelection() }
   function selectType(id: string) { center.ensureHomeOpen(); setFilter(id); clearSymbolSelection() }
   function selectIssueType(code: string) { center.ensureHomeOpen(); setIssueType(code); clearSymbolSelection() }
   const clearTypeFilter = useCallback(() => { setFilter(''); clearSymbolSelection() }, [setFilter, clearSymbolSelection])
@@ -229,9 +222,9 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
     return chips
   }, [filter, issueType, targetLib, typeList, typeMap, libraryNames, t, clearTypeFilter, clearIssueFilter, clearLibraryFilter])
   return { openPluginView, pasteTargets, switchWorkspace, selectLibrary, showDuplicateScan,
-    setShowDuplicateScan, locateSymbol, locateDuplicate, matchList, setMatchList, checkCorrespondence,
+    setShowDuplicateScan, locateSymbol, locateDuplicate, showAutoMatch, setShowAutoMatch, checkCorrespondence,
     selectProblem, filterProblemsInList,
-    autoMatch, selectAllSymbols, selectIssues, runAutoMatch, selectType, selectIssueType, clearSearch,
+    selectAllSymbols, selectIssues, runAutoMatch, selectType, selectIssueType, clearSearch,
     openSettings, sidebarTypeScope, typeList, unclassifiedCount, libraryNames, bottomProblems, totalProblemsCount,
     activeFilters }
 }

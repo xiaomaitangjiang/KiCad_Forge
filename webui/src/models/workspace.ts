@@ -42,7 +42,90 @@ export interface Issue {
   message?: string
   suggested_fix?: string
 }
-export interface SuggestedMatch { symbol: string; footprint: string; score?: number; footprint_id?: string }
+export interface SuggestedMatch {
+  symbol_id?: string
+  symbol: string
+  library_id?: string
+  library_name?: string
+  component_library_id?: string
+  pin_count?: number
+  footprint_id?: string
+  footprint: string
+  footprint_ref?: string
+  pad_count?: number
+  score?: number
+  matched_rule_id?: string
+  reasons?: string[]
+  footprint_status?: string
+  locked?: boolean
+}
+export interface FootprintMatchingWeights {
+  ki_fp_filter: number
+  rule_match: number
+  package_token: number
+  pin_count_exact: number
+  name_similarity: number
+  same_component_library: number
+}
+export interface FootprintMatchingSettings {
+  min_score: number
+  top_k_per_symbol: number
+  use_ki_fp_filters: boolean
+  allow_ep_pad_delta: number
+  weights: FootprintMatchingWeights
+}
+export interface FootprintMatchingException {
+  id: string
+  enabled: boolean
+  field: string
+  key: string
+  pin_count: number
+  target_footprint: string
+}
+export interface FootprintPackageAlias {
+  id: string
+  enabled: boolean
+  canonical: string
+  patterns: string[]
+  prefer_footprint_libs: string[]
+  footprint_prefix: string
+}
+export interface FootprintRuleCondition {
+  component_types: string[]
+  pin_count_min: number
+  pin_count_max: number
+  field: string
+  pattern: string
+  case_sensitive: boolean
+}
+export interface FootprintMatchingRule {
+  id: string
+  enabled: boolean
+  priority: number
+  when: FootprintRuleCondition
+  prefer_footprint_libs: string[]
+  footprint_pattern: string
+  exclude_pattern: string
+  score_boost: number
+}
+export interface FootprintMatchingConfig {
+  schema_version: number
+  revision: number
+  settings: FootprintMatchingSettings
+  exceptions: FootprintMatchingException[]
+  package_aliases: FootprintPackageAlias[]
+  rules: FootprintMatchingRule[]
+}
+export interface FootprintMatchingState {
+  ok: boolean
+  loaded: boolean
+  healthy: boolean
+  revision: number
+  path: string
+  load_error: string
+  config: FootprintMatchingConfig | null
+  error?: string
+}
 export interface ActionReceipt { ok: boolean; error?: string; id?: string; references?: number; deleted_file?: boolean }
 export interface AppInfo { version: string; log_dir?: string }
 

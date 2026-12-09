@@ -9,6 +9,8 @@
 #include "core/db/database.h"
 #include "core/io/parser/footprint_parser.h"
 #include "core/repo/repositories.h"
+#include "correspondence/footprint_matching.h"
+#include "interface/api/footprint_matching.h"
 #include "interface/api/symbol_page.h"
 #include "interface/api/status_counts.h"
 #include "interface/service/correspondence/service.h"
@@ -994,4 +996,185 @@ TEST_CASE("SymbolPageReader supports multi-dimensional issue_type filtering, sor
         {"query", {{"sort_dir", "sideways"}}},
         {"ids", {"s-ok"}},
     }).has_value());
+}
+
+TEST_CASE("FootprintMatchingStore seeds, validates CAS revisions, degrades cleanly on bad JSON, and evaluates rule engine")
+{
+    test_support::TempDirectory temp;
+    const auto user_cfg = temp.path() / "config" / "footprint_matching.json";
+    const auto seed_cfg = std::filesystem::path(KFORGE_TEST_PROJECT_ROOT) / "config" / "footprint_matching.json";
+    REQUIRE(std::filesystem::exists(seed_cfg));
+
+    correspondence::FootprintMatchingStore store;
+    REQUIRE(store.load(user_cfg.string(), seed_cfg.string()).has_value());
+    CHECK(std::filesystem::exists(user_cfg));
+    CHECK(store.status().healthy);
+    CHECK(store.status().revision == 0);
+    auto snap0 = store.acquire_snapshot();
+    REQUIRE(snap0.has_value());
+    CHECK_FALSE((*snap0)->config().rules.empty());
+    CHECK_FALSE((*snap0)->config().package_aliases.empty());
+
+    // CAS save increments revision; stale expected_revision fails
+    auto modified = (*snap0)->config();
+    modified.exceptions.push_back({
+        .id = "exc-lm358",
+        .enabled = true,
+        .field = "name",
+        .key = "LM358_Custom",
+        .pin_count = 8,
+        .target_footprint = "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+    });
+    auto rev1 = store.save(user_cfg.string(), modified, 0);
+    REQUIRE(rev1.has_value());
+    CHECK(*rev1 == 1);
+    CHECK_FALSE(store.save(user_cfg.string(), modified, 0).has_value());
+
+    // Bad JSON reload preserves previous snapshot while marking unhealthy + load_error
+    {
+        std::ofstream bad(user_cfg);
+        bad << "{not valid json";
+    }
+    CHECK_FALSE(store.reload(user_cfg.string(), seed_cfg.string()).has_value());
+    CHECK_FALSE(store.status().healthy);
+    CHECK_FALSE(store.status().load_error.empty());
+    CHECK(store.current_snapshot() != nullptr);
+
+    // Restore valid JSON & reload
+    {
+        std::ofstream restored(user_cfg);
+        restored << correspondence::serialize_footprint_matching_json(modified).dump(2);
+    }
+    REQUIRE(store.reload(user_cfg.string(), seed_cfg.string()).has_value());
+    CHECK(store.status().healthy);
+
+    // Build test DB with footprints (valid + stale) and symbols (ki_fp_filters, rule, EP pad, power, already assigned)
+    auto opened = storage::Database::open(temp.path() / "fp-match.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    const auto res_dir = temp.path() / "Resistor_SMD.pretty";
+    const auto so_dir = temp.path() / "Package_SO.pretty";
+    const auto qfn_dir = temp.path() / "Package_DFN_QFN.pretty";
+    std::filesystem::create_directories(res_dir);
+    std::filesystem::create_directories(so_dir);
+    std::filesystem::create_directories(qfn_dir);
+    const auto r0603_file = res_dir / "R_0603_1608Metric.kicad_mod";
+    const auto soic8_file = so_dir / "SOIC-8_3.9x4.9mm_P1.27mm.kicad_mod";
+    const auto qfn16_ep_file = qfn_dir / "QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
+    std::ofstream(r0603_file) << "(footprint \"R_0603_1608Metric\")\n";
+    std::ofstream(soic8_file) << "(footprint \"SOIC-8_3.9x4.9mm_P1.27mm\")\n";
+    std::ofstream(qfn16_ep_file) << "(footprint \"QFN-16-1EP_3x3mm_P0.5mm\")\n";
+
+    {
+        auto session = db.session();
+        storage::LibraryRepository libs(session);
+        core::LibraryMeta lib;
+        lib.id = "lib-m";
+        lib.name = "MatchLib";
+        REQUIRE(libs.insert(lib).has_value());
+
+        storage::FootprintRepository fps(session);
+        auto add_fp = [&](std::string id, std::string name, std::string lib_name,
+                          const std::filesystem::path& path, int pads) {
+            core::Footprint fp;
+            fp.set_id(std::move(id));
+            fp.set_name(std::move(name));
+            fp.set_footprint_lib_name(std::move(lib_name));
+            fp.set_library_path(path.string());
+            fp.set_property("_pad_count", std::to_string(pads));
+            REQUIRE(fps.insert(fp).has_value());
+        };
+        add_fp("fp-r0603", "R_0603_1608Metric", "Resistor_SMD", r0603_file, 2);
+        add_fp("fp-soic8", "SOIC-8_3.9x4.9mm_P1.27mm", "Package_SO", soic8_file, 8);
+        add_fp("fp-qfn16-ep", "QFN-16-1EP_3x3mm_P0.5mm", "Package_DFN_QFN", qfn16_ep_file, 17);
+        add_fp("fp-stale", "SOIC-8_Stale", "Package_SO", so_dir / "Missing.kicad_mod", 8);
+
+        storage::SymbolRepository syms(session);
+        // 1. Resistor matched by rule + pin count
+        core::Symbol r_sym;
+        r_sym.set_id("sym-r0603");
+        r_sym.set_library_id("lib-m");
+        r_sym.set_name("R_0603");
+        r_sym.component_type_id = "Resistor";
+        r_sym.set_property("_pin_count", "2");
+        REQUIRE(syms.insert(r_sym).has_value());
+
+        // 2. QFN-16 matched via ki_fp_filters + EP pad delta (16 pins -> 17 pads)
+        core::Symbol qfn_sym;
+        qfn_sym.set_id("sym-qfn16");
+        qfn_sym.set_library_id("lib-m");
+        qfn_sym.set_name("Sensor_QFN16");
+        qfn_sym.component_type_id = "IC";
+        qfn_sym.set_property("_pin_count", "16");
+        qfn_sym.set_property("ki_fp_filters", "QFN*16*3x3*");
+        REQUIRE(syms.insert(qfn_sym).has_value());
+
+        // 3. Exception match
+        core::Symbol exc_sym;
+        exc_sym.set_id("sym-exc");
+        exc_sym.set_library_id("lib-m");
+        exc_sym.set_name("LM358_Custom");
+        exc_sym.set_property("_pin_count", "8");
+        REQUIRE(syms.insert(exc_sym).has_value());
+
+        // 4. Power symbol must be skipped
+        core::Symbol pwr_sym;
+        pwr_sym.set_id("sym-pwr");
+        pwr_sym.set_library_id("lib-m");
+        pwr_sym.set_name("GND");
+        pwr_sym.set_power(true);
+        REQUIRE(syms.insert(pwr_sym).has_value());
+
+        // 5. Already available footprint must be skipped in batch automatch
+        core::Symbol ok_sym;
+        ok_sym.set_id("sym-ok");
+        ok_sym.set_library_id("lib-m");
+        ok_sym.set_name("R_0603_Bound");
+        ok_sym.component_type_id = "Resistor";
+        ok_sym.set_property("_pin_count", "2");
+        ok_sym.set_footprint("Resistor_SMD:R_0603_1608Metric");
+        REQUIRE(syms.insert(ok_sym).has_value());
+    }
+
+    auto active_snap = store.acquire_snapshot();
+    REQUIRE(active_snap.has_value());
+    services::CorrespondenceService svc(&db);
+    auto suggestions = svc.suggest_matches({}, active_snap->get());
+    REQUIRE(suggestions.has_value());
+    REQUIRE(suggestions->size() == 3);
+
+    auto find_for = [&](std::string_view sym_id) -> const correspondence::MatchSuggestion* {
+        for (const auto& m : *suggestions)
+            if (m.symbol_id == sym_id) return &m;
+        return nullptr;
+    };
+
+    const auto* m_exc = find_for("sym-exc");
+    REQUIRE(m_exc != nullptr);
+    CHECK(m_exc->footprint_id == "fp-soic8");
+    CHECK(m_exc->matched_rule_id == "exc-lm358");
+    CHECK(m_exc->footprint_status == "available");
+
+    const auto* m_r = find_for("sym-r0603");
+    REQUIRE(m_r != nullptr);
+    CHECK(m_r->footprint_id == "fp-r0603");
+    CHECK(m_r->footprint_ref == "Resistor_SMD:R_0603_1608Metric");
+
+    const auto* m_qfn = find_for("sym-qfn16");
+    REQUIRE(m_qfn != nullptr);
+    CHECK(m_qfn->footprint_id == "fp-qfn16-ep");
+    CHECK(std::find(m_qfn->reasons.begin(), m_qfn->reasons.end(), "ki_fp_filter") != m_qfn->reasons.end());
+    CHECK(std::find(m_qfn->reasons.begin(), m_qfn->reasons.end(), "pin_count_ep") != m_qfn->reasons.end());
+
+    // API preview helper for an ad-hoc sample
+    api::FootprintMatchingContext ctx{db, store, user_cfg.string(), seed_cfg.string()};
+    auto [preview_status, preview_body] = api::footprint_matching_preview(ctx, {
+        {"sample", {{"name", "R_0603"}, {"component_type", "Resistor"}, {"pin_count", 2}}},
+        {"limit", 5},
+    });
+    CHECK(preview_status == 200);
+    CHECK(preview_body.at("ok") == true);
+    REQUIRE_FALSE(preview_body.at("matches").empty());
+    CHECK(preview_body.at("matches")[0].at("footprint_id") == "fp-r0603");
 }

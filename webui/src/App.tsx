@@ -52,7 +52,7 @@ export default function App() {
   const { loading, formattedSymbolTotal, libraryStatsText, libraryStatsNotice } = useAppBootstrap(data, matching, toastMsg)
   const navigation = useWorkspaceNavigation(data, toastMsg)
   const { openPluginView, pasteTargets, switchWorkspace, selectLibrary, showDuplicateScan, setShowDuplicateScan,
-    locateDuplicate, matchList, setMatchList, selectAllSymbols, selectIssues, selectType,
+    locateDuplicate, showAutoMatch, setShowAutoMatch, selectAllSymbols, selectIssues, selectType,
     openSettings, sidebarTypeScope, typeList, unclassifiedCount, libraryNames, bottomProblems, totalProblemsCount,
     checkCorrespondence, selectProblem, filterProblemsInList, runAutoMatch } = navigation
   const actions = useLibraryActions(data, editing, toastMsg)
@@ -134,7 +134,15 @@ export default function App() {
           onRetryRefresh: () => refreshClassifyViews(), onClose: () => {
             if (!classifyLock.current && !classifyReadLock.current) setClassifyResult(null)
           } }}
-        matches={matchList && { matches: matchList, onClose: () => setMatchList(null) }}
+        autoMatch={showAutoMatch ? {
+          packages: compLibraries,
+          libraries,
+          activePackageId: settings.active_component_library ?? activeLib,
+          activeLibraryId: targetLib,
+          onClose: () => setShowAutoMatch(false),
+          onApplied: () => { void refreshSymbols(); void loadStatus(); void data.problems.loadIssues() },
+          toastMsg,
+        } : null}
         paste={pasteIntent && { intent: pasteIntent, libraries: pasteTargets,
           initialTargetId: targetLib || selected?.library_id || pasteTargets[0]?.id || '',
           onClose: closePaste,
