@@ -113,6 +113,8 @@ xmake test -v
 正常构建直接使用仓库中已有的 `resources/icons/app.ico`，不安装 CairoSVG、Pillow 或 Cairo。
 只有修改图标素材时才需要自行运行 `scripts/svg2ico.py`。导入 benchmark 可按需单独构建，不属于本工作流检查范围。
 
+`src/` 的业务实现编译为 11 个无环内部静态库，归档输出在 `build/<plat>/<arch>/<mode>/lib`，由主程序、CLI 和回归目标复用，且不会进入打包产物。测试与 benchmark 目标由默认开启的 `build_tests` 选项控制：`xmake f --build_tests=n` 配合后续 `xmake build`（或 `xmake project -k compile_commands`）后只保留应用、CLI 与内部库，此时 `compile_commands.json` 恰好包含 `src/` 的 51 个实现文件，适合 MrDocs 或仅索引主程序源码；日常开发需编辑测试文件时请保持默认 `--build_tests=y`，以便 `clangd` 同时索引测试源码并注册 `xmake test`。
+
 构建完成后通过 `scripts/sync_runtime_assets.py` 刷新前端、插件、配置种子和许可证。脚本先检查路径并暂存全部资源，再替换构建目录中的对应内容；源缺失、复制失败或路径存在重定向时停止，保留 `data/` 和其他输出文件。
 
 以 Linux Debug 为例，可复现打包与冒烟检查：

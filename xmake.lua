@@ -46,6 +46,11 @@ option("portable_deps")
     set_showmenu(true)
     set_description("Use the vendored, SHA256-locked official xmake dependency recipes")
 option_end()
+option("build_tests")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Build C++ test and benchmark targets")
+option_end()
 
 if is_plat("mingw") then
     add_toolchaindirs("dependencies/xmake-toolchains")
@@ -128,47 +133,24 @@ rule("pcre2.locked")
         local minor = tonumber(header:match("#define%s+PCRE2_MINOR%s+(%d+)"))
         assert(major == lock.sdk.version_macros.PCRE2_MAJOR and minor == lock.sdk.version_macros.PCRE2_MINOR,
                "Expected locked PCRE2 10.47 headers")
-        target:add("includedirs", path.join(sdk, lock.link.include_dir))
-        target:add("defines", lock.link.define)
-        target:add("links", path.join(sdk, lock.link.library))
+        target:add("includedirs", path.join(sdk, lock.link.include_dir), {public = true})
+        target:add("defines", lock.link.define, {public = true})
+        target:add("links", path.join(sdk, lock.link.library), {public = true})
     end)
 rule_end()
 
-local function storage_dependencies()
-    add_rules("pcre2.locked")
-    if has_config("portable_deps") then add_packages("sqlite3")
-    else add_links(path.join(msys2, "lib/libsqlite3.a")) end
-end
-local function storage_test_sources()
-    add_files("src/util/stacktrace.cpp")
-    add_packages("cpptrace")
-    add_files("src/core/db/**.cpp", "src/core/repo/**.cpp", "src/core/io/**.cpp")
-    add_files("src/core/model/**.cpp")
-    add_files("src/interface/api/import_manager.cpp", "src/interface/api/import_orchestrator.cpp")
-    add_files("src/interface/service/import/pipeline.cpp", "src/interface/service/library/service.cpp")
-    -- service.cpp 和 import_orchestrator.cpp 在成功编辑后调用 note_successful_edit()；
-    -- 所有复用这两份源码的测试目标都必须同时链接编辑历史实现。
-    add_files("src/interface/service/editing/history.cpp")
-    add_files("src/util/config_store.cpp")
-    add_files("src/classifier/**.cpp", "src/correspondence/**.cpp")
-    storage_dependencies()
-end
-local function stacktrace_symbols()
+local function stacktrace_compile_flags()
     add_cxflags("-fno-omit-frame-pointer")
-    if is_plat("linux") then add_ldflags("-Wl,--build-id=sha1") end
     if is_mode("release") then
-        set_strip("none")
         add_cxflags("-ffile-prefix-map=" .. os.projectdir() .. "=.")
         if is_plat("linux") then
             add_cxflags("-g1")
-            add_ldflags("-rdynamic")
         elseif is_plat("mingw") then
             -- MinGW's DWARF reader needs subprogram DIEs for local throw sites.
             add_cxflags("-g", "-fno-standalone-debug")
         else
             add_cxflags("-gline-tables-only")
         end
-        if is_plat("macosx") then add_rules("kforge.dsym") end
     end
 end
 rule("kforge.dsym")
@@ -176,23 +158,102 @@ rule("kforge.dsym")
         os.vrunv("xcrun", {"dsymutil", target:targetfile(), "-o", target:targetfile() .. ".dSYM"})
     end)
 rule_end()
+local function stacktrace_binary_symbols()
+    stacktrace_compile_flags()
+    if is_plat("linux") then add_ldflags("-Wl,--build-id=sha1") end
+    if is_mode("release") then
+        set_strip("none")
+        if is_plat("linux") then add_ldflags("-rdynamic") end
+        if is_plat("macosx") then add_rules("kforge.dsym") end
+    end
+end
 local function register_test()
     if has_config("portable_deps") then add_packages("doctest") end
     set_rundir("$(projectdir)")
     add_tests("default", {run_timeout = 120000})
 end
+local function internal_static_lib(name, configure)
+    target(name)
+        set_kind("static")
+        set_default(false)
+        set_targetdir("$(builddir)/$(plat)/$(arch)/$(mode)/lib")
+        stacktrace_compile_flags()
+        configure()
+    target_end()
+end
+
+internal_static_lib("kforge_util", function ()
+    add_files("src/util/config_store.cpp", "src/util/stacktrace.cpp")
+    add_packages("cpptrace", {public = true})
+end)
+
+internal_static_lib("kforge_model", function ()
+    add_files("src/core/model/**.cpp")
+end)
+
+internal_static_lib("kforge_sexpr", function ()
+    add_files("src/core/io/sexpr/**.cpp")
+end)
+
+internal_static_lib("kforge_graphics", function ()
+    add_files("src/core/graphics/**.cpp")
+    add_deps("kforge_sexpr", {public = true})
+end)
+
+internal_static_lib("kforge_classifier", function ()
+    add_files("src/classifier/**.cpp")
+    add_deps("kforge_model", {public = true})
+    add_rules("pcre2.locked")
+end)
+
+internal_static_lib("kforge_correspondence", function ()
+    add_files("src/correspondence/**.cpp")
+    add_deps("kforge_model", {public = true})
+end)
+
+internal_static_lib("kforge_storage", function ()
+    add_files("src/core/db/**.cpp", "src/core/repo/**.cpp", "src/core/io/source_mutation.cpp",
+              "src/core/io/parser/**.cpp")
+    add_deps("kforge_model", {public = true})
+    add_deps("kforge_sexpr", {public = true})
+    if has_config("portable_deps") then
+        add_packages("sqlite3", {public = true})
+    else
+        add_links(path.join(msys2, "lib/libsqlite3.a"), {public = true})
+    end
+end)
+
+internal_static_lib("kforge_plugin", function ()
+    add_files("src/plugin/plugin_manager.cpp", "src/plugin/task_service.cpp")
+    add_deps("kforge_util", {public = true})
+    add_deps("kforge_model", {public = true})
+end)
+
+internal_static_lib("kforge_services", function ()
+    add_files("src/interface/service/**.cpp")
+    add_deps("kforge_storage", {public = true})
+    add_deps("kforge_classifier", {public = true})
+    add_deps("kforge_correspondence", {public = true})
+    add_deps("kforge_graphics", {public = true})
+end)
+
+internal_static_lib("kforge_api", function ()
+    add_files("src/interface/api/**.cpp")
+    add_deps("kforge_services", {public = true})
+    add_deps("kforge_plugin", {public = true})
+    add_deps("kforge_util", {public = true})
+end)
+
+internal_static_lib("kforge_cli_commands", function ()
+    add_files("src/cli/commands.cpp")
+end)
 
 target("KiCad_Forge")
-    stacktrace_symbols()
+    stacktrace_binary_symbols()
     add_deps("kiforge-cli", {inherit = false})
-    add_packages("cpptrace")
+    add_deps("kforge_api")
     set_kind("binary")
-    add_files("src/main.cpp", "src/interface/**.cpp", "src/core/io/**.cpp", "src/core/repo/**.cpp")
-    add_files("src/core/db/**.cpp", "src/core/model/**.cpp", "src/util/**.cpp")
-    add_files("src/core/graphics/**.cpp")
-    add_files("src/classifier/**.cpp", "src/correspondence/**.cpp", "src/plugin/plugin_manager.cpp",
-              "src/plugin/task_service.cpp")
-    storage_dependencies()
+    add_files("src/main.cpp")
     if is_plat("mingw") then
         add_sysincludedirs("src/third_party/webview", "src/third_party/webview2")
         add_defines("WEBVIEW_EDGE")
@@ -332,120 +393,123 @@ target("KiCad_Forge")
 target_end()
 
 target("kiforge-cli")
-    stacktrace_symbols()
-    add_files("src/util/stacktrace.cpp")
-    add_packages("cpptrace")
+    stacktrace_binary_symbols()
     set_kind("binary")
-    add_files("src/cli/*.cpp")
+    add_files("src/cli/main.cpp", "src/cli/host.cpp")
+    add_deps("kforge_cli_commands", "kforge_util")
 target_end()
 
-target("bench_import")
-    set_kind("binary")
-    set_default(false)
-    add_files("tests/benchmarks/bench_import.cpp")
-    storage_test_sources()
-target_end()
-
-for _, name in ipairs({"test_logger", "test_plugin_manager", "test_launcher", "test_symbol_hash", "test_platform"}) do
-    target(name)
+if has_config("build_tests") then
+    target("bench_import")
         set_kind("binary")
-        add_files("tests/cpp/" .. name .. ".cpp")
-        register_test()
-        if name == "test_plugin_manager" then add_files("src/plugin/plugin_manager.cpp")
-        elseif name == "test_launcher" then add_files("tests/cpp/test_launcher_lifecycle.cpp")
-        elseif name == "test_symbol_hash" then add_files("src/core/model/**.cpp") end
+        set_default(false)
+        add_files("tests/benchmarks/bench_import.cpp")
+        add_deps("kforge_services")
     target_end()
-end
 
-target("test_launcher_standalone")
-    set_kind("binary")
-    add_files("libs/launcher/tests/launcher_tests.cpp")
-    set_rundir("$(projectdir)")
-    add_tests("default", {run_timeout = 120000})
-target_end()
-
-target("test_cli_diagnostics")
-    set_kind("binary")
-    stacktrace_symbols()
-    add_packages("cpptrace")
-    add_files("src/cli/main.cpp", "src/cli/commands.cpp", "src/util/stacktrace.cpp",
-              "tests/cpp/cli_throw_fixture.cpp")
-target_end()
-
-target("test_stacktrace")
-    set_kind("binary")
-    add_defines("KFORGE_TEST_TRACE_FAILURE")
-    stacktrace_symbols()
-    add_files("tests/cpp/test_stacktrace.cpp", "src/util/stacktrace.cpp")
-    add_packages("cpptrace")
-    register_test()
-target_end()
-
-target("test_task_service")
-    add_files("src/util/stacktrace.cpp")
-    add_packages("cpptrace")
-    set_kind("binary")
-    add_files("tests/cpp/test_task_service.cpp")
-    add_files("src/plugin/task_service.cpp", "src/plugin/plugin_manager.cpp")
-    add_files("src/util/config_store.cpp")
-    register_test()
-target_end()
-
-target("test_graphics_core")
-    set_kind("binary")
-    add_files("tests/cpp/test_graphics_core.cpp", "src/core/graphics/**.cpp")
-    add_files("src/core/io/sexpr/ast/sexpr_ast.cpp", "src/core/io/sexpr/token/tokenizer.cpp")
-    register_test()
-target_end()
-
-target("test_app_window")
-    set_kind("binary")
-    add_files("tests/cpp/test_app_window.cpp")
-    register_test()
-    if is_plat("mingw") then
-        add_sysincludedirs("src/third_party/webview", "src/third_party/webview2")
-        add_defines("WEBVIEW_EDGE")
+    for _, name in ipairs({"test_logger", "test_launcher", "test_platform"}) do
+        target(name)
+            set_kind("binary")
+            add_files("tests/cpp/" .. name .. ".cpp")
+            register_test()
+            if name == "test_launcher" then add_files("tests/cpp/test_launcher_lifecycle.cpp") end
+        target_end()
     end
-target_end()
 
-target("test_service_startup")
-    set_kind("binary")
-    add_defines('KFORGE_TEST_PROJECT_ROOT="' .. string.gsub(os.projectdir(), "\\", "/") .. '"')
-    add_files("tests/cpp/test_service_startup.cpp")
-    storage_test_sources()
-    register_test()
-target_end()
-
-target("test_data_integrity")
-    set_kind("binary")
-    add_defines('KFORGE_TEST_PROJECT_ROOT="' .. string.gsub(os.projectdir(), "\\", "/") .. '"')
-    add_files("tests/cpp/test_config_store.cpp", "tests/cpp/test_text_util.cpp", "tests/cpp/test_library_workflows.cpp")
-    add_files("tests/cpp/test_import_contract.cpp")
-    add_files("tests/cpp/test_symbol_inheritance.cpp")
-    add_files("tests/cpp/test_graphics_service.cpp", "src/core/graphics/**.cpp",
-              "src/interface/service/graphics/service.cpp")
-    add_files("tests/cpp/test_public_queries.cpp", "tests/cpp/test_library_manifest.cpp", "src/interface/service/correspondence/service.cpp")
-    add_files("src/interface/service/library/binding.cpp", "src/interface/service/classification/*.cpp")
-    add_files("src/interface/service/library/footprint_resolver.cpp", "src/interface/api/symbol_page.cpp")
-    add_files("src/interface/service/editing/export.cpp", "src/interface/service/editing/paste.cpp")
-    add_files("src/interface/service/editing/move.cpp")
-    add_files("tests/cpp/test_editing_commands.cpp")
-    add_files("src/interface/api/staged_import.cpp", "src/interface/api/library_manifest.cpp", "src/plugin/plugin_manager.cpp")
-    storage_test_sources()
-    register_test()
-target_end()
-
--- GNU --wrap is supported by ELF ld and MinGW lld. Apple ld has no equivalent;
--- macOS still runs the ordinary matcher and library workflow regressions above.
-if is_plat("linux", "mingw") then
-    target("test_matching_regex_raii")
+    target("test_symbol_hash")
         set_kind("binary")
-        add_files("tests/cpp/test_matching_regex_raii.cpp", "src/classifier/matching_regex.cpp")
-        add_rules("pcre2.locked")
-        add_ldflags("-Wl,--wrap=pcre2_compile_context_create_8", "-Wl,--wrap=pcre2_compile_context_free_8",
-                    "-Wl,--wrap=pcre2_match_context_create_8",
-                    "-Wl,--wrap=pcre2_match_data_create_from_pattern_8", "-Wl,--wrap=pcre2_match_data_free_8")
+        add_files("tests/cpp/test_symbol_hash.cpp")
+        add_deps("kforge_model")
         register_test()
+    target_end()
+
+    target("test_plugin_manager")
+        set_kind("binary")
+        add_files("tests/cpp/test_plugin_manager.cpp")
+        add_deps("kforge_plugin")
+        register_test()
+    target_end()
+
+    target("test_task_service")
+        set_kind("binary")
+        add_files("tests/cpp/test_task_service.cpp")
+        add_deps("kforge_plugin", "kforge_util")
+        register_test()
+    target_end()
+
+    target("test_graphics_core")
+        set_kind("binary")
+        add_files("tests/cpp/test_graphics_core.cpp")
+        add_deps("kforge_graphics")
+        register_test()
+    target_end()
+
+    target("test_launcher_standalone")
+        set_kind("binary")
+        add_files("libs/launcher/tests/launcher_tests.cpp")
+        set_rundir("$(projectdir)")
+        add_tests("default", {run_timeout = 120000})
+    target_end()
+
+    target("test_app_window")
+        set_kind("binary")
+        add_files("tests/cpp/test_app_window.cpp")
+        register_test()
+        if is_plat("mingw") then
+            add_sysincludedirs("src/third_party/webview", "src/third_party/webview2")
+            add_defines("WEBVIEW_EDGE")
+        end
+    target_end()
+
+    target("test_service_startup")
+        set_kind("binary")
+        add_defines('KFORGE_TEST_PROJECT_ROOT="' .. string.gsub(os.projectdir(), "\\", "/") .. '"')
+        add_files("tests/cpp/test_service_startup.cpp")
+        add_deps("kforge_api")
+        register_test()
+    target_end()
+
+    target("test_data_integrity")
+        set_kind("binary")
+        add_defines('KFORGE_TEST_PROJECT_ROOT="' .. string.gsub(os.projectdir(), "\\", "/") .. '"')
+        add_files("tests/cpp/test_config_store.cpp", "tests/cpp/test_text_util.cpp", "tests/cpp/test_library_workflows.cpp")
+        add_files("tests/cpp/test_import_contract.cpp")
+        add_files("tests/cpp/test_symbol_inheritance.cpp")
+        add_files("tests/cpp/test_graphics_service.cpp")
+        add_files("tests/cpp/test_public_queries.cpp", "tests/cpp/test_library_manifest.cpp")
+        add_files("tests/cpp/test_editing_commands.cpp")
+        add_deps("kforge_api")
+        register_test()
+    target_end()
+
+    -- GNU --wrap is supported by ELF ld and MinGW lld. Apple ld has no equivalent;
+    -- macOS still runs the ordinary matcher and library workflow regressions above.
+    if is_plat("linux", "mingw") then
+        target("test_matching_regex_raii")
+            set_kind("binary")
+            add_files("tests/cpp/test_matching_regex_raii.cpp")
+            add_deps("kforge_classifier")
+            add_ldflags("-Wl,--wrap=pcre2_compile_context_create_8", "-Wl,--wrap=pcre2_compile_context_free_8",
+                        "-Wl,--wrap=pcre2_match_context_create_8",
+                        "-Wl,--wrap=pcre2_match_data_create_from_pattern_8", "-Wl,--wrap=pcre2_match_data_free_8")
+            register_test()
+        target_end()
+    end
+
+    target("test_stacktrace")
+        set_kind("binary")
+        add_defines("KFORGE_TEST_TRACE_FAILURE")
+        add_files("tests/cpp/test_stacktrace.cpp", "src/util/stacktrace.cpp")
+        add_packages("cpptrace")
+        stacktrace_binary_symbols()
+        register_test()
+    target_end()
+
+    target("test_cli_diagnostics")
+        set_kind("binary")
+        add_files("src/cli/main.cpp", "tests/cpp/cli_throw_fixture.cpp")
+        add_deps("kforge_cli_commands", "kforge_util")
+        stacktrace_binary_symbols()
     target_end()
 end
 
