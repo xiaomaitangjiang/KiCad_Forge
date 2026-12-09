@@ -139,3 +139,30 @@ test('in-page locate skips verification and a later query invalidates its commit
   model.setQuery({ q: 'changed' })
   assert.equal(result.commit(), false)
 })
+
+test('issue_type and sort changes clear selection while showAll keeps keyword and sort', async () => {
+  const { model, reads } = setup()
+  const init = model.refresh()
+  reads[0](); await init
+  model.select(model.pages.rowAt(0), { index: 0 })
+  assert.deepEqual(model.getSnapshot().selection.ids, ['0'])
+
+  model.setQuery({ issue_type: 'model_unassigned' })
+  assert.equal(model.getSnapshot().query.issue_type, 'model_unassigned')
+  assert.equal(model.getSnapshot().query.issue_only, false)
+  assert.deepEqual(model.getSnapshot().selection.ids, [])
+
+  model.setQuery({ q: 'LM358', sort_by: 'pins', sort_dir: 'desc', library: 'lib-1', type_id: 'IC' })
+  assert.equal(model.getSnapshot().query.sort_by, 'pins')
+  assert.equal(model.getSnapshot().query.sort_dir, 'desc')
+
+  const all = model.showAll()
+  reads[1](); await all
+  assert.equal(model.getSnapshot().query.q, 'LM358')
+  assert.equal(model.getSnapshot().query.sort_by, 'pins')
+  assert.equal(model.getSnapshot().query.sort_dir, 'desc')
+  assert.equal(model.getSnapshot().query.library, '')
+  assert.equal(model.getSnapshot().query.type_id, '')
+  assert.equal(model.getSnapshot().query.issue_type, '')
+  assert.equal(model.getSnapshot().query.issue_only, false)
+})

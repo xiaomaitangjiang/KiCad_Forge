@@ -21,6 +21,7 @@ struct SymbolPageRequest
     int64_t offset{};
     std::string locate_id;
     bool issue_only{};
+    std::string issue_type;
     bool include_facets{};
     bool ids_only{};
 };
@@ -31,7 +32,10 @@ struct VerifySymbolSelectionRequest
     std::vector<core::Uuid> ids;
     std::string anchor_id;
     bool issue_only{};
+    std::string issue_type;
 };
+
+bool is_valid_symbol_sort_by(std::string_view value);
 
 util::Result<VerifySymbolSelectionRequest> parse_verify_symbol_selection(const nlohmann::json& body);
 

@@ -21,12 +21,14 @@ struct sqlite3_stmt;
 
 namespace kforge::storage {
 
-/// @brief Keyword and foreign-key filters accepted by repository queries.
+/// @brief Keyword, foreign-key, and sort parameters accepted by repository queries.
 struct SymbolQueryFilter {
     std::string keyword;
     std::string library_id;
     std::string component_library_id;
     std::string type_id;
+    std::string sort_by{"name"};
+    bool sort_desc{false};
 };
 
 /// @brief Restricts a query to one component library and/or symbol library.

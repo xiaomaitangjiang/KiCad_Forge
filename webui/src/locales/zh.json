@@ -205,6 +205,23 @@
     "filterStatus": "状态",
     "filterIssuesOnly": "仅问题",
     "filterLibrary": "子库",
+    "allTypes": "全部类型",
+    "allStatuses": "全部状态",
+    "statusOk": "正常",
+    "statusAllIssues": "全部问题",
+    "statusFootprintIssues": "封装问题",
+    "statusModelIssues": "3D 模型问题",
+    "sortLabel": "排序方式",
+    "sortAsc": "升序",
+    "sortDesc": "降序",
+    "sortBy": {
+      "name": "名称",
+      "pins": "引脚数",
+      "type": "类型",
+      "footprint": "封装",
+      "mpn": "型号",
+      "status": "状态"
+    },
     "clearFilter": "清除筛选：{{label}}",
     "clearAllFilters": "清除全部筛选",
     "clearSearch": "清除搜索"

@@ -859,3 +859,139 @@ TEST_CASE("Correspondence check and symbol page issues exempt power/non-PCB symb
         if (item.at("footprint_exempt").get<bool>()) ++exempt_count;
     CHECK(exempt_count == 3);
 }
+
+TEST_CASE("SymbolPageReader supports multi-dimensional issue_type filtering, sorting, locate, and verify")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "filter-sort.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    const auto fp_dir = temp.path() / "Pkg.pretty";
+    std::filesystem::create_directories(fp_dir);
+    const auto fp_file = fp_dir / "FP_OK.kicad_mod";
+    std::ofstream(fp_file) << "(footprint \"FP_OK\")\n";
+    const auto model_file = temp.path() / "FP_OK.step";
+    std::ofstream(model_file) << "ISO-10303-21;\n";
+
+    {
+        auto session = db.session();
+        storage::LibraryRepository libs(session);
+        core::LibraryMeta lib;
+        lib.id = "lib-1";
+        lib.name = "Main";
+        REQUIRE(libs.insert(lib).has_value());
+
+        storage::FootprintRepository fps(session);
+        core::Footprint fp_ok;
+        fp_ok.set_id("fp-ok");
+        fp_ok.set_name("FP_OK");
+        fp_ok.set_footprint_lib_name("Pkg");
+        fp_ok.set_library_path(fp_file.string());
+        REQUIRE(fps.insert(fp_ok).has_value());
+
+        core::Footprint fp_nomodel;
+        fp_nomodel.set_id("fp-nomodel");
+        fp_nomodel.set_name("FP_NoModel");
+        fp_nomodel.set_footprint_lib_name("Pkg");
+        fp_nomodel.set_library_path(fp_file.string());
+        REQUIRE(fps.insert(fp_nomodel).has_value());
+
+        storage::Model3DRepository models(session);
+        core::Model3D model;
+        model.set_id("m-1");
+        model.set_file_path(model_file);
+        REQUIRE(models.insert(model).has_value());
+
+        storage::RelationshipRepository rels(session);
+        REQUIRE(rels.link_footprint_to_model("fp-ok", "m-1").has_value());
+
+        storage::SymbolRepository symbols(session);
+        auto add_sym = [&](std::string id, std::string name, int pins, std::string type_id,
+                           std::string fp, std::string mpn) {
+            core::Symbol s;
+            s.set_id(std::move(id));
+            s.set_library_id("lib-1");
+            s.set_name(std::move(name));
+            s.set_property("_pin_count", std::to_string(pins));
+            s.component_type_id = std::move(type_id);
+            s.set_footprint(std::move(fp));
+            s.set_mpn(std::move(mpn));
+            REQUIRE(symbols.insert(s).has_value());
+        };
+        add_sym("s-ok", "Alpha_OK", 2, "Resistor", "Pkg:FP_OK", "MPN-100");
+        add_sym("s-nomodel", "Beta_NoModel", 8, "IC", "Pkg:FP_NoModel", "MPN-300");
+        add_sym("s-nofp", "Gamma_NoFP", 4, "Capacitor", "", "MPN-200");
+        add_sym("s-badfp", "Delta_BadFP", 16, "IC", "Pkg:Missing", "MPN-050");
+    }
+
+    api::SymbolPageReader reader(db);
+
+    // 1. Sort by pins DESC + locate_summary accuracy
+    api::SymbolPageRequest pins_desc;
+    pins_desc.filter.sort_by = "pins";
+    pins_desc.filter.sort_desc = true;
+    pins_desc.limit = 2;
+    pins_desc.locate_id = "s-nofp";
+    auto p1 = reader.read(pins_desc);
+    REQUIRE(p1.has_value());
+    CHECK(p1->at("located_index") == 2);
+    CHECK(p1->at("offset") == 2);
+    REQUIRE(p1->at("items").size() == 2);
+    CHECK(p1->at("items")[0]["id"] == "s-nofp");
+    CHECK(p1->at("items")[1]["id"] == "s-ok");
+
+    // 2. Sort by status ASC: error (s-badfp) < warning (s-nomodel, s-nofp) < ok (s-ok)
+    api::SymbolPageRequest status_asc;
+    status_asc.filter.sort_by = "status";
+    status_asc.filter.sort_desc = false;
+    auto p_status = reader.read(status_asc);
+    REQUIRE(p_status.has_value());
+    REQUIRE(p_status->at("items").size() == 4);
+    CHECK(p_status->at("items")[0]["id"] == "s-badfp");
+    CHECK(p_status->at("items")[3]["id"] == "s-ok");
+    CHECK(p_status->contains("result_signature"));
+
+    // 3. Specific issue_type filters
+    auto read_ids = [&](const std::string& issue_type) {
+        api::SymbolPageRequest req;
+        req.issue_type = issue_type;
+        req.ids_only = true;
+        auto res = reader.read(req);
+        REQUIRE(res.has_value());
+        return res->at("ids").get<std::vector<std::string>>();
+    };
+    CHECK(read_ids("ok") == std::vector<std::string>{"s-ok"});
+    CHECK(read_ids("footprint_not_found") == std::vector<std::string>{"s-badfp"});
+    CHECK(read_ids("footprint_unassigned") == std::vector<std::string>{"s-nofp"});
+    CHECK(read_ids("model_unassigned") == std::vector<std::string>{"s-nomodel"});
+    CHECK(read_ids("footprint_any").size() == 2);
+    CHECK(read_ids("any").size() == 3);
+
+    // 4. verify-selection respects issue_type and sort_by/sort_dir
+    auto parsed_verify = api::parse_verify_symbol_selection({
+        {"query", {{"q", ""}, {"library", ""}, {"component_library_id", ""}, {"type_id", ""},
+                   {"issue_only", false}, {"issue_type", "any"}, {"sort_by", "pins"}, {"sort_dir", "desc"}}},
+        {"ids", {"s-ok", "s-badfp", "s-nofp"}},
+        {"anchor_id", "s-nofp"},
+    });
+    REQUIRE(parsed_verify.has_value());
+    auto verified = reader.verify(*parsed_verify);
+    REQUIRE(verified.has_value());
+    CHECK(verified->at("matched_ids") == nlohmann::json::array({"s-badfp", "s-nofp"}));
+    CHECK(verified->at("anchor_index") == 2);
+
+    // 5. Reject invalid parameters
+    CHECK_FALSE(api::parse_verify_symbol_selection({
+        {"query", {{"issue_type", "bogus"}}},
+        {"ids", {"s-ok"}},
+    }).has_value());
+    CHECK_FALSE(api::parse_verify_symbol_selection({
+        {"query", {{"sort_by", "drop_table"}}},
+        {"ids", {"s-ok"}},
+    }).has_value());
+    CHECK_FALSE(api::parse_verify_symbol_selection({
+        {"query", {{"sort_dir", "sideways"}}},
+        {"ids", {"s-ok"}},
+    }).has_value());
+}

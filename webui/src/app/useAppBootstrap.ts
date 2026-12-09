@@ -19,7 +19,7 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
   const { loadSettings, configReady } = data.config
   const { compLibrariesReady, loadCompLibraries } = data.packages
   const { browser, editCoordinator, symbolPages, selected, search, targetLib, filter,
-    issueFilter, currentSymbolQuery, loadSymbolsTracked, refreshSymbols } = data.list
+    issueFilter, issueType, sortBy, sortDir, currentSymbolQuery, loadSymbolsTracked, refreshSymbols } = data.list
   const { center, workbench, activeLib, viewEntries } = data
   // 心跳回调放进 ref：即使 useStatus 因模型重建换了函数身份，也不重启心跳会话。
   const heartbeatCallbacksRef = useRef({beginHeartbeatStatus, publishHeartbeatStatus})
@@ -87,7 +87,7 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
 
   useEffect(() => {
     if (configReady && compLibrariesReady) void symbolPages.ensure(currentSymbolQuery())
-  }, [activeLib, configReady, compLibrariesReady, currentSymbolQuery, filter, issueFilter, search, symbolPages, targetLib])
+  }, [activeLib, configReady, compLibrariesReady, currentSymbolQuery, filter, issueFilter, issueType, sortBy, sortDir, search, symbolPages, targetLib])
 
   // Frontend plugins and the legacy manifest adapter share the same outlets.
   useEffect(() => {

@@ -900,12 +900,17 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                 {
                     SymbolPageRequest page;
                     const auto fields = req.get_param_value("fields");
+                    const auto issue_type = req.get_param_value("issue_type");
+                    const auto sort_by = req.get_param_value("sort_by");
+                    const auto sort_dir = req.get_param_value("sort_dir");
                     if (req.get_param_value("format") != "page" ||
                         (req.has_param("fields") && fields != "ids") ||
                         !parse_page_integer(req, "limit", page.limit) ||
                         !parse_page_integer(req, "offset", page.offset) ||
                         !parse_page_bool(req, "issue_only", page.issue_only) ||
-                        !parse_page_bool(req, "include_facets", page.include_facets))
+                        !parse_page_bool(req, "include_facets", page.include_facets) ||
+                        !is_valid_symbol_sort_by(sort_by) ||
+                        (!sort_dir.empty() && sort_dir != "asc" && sort_dir != "desc"))
                     {
                         send_json(r, {{"error", "Invalid symbol page parameters"}}, 400);
                         return;
@@ -913,7 +918,10 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                     page.filter = {.keyword = req.get_param_value("q"),
                                    .library_id = req.get_param_value("library"),
                                    .component_library_id = req.get_param_value("component_library_id"),
-                                   .type_id = req.get_param_value("type_id")};
+                                   .type_id = req.get_param_value("type_id"),
+                                   .sort_by = sort_by.empty() ? "name" : sort_by,
+                                   .sort_desc = sort_dir == "desc"};
+                    page.issue_type = issue_type;
                     page.locate_id = req.get_param_value("locate_id");
                     page.ids_only = fields == "ids";
                     send_symbol_page(r, pages->read(page));

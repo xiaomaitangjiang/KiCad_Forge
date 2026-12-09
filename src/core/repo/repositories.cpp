@@ -954,8 +954,27 @@ util::Result<std::vector<DuplicateSymbolRow>> SymbolRepository::duplicate_scan_r
     return rows;
 }
 
+struct SqlSortSpec {
+    const char* expr;
+    bool numeric;
+};
+
+SqlSortSpec resolve_symbol_sort(const std::string& sort_by) {
+    if (sort_by == "pins") return {"COALESCE(s.pin_count, 0)", true};
+    if (sort_by == "type") return {"COALESCE(s.component_type, '')", false};
+    if (sort_by == "footprint") return {"COALESCE(s.footprint_ref, '')", false};
+    if (sort_by == "mpn") return {"COALESCE(s.mpn, '')", false};
+    return {"s.name", false};
+}
+
+std::string symbol_order_by(const SymbolQueryFilter& filter) {
+    const auto spec = resolve_symbol_sort(filter.sort_by);
+    return std::string(" ORDER BY ") + spec.expr + (filter.sort_desc ? " DESC" : " ASC") + ", s.id ASC";
+}
+
 util::Result<std::vector<SymbolSummaryRow>> SymbolRepository::page_summaries(
     const SymbolQueryFilter& filter, int64_t offset, int64_t limit) const {
+    const std::string suffix = symbol_order_by(filter) + " LIMIT :limit OFFSET :offset";
     auto stmt = prepare_symbol_query(
         db_, filter,
         "s.id, s.library_id, s.name, s.default_value, s.footprint_ref, "
@@ -965,7 +984,7 @@ util::Result<std::vector<SymbolSummaryRow>> SymbolRepository::page_summaries(
         "AND INSTR(COALESCE(s.properties_json, ''), '_on_board') > 0 "
         "AND json_valid(s.properties_json) "
         "THEN COALESCE(json_extract(s.properties_json, '$._on_board'), '') ELSE '' END",
-        " ORDER BY s.name, s.id LIMIT :limit OFFSET :offset", true);
+        suffix, true);
     if (!stmt)
         return std::unexpected(stmt.error());
     bind_page(*stmt, offset, limit);
@@ -1000,8 +1019,8 @@ util::Result<std::vector<SymbolSummaryRow>> SymbolRepository::page_summaries(
 
 util::Result<std::vector<core::Uuid>> SymbolRepository::page_ids(
     const SymbolQueryFilter& filter, int64_t offset, int64_t limit) const {
-    auto stmt = prepare_symbol_query(db_, filter, "s.id",
-                                     " ORDER BY s.name, s.id LIMIT :limit OFFSET :offset");
+    const std::string suffix = symbol_order_by(filter) + " LIMIT :limit OFFSET :offset";
+    auto stmt = prepare_symbol_query(db_, filter, "s.id", suffix);
     if (!stmt)
         return std::unexpected(stmt.error());
     bind_page(*stmt, offset, limit);
@@ -1012,8 +1031,8 @@ util::Result<std::vector<SymbolMembership>> SymbolRepository::match_ids(
     const SymbolQueryFilter& filter, const std::vector<core::Uuid>& ids) const {
     if (ids.empty())
         return std::vector<SymbolMembership>{};
-    auto stmt = prepare_symbol_query(db_, filter, "s.id, COALESCE(c.locked, 0)",
-        " AND s.id IN (SELECT value FROM json_each(:ids)) ORDER BY s.name, s.id", true);
+    const std::string suffix = " AND s.id IN (SELECT value FROM json_each(:ids))" + symbol_order_by(filter);
+    auto stmt = prepare_symbol_query(db_, filter, "s.id, COALESCE(c.locked, 0)", suffix, true);
     if (!stmt)
         return std::unexpected(stmt.error());
     bind_text(*stmt, sqlite3_bind_parameter_index(*stmt, ":ids"), nlohmann::json(ids).dump());
@@ -1028,7 +1047,8 @@ util::Result<std::vector<SymbolMembership>> SymbolRepository::match_ids(
 
 util::Result<std::optional<int64_t>> SymbolRepository::locate_summary(
     const SymbolQueryFilter& filter, const core::Uuid& id) const {
-    auto target = prepare_symbol_query(db_, filter, "s.name", " AND s.id = :target");
+    const auto spec = resolve_symbol_sort(filter.sort_by);
+    auto target = prepare_symbol_query(db_, filter, spec.expr, " AND s.id = :target");
     if (!target)
         return std::unexpected(target.error());
     bind_text(*target, sqlite3_bind_parameter_index(*target, ":target"), id);
@@ -1037,10 +1057,18 @@ util::Result<std::optional<int64_t>> SymbolRepository::locate_summary(
         return std::nullopt;
     if (rc != SQLITE_ROW)
         return std::unexpected(symbol_query_error(db_));
-    auto before = prepare_symbol_query(db_, filter, "COUNT(*)", " AND (s.name, s.id) < (:name, :id)");
+
+    const char* op = filter.sort_desc ? ">" : "<";
+    const std::string pred = std::string(" AND (") + spec.expr + " " + op + " :val OR (" +
+                             spec.expr + " = :val AND s.id < :id))";
+    auto before = prepare_symbol_query(db_, filter, "COUNT(*)", pred);
     if (!before)
         return std::unexpected(before.error());
-    bind_text(*before, sqlite3_bind_parameter_index(*before, ":name"), col_text(*target, 0));
+    const int val_idx = sqlite3_bind_parameter_index(*before, ":val");
+    if (spec.numeric)
+        sqlite3_bind_int64(*before, val_idx, sqlite3_column_int64(*target, 0));
+    else
+        bind_text(*before, val_idx, col_text(*target, 0));
     bind_text(*before, sqlite3_bind_parameter_index(*before, ":id"), id);
     if (sqlite3_step(*before) != SQLITE_ROW)
         return std::unexpected(symbol_query_error(db_));

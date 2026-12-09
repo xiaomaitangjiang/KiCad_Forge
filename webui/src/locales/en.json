@@ -205,6 +205,23 @@
     "filterStatus": "Status",
     "filterIssuesOnly": "Issues only",
     "filterLibrary": "Library",
+    "allTypes": "All types",
+    "allStatuses": "All statuses",
+    "statusOk": "OK",
+    "statusAllIssues": "All issues",
+    "statusFootprintIssues": "Footprint issues",
+    "statusModelIssues": "3D model issues",
+    "sortLabel": "Sort by",
+    "sortAsc": "Ascending",
+    "sortDesc": "Descending",
+    "sortBy": {
+      "name": "Name",
+      "pins": "Pins",
+      "type": "Type",
+      "footprint": "Footprint",
+      "mpn": "MPN",
+      "status": "Status"
+    },
     "clearFilter": "Clear filter: {{label}}",
     "clearAllFilters": "Clear all filters",
     "clearSearch": "Clear search"

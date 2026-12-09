@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { asApiError } from '../api.ts'
+import type { SymbolSortBy, SymbolSortDir } from '../models/symbol-response.ts'
 import { useEditableSymbolBrowser } from '../hooks/useObjectEditing.ts'
 import { useStatus, useLibraries, usePlugins, useIssues, useMatches, useSettings, useComponentLibraries } from '../hooks/useData.ts'
 import { useComponentTypes } from '../hooks/useComponentTypes.ts'
@@ -15,7 +16,9 @@ function useSymbolList(toastMsg: (message: string) => void) {
   const symbolPages = browser.pages
   const { page: symbolPage, query, selection, selected, rows: symbols,
     shown } = useSyncExternalStore(browser.subscribe, browser.getSnapshot, browser.getSnapshot)
-  const { q: search, library: targetLib, type_id: filter, issue_only: issueFilter } = query
+  const { q: search, library: targetLib, type_id: filter, issue_type: issueType,
+    sort_by: sortBy, sort_dir: sortDir } = query
+  const issueFilter = Boolean(issueType && issueType !== 'ok')
   const symbolsError = symbolPage.error ? asApiError(symbolPage.error) : null
   const symbolsLoading = symbolPage.loading || (symbolPage.total === null && !symbolsError)
   const resultTotal = symbolPage.total ?? 0
@@ -34,8 +37,23 @@ function useSymbolList(toastMsg: (message: string) => void) {
   const setSearch = useCallback((q: string) => browser.setQuery({ q }), [browser])
   const setTargetLib = useCallback((library: string) => browser.setQuery({ library }), [browser])
   const setFilter = useCallback((type_id: string) => browser.setQuery({ type_id }), [browser])
-  const setIssueFilter = useCallback((value: React.SetStateAction<boolean>) => browser.setQuery({ issue_only: typeof value === 'function'
-    ? value(browser.getSnapshot().query.issue_only) : value }), [browser])
+  const setIssueType = useCallback((issue_type: string) => browser.setQuery({ issue_type }), [browser])
+  const setIssueFilter = useCallback((value: React.SetStateAction<boolean>) => {
+    const current = browser.getSnapshot().query
+    const prev = Boolean(current.issue_type && current.issue_type !== 'ok')
+    const next = typeof value === 'function' ? value(prev) : value
+    browser.setQuery({ issue_type: next ? 'any' : '' })
+  }, [browser])
+  const setSortBy = useCallback((sort_by: SymbolSortBy) => browser.setQuery({ sort_by }), [browser])
+  const setSortDir = useCallback((sort_dir: SymbolSortDir) => browser.setQuery({ sort_dir }), [browser])
+  const toggleSort = useCallback((col: SymbolSortBy) => {
+    const current = browser.getSnapshot().query
+    if (current.sort_by === col) {
+      browser.setQuery({ sort_dir: current.sort_dir === 'asc' ? 'desc' : 'asc' })
+    } else {
+      browser.setQuery({ sort_by: col, sort_dir: 'asc' })
+    }
+  }, [browser])
   const loadSymbolsTracked = browser.refresh
   const loadSymbols = useCallback(async (q?: string, library?: string) => {
     const result = await browser.refresh(q, library)
@@ -46,9 +64,11 @@ function useSymbolList(toastMsg: (message: string) => void) {
     setScrollRequest({ id, index, seq: ++scrollSeqRef.current })
   }, [])
   return { browser, editCoordinator, symbolPages, symbolPage, selection, selected, symbols, shown,
-    search, targetLib, filter, issueFilter, symbolsError, symbolsLoading, resultTotal,
+    search, targetLib, filter, issueFilter, issueType, sortBy, sortDir,
+    symbolsError, symbolsLoading, resultTotal,
     workspaceTotal, clearSymbolSelection, selectSymbol, setSelection, currentSymbolQuery,
-    setSearch, setTargetLib, setFilter, setIssueFilter, loadSymbolsTracked, loadSymbols,
+    setSearch, setTargetLib, setFilter, setIssueFilter, setIssueType, setSortBy, setSortDir, toggleSort,
+    loadSymbolsTracked, loadSymbols,
     refreshSymbols, scrollRequest, scrollToSymbol }
 }
 

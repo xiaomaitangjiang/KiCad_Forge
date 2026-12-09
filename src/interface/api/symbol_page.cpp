@@ -36,21 +36,49 @@ struct IssueRow
 {
     size_t index;
     Resolution resolution;
+    int severity_rank{2};
 };
 
-std::vector<IssueRow> find_issues(const Rows& rows, const services::Snapshot& snapshot,
-                                  FileCheckContext& files)
+std::string effective_issue_filter(const std::string& issue_type, bool issue_only)
 {
-    std::vector<IssueRow> issues;
+    if (!issue_type.empty())
+        return issue_type;
+    return issue_only ? "any" : "";
+}
+
+std::vector<IssueRow> filter_and_sort_snapshot(const Rows& rows, const services::Snapshot& snapshot,
+                                               FileCheckContext& files,
+                                               std::string_view issue_filter,
+                                               const std::string& sort_by, bool sort_desc)
+{
+    std::vector<IssueRow> matched;
+    matched.reserve(rows.size());
     for (size_t i = 0; i < rows.size(); ++i)
     {
-        if (core::is_exempt_from_footprint_check(rows[i].symbol))
-            continue;
         auto resolution = services::resolve_symbol(rows[i].symbol, snapshot, files);
-        if (!services::classify_symbol_issues(rows[i].symbol, resolution).empty())
-            issues.push_back({i, std::move(resolution)});
+        if (!issue_filter.empty() &&
+            !services::matches_symbol_issue_filter(rows[i].symbol, resolution, issue_filter))
+            continue;
+        const int rank = (sort_by == "status")
+                             ? services::symbol_issue_severity_rank(rows[i].symbol, resolution)
+                             : 2;
+        matched.push_back({i, std::move(resolution), rank});
     }
-    return issues;
+    if (sort_by == "status")
+    {
+        std::stable_sort(matched.begin(), matched.end(),
+                         [&](const IssueRow& left, const IssueRow& right) {
+                             if (left.severity_rank != right.severity_rank)
+                                 return sort_desc ? (left.severity_rank > right.severity_rank)
+                                                  : (left.severity_rank < right.severity_rank);
+                             const auto& lsym = rows[left.index].symbol;
+                             const auto& rsym = rows[right.index].symbol;
+                             if (lsym.name() != rsym.name())
+                                 return lsym.name() < rsym.name();
+                             return lsym.id() < rsym.id();
+                         });
+    }
+    return matched;
 }
 
 // The digest identifies an ordered result set, independent of the requested page.
@@ -130,13 +158,20 @@ util::Error invalid(std::string message)
 }
 }  // namespace
 
+bool is_valid_symbol_sort_by(std::string_view value)
+{
+    return value.empty() || value == "name" || value == "pins" || value == "type" ||
+           value == "footprint" || value == "mpn" || value == "status";
+}
+
 util::Result<VerifySymbolSelectionRequest> parse_verify_symbol_selection(const nlohmann::json& body)
 {
     if (!body.is_object() || !body.contains("query") || !body["query"].is_object() ||
         !body.contains("ids") || !body["ids"].is_array() || body["ids"].size() > 500)
         return std::unexpected(invalid("Expected a query object and an array of up to 500 IDs"));
     const auto& query = body["query"];
-    for (const char* key : {"q", "library", "component_library_id", "type_id"})
+    for (const char* key : {"q", "library", "component_library_id", "type_id",
+                            "issue_type", "sort_by", "sort_dir"})
     {
         if (query.contains(key) && !query[key].is_string())
             return std::unexpected(invalid(std::string(key) + " must be a string"));
@@ -145,14 +180,28 @@ util::Result<VerifySymbolSelectionRequest> parse_verify_symbol_selection(const n
         return std::unexpected(invalid("issue_only must be a boolean"));
     if (body.contains("anchor_id") && !body["anchor_id"].is_string())
         return std::unexpected(invalid("anchor_id must be a string"));
+
+    const std::string issue_type = query.value("issue_type", std::string());
+    if (!services::is_valid_symbol_issue_filter(issue_type))
+        return std::unexpected(invalid("Invalid issue_type"));
+    const std::string sort_by = query.value("sort_by", std::string("name"));
+    if (!is_valid_symbol_sort_by(sort_by))
+        return std::unexpected(invalid("Invalid sort_by"));
+    const std::string sort_dir = query.value("sort_dir", std::string("asc"));
+    if (!sort_dir.empty() && sort_dir != "asc" && sort_dir != "desc")
+        return std::unexpected(invalid("Invalid sort_dir"));
+
     VerifySymbolSelectionRequest request{
         .filter = {.keyword = query.value("q", std::string()),
                    .library_id = query.value("library", std::string()),
                    .component_library_id = query.value("component_library_id", std::string()),
-                   .type_id = query.value("type_id", std::string())},
+                   .type_id = query.value("type_id", std::string()),
+                   .sort_by = sort_by.empty() ? "name" : sort_by,
+                   .sort_desc = sort_dir == "desc"},
         .ids = {},
         .anchor_id = body.value("anchor_id", std::string()),
         .issue_only = query.value("issue_only", false),
+        .issue_type = issue_type,
     };
     for (const auto& id : body["ids"])
     {
@@ -181,6 +230,19 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
 {
     if (request.limit < 1 || request.limit > 500 || request.offset < 0)
         return std::unexpected(invalid("Invalid page limit or offset"));
+    const std::string issue_filter = effective_issue_filter(request.issue_type, request.issue_only);
+    if (!services::is_valid_symbol_issue_filter(issue_filter))
+        return std::unexpected(invalid("Invalid issue_type"));
+    const std::string sort_by = request.filter.sort_by.empty() ? "name" : request.filter.sort_by;
+    if (!is_valid_symbol_sort_by(sort_by))
+        return std::unexpected(invalid("Invalid sort_by"));
+
+    const bool snapshot_path = !issue_filter.empty() || sort_by == "status";
+    storage::SymbolQueryFilter sql_filter = request.filter;
+    sql_filter.sort_by = (sort_by == "status") ? "name" : sort_by;
+    if (sort_by == "status")
+        sql_filter.sort_desc = false;
+
     int64_t total = 0;
     int64_t offset = request.offset;
     int64_t revision = 0;
@@ -198,20 +260,20 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
         revision = db_.data_version();
         if (request.include_facets)
         {
-            auto result = read_facets(repo, request.filter);
+            auto result = read_facets(repo, sql_filter);
             if (!result)
                 return std::unexpected(result.error());
             facets = std::move(*result);
         }
-        if (!request.issue_only)
+        if (!snapshot_path)
         {
-            auto count = repo.count_summaries(request.filter);
+            auto count = repo.count_summaries(sql_filter);
             if (!count)
                 return std::unexpected(count.error());
             total = *count;
             if (!request.locate_id.empty())
             {
-                auto index = repo.locate_summary(request.filter, request.locate_id);
+                auto index = repo.locate_summary(sql_filter, request.locate_id);
                 if (!index)
                     return std::unexpected(index.error());
                 located = *index;
@@ -219,19 +281,19 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
                     offset = (*located / request.limit) * request.limit;
             }
         }
-        if (request.issue_only || offset < total)
+        if (snapshot_path || offset < total)
         {
-            if (request.ids_only && !request.issue_only)
+            if (request.ids_only && !snapshot_path)
             {
-                auto page = repo.page_ids(request.filter, offset, request.limit);
+                auto page = repo.page_ids(sql_filter, offset, request.limit);
                 if (!page)
                     return std::unexpected(page.error());
                 ids = std::move(*page);
             }
             else
             {
-                auto page = repo.page_summaries(request.filter, request.issue_only ? 0 : offset,
-                                                 request.issue_only ? -1 : request.limit);
+                auto page = repo.page_summaries(sql_filter, snapshot_path ? 0 : offset,
+                                                 snapshot_path ? -1 : request.limit);
                 if (!page)
                     return std::unexpected(page.error());
                 rows = std::move(*page);
@@ -250,11 +312,14 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
     FileCheckContext files;
     auto items = json::array();
     json result;
-    if (request.issue_only)
+    if (snapshot_path)
     {
-        const auto issues = associated ? find_issues(rows, *associated, files) : std::vector<IssueRow>{};
-        total = static_cast<int64_t>(issues.size());
-        located = locate_issue(rows, issues, request.locate_id);
+        const auto matched = associated
+            ? filter_and_sort_snapshot(rows, *associated, files, issue_filter, sort_by,
+                                       request.filter.sort_desc)
+            : std::vector<IssueRow>{};
+        total = static_cast<int64_t>(matched.size());
+        located = locate_issue(rows, matched, request.locate_id);
         if (located)
             offset = (*located / request.limit) * request.limit;
         if (offset < total)
@@ -262,15 +327,15 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
             const auto end = offset + std::min(request.limit, total - offset);
             for (auto i = offset; i < end; ++i)
             {
-                const auto& issue = issues[static_cast<size_t>(i)];
-                const auto& row = rows[issue.index];
+                const auto& entry = matched[static_cast<size_t>(i)];
+                const auto& row = rows[entry.index];
                 if (request.ids_only)
                     ids.push_back(row.symbol.id());
                 else
-                    items.push_back(item_json(row, issue.resolution));
+                    items.push_back(item_json(row, entry.resolution));
             }
         }
-        result["result_signature"] = issue_signature(rows, issues);
+        result["result_signature"] = issue_signature(rows, matched);
     }
     else if (associated)
     {
@@ -291,8 +356,8 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
         result["facets"] = std::move(facets);
 
     using Microseconds = std::chrono::microseconds;
-    util::log_debug{}("symbols page: issue={} facets={} session_us={} total_us={} stat_calls={}",
-                      request.issue_only, request.include_facets,
+    util::log_debug{}("symbols page: issue={} sort={} desc={} facets={} session_us={} total_us={} stat_calls={}",
+                      issue_filter, sort_by, request.filter.sort_desc, request.include_facets,
                       std::chrono::duration_cast<Microseconds>(session_time).count(),
                       std::chrono::duration_cast<Microseconds>(Clock::now() - request_start).count(),
                       files.stat_calls());
@@ -301,6 +366,19 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
 
 util::Result<nlohmann::json> SymbolPageReader::verify(const VerifySymbolSelectionRequest& request)
 {
+    const std::string issue_filter = effective_issue_filter(request.issue_type, request.issue_only);
+    if (!services::is_valid_symbol_issue_filter(issue_filter))
+        return std::unexpected(invalid("Invalid issue_type"));
+    const std::string sort_by = request.filter.sort_by.empty() ? "name" : request.filter.sort_by;
+    if (!is_valid_symbol_sort_by(sort_by))
+        return std::unexpected(invalid("Invalid sort_by"));
+
+    const bool snapshot_path = !issue_filter.empty() || sort_by == "status";
+    storage::SymbolQueryFilter sql_filter = request.filter;
+    sql_filter.sort_by = (sort_by == "status") ? "name" : sort_by;
+    if (sort_by == "status")
+        sql_filter.sort_desc = false;
+
     Rows rows;
     std::vector<core::Uuid> matched;
     std::vector<core::Uuid> locked;
@@ -311,9 +389,9 @@ util::Result<nlohmann::json> SymbolPageReader::verify(const VerifySymbolSelectio
         auto session = db_.session();
         storage::SymbolRepository repo(session);
         revision = db_.data_version();
-        if (request.issue_only)
+        if (snapshot_path)
         {
-            auto candidates = repo.page_summaries(request.filter, 0, -1);
+            auto candidates = repo.page_summaries(sql_filter, 0, -1);
             if (!candidates)
                 return std::unexpected(candidates.error());
             rows = std::move(*candidates);
@@ -327,7 +405,7 @@ util::Result<nlohmann::json> SymbolPageReader::verify(const VerifySymbolSelectio
         }
         else
         {
-            auto verified = repo.match_ids(request.filter, request.ids);
+            auto verified = repo.match_ids(sql_filter, request.ids);
             if (!verified)
                 return std::unexpected(verified.error());
             for (const auto& member : *verified)
@@ -338,7 +416,7 @@ util::Result<nlohmann::json> SymbolPageReader::verify(const VerifySymbolSelectio
             }
             if (!request.anchor_id.empty())
             {
-                auto index = repo.locate_summary(request.filter, request.anchor_id);
+                auto index = repo.locate_summary(sql_filter, request.anchor_id);
                 if (!index)
                     return std::unexpected(index.error());
                 anchor = *index;
@@ -346,14 +424,17 @@ util::Result<nlohmann::json> SymbolPageReader::verify(const VerifySymbolSelectio
         }
     }
     json result;
-    if (request.issue_only)
+    if (snapshot_path)
     {
         FileCheckContext files;
-        const auto issues = associated ? find_issues(rows, *associated, files) : std::vector<IssueRow>{};
+        const auto filtered = associated
+            ? filter_and_sort_snapshot(rows, *associated, files, issue_filter, sort_by,
+                                       request.filter.sort_desc)
+            : std::vector<IssueRow>{};
         const std::unordered_set wanted(request.ids.begin(), request.ids.end());
-        for (const auto& issue : issues)
+        for (const auto& entry : filtered)
         {
-            const auto& row = rows[issue.index];
+            const auto& row = rows[entry.index];
             const auto& id = row.symbol.id();
             if (wanted.contains(id))
             {
@@ -362,8 +443,8 @@ util::Result<nlohmann::json> SymbolPageReader::verify(const VerifySymbolSelectio
                     locked.push_back(id);
             }
         }
-        anchor = locate_issue(rows, issues, request.anchor_id);
-        result["result_signature"] = issue_signature(rows, issues);
+        anchor = locate_issue(rows, filtered, request.anchor_id);
+        result["result_signature"] = issue_signature(rows, filtered);
     }
     result["matched_ids"] = std::move(matched);
     result["locked_ids"] = std::move(locked);

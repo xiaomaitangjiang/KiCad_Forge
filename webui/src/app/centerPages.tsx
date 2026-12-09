@@ -39,9 +39,10 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
   const { types: compTypes, typeMap, loading: compTypesLoading, error: compTypesError, stale: compTypesStale,
     reload: loadCompTypes, canWrite: compTypesWritable } = data.types
   const { refreshSymbols, browser, search, setSearch, loadSymbols, shown, symbols, selection, selectSymbol,
-    clearSymbolSelection, symbolPage, resultTotal, symbolPages, filter, issueFilter, targetLib, symbolsLoading,
+    clearSymbolSelection, symbolPage, resultTotal, symbolPages, filter, issueFilter, issueType,
+    sortBy, sortDir, setSortBy, setSortDir, toggleSort, targetLib, symbolsLoading,
     symbolsError, scrollRequest } = data.list
-  const { activeFilters, selectAllSymbols, libraryNames,
+  const { activeFilters, selectAllSymbols, selectType, selectIssueType, typeList, libraryNames,
     openSettings, clearSearch } = navigation
   const { showConfirm, setPendingDeleteLib, setShowPlugins, saveComponentType, removeComponentType,
     togglePluginEnabled } = actions
@@ -128,12 +129,23 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
       <SymbolsPage toolbar={{
         workspaceId: activeLib, status, search, setSearch, loadSymbols,
         onSearch: (q) => loadSymbols(q, browser.getSnapshot().query.library),
+        typeId: filter,
+        typeList,
+        typeMap,
+        onSelectType: selectType,
+        issueType,
+        onSelectIssueType: selectIssueType,
+        sortBy,
+        sortDir,
+        onSortByChange: setSortBy,
+        onSortDirChange: setSortDir,
         activeFilters, onClearAllFilters: selectAllSymbols,
       }} table={{
         symbols: shown ? symbols : [], selection, onSelect: selectSymbol, onClearSelection: clearSymbolSelection,
         pagination: { ...symbolPage, total: shown ? resultTotal : 0,
           rowAt: symbolPages.rowAt, loadWindow: shown ? symbolPages.loadWindow : undefined },
-        filter, issueFilter, hasLibraryFilter: Boolean(targetLib), search,
+        filter, issueFilter: Boolean(issueFilter || issueType), hasLibraryFilter: Boolean(targetLib), search,
+        sortBy, sortDir, onToggleSort: toggleSort,
         compact: Boolean(workbench.layout.compactRows),
         typeMap, workspaceId: activeLib, libraryNames,
         pendingCutIds: pendingCut ? new Set(pendingCut.ids) : undefined,

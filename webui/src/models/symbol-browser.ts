@@ -129,7 +129,13 @@ export function createSymbolBrowser({ detail, onIntent, onError, ...services }: 
     replaceSelection(emptySelection())
   }
   function setQuery(values: Partial<SymbolQuery>, { silent = false } = {}) {
-    const next = symbolQuery({ ...query, ...values })
+    const merged: Partial<SymbolQuery> = { ...query, ...values }
+    if ('issue_type' in values && !('issue_only' in values)) {
+      merged.issue_only = values.issue_type === 'any'
+    } else if ('issue_only' in values && !('issue_type' in values)) {
+      merged.issue_type = values.issue_only ? 'any' : ''
+    }
+    const next = symbolQuery(merged)
     if (!silent) onIntent('query')
     if (JSON.stringify(next) === JSON.stringify(query)) return
     query = next
@@ -201,7 +207,7 @@ export function createSymbolBrowser({ detail, onIntent, onError, ...services }: 
         loadFresh: refresh, save, refresh,
       })
     },
-    showAll() { setQuery({ library: '', type_id: '', issue_only: false }); clear(); return refresh() },
+    showAll() { setQuery({ library: '', type_id: '', issue_only: false, issue_type: '' }); clear(); return refresh() },
     invalidate() { cancelSelectionReads(); pages.invalidate() },
   }
 }

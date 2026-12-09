@@ -46,6 +46,46 @@
   color: var(--text3);
   pointer-events: none;
 }
+.toolbar-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.toolbar-select {
+  height: 28px;
+  max-width: 148px;
+  padding: 0 22px 0 8px;
+  border: 1px solid var(--sep);
+  border-radius: 6px;
+  background: var(--input-bg, var(--bg));
+  color: var(--text);
+  font: var(--fs-sm) var(--font);
+  cursor: pointer;
+}
+.toolbar-select:hover { border-color: var(--text3); }
+.toolbar-select:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.toolbar-sort-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.toolbar-sort-select { max-width: 108px; }
+.toolbar-sort-dir {
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--sep);
+  border-radius: 6px;
+  background: var(--input-bg, var(--bg));
+  color: var(--text2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.toolbar-sort-dir:hover { border-color: var(--accent); color: var(--accent); }
+.toolbar-sort-dir:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .toolbar-filters {
   display: inline-flex;
   flex-wrap: wrap;
@@ -342,11 +382,28 @@
   letter-spacing: 0.03em;
   color: var(--text3);
 }
-.symbol-list-head > span:first-child { grid-area: status; display: flex; align-items: center; }
-.symbol-list-head > span:nth-child(2) { grid-area: main; }
+.symbol-list-head > :first-child { grid-area: status; display: flex; align-items: center; justify-content: center; }
+.symbol-list-head > :nth-child(2) { grid-area: main; }
 .symbol-list-head > .symbol-col-fp { grid-area: fp; }
 .symbol-list-head > .symbol-col-type { grid-area: type; }
-.symbol-list-head > span:nth-child(5) { grid-area: accessory; }
+.symbol-list-head > :nth-child(5) { grid-area: accessory; }
+.symbol-head-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.symbol-head-sort:hover { color: var(--text); }
+.symbol-head-sort.is-sorted { color: var(--accent); }
+.symbol-head-sort:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: 3px; }
+.symbol-sort-arrow { font-size: 11px; line-height: 1; }
 .symbol-status-head-dot {
   display: inline-block;
   width: 7px;

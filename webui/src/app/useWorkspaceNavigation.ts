@@ -20,9 +20,9 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   const { loadMatches } = data.matchesData
   const { setSettings, loadSettings } = data.config
   const { typeMap, error: compTypesError } = data.types
-  const { browser, symbolPages, symbolPage, targetLib, filter, issueFilter, symbolsError,
+  const { browser, symbolPages, symbolPage, targetLib, filter, issueType, symbolsError,
     clearSymbolSelection, setSelection, currentSymbolQuery, setSearch, setTargetLib, setFilter,
-    setIssueFilter, loadSymbols, scrollToSymbol } = data.list
+    setIssueFilter, setIssueType, loadSymbols, scrollToSymbol } = data.list
   const { center, workbench, activeLib, viewEntries, taskSnapshot, librariesError } = data
   const openPluginView = useCallback((localId: string) => {
     const entry = viewEntries.find((item) => item.contribution?.localId === localId)
@@ -129,8 +129,9 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   function selectIssues() { center.ensureHomeOpen(); toggleIssues(); clearSymbolSelection() }
   function runAutoMatch() { autoMatch(); clearSymbolSelection() }
   function selectType(id: string) { center.ensureHomeOpen(); setFilter(id); clearSymbolSelection() }
+  function selectIssueType(code: string) { center.ensureHomeOpen(); setIssueType(code); clearSymbolSelection() }
   const clearTypeFilter = useCallback(() => { setFilter(''); clearSymbolSelection() }, [setFilter, clearSymbolSelection])
-  const clearIssueFilter = useCallback(() => { setIssueFilter(false); clearSymbolSelection() }, [setIssueFilter, clearSymbolSelection])
+  const clearIssueFilter = useCallback(() => { setIssueType(''); clearSymbolSelection() }, [setIssueType, clearSymbolSelection])
   const clearLibraryFilter = useCallback(() => {
     setTargetLib('')
     clearSymbolSelection()
@@ -199,18 +200,38 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
       const label = typeLabelOf(typeMap, filter, fallbackName) || t('app.typeUnknown')
       chips.push({ kind: 'type', kindLabel: t('toolbar.filterType'), label, onClear: clearTypeFilter })
     }
-    if (issueFilter) {
-      chips.push({ kind: 'issues', kindLabel: t('toolbar.filterStatus'), label: t('toolbar.filterIssuesOnly'), onClear: clearIssueFilter })
+    if (issueType) {
+      const issueLabelMap: Record<string, string> = {
+        ok: t('toolbar.statusOk'),
+        any: t('toolbar.statusAllIssues'),
+        footprint_any: t('toolbar.statusFootprintIssues'),
+        model_any: t('toolbar.statusModelIssues'),
+        footprint_unassigned: t('issueType.footprint_unassigned'),
+        footprint_not_found: t('issueType.footprint_not_found'),
+        footprint_ambiguous: t('issueType.footprint_ambiguous'),
+        footprint_stale: t('issueType.footprint_stale'),
+        footprint_check_failed: t('issueType.footprint_check_failed'),
+        model_unassigned: t('issueType.model_unassigned'),
+        model_stale: t('issueType.model_stale'),
+        model_check_failed: t('issueType.model_check_failed'),
+      }
+      const isOk = issueType === 'ok'
+      chips.push({
+        kind: 'issues',
+        kindLabel: isOk ? t('toolbar.filterStatus') : t('sidebar.issues'),
+        label: issueLabelMap[issueType] || issueType,
+        onClear: clearIssueFilter,
+      })
     }
     if (targetLib) {
       chips.push({ kind: 'library', kindLabel: t('toolbar.filterLibrary'), label: libraryNames[targetLib] || targetLib, onClear: clearLibraryFilter })
     }
     return chips
-  }, [filter, issueFilter, targetLib, typeList, typeMap, libraryNames, t, clearTypeFilter, clearIssueFilter, clearLibraryFilter])
+  }, [filter, issueType, targetLib, typeList, typeMap, libraryNames, t, clearTypeFilter, clearIssueFilter, clearLibraryFilter])
   return { openPluginView, pasteTargets, switchWorkspace, selectLibrary, showDuplicateScan,
     setShowDuplicateScan, locateSymbol, locateDuplicate, matchList, setMatchList, checkCorrespondence,
     selectProblem, filterProblemsInList,
-    autoMatch, selectAllSymbols, selectIssues, runAutoMatch, selectType, clearSearch,
+    autoMatch, selectAllSymbols, selectIssues, runAutoMatch, selectType, selectIssueType, clearSearch,
     openSettings, sidebarTypeScope, typeList, unclassifiedCount, libraryNames, bottomProblems, totalProblemsCount,
     activeFilters }
 }
