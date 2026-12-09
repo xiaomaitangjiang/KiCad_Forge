@@ -144,7 +144,7 @@ export const api = {
   // 编辑只提交真正变化的字段，空 name 仅在明确提交时发送
   saveComponentType: (body: TypeMutation) => request<ActionReceipt>('/component-types', { method: 'POST', body: JSON.stringify(body) }),
   resetDb: () => request<ActionReceipt & { message: string }>('/db/reset', { method: 'POST', body: JSON.stringify({ confirm: true }) }),
-  pickFolder: () => request<{ path?: string }>('/pick-folder', { method: 'POST' }),
+  pickFolder: () => request<{ ok?: boolean; path?: string; error?: string }>('/pick-folder', { method: 'POST' }),
   appInfo: () => request<AppInfo>('/app-info'),
   openLogDir: () => request<ActionReceipt>('/open-log-dir', { method: 'POST' }),
   openUrl: (url: string) => request<ActionReceipt>('/open-url', { method: 'POST', body: JSON.stringify({ url }) }),

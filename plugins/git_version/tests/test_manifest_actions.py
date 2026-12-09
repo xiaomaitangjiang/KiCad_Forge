@@ -24,7 +24,13 @@ class ManifestActionsTest(unittest.TestCase):
                    for action in manifest["python"]["actions"]}
         self.assertEqual(set(actions), {
             "commit", "status", "init", "history", "commit_detail",
-            "commit_file", "diff", "changed_items", "item_source"})
+            "commit_file", "diff", "changed_items", "item_source",
+            "clone", "remote", "branch", "fetch", "pull", "push",
+            "merge", "rebase", "pull_request"})
+        self.assertIn("config", manifest)
+        props = manifest["config"]["properties"]
+        self.assertIn("developerMode", props)
+        self.assertIn("enablePullRequest", props)
         for action_id in ("changed_items", "item_source"):
             action = actions[action_id]
             self.assertEqual(action["auto_args"], ["target_library"])

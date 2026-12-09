@@ -158,7 +158,8 @@ function RepoHeader({ model, snapshot }: { model: GitModel; snapshot: GitSnapsho
         {repo && repo.initialized === false && (
           <span className="gf-git-badge muted" data-testid="git-workspace-state">{t('未初始化', 'Not initialized')}</span>
         )}
-        {repo?.ahead && <span className="gf-git-ahead" title={t('领先上游提交', 'Ahead of upstream')}>{repo.ahead}</span>}
+        {Number(repo?.ahead) > 0 && <span className="gf-git-ahead" title={t('领先远程提交', 'Ahead of remote')}>↑{repo?.ahead}</span>}
+        {Number(repo?.behind) > 0 && <span className="gf-git-behind" title={t('落后远程提交', 'Behind remote')}>↓{repo?.behind}</span>}
         {snapshot.status.phase === 'loading' && <span className="gf-git-muted">{t('读取中…', 'Loading…')}</span>}
       </div>
       {snapshot.status.phase === 'cancelled' && (
@@ -184,9 +185,6 @@ function ChangesPane({ model, snapshot }: { model: GitModel; snapshot: GitSnapsh
             {t('刷新', 'Refresh')}
           </button>
         </div>
-      )}
-      {repo?.initialized === false && (
-        <div className="gf-git-empty" data-testid="git-uninitialized">{t('未初始化仓库', 'Repository not initialized')}</div>
       )}
       {repo?.initialized && files.length === 0 && (
         <div className="gf-git-empty" data-testid="git-clean">{t('没有更改', 'No changes')}</div>
@@ -738,6 +736,177 @@ function DiffPane({ model, snapshot }: { model: GitModel; snapshot: GitSnapshot 
   </div>
 }
 
+function UninitializedOnboarding({ model, snapshot }: { model: GitModel; snapshot: GitSnapshot }) {
+  const t = useT()
+  const [initBranch, setInitBranch] = React.useState('main')
+  const [initRemote, setInitRemote] = React.useState('')
+  const [cloneUrl, setCloneUrl] = React.useState('')
+  const [cloneBranch, setCloneBranch] = React.useState('')
+  const [cloneDest, setCloneDest] = React.useState('')
+  const [pickError, setPickError] = React.useState('')
+
+  const selectedLib = model.selectedLibrary()
+  const readOnlyLib = Boolean(selectedLib?.isProtected || selectedLib?.locked)
+  const dirEmpty = snapshot.status.data?.directory_empty === true
+  const disabled = snapshot.busy || snapshot.running
+
+  const pickAndMaybeClone = async () => {
+    setPickError('')
+    try {
+      const folder = await model.pickCloneFolder()
+      if (!folder) return
+      setCloneDest(folder)
+      if (cloneUrl.trim() && !disabled) {
+        await model.runClone({
+          url: cloneUrl,
+          destination: folder,
+          branch: cloneBranch,
+          registerAfterClone: true,
+        })
+      }
+    } catch (error) {
+      setPickError(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  return (
+    <div className="gf-git-onboarding" data-testid="git-uninitialized">
+      {readOnlyLib && (
+        <div className="gf-git-notice warn" data-testid="git-protected-notice" role="note">
+          {t(
+            '当前库受保护且不可写入，请切换到可写工作库或克隆到新的空目录。',
+            'The selected library is read-only. Switch to a writable library or clone into a new empty folder.',
+          )}
+        </div>
+      )}
+
+      <section className="gf-git-onboard-card">
+        <h3 className="gf-git-onboard-title">{t('初始化仓库', 'Initialize repository')}</h3>
+        <p className="gf-git-onboard-desc">
+          {t('为当前元件库创建版本记录并保存初始快照。', 'Start tracking changes for this component library.')}
+        </p>
+        <div className="gf-git-field-row">
+          <input
+            type="text"
+            className="gf-git-input"
+            data-testid="git-init-branch"
+            aria-label={t('初始分支名', 'Initial branch')}
+            placeholder={t('默认分支，例如 main', 'Default branch, e.g. main')}
+            value={initBranch}
+            disabled={disabled || readOnlyLib}
+            onChange={(event) => setInitBranch(event.target.value)}
+          />
+          <input
+            type="text"
+            className="gf-git-input"
+            data-testid="git-init-remote"
+            aria-label={t('远程仓库地址', 'Remote repository URL')}
+            placeholder={t('远程仓库地址，可选', 'Remote repository URL, optional')}
+            value={initRemote}
+            disabled={disabled || readOnlyLib}
+            onChange={(event) => setInitRemote(event.target.value)}
+          />
+        </div>
+        <button
+          type="button"
+          className="gf-git-primary"
+          data-testid="git-init-submit"
+          disabled={disabled || readOnlyLib || !snapshot.target}
+          onClick={() => void model.runInit({ initialBranch: initBranch.trim() || 'main', remoteUrl: initRemote.trim() })}
+        >
+          {t('初始化仓库', 'Initialize repository')}
+        </button>
+      </section>
+
+      <section className="gf-git-onboard-card">
+        <h3 className="gf-git-onboard-title">{t('克隆仓库', 'Clone repository')}</h3>
+        <p className="gf-git-onboard-desc">
+          {dirEmpty && !readOnlyLib
+            ? t('当前目录为空，可直接克隆远程仓库。', 'Current folder is empty; you can clone directly into it.')
+            : t('当前目录已有内容或受保护，请选择空目录克隆为新的工作库。', 'Choose an empty folder to clone and register a new working library.')}
+        </p>
+        <div className="gf-git-field-row">
+          <input
+            type="text"
+            className="gf-git-input"
+            data-testid="git-clone-url"
+            aria-label={t('仓库地址', 'Repository URL')}
+            placeholder={t('输入远程仓库地址', 'Enter repository URL')}
+            value={cloneUrl}
+            disabled={disabled}
+            onChange={(event) => setCloneUrl(event.target.value)}
+          />
+          <input
+            type="text"
+            className="gf-git-input"
+            data-testid="git-clone-branch"
+            aria-label={t('分支名', 'Branch name')}
+            placeholder={t('分支名，可选', 'Branch name, optional')}
+            value={cloneBranch}
+            disabled={disabled}
+            onChange={(event) => setCloneBranch(event.target.value)}
+          />
+          {(!dirEmpty || readOnlyLib || cloneDest) && (
+            <input
+              type="text"
+              className="gf-git-input"
+              data-testid="git-clone-dest"
+              aria-label={t('目标空目录', 'Target empty folder')}
+              placeholder={t('选择或输入空目录路径', 'Choose or enter an empty folder')}
+              value={cloneDest}
+              disabled={disabled}
+              onChange={(event) => setCloneDest(event.target.value)}
+            />
+          )}
+        </div>
+        {pickError && <div className="gf-git-error" role="alert"><span className="gf-git-error-text">{pickError}</span></div>}
+        <div className="gf-git-onboard-actions">
+          {dirEmpty && !readOnlyLib && (
+            <button
+              type="button"
+              className="gf-git-primary"
+              data-testid="git-clone-current"
+              disabled={disabled || !cloneUrl.trim() || !snapshot.target}
+              onClick={() => void model.runClone({
+                url: cloneUrl,
+                destination: snapshot.target,
+                branch: cloneBranch,
+                registerAfterClone: false,
+              })}
+            >
+              {t('克隆到当前目录', 'Clone into current folder')}
+            </button>
+          )}
+          <button
+            type="button"
+            className={dirEmpty && !readOnlyLib ? '' : 'gf-git-primary'}
+            data-testid="git-clone-pick"
+            disabled={disabled}
+            onClick={() => void pickAndMaybeClone()}
+          >
+            {t('选择空目录并新建工作库', 'Choose empty folder & clone')}
+          </button>
+          {cloneDest.trim() && (
+            <button
+              type="button"
+              data-testid="git-clone-submit"
+              disabled={disabled || !cloneUrl.trim()}
+              onClick={() => void model.runClone({
+                url: cloneUrl,
+                destination: cloneDest,
+                branch: cloneBranch,
+                registerAfterClone: true,
+              })}
+            >
+              {t('开始克隆', 'Clone')}
+            </button>
+          )}
+        </div>
+      </section>
+    </div>
+  )
+}
+
 /** The whole Git flow lives in the primary sidebar (WP-001/002/005). */
 function GitSidebarPanel({ model }: { model: GitModel }) {
   const t = useT()
@@ -745,6 +914,7 @@ function GitSidebarPanel({ model }: { model: GitModel }) {
   const snapshot = useGitSnapshot(model)
   React.useEffect(() => { void model.start() }, [model])
   const files = snapshot.status.data?.files ?? []
+  const isUninitialized = Boolean(snapshot.target) && snapshot.status.data?.initialized === false
   const artifact = snapshot.task !== null
     || snapshot.status.phase !== 'idle'
     || snapshot.history.phase !== 'idle'
@@ -771,63 +941,69 @@ function GitSidebarPanel({ model }: { model: GitModel }) {
         <ErrorBar message={snapshot.loadError} onRetry={() => { void model.start() }} testid="git-library-error" />
       )}
 
-      <div className="gf-git-tabs" role="tablist" aria-label={t('Git 视图', 'Git view')}>
-        <button type="button" role="tab" id="gf-git-tab-changes"
-          aria-selected={snapshot.tab === 'changes'} aria-controls="gf-git-pane"
-          data-testid="git-tab-changes" disabled={!snapshot.target}
-          className={`gf-git-tab${snapshot.tab === 'changes' ? ' selected' : ''}`}
-          onClick={() => model.selectTab('changes')}>
-          {t('更改', 'Changes')} <span className="gf-git-count">{snapshot.status.data ? files.length : '·'}</span>
-        </button>
-        <button type="button" role="tab" id="gf-git-tab-history"
-          aria-selected={snapshot.tab === 'history'} aria-controls="gf-git-pane"
-          data-testid="git-tab-history" disabled={!snapshot.target}
-          className={`gf-git-tab${snapshot.tab === 'history' ? ' selected' : ''}`}
-          onClick={() => model.selectTab('history')}>{t('历史', 'History')}</button>
-        <button type="button" role="tab" id="gf-git-tab-diff"
-          aria-selected={snapshot.tab === 'diff'} aria-controls="gf-git-pane"
-          data-testid="git-tab-diff" disabled={!snapshot.target}
-          className={`gf-git-tab${snapshot.tab === 'diff' ? ' selected' : ''}`}
-          onClick={() => model.selectTab('diff')}>{t('差异', 'Diff')}</button>
-      </div>
+      {isUninitialized ? (
+        <UninitializedOnboarding model={model} snapshot={snapshot} />
+      ) : (
+        <>
+          <div className="gf-git-tabs" role="tablist" aria-label={t('Git 视图', 'Git view')}>
+            <button type="button" role="tab" id="gf-git-tab-changes"
+              aria-selected={snapshot.tab === 'changes'} aria-controls="gf-git-pane"
+              data-testid="git-tab-changes" disabled={!snapshot.target}
+              className={`gf-git-tab${snapshot.tab === 'changes' ? ' selected' : ''}`}
+              onClick={() => model.selectTab('changes')}>
+              {t('更改', 'Changes')} <span className="gf-git-count">{snapshot.status.data ? files.length : '·'}</span>
+            </button>
+            <button type="button" role="tab" id="gf-git-tab-history"
+              aria-selected={snapshot.tab === 'history'} aria-controls="gf-git-pane"
+              data-testid="git-tab-history" disabled={!snapshot.target}
+              className={`gf-git-tab${snapshot.tab === 'history' ? ' selected' : ''}`}
+              onClick={() => model.selectTab('history')}>{t('历史', 'History')}</button>
+            <button type="button" role="tab" id="gf-git-tab-diff"
+              aria-selected={snapshot.tab === 'diff'} aria-controls="gf-git-pane"
+              data-testid="git-tab-diff" disabled={!snapshot.target}
+              className={`gf-git-tab${snapshot.tab === 'diff' ? ' selected' : ''}`}
+              onClick={() => model.selectTab('diff')}>{t('差异', 'Diff')}</button>
+          </div>
 
-      <div className="gf-git-tab-pane" id="gf-git-pane" role="tabpanel"
-        aria-labelledby={`gf-git-tab-${snapshot.tab}`} data-testid={`git-${snapshot.tab}-pane`}>
-        {snapshot.tab === 'changes' && <ChangesPane model={model} snapshot={snapshot} />}
-        {snapshot.tab === 'history' && <HistoryPane model={model} snapshot={snapshot} />}
-        {snapshot.tab === 'diff' && <DiffPane model={model} snapshot={snapshot} />}
-      </div>
+          <div className="gf-git-tab-pane" id="gf-git-pane" role="tabpanel"
+            aria-labelledby={`gf-git-tab-${snapshot.tab}`} data-testid={`git-${snapshot.tab}-pane`}>
+            {snapshot.tab === 'changes' && <ChangesPane model={model} snapshot={snapshot} />}
+            {snapshot.tab === 'history' && <HistoryPane model={model} snapshot={snapshot} />}
+            {snapshot.tab === 'diff' && <DiffPane model={model} snapshot={snapshot} />}
+          </div>
 
-      <div className="gf-git-commit">
-        <textarea
-          data-testid="git-message"
-          rows={2}
-          placeholder={t('消息（Ctrl+Enter 提交）', 'Message (Ctrl+Enter to commit)')}
-          aria-label={t('提交消息', 'Commit message')}
-          value={snapshot.message}
-          onChange={(event) => model.setMessage(event.target.value)}
-          onKeyDown={(event) => {
-            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter'
-              && snapshot.message.trim() && !snapshot.busy && snapshot.target) {
-              event.preventDefault()
-              model.runCommit()
-            }
-          }}
-        />
-        <button type="button" className="gf-git-primary"
-          disabled={snapshot.busy || snapshot.running || !snapshot.target || !snapshot.message.trim()}
-          onClick={model.runCommit}>
-          {t('提交', 'Commit')}
-        </button>
-      </div>
+          <div className="gf-git-commit">
+            <textarea
+              data-testid="git-message"
+              rows={2}
+              placeholder={t('消息（Ctrl+Enter 提交）', 'Message (Ctrl+Enter to commit)')}
+              aria-label={t('提交消息', 'Commit message')}
+              value={snapshot.message}
+              onChange={(event) => model.setMessage(event.target.value)}
+              onKeyDown={(event) => {
+                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter'
+                  && snapshot.message.trim() && !snapshot.busy && snapshot.target) {
+                  event.preventDefault()
+                  void model.runCommit()
+                }
+              }}
+            />
+            <button type="button" className="gf-git-primary"
+              disabled={snapshot.busy || snapshot.running || !snapshot.target || !snapshot.message.trim()}
+              onClick={() => void model.runCommit()}>
+              {t('提交', 'Commit')}
+            </button>
+          </div>
 
-      <div className="gf-git-actions">
-        <button type="button" disabled={snapshot.busy || snapshot.running || !snapshot.target} onClick={model.runStatus}>{t('状态', 'Status')}</button>
-        <button type="button" disabled={snapshot.busy || snapshot.running || !snapshot.target} onClick={model.runInit}>{t('初始化仓库', 'Initialize repository')}</button>
-        {snapshot.canCancel && (
-          <button type="button" className="gf-git-cancel" onClick={() => void model.cancel()}>{t('取消任务', 'Cancel task')}</button>
-        )}
-      </div>
+          <div className="gf-git-actions">
+            <button type="button" disabled={snapshot.busy || snapshot.running || !snapshot.target} onClick={model.runStatus}>{t('状态', 'Status')}</button>
+            <button type="button" disabled={snapshot.busy || snapshot.running || !snapshot.target} onClick={() => void model.runInit()}>{t('初始化仓库', 'Initialize repository')}</button>
+            {snapshot.canCancel && (
+              <button type="button" className="gf-git-cancel" onClick={() => void model.cancel()}>{t('取消任务', 'Cancel task')}</button>
+            )}
+          </div>
+        </>
+      )}
       {snapshot.running && <div className="gf-git-running" data-testid="git-running" role="status">{t('任务进行中…', 'Task running…')}</div>}
       {artifact && (
         <div className="gf-git-task-outcome" data-testid="git-task-result"
@@ -867,6 +1043,8 @@ export default definePlugin({
       librariesApi: ctx.libraries,
       tasks: ctx.tasks,
       graphics: ctx.graphics,
+      configApi: ctx.config,
+      commandsApi: ctx.commands,
     })
     ctx.on('dispose', model.dispose)
     ctx.slots.register(sidebarPanel, {

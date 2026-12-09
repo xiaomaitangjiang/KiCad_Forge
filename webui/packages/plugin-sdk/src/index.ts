@@ -229,10 +229,19 @@ export interface SymbolLibraryCatalog {
   caseSensitive?: boolean
 }
 
+export interface RegisterComponentLibraryInput {
+  name: string
+  symbolPath: string
+  footprintPath?: string
+  model3dPath?: string
+  importNow?: boolean
+}
+
 export interface LibrariesContract {
   symbolLibraries(): Promise<SymbolLibrary[]>
   componentLibraries(): Promise<ComponentLibrary[]>
   componentSymbolLibraries(componentLibraryId: string): Promise<SymbolLibraryCatalog>
+  registerComponentLibrary?(input: RegisterComponentLibraryInput): Promise<ComponentLibrary>
 }
 
 export interface FootprintSearchResult {
@@ -448,6 +457,9 @@ export type CommandName =
 
 export interface CommandsContract {
   run(command: CommandName): Promise<void>
+  openUrl?(url: string): Promise<void>
+  pickFolder?(): Promise<string | null>
+  importComponentLibrary?(id?: string): Promise<void>
 }
 
 export interface WorkspaceSnapshot {

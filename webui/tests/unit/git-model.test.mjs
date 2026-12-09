@@ -1285,3 +1285,131 @@ test('Git history creation failure after a HEAD change settles in error without 
   assert.equal(snap.history.data.commits[0].oid, 'recovered')
   f.model.dispose()
 })
+
+test('Git config subscription updates developerMode and enablePullRequest reactively', async () => {
+  let currentCfg = { developerMode: false, enablePullRequest: false, defaultRemote: 'origin', prProvider: 'auto' }
+  const listeners = new Set()
+  const configApi = {
+    get: () => currentCfg,
+    set: async (patch) => {
+      currentCfg = { ...currentCfg, ...patch }
+      for (const fn of listeners) fn(currentCfg)
+    },
+    subscribe(fn) {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+  }
+  const model = createGitModel({
+    createStore: createSnapshotStore,
+    librariesApi: { async componentLibraries() { return [] } },
+    tasks: { async run() { return handle('status') } },
+    configApi,
+  })
+  assert.equal(model.getSnapshot().config.developerMode, false)
+  assert.equal(model.getSnapshot().config.enablePullRequest, false)
+
+  await configApi.set({ developerMode: true, enablePullRequest: true, prProvider: 'gitlab' })
+  assert.equal(model.getSnapshot().config.developerMode, true)
+  assert.equal(model.getSnapshot().config.enablePullRequest, true)
+  assert.equal(model.getSnapshot().config.prProvider, 'gitlab')
+
+  model.dispose()
+  await configApi.set({ developerMode: false })
+  assert.equal(listeners.size, 0)
+})
+
+test('Git uninitialized onboarding, clone registration, and PR openUrl flow work cleanly', async () => {
+  const calls = []
+  const handles = []
+  const libs = [
+    { id: 'one', name: 'One', symbolPath: 'C:/One', footprintPath: 'C:/One' },
+  ]
+  let registered = false
+  const model = createGitModel({
+    createStore: createSnapshotStore,
+    librariesApi: {
+      async componentLibraries() {
+        return registered
+          ? [...libs, { id: 'cloned', name: 'NewRepo', symbolPath: 'C:/Cloned/NewRepo', footprintPath: 'C:/Cloned/NewRepo' }]
+          : libs
+      },
+      async registerComponentLibrary(input) {
+        calls.push({ register: input })
+        registered = true
+        return { id: 'cloned', name: input.name, symbolPath: input.symbolPath, footprintPath: input.footprintPath }
+      },
+    },
+    tasks: {
+      async run(action, args) {
+        calls.push({ action, args })
+        const h = handle(action, action === 'clone' || action === 'fetch' || action === 'status')
+        handles.push(h)
+        return h
+      },
+    },
+    commandsApi: {
+      async run(cmd) { calls.push({ command: cmd }) },
+      async pickFolder() { return 'C:/Cloned/NewRepo' },
+      async openUrl(url) { calls.push({ openUrl: url }) },
+      async importComponentLibrary() { calls.push({ importComponentLibrary: true }) },
+    },
+  })
+
+  await model.start()
+  await tick()
+  handles[0].finish({
+    ok: true, initialized: false, directory_empty: false, remotes: [],
+    upstream: '', ahead: 0, behind: 0, in_merge: false, in_rebase: false, conflict_files: [], unborn: true,
+  })
+  await tick()
+  assert.equal(model.getSnapshot().status.data.initialized, false)
+  assert.equal(model.getSnapshot().status.data.directory_empty, false)
+  assert.equal(await model.pickCloneFolder(), 'C:/Cloned/NewRepo')
+
+  const clonePromise = model.runClone({
+    url: 'https://github.com/org/NewRepo.git',
+    destination: 'C:/Cloned/NewRepo',
+    branch: 'main',
+    registerAfterClone: true,
+  })
+  await tick()
+  const cloneCall = calls.find((c) => c.action === 'clone')
+  assert.deepEqual(cloneCall.args, {
+    url: 'https://github.com/org/NewRepo.git',
+    destination: 'C:/Cloned/NewRepo',
+    branch: 'main',
+  })
+  handles.at(-1).finish({ ok: true, cloned: true, destination: 'C:/Cloned/NewRepo', branch: 'main' })
+  await clonePromise
+  await tick()
+  assert.equal(model.getSnapshot().target, 'C:/Cloned/NewRepo')
+  assert.ok(calls.some((c) => c.register?.symbolPath === 'C:/Cloned/NewRepo' && c.register?.importNow === true))
+  assert.ok(calls.some((c) => c.command === 'refreshAll'))
+
+  handles.at(-1).finish({
+    ok: true, initialized: true, branch: 'main', files: [], ahead: 0, behind: 0,
+    remotes: [{ name: 'origin', url: 'https://github.com/org/NewRepo.git' }],
+  })
+  await tick()
+
+  const prPromise = model.runPullRequest({ op: 'create', title: 'Add part' })
+  await tick()
+  handles.at(-1).finish({ ok: true, mode: 'browser_url', url: 'https://github.com/org/NewRepo/compare/main...feat' })
+  await prPromise
+  assert.ok(calls.some((c) => c.openUrl === 'https://github.com/org/NewRepo/compare/main...feat'))
+
+  const mergePromise = model.runMerge({ op: 'start', ref: 'origin/main' })
+  await tick()
+  const mergeHandle = handles.at(-1)
+  mergeHandle.set({
+    ...mergeHandle.getSnapshot(),
+    state: 'failed',
+    error: '存在冲突',
+    result: { ok: false, code: 'conflict', conflict_files: ['Lib.kicad_sym'], in_merge: true },
+  })
+  await mergePromise
+  await tick()
+  assert.equal(calls.at(-1).action, 'status')
+  model.dispose()
+})
