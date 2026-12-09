@@ -84,8 +84,8 @@ std::vector<Issue> CorrespondenceChecker::check(
 
     // Check each symbol
     for (const auto& sym : symbols) {
-        // Skip power symbols
-        if (sym.is_power()) continue;
+        // Skip power and non-PCB symbols
+        if (core::is_exempt_from_footprint_check(sym)) continue;
 
         auto fp_link = symbol_to_fp.find(sym.id());
         bool has_fp = (fp_link != symbol_to_fp.end());
@@ -187,7 +187,7 @@ std::vector<MatchSuggestion> CorrespondenceChecker::suggest_matches(
     const double SIMILARITY_THRESHOLD = 0.5;
 
     for (const auto& sym : symbols) {
-        if (sym.is_power()) continue;
+        if (core::is_exempt_from_footprint_check(sym)) continue;
 
         // Check if the footprint_ref actually matches an existing footprint
         if (!sym.footprint().empty()) {
@@ -242,7 +242,7 @@ std::vector<MatchSuggestion> CorrespondenceChecker::suggest_for_symbol(
     const core::Symbol& sym, const std::vector<core::Footprint>& footprints, size_t top_n) {
 
     std::vector<MatchSuggestion> suggestions;
-    if (sym.is_power()) return suggestions;
+    if (core::is_exempt_from_footprint_check(sym)) return suggestions;
 
     // Per-symbol threshold is more lenient than the batch 0.5 — show candidates
     const double SIMILARITY_THRESHOLD = 0.3;

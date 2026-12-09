@@ -3,6 +3,7 @@
 #include "core/db/database.h"
 #include "interface/api/footprint_status_json.h"
 #include "interface/api/symbol_summary_json.h"
+#include "interface/service/library/symbol_issues.h"
 #include "util/logger.h"
 
 #include <algorithm>
@@ -43,9 +44,10 @@ std::vector<IssueRow> find_issues(const Rows& rows, const services::Snapshot& sn
     std::vector<IssueRow> issues;
     for (size_t i = 0; i < rows.size(); ++i)
     {
+        if (core::is_exempt_from_footprint_check(rows[i].symbol))
+            continue;
         auto resolution = services::resolve_symbol(rows[i].symbol, snapshot, files);
-        if (resolution.status != services::FootprintStatus::Available ||
-            resolution.model_status != services::ModelStatus::Available)
+        if (!services::classify_symbol_issues(rows[i].symbol, resolution).empty())
             issues.push_back({i, std::move(resolution)});
     }
     return issues;

@@ -448,3 +448,11 @@
 }
 
 .inspector-section { position: relative; }
+.inspector-exempt-note {
+  padding: 8px 10px;
+  border: 1px solid var(--sep);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text2);
+  font-size: var(--fs-sm);
+}

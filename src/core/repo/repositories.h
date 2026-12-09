@@ -71,6 +71,13 @@ struct SymbolSummaryRow {
     bool locked{};
 };
 
+/// @brief Symbol row returned for correspondence checking with library context.
+struct CheckSymbolRow {
+    core::Symbol symbol;
+    std::string library_name;
+    std::string component_library_id;
+};
+
 /// @brief Membership result used by bulk selection queries.
 struct SymbolMembership {
     core::Uuid id;
@@ -159,6 +166,8 @@ public:
         const SymbolQueryFilter& filter) const;
     /// 对应关系检查只读身份/名称/封装引用/电源标记，跳过属性 JSON 与引脚定义。
     util::Result<std::vector<core::Symbol>> find_all_for_check();
+    /// 带库归属上下文与作用域过滤的检查查询，用于统一检查口径与问题定位。
+    util::Result<std::vector<CheckSymbolRow>> find_for_check(const SymbolScope& scope = {});
     /// 自动匹配候选：只读判分所需字段，并在 SQL 层截断。
     /// limit == 0 表示不截断；排序与 find_all 一致（name）。
     util::Result<std::vector<core::Symbol>> find_for_matching(size_t limit);

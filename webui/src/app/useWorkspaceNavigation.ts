@@ -4,6 +4,7 @@ import { api, asApiError } from '../api.ts'
 import { symbolQuery, symbolTypeScope } from '../models/symbol-pages.ts'
 import { typeLabelOf } from '../lib/typeMetadata.ts'
 import type { DuplicateMember, SuggestedMatch } from '../models/workspace.ts'
+import type { BottomProblem } from '../workbench/BottomPanel.tsx'
 import { CENTER_SETTINGS } from '../workbench/useCenterNavigation.ts'
 import type { AppData } from './useAppData.ts'
 
@@ -22,7 +23,7 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   const { browser, symbolPages, symbolPage, targetLib, filter, issueFilter, symbolsError,
     clearSymbolSelection, setSelection, currentSymbolQuery, setSearch, setTargetLib, setFilter,
     setIssueFilter, loadSymbols, scrollToSymbol } = data.list
-  const { center, activeLib, viewEntries, taskSnapshot, librariesError } = data
+  const { center, workbench, activeLib, viewEntries, taskSnapshot, librariesError } = data
   const openPluginView = useCallback((localId: string) => {
     const entry = viewEntries.find((item) => item.contribution?.localId === localId)
     if (entry) center.selectView(entry.options.id)
@@ -47,19 +48,34 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   }
 
   const [showDuplicateScan, setShowDuplicateScan] = useState(false)
-  async function locateDuplicate(member: DuplicateMember, signal: AbortSignal) {
+  async function locateSymbol(
+    target: { symbolId: string; libraryId?: string; componentLibraryId?: string },
+    signal?: AbortSignal,
+  ) {
     const before = JSON.stringify(currentSymbolQuery())
-    const query = symbolQuery({ library: member.library_id,
-      component_library_id: member.component_library_id })
-    const { page, commit } = await symbolPages.readLocation(query, member.id, signal)
-    if (signal.aborted) return
-    if (before !== JSON.stringify(currentSymbolQuery()) || !page.items.some(row => row.id === member.id)
+    const query = symbolQuery({
+      library: target.libraryId || '',
+      component_library_id: target.componentLibraryId ?? '',
+    })
+    const { page, commit } = await symbolPages.readLocation(query, target.symbolId, signal)
+    if (signal?.aborted) return
+    if (before !== JSON.stringify(currentSymbolQuery()) || !page.items.some(row => row.id === target.symbolId)
         || !commit()) throw new Error(t('duplicates.locateFailed'))
     center.ensureHomeOpen()
     browser.setQuery(query)
-    setSettings(previous => ({ ...previous, active_component_library: member.component_library_id || '' }))
-    setSelection({ ids: [member.id], activeId: member.id, anchorId: member.id })
-    scrollToSymbol(member.id, page.located_index)
+    if (target.componentLibraryId !== undefined) {
+      setSettings(previous => ({ ...previous, active_component_library: target.componentLibraryId || '' }))
+    }
+    setSelection({ ids: [target.symbolId], activeId: target.symbolId, anchorId: target.symbolId })
+    scrollToSymbol(target.symbolId, page.located_index)
+  }
+
+  async function locateDuplicate(member: DuplicateMember, signal: AbortSignal) {
+    await locateSymbol({
+      symbolId: member.id,
+      libraryId: member.library_id,
+      componentLibraryId: member.component_library_id || '',
+    }, signal)
   }
 
   const [matchList, setMatchList] = useState<SuggestedMatch[] | null>(null)
@@ -72,9 +88,33 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
 
   async function checkCorrespondence() {
     // 用本次请求的返回值，不要读刷新前的 issues 状态
-    const list = await loadIssues()
+    const list = await loadIssues(activeLib ? { component_library_id: activeLib } : {})
     if (!list) { toastMsg(t('toast.loadFailed')); return }
-    toastMsg(list.length === 0 ? t('toast.noIssues') : t('toast.issuesFound', { count: list.length }))
+    if (list.length > 0) {
+      workbench.openBottomPanel('problems')
+    } else {
+      toastMsg(t('toast.noIssues'))
+    }
+  }
+
+  async function selectProblem(problem: BottomProblem) {
+    if (!problem.symbolId) return
+    try {
+      await locateSymbol({
+        symbolId: problem.symbolId,
+        libraryId: problem.libraryId || '',
+        componentLibraryId: problem.componentLibraryId ?? activeLib,
+      })
+    } catch {
+      toastMsg(t('workbench.problemLocateFailed'))
+    }
+  }
+
+  function filterProblemsInList() {
+    center.ensureHomeOpen()
+    setIssueFilter(true)
+    setFilter('')
+    clearSymbolSelection()
   }
   async function autoMatch() {
     // useRequest.load returns the fresh data — the `matches` state is stale here
@@ -119,7 +159,7 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   }, [libraries])
 
   const { bottomProblems, totalProblemsCount } = useMemo(() => {
-    const list = []
+    const list: BottomProblem[] = []
     let nonIssueCount = 0
     const add = (source: string, error: unknown) => {
       if (error) {
@@ -132,9 +172,15 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
     add('types', compTypesError)
     for (const issue of issues.slice(0, 200)) {
       list.push({
+        id: issue.id,
         source: issue.symbol || 'check',
-        severity: issue.severity || 'warning',
+        severity: (issue.severity || 'warning').toLowerCase(),
         message: issue.issue || String(issue.message || ''),
+        symbolId: issue.symbol_id || '',
+        libraryId: issue.library_id || '',
+        libraryName: issue.library_name || '',
+        componentLibraryId: issue.component_library_id || '',
+        issueType: issue.issue_type || '',
       })
     }
     for (const task of taskSnapshot.tasks) {
@@ -162,7 +208,8 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
     return chips
   }, [filter, issueFilter, targetLib, typeList, typeMap, libraryNames, t, clearTypeFilter, clearIssueFilter, clearLibraryFilter])
   return { openPluginView, pasteTargets, switchWorkspace, selectLibrary, showDuplicateScan,
-    setShowDuplicateScan, locateDuplicate, matchList, setMatchList, checkCorrespondence,
+    setShowDuplicateScan, locateSymbol, locateDuplicate, matchList, setMatchList, checkCorrespondence,
+    selectProblem, filterProblemsInList,
     autoMatch, selectAllSymbols, selectIssues, runAutoMatch, selectType, clearSearch,
     openSettings, sidebarTypeScope, typeList, unclassifiedCount, libraryNames, bottomProblems, totalProblemsCount,
     activeFilters }

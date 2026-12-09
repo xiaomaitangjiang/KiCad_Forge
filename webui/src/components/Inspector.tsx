@@ -207,6 +207,7 @@ export default function Inspector({
     return state.reasonKey ? t(state.reasonKey) : ''
   }
 
+  const exempt = selected.footprint_exempt === true
   const fpValue = fpState.available
     ? (statusSource.footprint_name || fpState.reference || t('inspector.notAssigned'))
     : (fpState.reference || t('inspector.notAssigned'))
@@ -221,8 +222,8 @@ export default function Inspector({
   const modelPillText = stateBadgeText(modelState, modelState.usable)
   const modelReason = stateReasonText(modelState, modelState.usable)
 
-  const showFindMatches = !bindingLoading && !fpState.reference
-  const showReplaceFootprint = !locked && fpState.canReplace
+  const showFindMatches = !exempt && !bindingLoading && !fpState.reference
+  const showReplaceFootprint = !exempt && !locked && fpState.canReplace
   const showQuickActions = showFindMatches || showReplaceFootprint
 
   return (
@@ -267,38 +268,44 @@ export default function Inspector({
         </div>
         <div className="inspector-section">
           <h5>{t('inspector.relations')}</h5>
-          <div className="inspector-relations">
-            <RelationCard
-              iconName="footprint"
-              label={t('inspector.footprint')}
-              valueText={fpValue}
-              isEmpty={fpIsEmpty}
-              pillTone={fpPillTone}
-              pillText={fpPillText}
-              reasonText={fpReason}
-              locked={locked}
-              onClick={locked ? undefined : (ev) => openPicker('footprint', ev)}
-              testid={`fp-state-${fpState.status}`}
-              dataStatus={fpState.status}
-              clickTitle={t('inspector.clickToChange')}
-              lockedTitle={t('inspector.lockedHint')}
-            />
-            <RelationCard
-              iconName="cube"
-              label={t('inspector.3dModel')}
-              valueText={modelValue}
-              isEmpty={modelIsEmpty}
-              pillTone={modelPillTone}
-              pillText={modelPillText}
-              reasonText={modelReason}
-              locked={locked}
-              onClick={locked ? undefined : (ev) => openPicker('model', ev)}
-              testid={`model-state-${modelState.status}`}
-              dataStatus={modelState.status}
-              clickTitle={t('inspector.clickToChange')}
-              lockedTitle={t('inspector.lockedHint')}
-            />
-          </div>
+          {exempt && !fpState.reference ? (
+            <div className="inspector-exempt-note" data-testid="inspector-exempt-note">
+              {t('inspector.footprintExemptHint')}
+            </div>
+          ) : (
+            <div className="inspector-relations">
+              <RelationCard
+                iconName="footprint"
+                label={t('inspector.footprint')}
+                valueText={fpValue}
+                isEmpty={fpIsEmpty}
+                pillTone={fpPillTone}
+                pillText={fpPillText}
+                reasonText={fpReason}
+                locked={locked}
+                onClick={locked ? undefined : (ev) => openPicker('footprint', ev)}
+                testid={`fp-state-${fpState.status}`}
+                dataStatus={fpState.status}
+                clickTitle={t('inspector.clickToChange')}
+                lockedTitle={t('inspector.lockedHint')}
+              />
+              <RelationCard
+                iconName="cube"
+                label={t('inspector.3dModel')}
+                valueText={modelValue}
+                isEmpty={modelIsEmpty}
+                pillTone={modelPillTone}
+                pillText={modelPillText}
+                reasonText={modelReason}
+                locked={locked}
+                onClick={locked ? undefined : (ev) => openPicker('model', ev)}
+                testid={`model-state-${modelState.status}`}
+                dataStatus={modelState.status}
+                clickTitle={t('inspector.clickToChange')}
+                lockedTitle={t('inspector.lockedHint')}
+              />
+            </div>
+          )}
         </div>
 
         <div className="inspector-section">

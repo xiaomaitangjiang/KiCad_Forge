@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cctype>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -131,5 +133,41 @@ private:
     std::string kf_id_;
     std::string pre_kf_id_;
 };
+
+/// 唯一共享的封装/3D检查豁免判定：电源符号与非 PCB 物理元件不要求分配封装。
+inline bool is_exempt_from_footprint_check(const Symbol& sym) {
+    if (sym.is_power()) return true;
+
+    auto iequals_ascii = [](std::string_view left, std::string_view right) {
+        if (left.size() != right.size()) return false;
+        for (size_t i = 0; i < left.size(); ++i) {
+            if (std::toupper(static_cast<unsigned char>(left[i])) !=
+                std::toupper(static_cast<unsigned char>(right[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const auto& prefix = sym.reference_prefix();
+    if (iequals_ascii(prefix, "#PWR") || iequals_ascii(prefix, "#FLG") ||
+        iequals_ascii(prefix, "#SYM")) {
+        return true;
+    }
+
+    if (sym.component_type_id == "PowerSymbol" || sym.component_type_id == "Graphic" ||
+        sym.component_type_id == "Simulation") {
+        return true;
+    }
+
+    if (sym.footprint().empty()) {
+        if (const auto on_board = sym.property("_on_board");
+            on_board && iequals_ascii(*on_board, "no")) {
+            return true;
+        }
+    }
+
+    return false;
+}
 
 }  // namespace kforge::core

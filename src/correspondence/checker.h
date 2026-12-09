@@ -26,8 +26,13 @@ struct Issue {
 
     Severity severity{Severity::Warning};
     Type type{Type::MissingFootprint};
+    std::string entity_kind{"symbol"};
     core::Uuid entity_id;
     std::string entity_name;
+    core::Uuid library_id;
+    std::string library_name;
+    core::Uuid component_library_id;
+    std::string issue_code;
     std::string message;
     std::string suggested_fix;
     bool resolved{false};

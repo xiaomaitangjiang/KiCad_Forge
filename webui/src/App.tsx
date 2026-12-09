@@ -54,7 +54,7 @@ export default function App() {
   const { openPluginView, pasteTargets, switchWorkspace, selectLibrary, showDuplicateScan, setShowDuplicateScan,
     locateDuplicate, matchList, setMatchList, selectAllSymbols, selectIssues, selectType,
     openSettings, sidebarTypeScope, typeList, unclassifiedCount, libraryNames, bottomProblems, totalProblemsCount,
-    checkCorrespondence, runAutoMatch } = navigation
+    checkCorrespondence, selectProblem, filterProblemsInList, runAutoMatch } = navigation
   const actions = useLibraryActions(data, editing, toastMsg)
   const { showPlugins, setShowPlugins, pendingDeleteLib, setPendingDeleteLib, confirmState, handleConfirmYes,
     handleConfirmNo, confirmDeleteLib, deleteSymbol, requestDeleteLibrary, togglePluginEnabled } = actions
@@ -111,6 +111,9 @@ export default function App() {
           bottomTasks={taskSnapshot.tasks}
           bottomProblems={bottomProblems}
           bottomProblemsTotal={totalProblemsCount}
+          onSelectProblem={selectProblem}
+          onRecheckProblems={checkCorrespondence}
+          onFilterProblemsInList={filterProblemsInList}
           statusbar={(
             <AppStatusBar {...{ resultTotal, workspaceTotal, totalProblemsCount, clearSymbolSelection,
               autoMatch: runAutoMatch, showDuplicates: () => setShowDuplicateScan(true), checkCorrespondence }}

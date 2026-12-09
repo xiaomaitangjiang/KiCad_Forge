@@ -78,9 +78,14 @@ export function usePlugins() {
   return { plugins: Array.isArray(plugins) ? plugins : [], loadPlugins, setPlugins }
 }
 
-export function useIssues() {
-  const { data: issues, load: loadIssues, loadTracked: loadIssuesTracked } = useRequest(() => api.check(), [], Array.isArray)
-  return { issues: Array.isArray(issues) ? issues : [], loadIssues, loadIssuesTracked }
+export function useIssues(componentLibraryId = '') {
+  const { data: issues, load: loadIssues, loadTracked: loadIssuesTracked, setData: setIssues } = useRequest(
+    (scope?: { component_library_id?: string; library_id?: string; include_orphans?: boolean }) =>
+      api.check(scope ?? (componentLibraryId ? { component_library_id: componentLibraryId } : {})),
+    [componentLibraryId],
+    Array.isArray,
+  )
+  return { issues: Array.isArray(issues) ? issues : [], loadIssues, loadIssuesTracked, setIssues }
 }
 
 export function useMatches() {

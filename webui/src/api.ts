@@ -106,7 +106,10 @@ export const api = {
     method: 'POST', body: JSON.stringify(scope), signal, silent: true,
   }),
   duplicateScanPage,
-  check: () => request<Issue[]>('/check', { method: 'POST' }),
+  check: (scope: LibraryScope & { include_orphans?: boolean } = {}) => request<Issue[]>('/check', {
+    method: 'POST',
+    body: JSON.stringify(scope),
+  }),
   autoMatch: () => request<SuggestedMatch[]>('/automatch', { method: 'POST' }),
   loadConfig: () => request<WorkspaceSettings>('/config'),
   saveConfig: (s: ConfigPatch, opts: Options = {}) => request<ActionReceipt>('/config', { ...opts, method: 'POST', body: JSON.stringify(s) }),

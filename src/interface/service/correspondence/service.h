@@ -10,15 +10,20 @@ namespace kforge::storage { class Database; }
 
 namespace kforge::services {
 
+/// Scope and diagnostic options for correspondence checking.
+struct CheckOptions {
+    std::string component_library_id;
+    std::string library_id;
+    bool include_orphans{false};
+};
+
 /// Runs correspondence checks and heuristic matching using relationship tables.
 class CorrespondenceService {
 public:
     explicit CorrespondenceService(storage::Database* db);
 
-    /// Check all symbols, footprints, and models for missing links.
-    /// Uses the relationship tables for explicit links; falls back to
-    /// symbol footprint property and footprint model references.
-    util::Result<std::vector<correspondence::Issue>> check_all();
+    /// Check symbols (and optionally orphan footprints/models) using the unified resolver.
+    util::Result<std::vector<correspondence::Issue>> check_all(const CheckOptions& options = {});
 
     /// Run heuristic name+pin matching and return suggestions.
     util::Result<std::vector<correspondence::MatchSuggestion>> suggest_matches();

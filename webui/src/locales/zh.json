@@ -257,7 +257,8 @@
     "searchModel": "搜索 3D 模型…",
     "multiTitle": "已选择 {{count}} 个符号",
     "multiHint": "多选时只显示只读摘要；批量命令请使用顶部编辑菜单或列表右键菜单。",
-    "multiActive": "当前对象"
+    "multiActive": "当前对象",
+    "footprintExemptHint": "该符号无需分配封装与 3D 模型"
   },
   "footprintStatus": {
     "available": "封装正常",
@@ -298,11 +299,22 @@
   },
   "symbolStatus": {
     "ok": "封装与 3D 模型正常",
+    "exempt": "无需封装",
     "noModel": "封装正常，未关联 3D 模型",
     "legendOk": "正常 · 封装与 3D 可用",
     "legendWarn": "需注意 · 未分配封装或缺 3D",
     "legendBad": "失效 · 封装引用无法解析",
     "legendTooltip": "状态：绿 = 正常 · 橙 = 未分配封装或缺 3D · 红 = 封装失效"
+  },
+  "issueType": {
+    "footprint_unassigned": "未分配封装",
+    "footprint_not_found": "封装不存在",
+    "footprint_ambiguous": "封装歧义",
+    "footprint_stale": "封装文件失效",
+    "footprint_check_failed": "封装检查失败",
+    "model_unassigned": "缺少 3D 模型",
+    "model_stale": "3D 模型失效",
+    "model_check_failed": "3D 模型检查失败"
   },
   "plugin": {
     "cancel": "取消",
@@ -807,6 +819,12 @@
     "emptyPanel": "暂无内容",
     "noTasks": "暂无任务",
     "noProblems": "暂无问题",
+    "allProblems": "全部",
+    "problemFilters": "问题类型筛选",
+    "filterInList": "在列表中筛选",
+    "recheck": "重新检查",
+    "locateSymbol": "定位到元件",
+    "problemLocateFailed": "未能在当前库中定位该元件，请重新检查。",
     "problemsTruncated": "显示前 {{shown}} / 共 {{total}} 条",
     "copyDiagnostics": "复制诊断信息",
     "diagnosticsCopied": "诊断信息已复制",

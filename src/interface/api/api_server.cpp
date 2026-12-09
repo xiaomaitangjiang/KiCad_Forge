@@ -511,21 +511,90 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
               });
 
     srv_->Post("/api/check",
-              [this](const httplib::Request&, httplib::Response& r)
+              [this](const httplib::Request& req, httplib::Response& r)
               {
+                  services::CheckOptions options;
+                  if (!req.body.empty())
+                  {
+                      auto body = json::parse(req.body, nullptr, false);
+                      if (body.is_discarded() || !body.is_object())
+                      {
+                          r.status = 400;
+                          r.set_content(json{{"error", "Expected JSON object"}}.dump(),
+                                        "application/json");
+                          return;
+                      }
+                      if (body.contains("component_library_id") && !body["component_library_id"].is_null())
+                      {
+                          if (!body["component_library_id"].is_string())
+                          {
+                              r.status = 400;
+                              r.set_content(json{{"error", "component_library_id must be a string"}}.dump(),
+                                            "application/json");
+                              return;
+                          }
+                          options.component_library_id = body["component_library_id"].get<std::string>();
+                      }
+                      if (body.contains("library_id") && !body["library_id"].is_null())
+                      {
+                          if (!body["library_id"].is_string())
+                          {
+                              r.status = 400;
+                              r.set_content(json{{"error", "library_id must be a string"}}.dump(),
+                                            "application/json");
+                              return;
+                          }
+                          options.library_id = body["library_id"].get<std::string>();
+                      }
+                      if (body.contains("include_orphans"))
+                      {
+                          if (!body["include_orphans"].is_boolean())
+                          {
+                              r.status = 400;
+                              r.set_content(json{{"error", "include_orphans must be a boolean"}}.dump(),
+                                            "application/json");
+                              return;
+                          }
+                          options.include_orphans = body["include_orphans"].get<bool>();
+                      }
+                  }
+
                   services::CorrespondenceService svc(db_);
-                  auto issues = svc.check_all();
-                  json arr = json::array();
+                  auto issues = svc.check_all(options);
                   if (!issues)
                   {
-                      r.status = 500;
+                      r.status = issues.error().kind() == util::Error::Kind::ValidationError ? 400 : 500;
                       r.set_content(json{{"error", issues.error().format_message()}}.dump(),
                                     "application/json");
                       return;
                   }
+                  auto severity_wire = [](correspondence::Issue::Severity sev) -> const char* {
+                      switch (sev) {
+                          case correspondence::Issue::Severity::Error: return "error";
+                          case correspondence::Issue::Severity::Warning: return "warning";
+                          case correspondence::Issue::Severity::Info: return "info";
+                          default: return "warning";
+                      }
+                  };
+                  json arr = json::array();
                   for (const auto& issue : *issues)
-                      arr.push_back({{"symbol", issue.entity_name}, {"issue", issue.message},
-                                     {"severity", issue_severity_to_string(issue.severity)}});
+                  {
+                      const std::string symbol_id = issue.entity_kind == "symbol" ? issue.entity_id : "";
+                      const std::string issue_id = issue.issue_code + ":" + issue.entity_id;
+                      arr.push_back({
+                          {"id", issue_id},
+                          {"entity_kind", issue.entity_kind},
+                          {"symbol_id", symbol_id},
+                          {"symbol", issue.entity_name},
+                          {"library_id", issue.library_id},
+                          {"library_name", issue.library_name},
+                          {"component_library_id", issue.component_library_id},
+                          {"issue_type", issue.issue_code},
+                          {"severity", severity_wire(issue.severity)},
+                          {"issue", issue.message},
+                          {"suggested_fix", issue.suggested_fix},
+                      });
+                  }
                   r.set_content(arr.dump(), "application/json");
               });
 

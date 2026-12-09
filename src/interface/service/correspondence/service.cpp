@@ -1,46 +1,112 @@
 #include "interface/service/correspondence/service.h"
 
 #include <optional>
+#include <unordered_set>
 
 #include "core/db/database.h"
 #include "core/repo/repositories.h"
 #include "correspondence/checker.h"
+#include "interface/service/library/footprint_resolver.h"
+#include "interface/service/library/symbol_issues.h"
 
 namespace kforge::services {
 
 CorrespondenceService::CorrespondenceService(storage::Database* db) : db_(db) {}
 
-util::Result<std::vector<correspondence::Issue>> CorrespondenceService::check_all() {
-    std::vector<core::Symbol> syms;
-    std::vector<core::Footprint> fps;
-    std::unordered_map<core::Uuid, core::Uuid> sym_to_fp;
-    std::unordered_map<core::Uuid, std::vector<core::Uuid>> fp_to_models;
+util::Result<std::vector<correspondence::Issue>> CorrespondenceService::check_all(
+    const CheckOptions& options) {
+    std::vector<storage::CheckSymbolRow> rows;
+    Snapshot snapshot;
 
     {
-        auto session = db_->session();  // 四次查询读同一快照，不被同进程写入穿插
+        auto session = db_->session();  // 同一快照内取符号与关联，不被同进程写入穿插
+        const storage::SymbolScope scope{
+            .component_library_id = options.component_library_id,
+            .library_id = options.library_id,
+        };
+        if (auto valid = scope.validate(session); !valid)
+            return std::unexpected(valid.error());
+
         storage::SymbolRepository sr(session);
-        storage::FootprintRepository fr(session);
-        storage::RelationshipRepository rr(session);
+        auto loaded_rows = sr.find_for_check(scope);
+        if (!loaded_rows) return std::unexpected(loaded_rows.error());
+        auto loaded_snapshot = load_snapshot_light(session);
+        if (!loaded_snapshot) return std::unexpected(loaded_snapshot.error());
 
-        auto loaded_syms = sr.find_all_for_check();
-        if (!loaded_syms) return std::unexpected(loaded_syms.error());
-        auto loaded_fps = fr.find_all_for_index();
-        if (!loaded_fps) return std::unexpected(loaded_fps.error());
-        // 批量取关联（替代每行点查）
-        auto loaded_sym_to_fp = rr.find_all_symbol_links();
-        if (!loaded_sym_to_fp) return std::unexpected(loaded_sym_to_fp.error());
-        auto loaded_fp_to_models = rr.find_all_model_links();
-        if (!loaded_fp_to_models) return std::unexpected(loaded_fp_to_models.error());
+        rows = std::move(*loaded_rows);
+        snapshot = std::move(*loaded_snapshot);
+    }  // 检查与文件 stat 在 DB 会话外执行，不阻塞写入与导入
 
-        syms = std::move(*loaded_syms);
-        fps = std::move(*loaded_fps);
-        sym_to_fp = std::move(*loaded_sym_to_fp);
-        fp_to_models = std::move(*loaded_fp_to_models);
-    }  // 检查是纯 CPU 计算，先放掉 DB 会话，别让启动导入等它算完
+    FileCheckContext files;
+    std::vector<correspondence::Issue> issues;
+    std::unordered_set<core::Uuid> referenced_footprints;
 
-    std::vector<core::Model3D> models;  // Models come from relationship tables
-    return correspondence::CorrespondenceChecker::check(
-        syms, fps, models, sym_to_fp, fp_to_models);
+    for (const auto& row : rows) {
+        const auto& sym = row.symbol;
+        const auto resolution = resolve_symbol(sym, snapshot, files);
+        if (!resolution.footprint_id.empty()) {
+            referenced_footprints.insert(resolution.footprint_id);
+        }
+        const auto classified = classify_symbol_issues(sym, resolution);
+        for (const auto& item : classified) {
+            correspondence::Issue issue;
+            issue.severity = item.severity;
+            issue.type = item.legacy_type;
+            issue.entity_kind = "symbol";
+            issue.entity_id = sym.id();
+            issue.entity_name = sym.name();
+            issue.library_id = sym.library_id();
+            issue.library_name = row.library_name;
+            issue.component_library_id = row.component_library_id;
+            issue.issue_code = item.code;
+            issue.message = item.message;
+            issue.suggested_fix = item.suggested_fix;
+            issues.push_back(std::move(issue));
+        }
+    }
+
+    if (options.include_orphans) {
+        for (const auto& link : snapshot.symbol_links) {
+            if (!link.footprint_id.empty()) referenced_footprints.insert(link.footprint_id);
+        }
+        for (const auto& fp : snapshot.footprints) {
+            if (!referenced_footprints.contains(fp.id())) {
+                correspondence::Issue issue;
+                issue.severity = correspondence::Issue::Severity::Info;
+                issue.type = correspondence::Issue::Type::OrphanFootprint;
+                issue.entity_kind = "footprint";
+                issue.entity_id = fp.id();
+                issue.entity_name = fp.name();
+                issue.library_name = snapshot.library_of(fp);
+                issue.issue_code = issue_code::kOrphanFootprint;
+                issue.message = "Footprint '" + fp.name() + "' is not referenced by any symbol";
+                issue.suggested_fix = "Link to a symbol or remove if unused";
+                issues.push_back(std::move(issue));
+            }
+        }
+
+        std::unordered_set<core::Uuid> linked_models;
+        for (const auto& [fp_id, model_ids] : snapshot.model_links) {
+            for (const auto& mid : model_ids) linked_models.insert(mid);
+        }
+        for (const auto& model : snapshot.models) {
+            if (!linked_models.contains(model.id())) {
+                const auto path_str = path_to_utf8(model.file_path());
+                correspondence::Issue issue;
+                issue.severity = correspondence::Issue::Severity::Info;
+                issue.type = correspondence::Issue::Type::OrphanModel;
+                issue.entity_kind = "model";
+                issue.entity_id = model.id();
+                issue.entity_name = path_str;
+                issue.issue_code = issue_code::kOrphanModel;
+                issue.message = "3D model '" + path_str + "' is not referenced by any footprint";
+                issue.suggested_fix = "Link to a footprint or remove if unused";
+                issues.push_back(std::move(issue));
+            }
+        }
+    }
+
+    return issues;
 }
 
 util::Result<std::vector<correspondence::MatchSuggestion>>

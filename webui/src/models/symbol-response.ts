@@ -19,7 +19,7 @@ const stringFields = [
   'footprint', 'footprint_status', 'footprint_reason', 'footprint_reference', 'footprint_id',
   'footprint_resolved_reference', 'footprint_name', 'model_status', 'model_reason', 'model_id', 'model_name',
 ] as const
-const booleanFields = ['locked', 'has_footprint', 'has_3d_model'] as const
+const booleanFields = ['locked', 'has_footprint', 'has_3d_model', 'is_power', 'footprint_exempt'] as const
 export type SymbolRow = { id: string; pins?: number }
   & Partial<Record<typeof stringFields[number], string>>
   & Partial<Record<typeof booleanFields[number], boolean>>

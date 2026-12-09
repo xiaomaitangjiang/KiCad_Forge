@@ -695,3 +695,167 @@ TEST_CASE("Classification projection preserves property decoding without interpr
         CHECK_FALSE(light->symbol.property("_pins_json"));
     }
 }
+
+TEST_CASE("Correspondence check and symbol page issues exempt power/non-PCB symbols and unify issue codes")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "check-exempt.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    const auto fp_dir = temp.path() / "Pkg.pretty";
+    std::filesystem::create_directories(fp_dir);
+    const auto fp_file = fp_dir / "R_0603.kicad_mod";
+    std::ofstream(fp_file) << "(footprint \"R_0603\")\n";
+    const auto orphan_fp_file = fp_dir / "Orphan_FP.kicad_mod";
+    std::ofstream(orphan_fp_file) << "(footprint \"Orphan_FP\")\n";
+
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository packages(session);
+        storage::ComponentLibraryRepository::ComponentLibrary pkg_a;
+        pkg_a.id = "pkg-a";
+        pkg_a.name = "Package A";
+        REQUIRE(packages.insert(pkg_a).has_value());
+
+        storage::ComponentLibraryRepository::ComponentLibrary pkg_b;
+        pkg_b.id = "pkg-b";
+        pkg_b.name = "Package B";
+        REQUIRE(packages.insert(pkg_b).has_value());
+
+        storage::LibraryRepository libs(session);
+        core::LibraryMeta lib_a;
+        lib_a.id = "lib-a";
+        lib_a.name = "PowerAndParts";
+        lib_a.component_library_id = "pkg-a";
+        REQUIRE(libs.insert(lib_a).has_value());
+
+        core::LibraryMeta lib_b;
+        lib_b.id = "lib-b";
+        lib_b.name = "OtherLib";
+        lib_b.component_library_id = "pkg-b";
+        REQUIRE(libs.insert(lib_b).has_value());
+
+        storage::FootprintRepository fps(session);
+        core::Footprint fp;
+        fp.set_id("fp-r0603");
+        fp.set_name("R_0603");
+        fp.set_footprint_lib_name("Pkg");
+        fp.set_library_path(fp_file.string());
+        REQUIRE(fps.insert(fp).has_value());
+
+        core::Footprint orphan_fp;
+        orphan_fp.set_id("fp-orphan");
+        orphan_fp.set_name("Orphan_FP");
+        orphan_fp.set_footprint_lib_name("Pkg");
+        orphan_fp.set_library_path(orphan_fp_file.string());
+        REQUIRE(fps.insert(orphan_fp).has_value());
+
+        storage::SymbolRepository symbols(session);
+        // 1. Legacy power symbol: is_power=false in DB, only reference_prefix=#PWR
+        core::Symbol legacy_pwr;
+        legacy_pwr.set_id("sym-pwr-ref");
+        legacy_pwr.set_library_id("lib-a");
+        legacy_pwr.set_name("GND");
+        legacy_pwr.set_power(false);
+        legacy_pwr.set_reference_prefix("#PWR");
+        REQUIRE(symbols.insert(legacy_pwr).has_value());
+
+        // 2. PowerSymbol component_type
+        core::Symbol pwr_type;
+        pwr_type.set_id("sym-pwr-type");
+        pwr_type.set_library_id("lib-a");
+        pwr_type.set_name("+3V3");
+        pwr_type.set_power(false);
+        pwr_type.component_type_id = "PowerSymbol";
+        REQUIRE(symbols.insert(pwr_type).has_value());
+
+        // 3. Non-PCB symbol with _on_board=no and empty footprint
+        core::Symbol non_pcb;
+        non_pcb.set_id("sym-non-pcb");
+        non_pcb.set_library_id("lib-a");
+        non_pcb.set_name("LogoGraphic");
+        non_pcb.set_property("_on_board", "no");
+        REQUIRE(symbols.insert(non_pcb).has_value());
+
+        // 4. Normal symbol with no footprint assigned -> footprint_unassigned
+        core::Symbol missing_fp;
+        missing_fp.set_id("sym-no-fp");
+        missing_fp.set_library_id("lib-a");
+        missing_fp.set_name("R_NoFP");
+        missing_fp.set_reference_prefix("R");
+        REQUIRE(symbols.insert(missing_fp).has_value());
+
+        // 5. Normal symbol with available footprint but no 3D model -> model_unassigned
+        core::Symbol missing_model;
+        missing_model.set_id("sym-no-model");
+        missing_model.set_library_id("lib-a");
+        missing_model.set_name("R_NoModel");
+        missing_model.set_reference_prefix("R");
+        missing_model.set_footprint("Pkg:R_0603");
+        REQUIRE(symbols.insert(missing_model).has_value());
+
+        // 6. Normal symbol in pkg-b with broken footprint ref -> footprint_not_found
+        core::Symbol bad_fp;
+        bad_fp.set_id("sym-bad-fp");
+        bad_fp.set_library_id("lib-b");
+        bad_fp.set_name("U_BadFP");
+        bad_fp.set_footprint("Pkg:Missing_SOIC");
+        REQUIRE(symbols.insert(bad_fp).has_value());
+    }
+
+    // Default check_all: excludes all 3 exempt symbols and excludes orphan footprints.
+    services::CorrespondenceService svc(&db);
+    auto all_issues = svc.check_all();
+    REQUIRE(all_issues.has_value());
+    REQUIRE(all_issues->size() == 3);
+    for (const auto& issue : *all_issues)
+    {
+        CHECK(issue.entity_kind == "symbol");
+        CHECK(issue.entity_id != "sym-pwr-ref");
+        CHECK(issue.entity_id != "sym-pwr-type");
+        CHECK(issue.entity_id != "sym-non-pcb");
+        CHECK_FALSE(issue.library_id.empty());
+        CHECK_FALSE(issue.library_name.empty());
+        CHECK_FALSE(issue.component_library_id.empty());
+    }
+
+    // Scoped check_all for pkg-a returns only the 2 issues in pkg-a.
+    auto scoped_issues = svc.check_all({.component_library_id = "pkg-a"});
+    REQUIRE(scoped_issues.has_value());
+    REQUIRE(scoped_issues->size() == 2);
+    CHECK((*scoped_issues)[0].component_library_id == "pkg-a");
+    CHECK((*scoped_issues)[1].component_library_id == "pkg-a");
+    std::vector<std::string> codes;
+    for (const auto& issue : *scoped_issues) codes.push_back(issue.issue_code);
+    std::sort(codes.begin(), codes.end());
+    CHECK(codes == std::vector<std::string>{"footprint_unassigned", "model_unassigned"});
+
+    // Opt-in include_orphans appends Orphan_FP.
+    auto with_orphans = svc.check_all({.component_library_id = "pkg-a", .include_orphans = true});
+    REQUIRE(with_orphans.has_value());
+    CHECK(with_orphans->size() == 3);
+    CHECK(std::any_of(with_orphans->begin(), with_orphans->end(), [](const auto& item) {
+        return item.entity_kind == "footprint" && item.issue_code == "orphan_footprint" &&
+               item.entity_id == "fp-orphan";
+    }));
+
+    // SymbolPageReader issue_only matches the exact same non-exempt symbols and exposes footprint_exempt.
+    api::SymbolPageReader reader(db);
+    api::SymbolPageRequest issue_req;
+    issue_req.filter.component_library_id = "pkg-a";
+    issue_req.issue_only = true;
+    auto issue_page = reader.read(issue_req);
+    REQUIRE(issue_page.has_value());
+    CHECK(issue_page->at("total") == 2);
+
+    api::SymbolPageRequest all_req;
+    all_req.filter.component_library_id = "pkg-a";
+    auto all_page = reader.read(all_req);
+    REQUIRE(all_page.has_value());
+    REQUIRE(all_page->at("items").size() == 5);
+    int exempt_count = 0;
+    for (const auto& item : all_page->at("items"))
+        if (item.at("footprint_exempt").get<bool>()) ++exempt_count;
+    CHECK(exempt_count == 3);
+}

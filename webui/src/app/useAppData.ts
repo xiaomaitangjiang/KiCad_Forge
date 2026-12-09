@@ -57,17 +57,17 @@ export function useAppData(toastMsg: (message: string) => void) {
   const list = useSymbolList(toastMsg)
   const library = useLibraries()
   const extensions = usePlugins()
-  const problems = useIssues()
   const matchesData = useMatches()
   const config = useSettings()
   const packages = useComponentLibraries()
+  const activeLib = activeWorkspaceId(config.settings.active_component_library, packages.compLibraries)
+  const problems = useIssues(activeLib)
   const types = useComponentTypes()
   const workbench = useWorkbenchLayout(config.settings, config.configReady)
   const center = useCenterNavigation()
   const sidebarActivities = usePluginEntries('sidebar.panel')
   const viewEntries = usePluginEntries('app.view')
   const taskSnapshot = useSyncExternalStore(taskOverview.subscribe, taskOverview.getSnapshot, taskOverview.getSnapshot)
-  const activeLib = activeWorkspaceId(config.settings.active_component_library, packages.compLibraries)
   const librariesError = library.librariesError ? asApiError(library.librariesError) : null
   return { counts, list, library, extensions, problems, matchesData, config, packages, types,
     workbench, center, sidebarActivities, viewEntries, taskSnapshot, activeLib, librariesError }

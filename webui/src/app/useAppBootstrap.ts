@@ -15,6 +15,7 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
   const { t, i18n } = useTranslation()
   const { status, loadStatusTracked, beginHeartbeatStatus, publishHeartbeatStatus } = data.counts
   const { loadLibraries, loadLibrariesTracked } = data.library
+  const { loadIssues } = data.problems
   const { loadSettings, configReady } = data.config
   const { compLibrariesReady, loadCompLibraries } = data.packages
   const { browser, editCoordinator, symbolPages, selected, search, targetLib, filter,
@@ -155,13 +156,14 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
       const visible = current.version
       if (!visible || visible.instance_id !== version.instance_id || visible.data_revision < version.data_revision) {
         void refreshSymbols()
+        void loadIssues()
       }
       return true
     },
     })
     const detach = matching.attachWatch(watch)
     return () => { detach(); watch() }
-  }, [matching, editCoordinator, loadLibraries, loadStatusTracked, refreshSymbols, symbolPages])
+  }, [matching, editCoordinator, loadIssues, loadLibraries, loadStatusTracked, refreshSymbols, symbolPages])
 
   // Keep the 1s heartbeat until the Linux and macOS external-browser sessions
   // pass the same lifecycle acceptance as WebView2 and headless mode.

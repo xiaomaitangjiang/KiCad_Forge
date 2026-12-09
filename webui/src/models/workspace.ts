@@ -28,7 +28,20 @@ export interface InstalledPlugin {
   icon_url?: string
   description?: string
 }
-export interface Issue { symbol?: string; severity?: string; issue?: string; message?: string }
+export interface Issue {
+  id?: string
+  entity_kind?: 'symbol' | 'footprint' | 'model' | string
+  symbol_id?: string
+  symbol?: string
+  library_id?: string
+  library_name?: string
+  component_library_id?: string
+  issue_type?: string
+  severity?: string
+  issue?: string
+  message?: string
+  suggested_fix?: string
+}
 export interface SuggestedMatch { symbol: string; footprint: string; score?: number; footprint_id?: string }
 export interface ActionReceipt { ok: boolean; error?: string; id?: string; references?: number; deleted_file?: boolean }
 export interface AppInfo { version: string; log_dir?: string }
