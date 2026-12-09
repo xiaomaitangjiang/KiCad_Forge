@@ -1,8 +1,11 @@
 import type {
-  CommandsContract, ComponentLibrary, ConfigApi, GraphicsContract, LibrariesContract, ModelApi, TaskHandle, TaskSnapshot, TasksContract,
+  CommandsContract, ComponentLibrary, ConfigApi, FootprintGraphicDiffResult,
+  GraphicsContract, GraphicView, LibrariesContract, ModelApi, SymbolGraphicDiffResult,
+  TaskHandle, TaskSnapshot, TasksContract,
 } from '@kiforge/plugin-sdk'
 import { translate } from './i18n-text.ts'
-import { createGraphicModel } from './graphic-model.ts'
+import { createGraphicModel, initialCanvas } from './graphic-model.ts'
+import type { CanvasState } from './graphic-model.ts'
 
 // ---------------------------------------------------------------------------
 // Wire payloads (locked with backend-git, task-5)
@@ -170,6 +173,66 @@ export interface GitResource<T> {
   error: string
 }
 
+export type ConflictKind = 'both_modified' | 'modify_delete' | 'both_added'
+export type ConflictItemKind = 'symbol' | 'footprint' | 'text'
+export type ConflictChoice = 'ours' | 'theirs'
+export type GraphicRenderData = SymbolGraphicDiffResult | FootprintGraphicDiffResult
+
+export interface GitConflictItem {
+  id: string
+  kind: ConflictItemKind
+  path: string
+  name: string
+  library: string
+  conflict_kind: ConflictKind
+  ours_exists: boolean
+  theirs_exists: boolean
+  chosen: ConflictChoice | null
+}
+
+export interface GitConflictItemsData {
+  in_merge: boolean
+  in_rebase: boolean
+  items: GitConflictItem[]
+  auto_merged_files: Array<{ path: string; auto_merged_count: number }>
+  auto_resolved_ready?: string[]
+  has_derived_manifest?: boolean
+  warnings: Array<{ path: string; code?: string; error: string }>
+}
+
+export interface GitConflictSource {
+  item_id: string
+  kind: ConflictItemKind
+  path: string
+  name: string
+  conflict_kind: ConflictKind
+  ours_content: string | null
+  theirs_content: string | null
+  diff_text?: string
+  binary?: boolean
+  truncated?: boolean
+}
+
+export type PushStep =
+  | 'idle'
+  | 'committing'
+  | 'fetching'
+  | 'syncing'
+  | 'conflict'
+  | 'pushing'
+  | 'refreshing'
+  | 'done'
+  | 'error'
+  | 'uncertain'
+
+export interface PushPipelineState {
+  active: boolean
+  step: PushStep
+  text: string
+  waitingForConflict: boolean
+  mergedFromRemote: boolean
+}
+
 export interface GitFileSelection { oid: string; path: string; parentIndex: number }
 
 export interface GitSnapshot {
@@ -190,6 +253,13 @@ export interface GitSnapshot {
   detail: GitResource<GitCommitDetail>
   fileDiff: GitResource<GitCommitFileView>
   branches: GitResource<GitBranchesData>
+  conflicts: GitResource<GitConflictItemsData>
+  selectedConflictId: string | null
+  conflictSource: GitResource<GitConflictSource>
+  conflictGraphic: GitResource<GraphicRenderData>
+  conflictCanvas: CanvasState
+  conflictChoices: Record<string, ConflictChoice>
+  pushPipeline: PushPipelineState
   file: GitFileSelection | null
   parentIndex: number
   range: GitRange
@@ -362,6 +432,40 @@ function isDiff(value: unknown): value is DiffEnvelope {
     && optionalString(value, 'error')
 }
 
+const VALID_CONFLICT_ITEM_KINDS = ['symbol', 'footprint', 'text'] as const
+const VALID_CONFLICT_KINDS = ['both_modified', 'modify_delete', 'both_added'] as const
+
+function isConflictItem(value: unknown): value is GitConflictItem {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && VALID_CONFLICT_ITEM_KINDS.includes(value.kind as ConflictItemKind)
+    && typeof value.path === 'string'
+    && typeof value.name === 'string'
+    && typeof value.library === 'string'
+    && VALID_CONFLICT_KINDS.includes(value.conflict_kind as ConflictKind)
+    && typeof value.ours_exists === 'boolean'
+    && typeof value.theirs_exists === 'boolean'
+    && (value.chosen === null || value.chosen === undefined || value.chosen === 'ours' || value.chosen === 'theirs')
+}
+
+function isConflictItemsResult(value: unknown): value is ({ ok?: boolean; error?: string } & Partial<GitConflictItemsData>) {
+  if (!isRecord(value)) return false
+  if (value.ok === false) return true
+  return value.ok === true
+    && Array.isArray(value.items)
+    && value.items.every(isConflictItem)
+}
+
+function isConflictSourceResult(value: unknown): value is ({ ok?: boolean; error?: string } & Partial<GitConflictSource>) {
+  if (!isRecord(value)) return false
+  if (value.ok === false) return true
+  return value.ok === true
+    && typeof value.item_id === 'string'
+    && typeof value.path === 'string'
+    && typeof value.name === 'string'
+    && VALID_CONFLICT_ITEM_KINDS.includes(value.kind as ConflictItemKind)
+}
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -372,9 +476,16 @@ const emptyResource = <T>(): GitResource<T> => ({ phase: 'idle', data: null, err
 const staleOrIdle = <T>(resource: GitResource<T>): GitResource<T> => ({
   ...resource, phase: resource.data ? 'stale' : 'idle', error: '',
 })
+const idlePushPipeline = (): PushPipelineState => ({
+  active: false,
+  step: 'idle',
+  text: '',
+  waitingForConflict: false,
+  mergedFromRemote: false,
+})
 
-type GitChannel = 'status' | 'history' | 'diff' | 'detail' | 'file' | 'branches'
-type ResourceKey = 'status' | 'history' | 'diff' | 'detail' | 'fileDiff' | 'branches'
+type GitChannel = 'status' | 'history' | 'diff' | 'detail' | 'file' | 'branches' | 'conflicts' | 'conflictSource'
+type ResourceKey = 'status' | 'history' | 'diff' | 'detail' | 'fileDiff' | 'branches' | 'conflicts' | 'conflictSource'
 
 const CHANNEL_RESOURCE: Record<GitChannel, ResourceKey> = {
   status: 'status',
@@ -383,6 +494,8 @@ const CHANNEL_RESOURCE: Record<GitChannel, ResourceKey> = {
   detail: 'detail',
   file: 'fileDiff',
   branches: 'branches',
+  conflicts: 'conflicts',
+  conflictSource: 'conflictSource',
 }
 
 interface ChannelRequest {
@@ -433,6 +546,13 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
     detail: emptyResource<GitCommitDetail>(),
     fileDiff: emptyResource<GitCommitFileView>(),
     branches: emptyResource<GitBranchesData>(),
+    conflicts: emptyResource<GitConflictItemsData>(),
+    selectedConflictId: null,
+    conflictSource: emptyResource<GitConflictSource>(),
+    conflictGraphic: emptyResource<GraphicRenderData>(),
+    conflictCanvas: initialCanvas,
+    conflictChoices: {},
+    pushPipeline: idlePushPipeline(),
     file: null, parentIndex: 0,
     range: 'all', branchRef: '', find: '', selectedOid: null, scrollTop: 0,
   })
@@ -440,10 +560,13 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
   let generation = 0
   let starting: Promise<void> | null = null
   let actionBusy = false
+  let pushPipelineBusy = false
   let actionHandle: TaskHandle<unknown> | null = null
   let actionOff: (() => void) | null = null
   let submittedMessage: string | null = null
   let historyEpoch = 0
+  let conflictRenderSeq = 0
+  let conflictRenderAbort: AbortController | null = null
   const channels = new Map<GitChannel, ChannelRequest>()
   const detailCache = new Map<string, GitCommitDetail>()
 
@@ -452,8 +575,19 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
   const graphic = graphics ? createGraphicModel(createStore, tasks, graphics, snapshot) : null
   const offGraphic = graphic ? store.subscribe(() => graphic.sync()) : undefined
   const offConfig = configApi?.subscribe((next) => {
-    if (!disposed) patch({ config: normalizeGitConfig(next) })
+    if (disposed) return
+    const normalized = normalizeGitConfig(next)
+    patch({
+      config: normalized,
+      ...(!normalized.developerMode && snapshot().tab === 'history' ? { tab: 'changes' as const } : {}),
+    })
   })
+
+  function stopConflictRender() {
+    conflictRenderSeq++
+    conflictRenderAbort?.abort()
+    conflictRenderAbort = null
+  }
 
   function touch() {
     if (disposed) return
@@ -465,7 +599,7 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
         break
       }
     }
-    patch({ running: actionBusy || channels.size > 0, canCancel })
+    patch({ running: actionBusy || pushPipelineBusy || channels.size > 0, canCancel })
   }
 
   function historyHeadKey(status: GitStatusResult | null | undefined): string {
@@ -505,6 +639,8 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
         return current.file
           ? `${current.target}|${current.file.oid}|${current.file.path}|${current.file.parentIndex}`
           : ''
+      case 'conflictSource':
+        return `${current.target}|${current.selectedConflictId ?? ''}`
       default:
         return current.target
     }
@@ -650,12 +786,24 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
     const previous = snapshot()
     const previousHead = historyHeadKey(previous.status.data)
     const nextHead = historyHeadKey(result)
+    const inConflict = result.in_merge === true
+      || result.in_rebase === true
+      || (result.conflict_files?.length ?? 0) > 0
     patch({ status: { phase: 'ready', data: result, error: '' } })
     // The implicit "current branch" history is a query over HEAD. When status
     // proves HEAD moved (branch switch, detached, unborn -> first commit), the
     // in-flight read was for a different identity and must be retired.
     if (previous.range === 'branch' && !previous.branchRef && previousHead !== nextHead) {
       invalidateCurrentBranchHistory()
+    }
+    if (inConflict) {
+      const live = snapshot()
+      if (!channels.has('conflicts') && (!live.conflicts.data || live.conflicts.phase === 'idle' || live.conflicts.phase === 'stale')) {
+        loadConflictItems()
+      }
+    } else if (previous.conflicts.data || previous.conflicts.phase !== 'idle'
+      || previous.selectedConflictId || Object.keys(previous.conflictChoices).length > 0) {
+      clearConflictState()
     }
     return true
   }
@@ -947,15 +1095,193 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
     })
   }
 
+  function clearConflictState(resetPipeline = false) {
+    dropChannel('conflicts', true)
+    dropChannel('conflictSource', true)
+    stopConflictRender()
+    patch({
+      conflicts: emptyResource<GitConflictItemsData>(),
+      selectedConflictId: null,
+      conflictSource: emptyResource<GitConflictSource>(),
+      conflictGraphic: emptyResource<GraphicRenderData>(),
+      conflictCanvas: initialCanvas,
+      conflictChoices: {},
+      ...(resetPipeline ? { pushPipeline: idlePushPipeline() } : {}),
+    })
+  }
+
+  function renderConflictGraphic(source: GitConflictSource, view?: Partial<GraphicView>) {
+    stopConflictRender()
+    if (source.kind !== 'symbol' && source.kind !== 'footprint') {
+      patch({ conflictGraphic: emptyResource<GraphicRenderData>() })
+      return
+    }
+    if (!graphics) {
+      patch({
+        conflictGraphic: {
+          phase: 'error',
+          data: null,
+          error: translate('图形预览服务不可用', 'Graphic preview service unavailable'),
+        },
+      })
+      return
+    }
+    const seq = conflictRenderSeq
+    const controller = new AbortController()
+    conflictRenderAbort = controller
+    const current = snapshot()
+    patch({
+      conflictGraphic: {
+        phase: 'loading',
+        data: current.conflictGraphic.data,
+        error: '',
+      },
+    })
+    const fpSrc = (content: string | null) => content === null ? null : { mode: 'content' as const, content }
+    const symSrc = (content: string | null) => content === null ? null : {
+      mode: 'content' as const,
+      content,
+      symbolName: source.name,
+    }
+    const req = source.kind === 'symbol'
+      ? graphics.diffSymbol({
+          before: symSrc(source.ours_content),
+          after: symSrc(source.theirs_content),
+          ...view,
+        }, controller.signal)
+      : graphics.diffFootprint({
+          before: fpSrc(source.ours_content),
+          after: fpSrc(source.theirs_content),
+        }, controller.signal)
+
+    void req.then((data) => {
+      if (disposed || seq !== conflictRenderSeq || snapshot().selectedConflictId !== source.item_id) return
+      if (conflictRenderAbort === controller) conflictRenderAbort = null
+      patch({ conflictGraphic: { phase: 'ready', data, error: '' } })
+    }).catch((error) => {
+      if (disposed || seq !== conflictRenderSeq || snapshot().selectedConflictId !== source.item_id) return
+      if (conflictRenderAbort === controller) conflictRenderAbort = null
+      if (controller.signal.aborted) {
+        patch({ conflictGraphic: { phase: 'cancelled', data: null, error: '' } })
+      } else {
+        patch({
+          conflictGraphic: {
+            phase: 'error',
+            data: null,
+            error: errorText(error) || translate('图形对比失败', 'Failed to render conflict diff'),
+          },
+        })
+      }
+    })
+  }
+
+  function loadConflictSource(itemId: string) {
+    const current = snapshot()
+    const item = current.conflicts.data?.items.find((entry) => entry.id === itemId)
+    if (!current.target || !item) return
+    stopConflictRender()
+    patch({
+      conflictSource: emptyResource<GitConflictSource>(),
+      conflictGraphic: emptyResource<GraphicRenderData>(),
+      conflictCanvas: initialCanvas,
+    })
+    startChannel('conflictSource', 'conflict_source', {
+      target_library: current.target,
+      id: item.id,
+      kind: item.kind,
+      path: item.path,
+      name: item.name,
+    }, {
+      query: `${current.target}|${item.id}`,
+      apply: (result) => {
+        if (!isConflictSourceResult(result)) {
+          markError('conflictSource', 'Invalid Git conflict source result')
+          return false
+        }
+        if (result.ok === false) {
+          markError('conflictSource', result.error || translate('读取冲突内容失败', 'Failed to load conflict content'))
+          return false
+        }
+        const source: GitConflictSource = {
+          item_id: result.item_id ?? item.id,
+          kind: result.kind ?? item.kind,
+          path: result.path ?? item.path,
+          name: result.name ?? item.name,
+          conflict_kind: result.conflict_kind ?? item.conflict_kind,
+          ours_content: result.ours_content ?? null,
+          theirs_content: result.theirs_content ?? null,
+          diff_text: typeof result.diff_text === 'string' ? result.diff_text : undefined,
+          binary: result.binary === true,
+          truncated: result.truncated === true,
+        }
+        patch({ conflictSource: { phase: 'ready', data: source, error: '' } })
+        renderConflictGraphic(source)
+        return true
+      },
+    })
+  }
+
+  function loadConflictItems() {
+    const current = snapshot()
+    if (!current.target || channels.has('conflicts')) return
+    startChannel('conflicts', 'conflict_items', { target_library: current.target }, {
+      query: current.target,
+      apply: (result) => {
+        if (!isConflictItemsResult(result)) {
+          markError('conflicts', 'Invalid Git conflict list result')
+          return false
+        }
+        if (result.ok === false) {
+          markError('conflicts', result.error || translate('读取冲突列表失败', 'Failed to read conflicts'))
+          return false
+        }
+        const items = result.items ?? []
+        const live = snapshot()
+        const nextChoices: Record<string, ConflictChoice> = {}
+        for (const item of items) {
+          const existing = live.conflictChoices[item.id] ?? item.chosen
+          if (existing === 'ours' || existing === 'theirs') nextChoices[item.id] = existing
+        }
+        const selectedStillPresent = live.selectedConflictId && items.some((entry) => entry.id === live.selectedConflictId)
+        const nextSelected = selectedStillPresent
+          ? live.selectedConflictId
+          : (items.find((entry) => !nextChoices[entry.id]) ?? items[0])?.id ?? null
+        const selectionChanged = nextSelected !== live.selectedConflictId
+        patch({
+          conflicts: {
+            phase: items.length ? 'ready' : 'empty',
+            error: '',
+            data: {
+              in_merge: result.in_merge === true,
+              in_rebase: result.in_rebase === true,
+              items,
+              auto_merged_files: Array.isArray(result.auto_merged_files) ? result.auto_merged_files : [],
+              auto_resolved_ready: Array.isArray(result.auto_resolved_ready) ? result.auto_resolved_ready : [],
+              has_derived_manifest: result.has_derived_manifest === true,
+              warnings: Array.isArray(result.warnings) ? result.warnings : [],
+            },
+          },
+          conflictChoices: nextChoices,
+          selectedConflictId: nextSelected,
+        })
+        if (nextSelected && (selectionChanged || live.conflictSource.data?.item_id !== nextSelected)) {
+          loadConflictSource(nextSelected)
+        }
+        return true
+      },
+    })
+  }
+
   // -- writes --------------------------------------------------------------
 
   const WRITE_ACTIONS_REFRESHING_REPO = new Set([
-    'commit', 'init', 'remote', 'branch', 'fetch', 'pull', 'push', 'merge', 'rebase',
+    'commit', 'init', 'remote', 'branch', 'fetch', 'pull', 'push', 'merge', 'rebase', 'resolve_conflict',
   ])
 
   function invalidateAfterWrite() {
     historyEpoch++
     for (const channel of [...channels.keys()]) dropChannel(channel, true)
+    stopConflictRender()
     detailCache.clear()
     const current = snapshot()
     patch({
@@ -963,6 +1289,9 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
       history: staleOrIdle(current.history),
       diff: staleOrIdle(current.diff),
       branches: staleOrIdle(current.branches),
+      conflicts: staleOrIdle(current.conflicts),
+      conflictSource: emptyResource<GitConflictSource>(),
+      conflictGraphic: emptyResource<GraphicRenderData>(),
       detail: emptyResource<GitCommitDetail>(),
       fileDiff: emptyResource<GitCommitFileView>(),
       file: null,
@@ -970,6 +1299,12 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
       parentIndex: 0,
     })
     graphic?.invalidate()
+  }
+
+  async function syncHostAfterRepoUpdate() {
+    if (disposed) return
+    try { await commandsApi?.importComponentLibrary?.() } catch { /* host import best effort */ }
+    try { await commandsApi?.run('refreshAll') } catch { /* host refresh best effort */ }
   }
 
   async function refreshLibraryCatalog() {
@@ -994,7 +1329,7 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
     actionHandle = null
     actionBusy = false
     submittedMessage = null
-    patch({ busy: false })
+    patch({ busy: actionBusy || pushPipelineBusy })
     touch()
 
     const payload = isRecord(task.result) ? task.result : null
@@ -1024,7 +1359,7 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
 
   type WriteActionName =
     | 'commit' | 'init' | 'clone' | 'remote' | 'branch'
-    | 'fetch' | 'pull' | 'push' | 'merge' | 'rebase' | 'pull_request'
+    | 'fetch' | 'pull' | 'push' | 'merge' | 'rebase' | 'pull_request' | 'resolve_conflict'
 
   function runAction(
     action: WriteActionName,
@@ -1042,7 +1377,12 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
     const targetAtStart = current.target
     patch({
       busy: true,
-      task: { id: '', action, state: 'queued', cancelable: action === 'clone' || action === 'fetch' },
+      task: {
+        id: '',
+        action,
+        state: 'queued',
+        cancelable: action === 'clone' || action === 'fetch' || action === 'pull' || action === 'push',
+      },
     })
     touch()
     const taskArgs = requireTarget
@@ -1092,7 +1432,7 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
         const failedTask: TaskSnapshot = {
           id: '', action, state: 'failed', cancelable: false, error: errorText(error),
         }
-        patch({ busy: false, task: failedTask })
+        patch({ busy: pushPipelineBusy, task: failedTask })
         touch()
         resolve(failedTask)
       })
@@ -1180,6 +1520,439 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
     return task
   }
 
+  function waitForStatus(forceRefresh = false): Promise<GitStatusResult | null> {
+    const current = snapshot()
+    if (!current.target || disposed) return Promise.resolve(null)
+    if (forceRefresh && channels.has('status')) dropChannel('status', true)
+    if (!forceRefresh && !channels.has('status') && current.status.phase === 'ready' && current.status.data) {
+      return Promise.resolve(current.status.data)
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const settle = () => {
+        if (settled) return
+        settled = true
+        off()
+        const live = snapshot()
+        resolve(live.status.phase === 'ready' ? live.status.data : null)
+      }
+      const off = store.subscribe(() => {
+        if (disposed || !channels.has('status')) settle()
+      })
+      if (!channels.has('status')) loadStatus(settle)
+      if (!channels.has('status')) settle()
+    })
+  }
+
+  function taskPayloadCode(task: TaskSnapshot | null): string {
+    if (!task || !isRecord(task.result)) return ''
+    return typeof task.result.code === 'string' ? task.result.code : ''
+  }
+
+  function stopPipelineFromTask(task: TaskSnapshot | null, fallbackText: string, mergedFromRemote = false) {
+    if (task?.uncertain) {
+      patch({
+        pushPipeline: {
+          active: false,
+          step: 'uncertain',
+          text: translate('操作结果待确认，请先检查仓库状态', 'Outcome uncertain; verify repository status'),
+          waitingForConflict: false,
+          mergedFromRemote,
+        },
+      })
+      return
+    }
+    patch({
+      pushPipeline: {
+        active: false,
+        step: 'error',
+        text: task?.error || fallbackText,
+        waitingForConflict: false,
+        mergedFromRemote,
+      },
+    })
+  }
+
+  function selectConflictItem(itemId: string) {
+    if (disposed) return
+    const current = snapshot()
+    if (current.selectedConflictId === itemId && current.conflictSource.data?.item_id === itemId) return
+    patch({ selectedConflictId: itemId })
+    loadConflictSource(itemId)
+  }
+
+  function chooseConflictVersion(itemId: string, choice: ConflictChoice) {
+    if (disposed) return
+    const current = snapshot()
+    patch({ conflictChoices: { ...current.conflictChoices, [itemId]: choice } })
+  }
+
+  function chooseAllConflictVersions(choice: ConflictChoice) {
+    if (disposed) return
+    const items = snapshot().conflicts.data?.items ?? []
+    const nextChoices: Record<string, ConflictChoice> = {}
+    for (const item of items) nextChoices[item.id] = choice
+    patch({ conflictChoices: nextChoices })
+  }
+
+  function setConflictCanvas(canvas: CanvasState) {
+    if (!disposed) patch({ conflictCanvas: canvas })
+  }
+
+  function changeConflictGraphicView(view: Partial<GraphicView>) {
+    if (disposed) return
+    const src = snapshot().conflictSource.data
+    if (src) renderConflictGraphic(src, view)
+  }
+
+  function retryConflictSource() {
+    if (disposed) return
+    const current = snapshot()
+    if (current.selectedConflictId) loadConflictSource(current.selectedConflictId)
+    else loadConflictItems()
+  }
+
+  async function abortConflictOperation() {
+    const current = snapshot()
+    const inRebase = current.conflicts.data?.in_rebase === true || current.status.data?.in_rebase === true
+    const task = inRebase
+      ? await runAction('rebase', { op: 'abort' })
+      : await runAction('merge', { op: 'abort' })
+    if (!disposed) {
+      if (task?.uncertain) {
+        patch({
+          pushPipeline: {
+            active: false,
+            step: 'uncertain',
+            text: translate('取消操作结果待确认，请先检查仓库状态', 'Abort outcome uncertain; check repository status'),
+            waitingForConflict: false,
+            mergedFromRemote: false,
+          },
+        })
+      } else if (task?.state === 'succeeded') {
+        clearConflictState(true)
+      }
+    }
+    return task
+  }
+
+  async function applyConflictResolutions(options?: { continuePush?: boolean }) {
+    const current = snapshot()
+    if (disposed || actionBusy || pushPipelineBusy || !current.target) return null
+    const items = current.conflicts.data?.items ?? []
+    for (const item of items) {
+      const c = current.conflictChoices[item.id]
+      if (c !== 'ours' && c !== 'theirs') return null
+    }
+    const resolutions = items.map((item) => ({ id: item.id, choice: current.conflictChoices[item.id] }))
+    const wasRebase = current.conflicts.data?.in_rebase === true || current.status.data?.in_rebase === true
+    const wasMerge = current.conflicts.data?.in_merge === true || current.status.data?.in_merge === true
+    const shouldPush = options?.continuePush ?? (!current.config.developerMode || current.pushPipeline.waitingForConflict)
+
+    pushPipelineBusy = true
+    const willResumePush = (shouldPush && !current.config.developerMode) || current.pushPipeline.waitingForConflict
+    patch({
+      busy: true,
+      ...(willResumePush ? {
+        pushPipeline: {
+          active: true,
+          step: 'syncing',
+          text: translate('正在完成同步…', 'Finishing sync…'),
+          waitingForConflict: true,
+          mergedFromRemote: true,
+        },
+      } : {}),
+    })
+    touch()
+    try {
+      const resTask = await runAction('resolve_conflict', { resolutions })
+      if (!resTask || resTask.state !== 'succeeded' || disposed) {
+        if (resTask?.uncertain) stopPipelineFromTask(resTask, translate('解决冲突结果待确认', 'Conflict resolution outcome uncertain'), true)
+        return resTask
+      }
+      const resolvedPayload = isRecord(resTask.result) ? resTask.result : null
+      if (resolvedPayload?.all_resolved === false) return resTask
+
+      let contTask: TaskSnapshot | null = null
+      if (wasRebase) {
+        contTask = await runAction('rebase', { op: 'continue' })
+      } else if (wasMerge) {
+        contTask = await runAction('merge', { op: 'continue' })
+      }
+      if (disposed) return contTask ?? resTask
+
+      if (contTask && taskPayloadCode(contTask) === 'conflict') {
+        loadConflictItems()
+        return contTask
+      }
+      if (contTask && contTask.state !== 'succeeded') {
+        stopPipelineFromTask(contTask, translate('继续同步失败', 'Failed to continue sync'), true)
+        return contTask
+      }
+
+      if (willResumePush) {
+        return await runOneClickPushInternal({ resumeAfterConflict: true })
+      }
+      await syncHostAfterRepoUpdate()
+      if (disposed) return contTask ?? resTask
+      clearConflictState(true)
+      return contTask ?? resTask
+    } finally {
+      pushPipelineBusy = false
+      if (!disposed) {
+        patch({ busy: actionBusy })
+        touch()
+      }
+    }
+  }
+
+  async function runOneClickPush(options: { resumeAfterConflict?: boolean } = {}): Promise<TaskSnapshot | null> {
+    const startSnap = snapshot()
+    if (disposed || actionBusy || pushPipelineBusy || !startSnap.target) return null
+    pushPipelineBusy = true
+    patch({ busy: true })
+    touch()
+    try {
+      return await runOneClickPushInternal(options)
+    } finally {
+      pushPipelineBusy = false
+      if (!disposed) {
+        patch({ busy: actionBusy })
+        touch()
+      }
+    }
+  }
+
+  async function runOneClickPushInternal(options: { resumeAfterConflict?: boolean } = {}): Promise<TaskSnapshot | null> {
+    const startSnap = snapshot()
+    if (disposed || actionBusy || !startSnap.target) return null
+    let mergedFromRemote = options.resumeAfterConflict === true
+      ? (startSnap.pushPipeline.mergedFromRemote || true)
+      : false
+
+    if (!options.resumeAfterConflict) {
+      const status0 = await waitForStatus(true)
+      if (disposed) return null
+      if (!status0) {
+        patch({
+          pushPipeline: {
+            active: false,
+            step: 'error',
+            text: translate('无法读取当前工作区状态', 'Failed to read workspace status'),
+            waitingForConflict: false,
+            mergedFromRemote: false,
+          },
+        })
+        return null
+      }
+      if (status0.in_merge || status0.in_rebase || (status0.conflict_files?.length ?? 0) > 0) {
+        patch({
+          pushPipeline: {
+            active: false,
+            step: 'conflict',
+            text: translate('存在尚未解决的冲突，请先完成选择', 'Resolve pending conflicts before pushing'),
+            waitingForConflict: true,
+            mergedFromRemote: true,
+          },
+        })
+        loadConflictItems()
+        return null
+      }
+
+      const dirty = (status0.files?.length ?? 0) > 0 || status0.unborn === true
+      if (dirty) {
+        patch({
+          pushPipeline: {
+            active: true,
+            step: 'committing',
+            text: translate('正在保存本地更改…', 'Saving local changes…'),
+            waitingForConflict: false,
+            mergedFromRemote: false,
+          },
+        })
+        const commitMsg = snapshot().message.trim() || translate('同步元件库变更', 'Sync library changes')
+        const commitTask = await runAction('commit', { message: commitMsg })
+        if (disposed) return commitTask
+        if (!commitTask || commitTask.state !== 'succeeded') {
+          stopPipelineFromTask(commitTask, translate('保存本地更改失败', 'Failed to save local changes'), false)
+          return commitTask
+        }
+        patch({ message: '' })
+      }
+
+      const status1 = await waitForStatus(false)
+      if (disposed) return null
+      if (!status1?.remotes?.length) {
+        patch({
+          pushPipeline: {
+            active: false,
+            step: 'done',
+            text: translate('已保存到本地，绑定远程仓库后可推送', 'Saved locally; bind a remote repository to push'),
+            waitingForConflict: false,
+            mergedFromRemote: false,
+          },
+        })
+        return snapshot().task
+      }
+
+      patch({
+        pushPipeline: {
+          active: true,
+          step: 'fetching',
+          text: translate('正在检查更新…', 'Checking updates…'),
+          waitingForConflict: false,
+          mergedFromRemote: false,
+        },
+      })
+      const fetchTask = await runAction('fetch', { remote: '' })
+      if (disposed) return fetchTask
+      if (!fetchTask || fetchTask.state !== 'succeeded') {
+        stopPipelineFromTask(fetchTask, translate('检查更新失败', 'Failed to check for updates'), false)
+        return fetchTask
+      }
+
+      const status2 = await waitForStatus(false)
+      if (disposed) return fetchTask
+      const fetchPayload = isRecord(fetchTask.result) ? fetchTask.result : null
+      const behindCount = Number(status2?.behind ?? fetchPayload?.behind ?? 0)
+      if (behindCount > 0) {
+        mergedFromRemote = true
+        patch({
+          pushPipeline: {
+            active: true,
+            step: 'syncing',
+            text: translate('正在同步…', 'Syncing…'),
+            waitingForConflict: false,
+            mergedFromRemote: true,
+          },
+        })
+        const mergeTask = await runAction('merge', { op: 'start' })
+        if (disposed) return mergeTask
+        if (taskPayloadCode(mergeTask) === 'conflict') {
+          patch({
+            pushPipeline: {
+              active: false,
+              step: 'conflict',
+              text: translate('存在冲突，请选择保留的版本', 'Conflicts detected; choose which versions to keep'),
+              waitingForConflict: true,
+              mergedFromRemote: true,
+            },
+          })
+          loadConflictItems()
+          return mergeTask
+        }
+        if (!mergeTask || mergeTask.state !== 'succeeded') {
+          stopPipelineFromTask(mergeTask, translate('同步失败', 'Sync failed'), true)
+          return mergeTask
+        }
+      }
+    }
+
+    patch({
+      pushPipeline: {
+        active: true,
+        step: 'pushing',
+        text: translate('正在推送…', 'Pushing…'),
+        waitingForConflict: false,
+        mergedFromRemote,
+      },
+    })
+    let pushTask = await runAction('push', {})
+    if (disposed) return pushTask
+
+    if (taskPayloadCode(pushTask) === 'rejected_non_ff') {
+      mergedFromRemote = true
+      patch({
+        pushPipeline: {
+          active: true,
+          step: 'syncing',
+          text: translate('正在同步…', 'Syncing…'),
+          waitingForConflict: false,
+          mergedFromRemote: true,
+        },
+      })
+      const retryFetch = await runAction('fetch', { remote: '' })
+      if (disposed) return retryFetch
+      if (!retryFetch || retryFetch.state !== 'succeeded') {
+        stopPipelineFromTask(retryFetch, translate('同步前检查更新失败', 'Failed to check updates'), true)
+        return retryFetch
+      }
+      const retryMerge = await runAction('merge', { op: 'start' })
+      if (disposed) return retryMerge
+      if (taskPayloadCode(retryMerge) === 'conflict') {
+        patch({
+          pushPipeline: {
+            active: false,
+            step: 'conflict',
+            text: translate('存在冲突，请选择保留的版本', 'Conflicts detected; choose which versions to keep'),
+            waitingForConflict: true,
+            mergedFromRemote: true,
+          },
+        })
+        loadConflictItems()
+        return retryMerge
+      }
+      if (!retryMerge || retryMerge.state !== 'succeeded') {
+        stopPipelineFromTask(retryMerge, translate('同步失败', 'Sync failed'), true)
+        return retryMerge
+      }
+      patch({
+        pushPipeline: {
+          active: true,
+          step: 'pushing',
+          text: translate('正在推送…', 'Pushing…'),
+          waitingForConflict: false,
+          mergedFromRemote: true,
+        },
+      })
+      pushTask = await runAction('push', {})
+      if (disposed) return pushTask
+    }
+
+    if (!pushTask || pushTask.state !== 'succeeded') {
+      stopPipelineFromTask(pushTask, translate('推送失败', 'Push failed'), mergedFromRemote)
+      return pushTask
+    }
+
+    if (mergedFromRemote) {
+      patch({
+        pushPipeline: {
+          active: true,
+          step: 'refreshing',
+          text: translate('正在刷新元件库…', 'Refreshing library…'),
+          waitingForConflict: false,
+          mergedFromRemote: true,
+        },
+      })
+      await syncHostAfterRepoUpdate()
+      if (disposed) return pushTask
+    }
+
+    patch({
+      pushPipeline: {
+        active: false,
+        step: 'done',
+        text: translate('推送完成', 'Pushed'),
+        waitingForConflict: false,
+        mergedFromRemote,
+      },
+    })
+    return pushTask
+  }
+
+  async function bindRemote(url: string, name?: string) {
+    const cleanUrl = url.trim()
+    if (!cleanUrl) return null
+    const current = snapshot()
+    const remoteName = (name ?? '').trim() || current.config.defaultRemote || 'origin'
+    const exists = current.status.data?.remotes?.some((item) => item.name === remoteName) === true
+    return await runAction('remote', {
+      op: exists ? 'set_url' : 'add',
+      name: remoteName,
+      url: cleanUrl,
+    })
+  }
+
   // -- public surface ------------------------------------------------------
 
   function setTarget(target: string) {
@@ -1187,6 +1960,7 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
     generation++
     historyEpoch++
     for (const channel of [...channels.keys()]) dropChannel(channel, true)
+    stopConflictRender()
     detailCache.clear()
     graphic?.resetRepository()
     patch({
@@ -1199,6 +1973,13 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
       detail: emptyResource<GitCommitDetail>(),
       fileDiff: emptyResource<GitCommitFileView>(),
       branches: emptyResource<GitBranchesData>(),
+      conflicts: emptyResource<GitConflictItemsData>(),
+      selectedConflictId: null,
+      conflictSource: emptyResource<GitConflictSource>(),
+      conflictGraphic: emptyResource<GraphicRenderData>(),
+      conflictCanvas: initialCanvas,
+      conflictChoices: {},
+      pushPipeline: idlePushPipeline(),
       file: null,
       selectedOid: null, range: 'all', branchRef: '', find: '', scrollTop: 0, parentIndex: 0,
     })
@@ -1412,6 +2193,7 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
     offConfig?.()
     offGraphic?.()
     graphic?.dispose()
+    stopConflictRender()
     for (const request of channels.values()) {
       request.off?.()
       request.off = null
@@ -1442,6 +2224,7 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
     runClone,
     pickCloneFolder: async () => (commandsApi?.pickFolder ? commandsApi.pickFolder() : null),
     openExternalUrl: async (url: string) => { if (commandsApi?.openUrl) await commandsApi.openUrl(url) },
+    bindRemote,
     runRemote: (options: { op: 'list' | 'add' | 'set_url' | 'remove'; name?: string; url?: string }) =>
       runAction('remote', {
         op: options.op,
@@ -1454,7 +2237,7 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
         ...(options.name ? { name: options.name } : {}),
         ...(options.startPoint ? { start_point: options.startPoint } : {}),
         ...(options.checkout !== undefined ? { checkout: options.checkout } : {}),
-      }),
+      }, { onCompleted: () => { loadBranches() } }),
     loadBranches,
     runFetch: (options?: { remote?: string; prune?: boolean }) =>
       runAction('fetch', {
@@ -1466,7 +2249,7 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
         strategy: options?.strategy ?? 'merge',
         ...(options?.remote ? { remote: options.remote } : {}),
         ...(options?.branch ? { branch: options.branch } : {}),
-      }),
+      }, { onCompleted: (task) => { if (task.state === 'succeeded') void syncHostAfterRepoUpdate() } }),
     runPush: (options?: { remote?: string; branch?: string; setUpstream?: boolean }) =>
       runAction('push', {
         ...(options?.remote ? { remote: options.remote } : {}),
@@ -1478,13 +2261,31 @@ export function createGitModel({ createStore, librariesApi, tasks, graphics, con
         op: options.op ?? 'start',
         ...(options.ref ? { ref: options.ref } : {}),
         ...(options.message ? { message: options.message } : {}),
+      }, {
+        onCompleted: (task) => {
+          if (task.state === 'succeeded' && (options.op ?? 'start') !== 'abort') void syncHostAfterRepoUpdate()
+        },
       }),
     runRebase: (options: { op?: 'start' | 'continue' | 'abort' | 'skip'; onto?: string }) =>
       runAction('rebase', {
         op: options.op ?? 'start',
         ...(options.onto ? { onto: options.onto } : {}),
+      }, {
+        onCompleted: (task) => {
+          if (task.state === 'succeeded' && (options.op ?? 'start') !== 'abort') void syncHostAfterRepoUpdate()
+        },
       }),
     runPullRequest,
+    runOneClickPush,
+    loadConflictItems,
+    selectConflictItem,
+    chooseConflictVersion,
+    chooseAllConflictVersions,
+    setConflictCanvas,
+    changeConflictGraphicView,
+    retryConflictSource,
+    applyConflictResolutions,
+    abortConflictOperation,
     selectedLibrary: () => {
       const current = snapshot()
       return current.libraries.find((lib) => componentBase(lib) === current.target) ?? null

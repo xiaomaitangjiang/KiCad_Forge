@@ -1,9 +1,12 @@
-"""Remote, branch, clone, merge, rebase, and Pull Request operations for git_version."""
+"""Remote, branch, clone, merge, rebase, conflict resolution, and Pull Request operations for git_version."""
+import difflib
 import json
+import ntpath
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import urllib.parse
 
 LOCAL_TIMEOUT = 30
@@ -107,8 +110,8 @@ def repo_operation_state(git_executable, root):
     return in_merge, in_rebase, conflicts, (not ok_head)
 
 
-def list_conflict_files(git_executable, root):
-    """Return sorted list of unmerged paths from git ls-files -u -z."""
+def list_unmerged_stages(git_executable, root):
+    """Return {path: {stage_int: oid}} from git ls-files -u -z."""
     try:
         proc = subprocess.run(
             [git_executable, "-c", "core.quotepath=false", "ls-files", "-u", "-z"],
@@ -118,18 +121,176 @@ def list_conflict_files(git_executable, root):
             env=git_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
-        return []
+        return {}
     if proc.returncode != 0 or not proc.stdout:
-        return []
-    paths = set()
+        return {}
+    stages = {}
     for entry in proc.stdout.split(b"\x00"):
         if not entry or b"\t" not in entry:
             continue
-        _, rel = entry.split(b"\t", 1)
+        meta, rel = entry.split(b"\t", 1)
+        parts = meta.decode("ascii", "replace").split()
+        if len(parts) < 3:
+            continue
+        oid = parts[1]
+        try:
+            stage = int(parts[2])
+        except ValueError:
+            continue
         path = rel.decode("utf-8", "replace")
-        if path:
-            paths.add(path)
-    return sorted(paths)
+        if path and stage in (1, 2, 3):
+            stages.setdefault(path, {})[stage] = oid
+    return dict(sorted(stages.items()))
+
+
+def list_conflict_files(git_executable, root):
+    """Return sorted list of unmerged paths from git ls-files -u -z."""
+    return list(list_unmerged_stages(git_executable, root).keys())
+
+
+def read_blob_bytes(git_executable, root, oid, limit=16 * 1024 * 1024):
+    """Read raw object bytes from Git object store up to *limit* bytes."""
+    if not oid:
+        return None, False
+    try:
+        proc = subprocess.Popen(
+            [git_executable, "cat-file", "blob", oid],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=git_env(),
+        )
+    except OSError:
+        return None, False
+    try:
+        data = proc.stdout.read(limit + 1)
+        truncated = len(data) > limit
+        if truncated:
+            data = data[:limit]
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        proc.wait(timeout=LOCAL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return None, False
+    finally:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    if proc.returncode != 0 and not truncated:
+        return None, False
+    return data, truncated
+
+
+def _choices_state_path(git_executable, root):
+    return os.path.join(git_dir_path(git_executable, root), "kforge_conflict_choices.json")
+
+
+def _load_pending_choices(git_executable, root):
+    path = _choices_state_path(git_executable, root)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_pending_choices(git_executable, root, data):
+    path = _choices_state_path(git_executable, root)
+    if not data:
+        clear_pending_choices(git_executable, root)
+        return
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def clear_pending_choices(git_executable, root):
+    path = _choices_state_path(git_executable, root)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _validate_repo_rel_path(root, rel_path):
+    if (not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path
+            or "\\" in rel_path or ntpath.splitdrive(rel_path)[0]
+            or any(part in ("", ".", "..") for part in rel_path.split("/"))):
+        return False, "无效的仓库相对路径"
+    real_root = os.path.realpath(root)
+    joined = os.path.realpath(os.path.join(real_root, *rel_path.split("/")))
+    try:
+        common = os.path.commonpath([real_root, joined])
+    except ValueError:
+        common = ""
+    if os.path.normcase(common) != os.path.normcase(real_root):
+        return False, "文件路径超出仓库范围"
+    return True, os.path.join(root, *rel_path.split("/"))
+
+
+def _write_file_atomic(target_path, data_bytes):
+    parent = os.path.dirname(target_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".kforge_merge_", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data_bytes)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _decode_symbol_bytes(data):
+    if data is None:
+        return None
+    return data.decode("utf-8-sig")
+
+
+def _conflict_kind_from_stages(stages):
+    has_base = 1 in stages
+    has_ours = 2 in stages
+    has_theirs = 3 in stages
+    if has_ours != has_theirs:
+        return "modify_delete"
+    if not has_base and has_ours and has_theirs:
+        return "both_added"
+    return "both_modified"
+
+
+def _conflict_item_id(kind, path, name):
+    return json.dumps([kind, path, name], ensure_ascii=False, separators=(",", ":"))
+
+
+def _library_label(kind, path):
+    filename = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    if kind == "symbol":
+        return filename
+    if kind == "footprint":
+        folder = path.rsplit("/", 1)[0] if "/" in path else ""
+        parent = folder.rsplit("/", 1)[-1] if folder else ""
+        return parent[:-7] if parent.lower().endswith(".pretty") else parent
+    return ""
 
 
 def list_remotes(git_executable, root):
@@ -326,20 +487,59 @@ def do_branch(git_executable, root, op="list", name="", start_point="", checkout
     return {"ok": False, "code": "invalid_op", "error": f"不支持的分支操作：{op}"}
 
 
-def _try_auto_resolve_manifest_only(git_executable, root, lib_path, manifest_path, write_manifest_fn, mode):
-    """If .kforge/manifest.json is the sole conflicted file, regenerate and continue."""
-    conflicts = list_conflict_files(git_executable, root)
+def _try_auto_resolve_safe_conflicts(
+    git_executable,
+    root,
+    lib_path,
+    manifest_path,
+    write_manifest_fn,
+    mode,
+    merge_symbol_lib_fn=None,
+):
+    """Auto-resolve zero-conflict .kicad_sym files via AST merge and derived .kforge/manifest.json."""
+    stages_map = list_unmerged_stages(git_executable, root)
     norm_manifest = manifest_path.replace(os.sep, "/")
-    if conflicts != [norm_manifest]:
+
+    if merge_symbol_lib_fn:
+        for rel_path, stages in list(stages_map.items()):
+            if not rel_path.lower().endswith(".kicad_sym"):
+                continue
+            ok_p, abs_path = _validate_repo_rel_path(root, rel_path)
+            if not ok_p:
+                continue
+            try:
+                base_b, base_trunc = read_blob_bytes(git_executable, root, stages.get(1, ""))
+                ours_b, ours_trunc = read_blob_bytes(git_executable, root, stages.get(2, ""))
+                theirs_b, theirs_trunc = read_blob_bytes(git_executable, root, stages.get(3, ""))
+                if base_trunc or ours_trunc or theirs_trunc:
+                    continue
+                res = merge_symbol_lib_fn(
+                    _decode_symbol_bytes(base_b),
+                    _decode_symbol_bytes(ours_b),
+                    _decode_symbol_bytes(theirs_b),
+                    None,
+                )
+            except Exception:
+                continue
+            if isinstance(res, dict) and res.get("ok") and not res.get("conflicts") and res.get("merged_content") is not None:
+                try:
+                    _write_file_atomic(abs_path, res["merged_content"].encode("utf-8"))
+                    run_git(git_executable, ["add", "--", rel_path], cwd=root)
+                except OSError:
+                    pass
+
+    conflicts = list_conflict_files(git_executable, root)
+    if any(c != norm_manifest for c in conflicts):
         return False, conflicts
     if write_manifest_fn:
         ok_m, _ = write_manifest_fn(root, lib_path)
-        if not ok_m:
-            # Fallback: accept ours for manifest if host API is unreachable in tests
+        if not ok_m and norm_manifest in conflicts:
             run_git(git_executable, ["checkout", "--ours", "--", norm_manifest], cwd=root)
-    else:
+        if os.path.isfile(os.path.join(root, manifest_path)):
+            run_git(git_executable, ["add", "--", norm_manifest], cwd=root)
+    elif norm_manifest in conflicts:
         run_git(git_executable, ["checkout", "--ours", "--", norm_manifest], cwd=root)
-    run_git(git_executable, ["add", "--", norm_manifest], cwd=root)
+        run_git(git_executable, ["add", "--", norm_manifest], cwd=root)
     if mode == "rebase":
         ok, _, _, _ = run_git(
             git_executable, ["-c", "core.editor=true", "rebase", "--continue"],
@@ -350,7 +550,10 @@ def _try_auto_resolve_manifest_only(git_executable, root, lib_path, manifest_pat
             git_executable, ["commit", "--no-edit"],
             cwd=root, env_extra={"GIT_EDITOR": "true"},
         )
-    return ok, list_conflict_files(git_executable, root)
+    remaining = list_conflict_files(git_executable, root)
+    if ok and not remaining:
+        clear_pending_choices(git_executable, root)
+    return ok, remaining
 
 
 def do_fetch(git_executable, root, remote="", prune=False):
@@ -381,7 +584,7 @@ def do_fetch(git_executable, root, remote="", prune=False):
 
 
 def do_pull(git_executable, root, lib_path="", strategy="merge", remote="", branch="",
-            manifest_path=".kforge/manifest.json", write_manifest_fn=None):
+            manifest_path=".kforge/manifest.json", write_manifest_fn=None, merge_symbol_lib_fn=None):
     if not root:
         return {"ok": False, "code": "not_initialized", "error": "当前目录尚未初始化 Git 仓库"}
     strategy = (strategy or "merge").strip().lower()
@@ -414,8 +617,9 @@ def do_pull(git_executable, root, lib_path="", strategy="merge", remote="", bran
 
     in_merge, in_rebase, conflicts, _ = repo_operation_state(git_executable, root)
     if conflicts:
-        resolved, remaining = _try_auto_resolve_manifest_only(
-            git_executable, root, lib_path, manifest_path, write_manifest_fn, strategy
+        resolved, remaining = _try_auto_resolve_safe_conflicts(
+            git_executable, root, lib_path, manifest_path, write_manifest_fn, strategy,
+            merge_symbol_lib_fn=merge_symbol_lib_fn,
         )
         if resolved and not remaining:
             up, ahead, behind = upstream_status(git_executable, root)
@@ -498,7 +702,7 @@ def do_push(git_executable, root, remote="", branch="", set_upstream=False):
 
 
 def do_merge(git_executable, root, lib_path="", op="start", ref="", message="",
-             manifest_path=".kforge/manifest.json", write_manifest_fn=None):
+             manifest_path=".kforge/manifest.json", write_manifest_fn=None, merge_symbol_lib_fn=None):
     if not root:
         return {"ok": False, "code": "not_initialized", "error": "当前目录尚未初始化 Git 仓库"}
     op = (op or "start").strip().lower()
@@ -507,6 +711,7 @@ def do_merge(git_executable, root, lib_path="", op="start", ref="", message="",
         ok, out, err, code = run_git(git_executable, ["merge", "--abort"], cwd=root)
         if not ok:
             return {"ok": False, "code": code or "merge_abort_failed", "error": err}
+        clear_pending_choices(git_executable, root)
         return {"ok": True, "aborted": True, "output": out or "已放弃合并"}
 
     if op == "continue":
@@ -554,8 +759,9 @@ def do_merge(git_executable, root, lib_path="", op="start", ref="", message="",
 
         in_merge, in_rebase, conflicts, _ = repo_operation_state(git_executable, root)
         if conflicts:
-            resolved, remaining = _try_auto_resolve_manifest_only(
-                git_executable, root, lib_path, manifest_path, write_manifest_fn, "merge"
+            resolved, remaining = _try_auto_resolve_safe_conflicts(
+                git_executable, root, lib_path, manifest_path, write_manifest_fn, "merge",
+                merge_symbol_lib_fn=merge_symbol_lib_fn,
             )
             if resolved and not remaining:
                 return {"ok": True, "merged": True, "output": "已自动完成合并"}
@@ -574,7 +780,7 @@ def do_merge(git_executable, root, lib_path="", op="start", ref="", message="",
 
 
 def do_rebase(git_executable, root, lib_path="", op="start", onto="",
-              manifest_path=".kforge/manifest.json", write_manifest_fn=None):
+              manifest_path=".kforge/manifest.json", write_manifest_fn=None, merge_symbol_lib_fn=None):
     if not root:
         return {"ok": False, "code": "not_initialized", "error": "当前目录尚未初始化 Git 仓库"}
     op = (op or "start").strip().lower()
@@ -583,6 +789,7 @@ def do_rebase(git_executable, root, lib_path="", op="start", onto="",
         ok, out, err, code = run_git(git_executable, ["rebase", "--abort"], cwd=root)
         if not ok:
             return {"ok": False, "code": code or "rebase_abort_failed", "error": err}
+        clear_pending_choices(git_executable, root)
         return {"ok": True, "aborted": True, "output": out or "已放弃变基"}
 
     if op == "skip":
@@ -642,8 +849,9 @@ def do_rebase(git_executable, root, lib_path="", op="start", onto="",
             return {"ok": True, "rebased": True, "output": out or err or "变基完成"}
         in_merge, in_rebase, conflicts, _ = repo_operation_state(git_executable, root)
         if conflicts:
-            resolved, remaining = _try_auto_resolve_manifest_only(
-                git_executable, root, lib_path, manifest_path, write_manifest_fn, "rebase"
+            resolved, remaining = _try_auto_resolve_safe_conflicts(
+                git_executable, root, lib_path, manifest_path, write_manifest_fn, "rebase",
+                merge_symbol_lib_fn=merge_symbol_lib_fn,
             )
             if resolved and not remaining:
                 return {"ok": True, "rebased": True, "output": "已自动完成变基"}
@@ -856,3 +1064,434 @@ def do_pull_request(git_executable, root, op="inspect", remote="", base="", head
         }
 
     return {"ok": False, "code": "invalid_op", "error": f"不支持的 PR 操作：{op}"}
+
+
+def _read_symbol_stages(git_executable, root, stages):
+    base_b, b_trunc = read_blob_bytes(git_executable, root, stages.get(1, ""))
+    ours_b, o_trunc = read_blob_bytes(git_executable, root, stages.get(2, ""))
+    theirs_b, t_trunc = read_blob_bytes(git_executable, root, stages.get(3, ""))
+    if b_trunc or o_trunc or t_trunc:
+        return None, None, None, "payload_too_large"
+    try:
+        return (
+            _decode_symbol_bytes(base_b),
+            _decode_symbol_bytes(ours_b),
+            _decode_symbol_bytes(theirs_b),
+            "",
+        )
+    except UnicodeError:
+        return None, None, None, "unicode_error"
+
+
+def _is_fallback_merge_error(error):
+    code = getattr(error, "code", "")
+    return isinstance(error, (UnicodeError, ValueError)) or code in (
+        "parse_error",
+        "unsupported_format",
+        "payload_too_large",
+        "invalid_request",
+    )
+
+
+def do_conflict_items(
+    git_executable,
+    root,
+    manifest_path=".kforge/manifest.json",
+    merge_symbol_lib_fn=None,
+):
+    if not root:
+        return {"ok": False, "code": "not_initialized", "error": "当前目录尚未初始化 Git 仓库"}
+
+    in_merge, in_rebase, _, _ = repo_operation_state(git_executable, root)
+    stages_map = list_unmerged_stages(git_executable, root)
+    pending = _load_pending_choices(git_executable, root)
+    norm_manifest = manifest_path.replace(os.sep, "/")
+
+    items = []
+    auto_merged_files = []
+    auto_resolved_ready = []
+    warnings = []
+    has_derived_manifest = False
+
+    for rel_path, stages in stages_map.items():
+        if rel_path == norm_manifest:
+            has_derived_manifest = True
+            continue
+        ok_p, _ = _validate_repo_rel_path(root, rel_path)
+        if not ok_p:
+            warnings.append({"path": rel_path, "error": "路径超出仓库安全范围"})
+            continue
+
+        lower_path = rel_path.lower()
+        if lower_path.endswith(".kicad_sym") and merge_symbol_lib_fn is not None:
+            base_s, ours_s, theirs_s, read_err = _read_symbol_stages(git_executable, root, stages)
+            if read_err:
+                warnings.append({"path": rel_path, "code": read_err, "error": "符号库读取超限或编码无效，已按文本冲突处理"})
+            else:
+                try:
+                    merge_res = merge_symbol_lib_fn(base_s, ours_s, theirs_s, None)
+                    auto_cnt = int(merge_res.get("auto_merged_count") or 0)
+                    sym_conflicts = merge_res.get("conflicts") or []
+                    if auto_cnt > 0 or not sym_conflicts:
+                        auto_merged_files.append({"path": rel_path, "auto_merged_count": auto_cnt})
+                    if not sym_conflicts:
+                        auto_resolved_ready.append(rel_path)
+                        continue
+                    file_pending = pending.get(rel_path, {}) if isinstance(pending.get(rel_path), dict) else {}
+                    lib_label = _library_label("symbol", rel_path)
+                    for conflict in sym_conflicts:
+                        sym_name = conflict.get("name") or ""
+                        items.append({
+                            "id": _conflict_item_id("symbol", rel_path, sym_name),
+                            "kind": "symbol",
+                            "path": rel_path,
+                            "name": sym_name,
+                            "library": lib_label,
+                            "conflict_kind": conflict.get("kind") or "both_modified",
+                            "ours_exists": conflict.get("ours_source") is not None,
+                            "theirs_exists": conflict.get("theirs_source") is not None,
+                            "chosen": file_pending.get(sym_name),
+                        })
+                    continue
+                except Exception as error:
+                    if not _is_fallback_merge_error(error):
+                        return {
+                            "ok": False,
+                            "code": getattr(error, "code", "graphics_unavailable"),
+                            "error": str(error),
+                        }
+                    warnings.append({
+                        "path": rel_path,
+                        "code": getattr(error, "code", "parse_error"),
+                        "error": str(error),
+                    })
+
+        if lower_path.endswith(".kicad_mod"):
+            fp_name = rel_path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            items.append({
+                "id": _conflict_item_id("footprint", rel_path, fp_name),
+                "kind": "footprint",
+                "path": rel_path,
+                "name": fp_name,
+                "library": _library_label("footprint", rel_path),
+                "conflict_kind": _conflict_kind_from_stages(stages),
+                "ours_exists": 2 in stages,
+                "theirs_exists": 3 in stages,
+                "chosen": None,
+            })
+        else:
+            items.append({
+                "id": _conflict_item_id("text", rel_path, rel_path),
+                "kind": "text",
+                "path": rel_path,
+                "name": rel_path,
+                "library": "",
+                "conflict_kind": _conflict_kind_from_stages(stages),
+                "ours_exists": 2 in stages,
+                "theirs_exists": 3 in stages,
+                "chosen": None,
+            })
+
+    return {
+        "ok": True,
+        "in_merge": in_merge,
+        "in_rebase": in_rebase,
+        "items": items,
+        "auto_merged_files": auto_merged_files,
+        "auto_resolved_ready": auto_resolved_ready,
+        "has_derived_manifest": has_derived_manifest,
+        "warnings": warnings,
+    }
+
+
+def _parse_conflict_target(args):
+    item_id = args.get("id") or args.get("item_id")
+    if isinstance(item_id, str) and item_id:
+        try:
+            decoded = json.loads(item_id)
+            if isinstance(decoded, list) and len(decoded) == 3 and all(isinstance(x, str) for x in decoded):
+                return decoded[0], decoded[1], decoded[2], item_id
+        except ValueError:
+            pass
+    kind = args.get("kind")
+    path = args.get("path")
+    name = args.get("name")
+    if isinstance(kind, str) and isinstance(path, str) and isinstance(name, str) and kind in ("symbol", "footprint", "text"):
+        return kind, path, name, _conflict_item_id(kind, path, name)
+    return None, None, None, None
+
+
+def do_conflict_source(git_executable, root, args, merge_symbol_lib_fn=None):
+    if not root:
+        return {"ok": False, "code": "not_initialized", "error": "当前目录尚未初始化 Git 仓库"}
+    kind, rel_path, name, item_id = _parse_conflict_target(args if isinstance(args, dict) else {})
+    if not kind or not rel_path:
+        return {"ok": False, "code": "invalid_request", "error": "缺少冲突条目标识"}
+    ok_p, _ = _validate_repo_rel_path(root, rel_path)
+    if not ok_p:
+        return {"ok": False, "code": "invalid_request", "error": "无效的冲突文件路径"}
+
+    stages_map = list_unmerged_stages(git_executable, root)
+    stages = stages_map.get(rel_path)
+    if not stages:
+        return {"ok": False, "code": "not_found", "error": f"文件当前没有未解决的冲突：{rel_path}"}
+
+    if kind == "symbol":
+        if merge_symbol_lib_fn is None:
+            return {"ok": False, "code": "graphics_unavailable", "error": "宿主图形合并服务不可用"}
+        base_s, ours_s, theirs_s, read_err = _read_symbol_stages(git_executable, root, stages)
+        if read_err:
+            return {"ok": False, "code": read_err, "error": "符号库读取超限或包含无效编码"}
+        try:
+            merge_res = merge_symbol_lib_fn(base_s, ours_s, theirs_s, None)
+        except Exception as error:
+            return {"ok": False, "code": getattr(error, "code", "graphics_failed"), "error": str(error)}
+        for conflict in merge_res.get("conflicts") or []:
+            if conflict.get("name") == name:
+                return {
+                    "ok": True,
+                    "item_id": item_id,
+                    "kind": "symbol",
+                    "path": rel_path,
+                    "name": name,
+                    "conflict_kind": conflict.get("kind") or "both_modified",
+                    "ours_content": conflict.get("ours_source"),
+                    "theirs_content": conflict.get("theirs_source"),
+                }
+        return {"ok": False, "code": "not_found", "error": f"未找到冲突符号：{name}"}
+
+    if kind == "footprint":
+        ours_b, o_trunc = read_blob_bytes(git_executable, root, stages.get(2, ""), limit=2 * 1024 * 1024)
+        theirs_b, t_trunc = read_blob_bytes(git_executable, root, stages.get(3, ""), limit=2 * 1024 * 1024)
+        if o_trunc or t_trunc:
+            return {"ok": False, "code": "payload_too_large", "error": "封装文件超过大小限制"}
+        try:
+            ours_text = _decode_symbol_bytes(ours_b)
+            theirs_text = _decode_symbol_bytes(theirs_b)
+        except UnicodeError:
+            return {"ok": False, "code": "parse_error", "error": "封装文件包含无效 UTF-8"}
+        return {
+            "ok": True,
+            "item_id": item_id,
+            "kind": "footprint",
+            "path": rel_path,
+            "name": name,
+            "conflict_kind": _conflict_kind_from_stages(stages),
+            "ours_content": ours_text,
+            "theirs_content": theirs_text,
+        }
+
+    # Text / generic file preview
+    preview_limit = 512 * 1024
+    ours_b, o_trunc = read_blob_bytes(git_executable, root, stages.get(2, ""), limit=preview_limit)
+    theirs_b, t_trunc = read_blob_bytes(git_executable, root, stages.get(3, ""), limit=preview_limit)
+    binary = (ours_b is not None and b"\x00" in ours_b) or (theirs_b is not None and b"\x00" in theirs_b)
+    ours_text = None
+    theirs_text = None
+    diff_text = ""
+    if not binary:
+        try:
+            ours_text = ours_b.decode("utf-8") if ours_b is not None else None
+            theirs_text = theirs_b.decode("utf-8") if theirs_b is not None else None
+        except UnicodeError:
+            binary = True
+    if not binary:
+        diff_lines = list(difflib.unified_diff(
+            (ours_text or "").splitlines(keepends=True),
+            (theirs_text or "").splitlines(keepends=True),
+            fromfile=f"ours/{rel_path}",
+            tofile=f"theirs/{rel_path}",
+        ))
+        diff_text = "".join(diff_lines)
+    return {
+        "ok": True,
+        "item_id": item_id,
+        "kind": "text",
+        "path": rel_path,
+        "name": name,
+        "conflict_kind": _conflict_kind_from_stages(stages),
+        "ours_content": ours_text,
+        "theirs_content": theirs_text,
+        "diff_text": diff_text,
+        "binary": binary,
+        "truncated": bool(o_trunc or t_trunc),
+    }
+
+
+def _apply_whole_file_choice(git_executable, root, rel_path, abs_path, stages, choice):
+    stage_num = 2 if choice == "ours" else 3
+    if stage_num not in stages:
+        ok, _, err, code = run_git(git_executable, ["rm", "-f", "--", rel_path], cwd=root)
+        if not ok:
+            return False, code or "git_rm_failed", err
+        return True, "", ""
+    data, truncated = read_blob_bytes(git_executable, root, stages[stage_num], limit=64 * 1024 * 1024)
+    if data is None or truncated:
+        flag = "--ours" if choice == "ours" else "--theirs"
+        ok_co, _, err_co, code_co = run_git(git_executable, ["checkout", flag, "--", rel_path], cwd=root)
+        if not ok_co:
+            return False, code_co or "checkout_failed", err_co
+    else:
+        _write_file_atomic(abs_path, data)
+    ok_add, _, err_add, code_add = run_git(git_executable, ["add", "--", rel_path], cwd=root)
+    if not ok_add:
+        return False, code_add or "git_add_failed", err_add
+    return True, "", ""
+
+
+def do_resolve_conflict(
+    git_executable,
+    root,
+    lib_path="",
+    resolutions=None,
+    choice_all="",
+    manifest_path=".kforge/manifest.json",
+    write_manifest_fn=None,
+    merge_symbol_lib_fn=None,
+):
+    if not root:
+        return {"ok": False, "code": "not_initialized", "error": "当前目录尚未初始化 Git 仓库"}
+
+    stages_map = list_unmerged_stages(git_executable, root)
+    norm_manifest = manifest_path.replace(os.sep, "/")
+    pending = _load_pending_choices(git_executable, root)
+
+    clean_choice_all = (choice_all or "").strip().lower()
+    if clean_choice_all and clean_choice_all not in ("ours", "theirs"):
+        return {"ok": False, "code": "invalid_choice", "error": f"无效的冲突选择：{choice_all}"}
+
+    explicit_file_choices = {}
+    symbol_choices = {}
+
+    if clean_choice_all:
+        current_view = do_conflict_items(
+            git_executable, root, manifest_path=manifest_path, merge_symbol_lib_fn=merge_symbol_lib_fn
+        )
+        if not current_view.get("ok"):
+            return current_view
+        for item in current_view.get("items") or []:
+            rel_path = item["path"]
+            if item["kind"] == "symbol":
+                symbol_choices.setdefault(rel_path, {})[item["name"]] = clean_choice_all
+            else:
+                explicit_file_choices[rel_path] = clean_choice_all
+    else:
+        if resolutions is None:
+            resolutions = []
+        if not isinstance(resolutions, list):
+            return {"ok": False, "code": "invalid_request", "error": "resolutions 必须是数组"}
+        for entry in resolutions:
+            if not isinstance(entry, dict):
+                return {"ok": False, "code": "invalid_request", "error": "冲突选项必须是对象"}
+            choice = (entry.get("choice") or "").strip().lower()
+            if choice not in ("ours", "theirs"):
+                return {"ok": False, "code": "invalid_choice", "error": f"无效的冲突选择：{choice}"}
+            kind, rel_path, name, _ = _parse_conflict_target(entry)
+            if not kind or not rel_path:
+                return {"ok": False, "code": "invalid_request", "error": "冲突条目缺少路径或类型"}
+            ok_p, _ = _validate_repo_rel_path(root, rel_path)
+            if not ok_p:
+                return {"ok": False, "code": "invalid_request", "error": "无效的冲突文件路径"}
+            if kind == "symbol":
+                symbol_choices.setdefault(rel_path, {})[name] = choice
+            else:
+                explicit_file_choices[rel_path] = choice
+
+    resolved_count = 0
+
+    # Apply file-level choices (.kicad_mod, text, or degraded .kicad_sym).
+    for rel_path, choice in explicit_file_choices.items():
+        if rel_path == norm_manifest or rel_path not in stages_map:
+            continue
+        _, abs_path = _validate_repo_rel_path(root, rel_path)
+        ok_f, code_f, err_f = _apply_whole_file_choice(
+            git_executable, root, rel_path, abs_path, stages_map[rel_path], choice
+        )
+        if not ok_f:
+            return {"ok": False, "code": code_f, "error": err_f}
+        pending.pop(rel_path, None)
+        resolved_count += 1
+
+    # Apply symbol-level choices for .kicad_sym (including any zero-conflict .kicad_sym).
+    sym_paths = set(symbol_choices.keys()) | {
+        p for p in stages_map
+        if p != norm_manifest and p.lower().endswith(".kicad_sym") and p not in explicit_file_choices
+    }
+    for rel_path in sorted(sym_paths):
+        if rel_path not in stages_map or merge_symbol_lib_fn is None:
+            continue
+        stages = stages_map[rel_path]
+        _, abs_path = _validate_repo_rel_path(root, rel_path)
+        base_s, ours_s, theirs_s, read_err = _read_symbol_stages(git_executable, root, stages)
+        if read_err:
+            continue
+        try:
+            inspect_res = merge_symbol_lib_fn(base_s, ours_s, theirs_s, None)
+        except Exception as error:
+            if not _is_fallback_merge_error(error):
+                return {"ok": False, "code": getattr(error, "code", "graphics_failed"), "error": str(error)}
+            continue
+
+        file_conflicts = inspect_res.get("conflicts") or []
+        conflict_names = [c["name"] for c in file_conflicts]
+        merged_map = dict(pending.get(rel_path, {}) if isinstance(pending.get(rel_path), dict) else {})
+        incoming = symbol_choices.get(rel_path, {})
+        for sym_name, choice in incoming.items():
+            merged_map[sym_name] = choice
+        pending[rel_path] = merged_map
+
+        if all(name in merged_map for name in conflict_names):
+            # If one side deleted the entire .kicad_sym file and user chose that side for all conflicts,
+            # remove the file cleanly instead of writing an empty shell.
+            if (2 not in stages and conflict_names and all(merged_map[n] == "ours" for n in conflict_names)) or (
+                3 not in stages and conflict_names and all(merged_map[n] == "theirs" for n in conflict_names)
+            ):
+                ok_rm, _, err_rm, code_rm = run_git(git_executable, ["rm", "-f", "--", rel_path], cwd=root)
+                if not ok_rm:
+                    return {"ok": False, "code": code_rm or "git_rm_failed", "error": err_rm}
+            else:
+                try:
+                    final_res = merge_symbol_lib_fn(base_s, ours_s, theirs_s, merged_map)
+                except Exception as error:
+                    return {"ok": False, "code": getattr(error, "code", "merge_failed"), "error": str(error)}
+                merged_text = final_res.get("merged_content")
+                if merged_text is None:
+                    return {"ok": False, "code": "merge_incomplete", "error": f"符号库仍有未解决冲突：{rel_path}"}
+                _write_file_atomic(abs_path, merged_text.encode("utf-8"))
+                ok_add, _, err_add, code_add = run_git(git_executable, ["add", "--", rel_path], cwd=root)
+                if not ok_add:
+                    return {"ok": False, "code": code_add or "git_add_failed", "error": err_add}
+            pending.pop(rel_path, None)
+            resolved_count += max(1, len(incoming))
+        elif incoming:
+            resolved_count += len(incoming)
+
+    _save_pending_choices(git_executable, root, pending)
+
+    remaining_files = list_conflict_files(git_executable, root)
+    non_manifest = [p for p in remaining_files if p != norm_manifest]
+    if not non_manifest:
+        if write_manifest_fn:
+            ok_m, _ = write_manifest_fn(root, lib_path)
+            if not ok_m and norm_manifest in remaining_files:
+                run_git(git_executable, ["checkout", "--ours", "--", norm_manifest], cwd=root)
+            if os.path.isfile(os.path.join(root, manifest_path)):
+                run_git(git_executable, ["add", "--", norm_manifest], cwd=root)
+        elif norm_manifest in remaining_files:
+            run_git(git_executable, ["checkout", "--ours", "--", norm_manifest], cwd=root)
+            run_git(git_executable, ["add", "--", norm_manifest], cwd=root)
+        clear_pending_choices(git_executable, root)
+        remaining_files = list_conflict_files(git_executable, root)
+
+    remaining_view = do_conflict_items(
+        git_executable, root, manifest_path=manifest_path, merge_symbol_lib_fn=merge_symbol_lib_fn
+    )
+    remaining_items = remaining_view.get("items", []) if remaining_view.get("ok") else []
+
+    return {
+        "ok": True,
+        "resolved_count": resolved_count,
+        "remaining_files": remaining_files,
+        "remaining_items": remaining_items,
+        "all_resolved": len(remaining_files) == 0,
+    }

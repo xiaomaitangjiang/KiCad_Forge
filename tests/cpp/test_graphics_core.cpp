@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "core/graphics/scene_diff.h"
+#include "core/graphics/symbol_lib_merge.h"
 #include "core/graphics/symbol_scene_parser.h"
 #include "core/graphics/footprint_scene_parser.h"
 #include "core/graphics/svg_renderer.h"
@@ -117,4 +118,80 @@ TEST_CASE("formatting and numeric spellings preserve drawing equivalence across 
         const graphics::SymbolLibrary before(first), after(second);
         CHECK(graphics::compare_libraries(&before, &after, false, true)["items"].empty());
     }
+}
+
+TEST_CASE("three-way symbol library merge handles auto-merge, conflicts, resolutions, and syntax errors") {
+    const std::string base = R"((kicad_symbol_lib (version 20231120) (generator kicad_symbol_editor)
+  (symbol "R1" (property "Value" "10k") (symbol "R1_1_1" (rectangle (start -1 -1) (end 1 1))))
+  (symbol "C1" (property "Value" "100n") (symbol "C1_1_1" (circle (center 0 0) (radius 1))))
+  (symbol "U1" (property "Value" "Old") (symbol "U1_1_1" (rectangle (start -2 -2) (end 2 2))))
+  (symbol "D1" (property "Value" "1N4148") (symbol "D1_1_1" (circle (center 0 0) (radius 0.5))))))";
+
+    // Ours modifies R1, deletes D1, adds OursNew; Theirs modifies C1, modifies U1, adds TheirsNew.
+    const std::string ours_clean = R"((kicad_symbol_lib (version 20231120) (generator kicad_symbol_editor)
+  (symbol "R1" (property "Value" "22k") (symbol "R1_1_1" (rectangle (start -1 -1) (end 1 1))))
+  (symbol "C1" (property "Value" "100n") (symbol "C1_1_1" (circle (center 0 0) (radius 1))))
+  (symbol "U1" (property "Value" "Old") (symbol "U1_1_1" (rectangle (start -2 -2) (end 2 2))))
+  (symbol "OursNew" (property "Value" "AddedByOurs") (symbol "OursNew_1_1" (circle (center 0 0) (radius 2))))))";
+
+    const std::string theirs_clean = R"((kicad_symbol_lib (version 20231120) (generator kicad_symbol_editor)
+  (symbol "R1" (property "Value" "10k") (symbol "R1_1_1" (rectangle (start -1 -1) (end 1 1))))
+  (symbol "C1" (property "Value" "220n") (symbol "C1_1_1" (circle (center 0 0) (radius 1))))
+  (symbol "U1" (property "Value" "NewTheirs") (symbol "U1_1_1" (rectangle (start -2 -2) (end 2 2))))
+  (symbol "D1" (property "Value" "1N4148") (symbol "D1_1_1" (circle (center 0 0) (radius 0.5))))
+  (symbol "TheirsNew" (property "Value" "AddedByTheirs") (symbol "TheirsNew_1_1" (circle (center 0 0) (radius 3))))))";
+
+    const auto auto_merged = graphics::merge_symbol_libraries(base, ours_clean, theirs_clean);
+    CHECK(auto_merged.conflicts.empty());
+    REQUIRE(auto_merged.merged_content.has_value());
+    CHECK(auto_merged.auto_merged_count == 6);
+    const graphics::SymbolLibrary parsed_clean(*auto_merged.merged_content);
+    CHECK(parsed_clean.scene("R1").properties.at("Value") == "22k");
+    CHECK(parsed_clean.scene("C1").properties.at("Value") == "220n");
+    CHECK(parsed_clean.scene("U1").properties.at("Value") == "NewTheirs");
+    CHECK(parsed_clean.symbols().contains("OursNew"));
+    CHECK(parsed_clean.symbols().contains("TheirsNew"));
+    CHECK_FALSE(parsed_clean.symbols().contains("D1"));
+
+    // Conflict cases: R1 both_modified, D1 modify_delete (ours deleted, theirs modified), X1 both_added
+    const std::string ours_conflict = R"((kicad_symbol_lib (version 20231120)
+  (symbol "R1" (property "Value" "OursVal") (symbol "R1_1_1" (rectangle (start -1 -1) (end 1 1))))
+  (symbol "C1" (property "Value" "100n") (symbol "C1_1_1" (circle (center 0 0) (radius 1))))
+  (symbol "U1" (property "Value" "Old") (symbol "U1_1_1" (rectangle (start -2 -2) (end 2 2))))
+  (symbol "X1" (property "Value" "OursX1") (symbol "X1_1_1" (circle (center 0 0) (radius 1))))))";
+
+    const std::string theirs_conflict = R"((kicad_symbol_lib (version 20231120)
+  (symbol "R1" (property "Value" "TheirsVal") (symbol "R1_1_1" (rectangle (start -1 -1) (end 2 2))))
+  (symbol "C1" (property "Value" "100n") (symbol "C1_1_1" (circle (center 0 0) (radius 1))))
+  (symbol "U1" (property "Value" "Old") (symbol "U1_1_1" (rectangle (start -2 -2) (end 2 2))))
+  (symbol "D1" (property "Value" "D1Mod") (symbol "D1_1_1" (circle (center 0 0) (radius 0.8))))
+  (symbol "X1" (property "Value" "TheirsX1") (symbol "X1_1_1" (circle (center 0 0) (radius 2))))))";
+
+    const auto detected = graphics::merge_symbol_libraries(base, ours_conflict, theirs_conflict);
+    CHECK_FALSE(detected.merged_content.has_value());
+    REQUIRE(detected.conflicts.size() == 3);
+    CHECK(detected.conflicts[0].name == "R1");
+    CHECK(detected.conflicts[0].kind == "both_modified");
+    REQUIRE(detected.conflicts[0].ours_source.has_value());
+    REQUIRE(detected.conflicts[0].theirs_source.has_value());
+    CHECK(graphics::SymbolLibrary(*detected.conflicts[0].ours_source).scene("R1").properties.at("Value") == "OursVal");
+    CHECK(detected.conflicts[1].name == "X1");
+    CHECK(detected.conflicts[1].kind == "both_added");
+    CHECK(detected.conflicts[2].name == "D1");
+    CHECK(detected.conflicts[2].kind == "modify_delete");
+    CHECK_FALSE(detected.conflicts[2].ours_source.has_value());
+    REQUIRE(detected.conflicts[2].theirs_source.has_value());
+
+    const auto resolved = graphics::merge_symbol_libraries(
+        base, ours_conflict, theirs_conflict,
+        {{"R1", "theirs"}, {"X1", "ours"}, {"D1", "ours"}});
+    REQUIRE(resolved.merged_content.has_value());
+    const graphics::SymbolLibrary parsed_resolved(*resolved.merged_content);
+    CHECK(parsed_resolved.scene("R1").properties.at("Value") == "TheirsVal");
+    CHECK(parsed_resolved.scene("X1").properties.at("Value") == "OursX1");
+    CHECK_FALSE(parsed_resolved.symbols().contains("D1"));
+
+    CHECK_THROWS_AS(graphics::merge_symbol_libraries(base, "(kicad_symbol_lib (broken", theirs_clean), graphics::Error);
+    CHECK_THROWS_AS(graphics::merge_symbol_libraries(base, ours_conflict, theirs_conflict, {{"R1", "invalid"}}),
+                    graphics::Error);
 }

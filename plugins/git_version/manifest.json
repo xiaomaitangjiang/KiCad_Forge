@@ -211,6 +211,35 @@
         "auto_args": ["target_library"],
         "cancelable": false,
         "button": { "show": false }
+      },
+      {
+        "id": "conflict_items",
+        "name": "Conflict Items",
+        "description": "Inspect unresolved merge/rebase conflicts at symbol/footprint level.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": true,
+        "result_retention": "short_read",
+        "button": { "show": false }
+      },
+      {
+        "id": "conflict_source",
+        "name": "Conflict Source",
+        "description": "Read ours/theirs source content for a conflicted item.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": true,
+        "result_retention": "short_read",
+        "button": { "show": false }
+      },
+      {
+        "id": "resolve_conflict",
+        "name": "Resolve Conflict",
+        "description": "Resolve symbol, footprint, or file conflicts and stage results.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": false,
+        "button": { "show": false }
       }
     ]
   },

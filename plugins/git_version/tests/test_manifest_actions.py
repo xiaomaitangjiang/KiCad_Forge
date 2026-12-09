@@ -26,7 +26,8 @@ class ManifestActionsTest(unittest.TestCase):
             "commit", "status", "init", "history", "commit_detail",
             "commit_file", "diff", "changed_items", "item_source",
             "clone", "remote", "branch", "fetch", "pull", "push",
-            "merge", "rebase", "pull_request"})
+            "merge", "rebase", "pull_request",
+            "conflict_items", "conflict_source", "resolve_conflict"})
         self.assertIn("config", manifest)
         props = manifest["config"]["properties"]
         self.assertIn("developerMode", props)

@@ -1278,7 +1278,7 @@ def _graphic_candidates(root, comparison):
                       for path in extras if path not in known], truncated
 
 
-def _graphic_http(endpoint, payload, deadline):
+def _graphic_http(endpoint, payload, deadline, max_bytes=4 * 1024 * 1024):
     base = os.environ.get("KFORGE_API_URL", "").rstrip("/")
     if not base:
         raise GitFailure("graphics_unavailable", "宿主图形 API 不可用")
@@ -1294,8 +1294,8 @@ def _graphic_http(endpoint, payload, deadline):
         except urllib.error.HTTPError as error:
             response = error
         with response:
-            data = response.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024:
+            data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
             raise GitFailure("payload_too_large", "宿主图形响应超过读取限制")
         result = json.loads(data)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
@@ -1305,6 +1305,22 @@ def _graphic_http(endpoint, payload, deadline):
         raise GitFailure(failure.get("code", "graphics_failed"),
                          failure.get("error", "宿主图形服务未返回有效结果"))
     return result
+
+
+def _merge_symbol_lib(base_content, ours_content, theirs_content, resolutions=None):
+    payload = {
+        "base_content": base_content,
+        "ours_content": ours_content,
+        "theirs_content": theirs_content,
+    }
+    if resolutions is not None:
+        payload["resolutions"] = resolutions
+    return _graphic_http(
+        "merge/symbol-lib",
+        payload,
+        time.monotonic() + 30,
+        max_bytes=GRAPHIC_LIBRARY_LIMIT,
+    )
 
 
 def _source_text(data):
@@ -1562,6 +1578,7 @@ def action_pull(args):
         branch=args.get("branch", ""),
         manifest_path=MANIFEST_PATH,
         write_manifest_fn=_write_manifest,
+        merge_symbol_lib_fn=_merge_symbol_lib,
     )
 
 
@@ -1588,6 +1605,7 @@ def action_merge(args):
         message=args.get("message", ""),
         manifest_path=MANIFEST_PATH,
         write_manifest_fn=_write_manifest,
+        merge_symbol_lib_fn=_merge_symbol_lib,
     )
 
 
@@ -1602,6 +1620,7 @@ def action_rebase(args):
         onto=args.get("onto", ""),
         manifest_path=MANIFEST_PATH,
         write_manifest_fn=_write_manifest,
+        merge_symbol_lib_fn=_merge_symbol_lib,
     )
 
 
@@ -1618,6 +1637,41 @@ def action_pull_request(args):
         body=args.get("body", ""),
         provider=args.get("provider", "auto"),
         custom_url_template=args.get("custom_url_template", ""),
+    )
+
+
+def action_conflict_items(args):
+    root = repo_root((args or {}).get("target_library", ""))
+    return git_ops.do_conflict_items(
+        GIT_EXECUTABLE,
+        root,
+        manifest_path=MANIFEST_PATH,
+        merge_symbol_lib_fn=_merge_symbol_lib,
+    )
+
+
+def action_conflict_source(args):
+    root = repo_root((args or {}).get("target_library", ""))
+    return git_ops.do_conflict_source(
+        GIT_EXECUTABLE,
+        root,
+        args,
+        merge_symbol_lib_fn=_merge_symbol_lib,
+    )
+
+
+def action_resolve_conflict(args):
+    lib_path = (args or {}).get("target_library", "")
+    root = repo_root(lib_path)
+    return git_ops.do_resolve_conflict(
+        GIT_EXECUTABLE,
+        root,
+        lib_path=lib_path,
+        resolutions=(args or {}).get("resolutions"),
+        choice_all=(args or {}).get("choice_all", ""),
+        manifest_path=MANIFEST_PATH,
+        write_manifest_fn=_write_manifest,
+        merge_symbol_lib_fn=_merge_symbol_lib,
     )
 
 
@@ -1649,6 +1703,9 @@ ACTIONS = {
     "merge": action_merge,
     "rebase": action_rebase,
     "pull_request": action_pull_request,
+    "conflict_items": action_conflict_items,
+    "conflict_source": action_conflict_source,
+    "resolve_conflict": action_resolve_conflict,
 }
 
 

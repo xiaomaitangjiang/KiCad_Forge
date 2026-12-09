@@ -107,6 +107,11 @@ async function main() {
       body: JSON.stringify({ action: 'add', name: 'Graphic fixture', symbol_path: library, footprint_path: '' }),
     })
     check(added.ok === true, 'fixture library registration failed')
+    const cfgRes = await json(origin + '/api/plugin-config/com.kicad_forge.git_version', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ developerMode: true }),
+    })
+    check(cfgRes.ok === true, 'failed to enable developerMode for graphic E2E')
     // Page.reload 只表示导航已发起；旧文档仍在时点击会落在即将卸载的页面上，
     // 使 Git 面板从未打开。等 timeOrigin 变化后再操作新文档。
     const beforeReload = Number(await cdp.eval('performance.timeOrigin'))
@@ -215,7 +220,71 @@ async function main() {
     await waitFor(() => exists('[data-testid=git-graphic-view] .kf-diff-added'), 18000, 'historical change overlay')
     check(await cdp.eval('document.querySelector(".gf-git-panel [data-testid=git-graphic-view]") !== null'),
       'graphic viewer is outside the primary sidebar')
-    console.log('Git graphic diff: HTTP body limit, symbol and footprint, patch, lightbox and merge parents passed')
+
+    // Phase 7: Default Mode one-click Push + real AST merge + visual ConflictResolver E2E
+    const bareRemote = path.join(root, 'collab-remote.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote], { env: { ...inherited, ...env }, windowsHide: true })
+    const collabA = path.join(root, 'collab-a')
+    const collabB = path.join(root, 'collab-b')
+    mkdirSync(collabA)
+    const symLib = (r1Val, c1Val) =>
+      '(kicad_symbol_lib (version 20250827) (generator kicad_symbol_editor)\n' +
+      `  (symbol "R1" (property "Value" "${r1Val}" (at 0 0 0)) (symbol "R1_0_1" (rectangle (start -1 -1) (end 1 1))))\n` +
+      `  (symbol "C1" (property "Value" "${c1Val}" (at 0 0 0)) (symbol "C1_0_1" (circle (center 0 0) (radius 1))))\n)\n`
+    const runGitIn = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args],
+      { env: { ...inherited, ...env }, encoding: 'utf8', windowsHide: true }).trim()
+    runGitIn(collabA, 'init', '-q', '-b', 'main')
+    writeFileSync(path.join(collabA, 'Parts.kicad_sym'), symLib('10k', '100n'))
+    runGitIn(collabA, 'add', '-A')
+    runGitIn(collabA, 'commit', '-qm', 'base symbols')
+    runGitIn(collabA, 'remote', 'add', 'origin', bareRemote)
+    runGitIn(collabA, 'push', '-u', 'origin', 'main')
+    execFileSync('git', ['clone', bareRemote, collabB], { env: { ...inherited, ...env }, windowsHide: true })
+    writeFileSync(path.join(collabB, 'Parts.kicad_sym'), symLib('22k', '220n'))
+    runGitIn(collabB, 'commit', '-qam', 'remote edits both R1 and C1')
+    runGitIn(collabB, 'push', 'origin', 'main')
+    // Local modifies ONLY R1 -> C1 will auto-merge via C++ AST merge while R1 enters ConflictResolver
+    writeFileSync(path.join(collabA, 'Parts.kicad_sym'), symLib('47k', '100n'))
+    const regCollab = await json(origin + '/api/component-libraries', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'add', name: 'Collab fixture', symbol_path: collabA, footprint_path: '' }),
+    })
+    check(regCollab.ok === true, 'collab library registration failed')
+    await json(origin + '/api/plugin-config/com.kicad_forge.git_version', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ developerMode: false }),
+    })
+    const reloadT0 = Number(await cdp.eval('performance.timeOrigin'))
+    await cdp.send('Page.reload')
+    await waitFor(() => cdp.eval(`performance.timeOrigin !== ${reloadT0}`), 30000, 'collab reload')
+    await waitFor(() => exists('.activitybar .nav-item[title="Git"]'), 20000, 'Git activity for conflict')
+    await click('.activitybar .nav-item[title="Git"]')
+    await waitFor(() => cdp.eval('Array.from(document.querySelectorAll("[data-testid=git-target] option")).some(' +
+      'option => option.value === ' + JSON.stringify(collabA) + ')'), 15000, 'collab target option')
+    await cdp.eval(`(() => {
+      const field = document.querySelector("[data-testid=git-target]");
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
+      setter.call(field, ${JSON.stringify(collabA)});
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`)
+    await waitFor(() => cdp.eval('Boolean(document.querySelector("[data-testid=git-push-primary]") && !document.querySelector("[data-testid=git-push-primary]").disabled && document.querySelector("[data-testid=git-changes]"))'),
+      15000, 'Default mode push button idle with collab changes')
+    await click('[data-testid=git-push-primary]')
+    await waitFor(() => exists('[data-testid=git-conflict-resolver] [data-testid=git-conflict-item-R1]'),
+      25000, 'ConflictResolver displays conflicting symbol R1')
+    check(!await exists('[data-testid=git-conflict-item-C1]'), 'non-conflicting C1 must be auto-merged without user prompt')
+    await waitFor(() => cdp.eval('document.querySelectorAll("[data-testid=git-conflict-graphic-view] .gf-graphic-canvas svg").length === 2'),
+      20000, 'ConflictResolver SVG comparison for R1')
+    await click('[data-testid=git-conflict-choose-theirs]')
+    await waitFor(() => cdp.eval('document.querySelector("[data-testid=git-conflict-confirm]")?.disabled === false'),
+      5000, 'confirm push activates once all conflicts selected')
+    await click('[data-testid=git-conflict-confirm]')
+    await waitFor(() => cdp.eval('document.querySelector("[data-testid=git-push-pipeline]")?.textContent.includes("推送完成") === true'),
+      60000, 'one-click push finishes after conflict resolution')
+    const mergedContent = runGitIn(collabA, 'show', 'HEAD:Parts.kicad_sym')
+    check(mergedContent.includes('"R1"') && mergedContent.includes('"22k"'), 'merged R1 should keep cloud 22k')
+    check(mergedContent.includes('"C1"') && mergedContent.includes('"220n"'), 'disjoint C1 should auto-merge cloud 220n')
+    console.log('Git graphic diff: HTTP body limit, symbol and footprint, patch, lightbox, merge parents, and ConflictResolver passed')
   })
 }
 

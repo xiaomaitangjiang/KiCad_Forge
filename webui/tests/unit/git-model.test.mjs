@@ -1413,3 +1413,310 @@ test('Git uninitialized onboarding, clone registration, and PR openUrl flow work
   assert.equal(calls.at(-1).action, 'status')
   model.dispose()
 })
+
+test('Git conflict resolver loads items, renders diffSymbol, resolves in developer mode, and aborts cleanly', async () => {
+  const calls = []
+  const handles = []
+  const graphicsCalls = []
+  let configVal = { developerMode: true, enablePullRequest: true, defaultRemote: 'origin', prProvider: 'auto', customPrUrlTemplate: '' }
+  const configListeners = new Set()
+
+  const model = createGitModel({
+    createStore: createSnapshotStore,
+    librariesApi: {
+      async componentLibraries() {
+        return [{ id: 'one', name: 'One', symbolPath: 'C:/One', footprintPath: 'C:/One' }]
+      },
+    },
+    tasks: {
+      async run(action, args) {
+        calls.push({ action, args })
+        const h = handle(action, action === 'fetch' || action === 'status')
+        handles.push(h)
+        return h
+      },
+    },
+    graphics: {
+      async diffSymbol(req) {
+        graphicsCalls.push(req)
+        return {
+          ok: true,
+          beforeSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>',
+          afterSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>',
+          overlaySvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>',
+          viewBox: [0, 0, 10, 10],
+          resolvedBefore: true,
+          resolvedAfter: true,
+          units: [1],
+          bodyStyles: [{ id: 1, name: 'Default' }],
+          activeUnit: 1,
+          activeBodyStyle: 1,
+          changedUnits: [1],
+          changedViews: [{ unit: 1, bodyStyle: 1 }],
+          changeKind: 'modified',
+          summary: { graphicsChanged: true, pinsChanged: 1, properties: [], metadata: [] },
+        }
+      },
+      async diffFootprint() {
+        throw new Error('unexpected footprint call')
+      },
+    },
+    configApi: {
+      get: () => configVal,
+      subscribe(fn) { configListeners.add(fn); return () => configListeners.delete(fn) },
+      async set() {},
+    },
+    commandsApi: {
+      async run(cmd) { calls.push({ command: cmd }) },
+      async importComponentLibrary() { calls.push({ importComponentLibrary: true }) },
+    },
+  })
+
+  await model.start()
+  await tick()
+  // Initial status already in merge with 2 conflicting symbols
+  handles[0].finish({
+    ok: true, initialized: true, branch: 'main', files: [], in_merge: true, in_rebase: false,
+    conflict_files: ['Lib.kicad_sym'], remotes: [{ name: 'origin', url: 'https://example.invalid/r.git' }],
+  })
+  await tick()
+
+  assert.equal(calls.at(-1).action, 'conflict_items')
+  handles.at(-1).finish({
+    ok: true, in_merge: true, in_rebase: false,
+    items: [
+      { id: '["symbol","Lib.kicad_sym","R1"]', kind: 'symbol', path: 'Lib.kicad_sym', name: 'R1', library: 'Lib', conflict_kind: 'both_modified', ours_exists: true, theirs_exists: true, chosen: null },
+      { id: '["symbol","Lib.kicad_sym","C1"]', kind: 'symbol', path: 'Lib.kicad_sym', name: 'C1', library: 'Lib', conflict_kind: 'both_modified', ours_exists: true, theirs_exists: true, chosen: 'theirs' },
+    ],
+    auto_merged_files: [{ path: 'Lib.kicad_sym', auto_merged_count: 2 }],
+    warnings: [],
+  })
+  await tick()
+
+  assert.equal(model.getSnapshot().selectedConflictId, '["symbol","Lib.kicad_sym","R1"]')
+  assert.equal(model.getSnapshot().conflictChoices['["symbol","Lib.kicad_sym","C1"]'], 'theirs')
+  assert.equal(calls.at(-1).action, 'conflict_source')
+  handles.at(-1).finish({
+    ok: true,
+    item_id: '["symbol","Lib.kicad_sym","R1"]',
+    kind: 'symbol',
+    path: 'Lib.kicad_sym',
+    name: 'R1',
+    conflict_kind: 'both_modified',
+    ours_content: '(kicad_symbol_lib (symbol "R1" (property "Value" "47k")))',
+    theirs_content: '(kicad_symbol_lib (symbol "R1" (property "Value" "22k")))',
+  })
+  await tick()
+
+  assert.equal(graphicsCalls.length, 1)
+  assert.equal(graphicsCalls[0].before.symbolName, 'R1')
+  assert.match(graphicsCalls[0].before.content, /47k/)
+  assert.match(graphicsCalls[0].after.content, /22k/)
+  assert.equal(model.getSnapshot().conflictGraphic.phase, 'ready')
+
+  // Bulk & per-item selections
+  model.chooseAllConflictVersions('ours')
+  assert.equal(model.getSnapshot().conflictChoices['["symbol","Lib.kicad_sym","C1"]'], 'ours')
+  model.chooseConflictVersion('["symbol","Lib.kicad_sym","C1"]', 'theirs')
+  assert.equal(model.getSnapshot().conflictChoices['["symbol","Lib.kicad_sym","C1"]'], 'theirs')
+
+  // Applying in developer mode resolves + runs merge continue + syncHostAfterRepoUpdate (no push)
+  const applyPromise = model.applyConflictResolutions()
+  await tick()
+  const resolveCall = calls.at(-1)
+  assert.equal(resolveCall.action, 'resolve_conflict')
+  assert.deepEqual(resolveCall.args.resolutions, [
+    { id: '["symbol","Lib.kicad_sym","R1"]', choice: 'ours' },
+    { id: '["symbol","Lib.kicad_sym","C1"]', choice: 'theirs' },
+  ])
+  handles.at(-1).finish({ ok: true, all_resolved: true, remaining_files: [], remaining_items: [] })
+  await tick()
+  // Trigger status finish after resolve_conflict
+  const postResolveStatus = handles.findLast((h) => h.getSnapshot().action === 'status' && h.getSnapshot().state === 'running')
+  postResolveStatus?.finish({ ok: true, initialized: true, branch: 'main', files: [], in_merge: true, in_rebase: false, conflict_files: [] })
+  await tick()
+
+  const contCall = calls.findLast((c) => c.action === 'merge')
+  assert.equal(contCall.args.op, 'continue')
+  handles.findLast((h) => h.getSnapshot().action === 'merge').finish({ ok: true, merged: true })
+  await applyPromise
+  await tick()
+
+  assert.ok(calls.some((c) => c.importComponentLibrary === true))
+  assert.ok(calls.some((c) => c.command === 'refreshAll'))
+  assert.ok(!calls.some((c) => c.action === 'push'))
+
+  // Config flip from developer -> default leaves history tab cleanly
+  model.selectTab('history')
+  assert.equal(model.getSnapshot().tab, 'history')
+  configVal = { ...configVal, developerMode: false }
+  for (const fn of configListeners) fn(configVal)
+  assert.equal(model.getSnapshot().tab, 'changes')
+
+  model.dispose()
+})
+
+test('Default mode one-click Push state machine: commit, fetch, merge conflict pause & resume, refresh, and uncertain safety', async () => {
+  const calls = []
+  const handles = []
+  const finishLatest = (action, payload) => {
+    const h = handles.findLast((item) => item.getSnapshot().action === action && item.getSnapshot().state === 'running')
+    assert.ok(h, `expected running handle for ${action}`)
+    h.finish(payload)
+  }
+  const failLatestWithResult = (action, error, result, uncertain = false) => {
+    const h = handles.findLast((item) => item.getSnapshot().action === action && item.getSnapshot().state === 'running')
+    assert.ok(h, `expected running handle for ${action}`)
+    h.set({ ...h.getSnapshot(), state: 'failed', error, result, uncertain })
+  }
+
+  const model = createGitModel({
+    createStore: createSnapshotStore,
+    librariesApi: {
+      async componentLibraries() {
+        return [{ id: 'one', name: 'One', symbolPath: 'C:/One', footprintPath: 'C:/One' }]
+      },
+    },
+    tasks: {
+      async run(action, args) {
+        calls.push({ action, args })
+        const h = handle(action, action === 'fetch' || action === 'push' || action === 'status')
+        handles.push(h)
+        return h
+      },
+    },
+    commandsApi: {
+      async run(cmd) { calls.push({ command: cmd }) },
+      async importComponentLibrary() { calls.push({ importComponentLibrary: true }) },
+    },
+  })
+
+  await model.start()
+  await tick()
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main', files: [], remotes: [], upstream: '', ahead: 0, behind: 0,
+  })
+  await tick()
+
+  // Scenario A: local dirty changes + no remote bound -> saves locally, no push error!
+  model.setMessage('local note')
+  const localOnlyPromise = model.runOneClickPush()
+  await tick()
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main',
+    files: [{ status: 'M', path: 'A.kicad_sym' }],
+    remotes: [], upstream: '', ahead: 0, behind: 0,
+  })
+  await tick()
+  assert.equal(calls.at(-1).action, 'commit')
+  assert.equal(calls.at(-1).args.message, 'local note')
+  finishLatest('commit', { ok: true, output: 'committed' })
+  await tick()
+  finishLatest('status', { ok: true, initialized: true, branch: 'main', files: [], remotes: [], ahead: 0, behind: 0 })
+  await localOnlyPromise
+  await tick()
+  assert.equal(model.getSnapshot().message, '')
+  assert.equal(model.getSnapshot().pushPipeline.step, 'done')
+  assert.ok(!calls.some((c) => c.action === 'fetch' || c.action === 'push'))
+
+  // Scenario B: dirty + behind > 0 -> merge conflict -> user resolves -> confirm auto-continues & pushes + refreshes host
+  model.setMessage('sync part')
+  const pushPromise = model.runOneClickPush()
+  await tick()
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main',
+    files: [{ status: 'M', path: 'Lib.kicad_sym' }],
+    remotes: [{ name: 'origin', url: 'https://example.invalid/lib.git' }],
+    upstream: 'origin/main', ahead: 0, behind: 0,
+  })
+  await tick()
+  finishLatest('commit', { ok: true })
+  await tick()
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main', files: [],
+    remotes: [{ name: 'origin', url: 'https://example.invalid/lib.git' }],
+    upstream: 'origin/main', ahead: 1, behind: 0,
+  })
+  await tick()
+  assert.equal(model.getSnapshot().pushPipeline.step, 'fetching')
+  finishLatest('fetch', { ok: true, ahead: 1, behind: 1 })
+  await tick()
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main', files: [],
+    remotes: [{ name: 'origin', url: 'https://example.invalid/lib.git' }],
+    upstream: 'origin/main', ahead: 1, behind: 1,
+  })
+  await tick()
+  assert.equal(model.getSnapshot().pushPipeline.step, 'syncing')
+  failLatestWithResult('merge', '存在冲突', { ok: false, code: 'conflict', conflict_files: ['Lib.kicad_sym'], in_merge: true })
+  await pushPromise
+  await tick()
+
+  assert.equal(model.getSnapshot().pushPipeline.step, 'conflict')
+  assert.equal(model.getSnapshot().pushPipeline.waitingForConflict, true)
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main', files: [], in_merge: true, conflict_files: ['Lib.kicad_sym'],
+    remotes: [{ name: 'origin', url: 'https://example.invalid/lib.git' }],
+  })
+  await tick()
+  finishLatest('conflict_items', {
+    ok: true, in_merge: true, in_rebase: false, auto_merged_files: [], warnings: [],
+    items: [{ id: '["symbol","Lib.kicad_sym","U1"]', kind: 'symbol', path: 'Lib.kicad_sym', name: 'U1', library: 'Lib', conflict_kind: 'both_modified', ours_exists: true, theirs_exists: true, chosen: null }],
+  })
+  await tick()
+  finishLatest('conflict_source', {
+    ok: true, item_id: '["symbol","Lib.kicad_sym","U1"]', kind: 'symbol', path: 'Lib.kicad_sym', name: 'U1',
+    conflict_kind: 'both_modified', ours_content: '(kicad_symbol_lib)', theirs_content: '(kicad_symbol_lib)',
+  })
+  await tick()
+
+  model.chooseConflictVersion('["symbol","Lib.kicad_sym","U1"]', 'theirs')
+  const resumePromise = model.applyConflictResolutions()
+  await tick()
+  finishLatest('resolve_conflict', { ok: true, all_resolved: true, remaining_files: [] })
+  await tick()
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main', files: [], in_merge: true, conflict_files: [],
+    remotes: [{ name: 'origin', url: 'https://example.invalid/lib.git' }],
+  })
+  await tick()
+  finishLatest('merge', { ok: true, merged: true })
+  await tick()
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main', files: [], in_merge: false, conflict_files: [],
+    remotes: [{ name: 'origin', url: 'https://example.invalid/lib.git' }],
+  })
+  await tick()
+  assert.equal(model.getSnapshot().pushPipeline.step, 'pushing')
+  finishLatest('push', { ok: true })
+  await resumePromise
+  await tick()
+  assert.equal(model.getSnapshot().pushPipeline.step, 'done')
+  assert.ok(calls.some((c) => c.importComponentLibrary === true))
+  assert.ok(calls.some((c) => c.command === 'refreshAll'))
+
+  // Scenario C: uncertain push stops safely without auto-retry
+  const pushesBefore = calls.filter((c) => c.action === 'push').length
+  const uncertainPromise = model.runOneClickPush()
+  await tick()
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main', files: [], remotes: [{ name: 'origin', url: 'https://example.invalid/lib.git' }],
+    upstream: 'origin/main', ahead: 1, behind: 0,
+  })
+  await tick()
+  finishLatest('fetch', { ok: true, ahead: 1, behind: 0 })
+  await tick()
+  finishLatest('status', {
+    ok: true, initialized: true, branch: 'main', files: [], remotes: [{ name: 'origin', url: 'https://example.invalid/lib.git' }],
+    upstream: 'origin/main', ahead: 1, behind: 0,
+  })
+  await tick()
+  failLatestWithResult('push', 'network timed out', { ok: false, code: 'timeout' }, true)
+  await uncertainPromise
+  await tick()
+  assert.equal(model.getSnapshot().pushPipeline.step, 'uncertain')
+  assert.equal(model.getSnapshot().task?.uncertain, true)
+  assert.equal(calls.filter((c) => c.action === 'push').length, pushesBefore + 1)
+
+  model.dispose()
+})

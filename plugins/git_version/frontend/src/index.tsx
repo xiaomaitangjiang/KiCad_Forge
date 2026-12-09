@@ -11,6 +11,7 @@ import { describeTaskOutcome } from './task-outcome'
 import type { TaskVerificationActionId } from './task-outcome'
 import type { GraphRow } from './graph'
 import { ChangedItemsList } from './ChangedItemsList'
+import { ConflictResolver } from './ConflictResolver'
 import { isGraphicPath } from './graphic-model'
 import './style.css'
 
@@ -123,10 +124,70 @@ function GraphCell({ row, laneCount, railWidth }: {
   )
 }
 
-function RepoHeader({ model, snapshot }: { model: GitModel; snapshot: GitSnapshot }) {
+function hasActiveConflict(snapshot: GitSnapshot): boolean {
+  const repo = snapshot.status.data
+  if (!repo || repo.initialized === false) return false
+  return repo.in_merge === true
+    || repo.in_rebase === true
+    || (repo.conflict_files?.length ?? 0) > 0
+    || (snapshot.conflicts.data?.items?.length ?? 0) > 0
+}
+
+function defaultModeStatusBadge(repo: GitStatusResult, inConflict: boolean, t: ReturnType<typeof useT>): {
+  cls: string; text: string
+} {
+  const files = repo.files ?? []
+  if (inConflict) return { cls: 'dirty', text: t('需要处理冲突', 'Conflict to resolve') }
+  if ((repo.remotes?.length ?? 0) === 0) return { cls: 'muted', text: t('未绑定远程仓库', 'No remote linked') }
+  if (files.length > 0) return { cls: 'dirty', text: t('有 {n} 处改动', '{n} changed', { n: files.length }) }
+  if (Number(repo.behind) > 0) return { cls: 'dirty', text: t('云端有更新', 'Updates available') }
+  if (Number(repo.ahead) > 0) return { cls: 'clean', text: t('待推送更新', 'Ready to push') }
+  return { cls: 'clean', text: t('已是最新', 'Up to date') }
+}
+
+function RepoHeader({ model, snapshot, inConflict }: {
+  model: GitModel
+  snapshot: GitSnapshot
+  inConflict: boolean
+}) {
   const t = useT()
   const repo: GitStatusResult | null = snapshot.status.data
   const files = repo?.files ?? []
+  const isDeveloper = snapshot.config.developerMode
+  const [showBindRemote, setShowBindRemote] = React.useState(false)
+  const [bindRemoteUrl, setBindRemoteUrl] = React.useState('')
+  const [showNewBranch, setShowNewBranch] = React.useState(false)
+  const [newBranchName, setNewBranchName] = React.useState('')
+  const [showRemoteMgr, setShowRemoteMgr] = React.useState(false)
+  const [devRemoteName, setDevRemoteName] = React.useState(snapshot.config.defaultRemote || 'origin')
+  const [devRemoteUrl, setDevRemoteUrl] = React.useState('')
+
+  React.useEffect(() => {
+    setShowBindRemote(false)
+    setShowNewBranch(false)
+    setShowRemoteMgr(false)
+  }, [snapshot.target])
+
+  React.useEffect(() => {
+    if (isDeveloper && repo?.initialized && snapshot.branches.phase === 'idle') {
+      model.loadBranches()
+    }
+  }, [isDeveloper, repo?.initialized, snapshot.target, snapshot.branches.phase, model])
+
+  const remotes = repo?.remotes ?? []
+  const localBranchList = snapshot.branches.data?.branches ?? []
+  const branchOptions = localBranchList.length
+    ? localBranchList.map((entry) => entry.name)
+    : (repo?.branch && repo.branch !== '(detached)' ? [repo.branch] : [])
+  const badge = repo?.initialized
+    ? (isDeveloper
+        ? {
+            cls: files.length ? 'dirty' : 'clean',
+            text: files.length ? t('{n} 项更改', '{n} changed', { n: files.length }) : t('工作区干净', 'Clean working tree'),
+          }
+        : defaultModeStatusBadge(repo, inConflict, t))
+    : null
+
   return (
     <header className="gf-git-repo">
       <label className="gf-git-repo-select">
@@ -146,22 +207,209 @@ function RepoHeader({ model, snapshot }: { model: GitModel; snapshot: GitSnapsho
           ))}
         </select>
       </label>
+
       <div className="gf-git-repo-meta">
-        {repo?.initialized && (
-          <span className="gf-git-branch" data-testid="git-branch" title={t('当前分支', 'Current branch')}>⑂ {repo.branch || 'main'}</span>
+        {repo?.initialized && isDeveloper && (
+          <>
+            {branchOptions.length > 0 ? (
+              <>
+                <select
+                  className="kf-select gf-git-branch-select"
+                  data-testid="git-branch-select"
+                  aria-label={t('当前分支', 'Current branch')}
+                  title={t('切换分支', 'Switch branch')}
+                  disabled={snapshot.busy || snapshot.running || inConflict}
+                  value={repo.branch || ''}
+                  onChange={(event) => {
+                    const nextBranch = event.target.value
+                    if (nextBranch && nextBranch !== repo.branch) {
+                      void model.runBranch({ op: 'checkout', name: nextBranch })
+                    }
+                  }}
+                >
+                  {branchOptions.map((name) => (
+                    <option key={name} value={name}>{name}</option>
+                  ))}
+                </select>
+                <span className="gf-git-branch gf-git-visually-hidden" data-testid="git-branch">
+                  {repo.branch || 'main'}
+                </span>
+              </>
+            ) : (
+              <span className="gf-git-branch" data-testid="git-branch" title={t('当前分支', 'Current branch')}>
+                ⑂ {repo.branch || 'main'}
+              </span>
+            )}
+            <button
+              type="button"
+              className="gf-git-mini-btn"
+              data-testid="git-branch-new"
+              aria-label={t('新建分支', 'New branch')}
+              title={t('新建分支', 'New branch')}
+              disabled={snapshot.busy || snapshot.running || inConflict}
+              onClick={() => setShowNewBranch((prev) => !prev)}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className="gf-git-mini-btn"
+              data-testid="git-remote-manage"
+              aria-label={t('管理远程', 'Manage remotes')}
+              title={t('管理远程仓库', 'Manage remotes')}
+              disabled={snapshot.busy || snapshot.running}
+              onClick={() => setShowRemoteMgr((prev) => !prev)}
+            >
+              {t('远程', 'Remote')}
+            </button>
+          </>
         )}
-        {repo?.initialized && (
-          <span className={`gf-git-badge ${files.length ? 'dirty' : 'clean'}`} data-testid="git-workspace-state">
-            {files.length ? t('{n} 项更改', '{n} changed', { n: files.length }) : t('工作区干净', 'Clean working tree')}
+
+        {repo?.initialized && badge && (
+          <span className={`gf-git-badge ${badge.cls}`} data-testid="git-workspace-state">
+            {badge.text}
           </span>
         )}
         {repo && repo.initialized === false && (
           <span className="gf-git-badge muted" data-testid="git-workspace-state">{t('未初始化', 'Not initialized')}</span>
         )}
-        {Number(repo?.ahead) > 0 && <span className="gf-git-ahead" title={t('领先远程提交', 'Ahead of remote')}>↑{repo?.ahead}</span>}
-        {Number(repo?.behind) > 0 && <span className="gf-git-behind" title={t('落后远程提交', 'Behind remote')}>↓{repo?.behind}</span>}
+        {repo?.initialized && !isDeveloper && remotes.length === 0 && (
+          <button
+            type="button"
+            className="gf-git-link-button"
+            data-testid="git-bind-remote-open"
+            onClick={() => setShowBindRemote((prev) => !prev)}
+          >
+            {t('绑定远程仓库', 'Link remote')}
+          </button>
+        )}
+        {isDeveloper && Number(repo?.ahead) > 0 && <span className="gf-git-ahead" title={t('领先远程提交', 'Ahead of remote')}>↑{repo?.ahead}</span>}
+        {isDeveloper && Number(repo?.behind) > 0 && <span className="gf-git-behind" title={t('落后远程提交', 'Behind remote')}>↓{repo?.behind}</span>}
         {snapshot.status.phase === 'loading' && <span className="gf-git-muted">{t('读取中…', 'Loading…')}</span>}
       </div>
+
+      {!isDeveloper && repo?.initialized && remotes.length === 0 && showBindRemote && (
+        <div className="gf-git-inline-form" data-testid="git-bind-remote-form">
+          <input
+            type="text"
+            className="gf-git-input"
+            data-testid="git-bind-remote-url"
+            aria-label={t('远程仓库地址', 'Remote repository URL')}
+            placeholder={t('输入远程仓库地址', 'Enter remote repository URL')}
+            value={bindRemoteUrl}
+            disabled={snapshot.busy}
+            onChange={(event) => setBindRemoteUrl(event.target.value)}
+          />
+          <button
+            type="button"
+            className="gf-git-mini-btn"
+            data-testid="git-bind-remote-submit"
+            disabled={snapshot.busy || !bindRemoteUrl.trim()}
+            onClick={() => {
+              void model.bindRemote(bindRemoteUrl).then((res) => {
+                if (res?.state === 'succeeded') {
+                  setBindRemoteUrl('')
+                  setShowBindRemote(false)
+                }
+              })
+            }}
+          >
+            {t('绑定', 'Link')}
+          </button>
+        </div>
+      )}
+
+      {isDeveloper && repo?.initialized && showNewBranch && (
+        <div className="gf-git-inline-form" data-testid="git-branch-create-form">
+          <input
+            type="text"
+            className="gf-git-input"
+            data-testid="git-branch-create-name"
+            aria-label={t('新分支名称', 'New branch name')}
+            placeholder={t('输入分支名，例如 feat/part', 'Branch name, e.g. feat/part')}
+            value={newBranchName}
+            disabled={snapshot.busy}
+            onChange={(event) => setNewBranchName(event.target.value)}
+          />
+          <button
+            type="button"
+            className="gf-git-mini-btn"
+            data-testid="git-branch-create-submit"
+            disabled={snapshot.busy || !newBranchName.trim()}
+            onClick={() => {
+              void model.runBranch({ op: 'create', name: newBranchName.trim(), checkout: true }).then((res) => {
+                if (res?.state === 'succeeded') {
+                  setNewBranchName('')
+                  setShowNewBranch(false)
+                }
+              })
+            }}
+          >
+            {t('创建', 'Create')}
+          </button>
+        </div>
+      )}
+
+      {isDeveloper && repo?.initialized && showRemoteMgr && (
+        <div className="gf-git-remote-drawer" data-testid="git-remote-drawer">
+          {remotes.length > 0 && (
+            <ul className="gf-git-remote-list">
+              {remotes.map((remote) => (
+                <li key={remote.name}>
+                  <span className="gf-git-remote-name">{remote.name}</span>
+                  <span className="gf-git-remote-url" title={remote.url}>{remote.url}</span>
+                  <button
+                    type="button"
+                    className="gf-git-link-button"
+                    disabled={snapshot.busy}
+                    onClick={() => void model.runRemote({ op: 'remove', name: remote.name })}
+                  >
+                    {t('移除', 'Remove')}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="gf-git-inline-form">
+            <input
+              type="text"
+              className="gf-git-input gf-git-remote-name-input"
+              data-testid="git-remote-name-input"
+              aria-label={t('远程名称', 'Remote name')}
+              placeholder="origin"
+              value={devRemoteName}
+              disabled={snapshot.busy}
+              onChange={(event) => setDevRemoteName(event.target.value)}
+            />
+            <input
+              type="text"
+              className="gf-git-input"
+              data-testid="git-remote-url-input"
+              aria-label={t('远程地址', 'Remote URL')}
+              placeholder={t('输入远程仓库地址', 'Remote URL')}
+              value={devRemoteUrl}
+              disabled={snapshot.busy}
+              onChange={(event) => setDevRemoteUrl(event.target.value)}
+            />
+            <button
+              type="button"
+              className="gf-git-mini-btn"
+              data-testid="git-remote-save"
+              disabled={snapshot.busy || !devRemoteName.trim() || !devRemoteUrl.trim()}
+              onClick={() => {
+                const name = devRemoteName.trim()
+                const exists = remotes.some((r) => r.name === name)
+                void model.runRemote({ op: exists ? 'set_url' : 'add', name, url: devRemoteUrl.trim() }).then((res) => {
+                  if (res?.state === 'succeeded') setDevRemoteUrl('')
+                })
+              }}
+            >
+              {remotes.some((r) => r.name === devRemoteName.trim()) ? t('更新', 'Update') : t('添加', 'Add')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {snapshot.status.phase === 'cancelled' && (
         <CancelledBar message={t('状态读取已取消', 'Repository status read was cancelled')} onRetry={model.runStatus} testid="git-status-cancelled" />
       )}
@@ -911,10 +1159,14 @@ function UninitializedOnboarding({ model, snapshot }: { model: GitModel; snapsho
 function GitSidebarPanel({ model }: { model: GitModel }) {
   const t = useT()
   const language = useLanguage()
+  const Modal = React.useContext(GraphicModal)
   const snapshot = useGitSnapshot(model)
+  const [pullStrategy, setPullStrategy] = React.useState<'merge' | 'rebase'>('merge')
   React.useEffect(() => { void model.start() }, [model])
   const files = snapshot.status.data?.files ?? []
   const isUninitialized = Boolean(snapshot.target) && snapshot.status.data?.initialized === false
+  const isDeveloper = snapshot.config.developerMode
+  const inConflict = hasActiveConflict(snapshot)
   const artifact = snapshot.task !== null
     || snapshot.status.phase !== 'idle'
     || snapshot.history.phase !== 'idle'
@@ -922,104 +1174,331 @@ function GitSidebarPanel({ model }: { model: GitModel }) {
     || snapshot.detail.phase !== 'idle'
     || snapshot.fileDiff.phase !== 'idle'
   const outcome = describeTaskOutcome(snapshot.task, language)
+  const hideRedundantDefaultSuccess = !isDeveloper
+    && outcome.state === 'succeeded'
+    && Boolean(snapshot.pushPipeline.text)
+  const showRawOutcome = outcome.uncertain || (
+    Boolean(outcome.resultText)
+    && !hideRedundantDefaultSuccess
+    && !(inConflict && (snapshot.task?.result as Record<string, unknown> | undefined)?.code === 'conflict')
+  )
 
   const verifyTask = (action: TaskVerificationActionId) => {
     if (action === 'status') {
       model.selectTab('changes')
       model.runStatus()
-    } else {
+    } else if (isDeveloper) {
       model.selectTab('history')
       model.refreshHistory()
+    } else {
+      model.selectTab('diff')
+      model.refreshDiff()
+    }
+  }
+
+  const openDiffGraphic = () => {
+    model.selectTab('diff')
+    if (model.graphic && model.graphic.getSnapshot().worktreeMode !== 'items') {
+      model.graphic.setWorktreeMode('items')
+    } else if (!model.graphic) {
+      model.refreshDiff()
     }
   }
 
   return (
-    <section className={`gf-git-panel gf-git-details gf-git-sidebar`}
-      data-testid="git-panel" aria-busy={snapshot.running}>
-      <RepoHeader model={model} snapshot={snapshot} />
+    <section
+      className="gf-git-panel gf-git-details gf-git-sidebar"
+      data-testid="git-panel"
+      data-mode={isDeveloper ? 'developer' : 'default'}
+      aria-busy={snapshot.running}
+    >
+      <RepoHeader model={model} snapshot={snapshot} inConflict={inConflict} />
       {snapshot.loadError && (
         <ErrorBar message={snapshot.loadError} onRetry={() => { void model.start() }} testid="git-library-error" />
       )}
 
       {isUninitialized ? (
         <UninitializedOnboarding model={model} snapshot={snapshot} />
+      ) : inConflict ? (
+        <ConflictResolver model={model} snapshot={snapshot} Modal={Modal} />
       ) : (
         <>
           <div className="gf-git-tabs" role="tablist" aria-label={t('Git 视图', 'Git view')}>
-            <button type="button" role="tab" id="gf-git-tab-changes"
-              aria-selected={snapshot.tab === 'changes'} aria-controls="gf-git-pane"
-              data-testid="git-tab-changes" disabled={!snapshot.target}
+            <button
+              type="button"
+              role="tab"
+              id="gf-git-tab-changes"
+              aria-selected={snapshot.tab === 'changes'}
+              aria-controls="gf-git-pane"
+              data-testid="git-tab-changes"
+              disabled={!snapshot.target}
               className={`gf-git-tab${snapshot.tab === 'changes' ? ' selected' : ''}`}
-              onClick={() => model.selectTab('changes')}>
+              onClick={() => model.selectTab('changes')}
+            >
               {t('更改', 'Changes')} <span className="gf-git-count">{snapshot.status.data ? files.length : '·'}</span>
             </button>
-            <button type="button" role="tab" id="gf-git-tab-history"
-              aria-selected={snapshot.tab === 'history'} aria-controls="gf-git-pane"
-              data-testid="git-tab-history" disabled={!snapshot.target}
-              className={`gf-git-tab${snapshot.tab === 'history' ? ' selected' : ''}`}
-              onClick={() => model.selectTab('history')}>{t('历史', 'History')}</button>
-            <button type="button" role="tab" id="gf-git-tab-diff"
-              aria-selected={snapshot.tab === 'diff'} aria-controls="gf-git-pane"
-              data-testid="git-tab-diff" disabled={!snapshot.target}
+            {isDeveloper && (
+              <button
+                type="button"
+                role="tab"
+                id="gf-git-tab-history"
+                aria-selected={snapshot.tab === 'history'}
+                aria-controls="gf-git-pane"
+                data-testid="git-tab-history"
+                disabled={!snapshot.target}
+                className={`gf-git-tab${snapshot.tab === 'history' ? ' selected' : ''}`}
+                onClick={() => model.selectTab('history')}
+              >
+                {t('历史', 'History')}
+              </button>
+            )}
+            <button
+              type="button"
+              role="tab"
+              id="gf-git-tab-diff"
+              aria-selected={snapshot.tab === 'diff'}
+              aria-controls="gf-git-pane"
+              data-testid="git-tab-diff"
+              disabled={!snapshot.target}
               className={`gf-git-tab${snapshot.tab === 'diff' ? ' selected' : ''}`}
-              onClick={() => model.selectTab('diff')}>{t('差异', 'Diff')}</button>
+              onClick={() => model.selectTab('diff')}
+            >
+              {t('差异', 'Diff')}
+            </button>
           </div>
 
-          <div className="gf-git-tab-pane" id="gf-git-pane" role="tabpanel"
-            aria-labelledby={`gf-git-tab-${snapshot.tab}`} data-testid={`git-${snapshot.tab}-pane`}>
+          <div
+            className="gf-git-tab-pane"
+            id="gf-git-pane"
+            role="tabpanel"
+            aria-labelledby={`gf-git-tab-${snapshot.tab}`}
+            data-testid={`git-${snapshot.tab}-pane`}
+          >
             {snapshot.tab === 'changes' && <ChangesPane model={model} snapshot={snapshot} />}
-            {snapshot.tab === 'history' && <HistoryPane model={model} snapshot={snapshot} />}
+            {snapshot.tab === 'history' && isDeveloper && <HistoryPane model={model} snapshot={snapshot} />}
             {snapshot.tab === 'diff' && <DiffPane model={model} snapshot={snapshot} />}
           </div>
 
-          <div className="gf-git-commit">
-            <textarea
-              data-testid="git-message"
-              rows={2}
-              placeholder={t('消息（Ctrl+Enter 提交）', 'Message (Ctrl+Enter to commit)')}
-              aria-label={t('提交消息', 'Commit message')}
-              value={snapshot.message}
-              onChange={(event) => model.setMessage(event.target.value)}
-              onKeyDown={(event) => {
-                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter'
-                  && snapshot.message.trim() && !snapshot.busy && snapshot.target) {
-                  event.preventDefault()
-                  void model.runCommit()
-                }
-              }}
-            />
-            <button type="button" className="gf-git-primary"
-              disabled={snapshot.busy || snapshot.running || !snapshot.target || !snapshot.message.trim()}
-              onClick={() => void model.runCommit()}>
-              {t('提交', 'Commit')}
-            </button>
-          </div>
+          {!isDeveloper ? (
+            <>
+              <div className="gf-git-commit">
+                <textarea
+                  data-testid="git-message"
+                  rows={2}
+                  placeholder={t('变更说明（可选，Ctrl+Enter 推送）', 'Change note (optional, Ctrl+Enter to push)')}
+                  aria-label={t('变更说明', 'Change note')}
+                  value={snapshot.message}
+                  onChange={(event) => model.setMessage(event.target.value)}
+                  onKeyDown={(event) => {
+                    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter'
+                      && !snapshot.busy && !snapshot.running && snapshot.target) {
+                      event.preventDefault()
+                      void model.runOneClickPush()
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="gf-git-primary"
+                  data-testid="git-push-primary"
+                  disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                  onClick={() => { void model.runOneClickPush() }}
+                >
+                  {snapshot.pushPipeline.active ? (snapshot.pushPipeline.text || t('正在推送…', 'Pushing…')) : t('推送', 'Push')}
+                </button>
+              </div>
+              {snapshot.pushPipeline.text && !snapshot.pushPipeline.active && !outcome.uncertain && (
+                <div
+                  className={`gf-git-pipeline-status step-${snapshot.pushPipeline.step}`}
+                  data-testid="git-push-pipeline"
+                  role="status"
+                >
+                  {snapshot.pushPipeline.text}
+                </div>
+              )}
+              <div className="gf-git-actions gf-git-default-secondary">
+                <button
+                  type="button"
+                  data-testid="git-fetch"
+                  disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                  onClick={() => { void model.runFetch() }}
+                >
+                  Fetch
+                </button>
+                <button
+                  type="button"
+                  data-testid="git-merge"
+                  disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                  onClick={() => { void model.runMerge({ op: 'start' }) }}
+                >
+                  Merge
+                </button>
+                <button
+                  type="button"
+                  data-testid="git-open-diff"
+                  disabled={!snapshot.target}
+                  onClick={openDiffGraphic}
+                >
+                  Diff
+                </button>
+                {snapshot.canCancel && (
+                  <button type="button" className="gf-git-cancel" onClick={() => void model.cancel()}>
+                    {t('取消任务', 'Cancel task')}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="gf-git-commit">
+                <textarea
+                  data-testid="git-message"
+                  rows={2}
+                  placeholder={t('提交消息（Ctrl+Enter 提交）', 'Message (Ctrl+Enter to commit)')}
+                  aria-label={t('提交消息', 'Commit message')}
+                  value={snapshot.message}
+                  onChange={(event) => model.setMessage(event.target.value)}
+                  onKeyDown={(event) => {
+                    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter'
+                      && snapshot.message.trim() && !snapshot.busy && snapshot.target) {
+                      event.preventDefault()
+                      void model.runCommit()
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="gf-git-primary"
+                  data-testid="git-commit"
+                  disabled={snapshot.busy || snapshot.running || !snapshot.target || !snapshot.message.trim()}
+                  onClick={() => void model.runCommit()}
+                >
+                  {t('提交', 'Commit')}
+                </button>
+              </div>
 
-          <div className="gf-git-actions">
-            <button type="button" disabled={snapshot.busy || snapshot.running || !snapshot.target} onClick={model.runStatus}>{t('状态', 'Status')}</button>
-            <button type="button" disabled={snapshot.busy || snapshot.running || !snapshot.target} onClick={() => void model.runInit()}>{t('初始化仓库', 'Initialize repository')}</button>
-            {snapshot.canCancel && (
-              <button type="button" className="gf-git-cancel" onClick={() => void model.cancel()}>{t('取消任务', 'Cancel task')}</button>
-            )}
-          </div>
+              <div className="gf-git-actions gf-git-dev-actions">
+                <button
+                  type="button"
+                  data-testid="git-fetch"
+                  disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                  onClick={() => void model.runFetch()}
+                >
+                  Fetch
+                </button>
+                <div className="gf-git-pull-group">
+                  <button
+                    type="button"
+                    data-testid="git-pull"
+                    disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                    onClick={() => void model.runPull({ strategy: pullStrategy })}
+                  >
+                    Pull
+                  </button>
+                  <select
+                    className="kf-select gf-git-pull-strategy"
+                    data-testid="git-pull-strategy"
+                    aria-label={t('拉取策略', 'Pull strategy')}
+                    value={pullStrategy}
+                    disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                    onChange={(event) => setPullStrategy(event.target.value as 'merge' | 'rebase')}
+                  >
+                    <option value="merge">Merge</option>
+                    <option value="rebase">Rebase</option>
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  data-testid="git-push"
+                  disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                  onClick={() => void model.runPush()}
+                >
+                  Push
+                </button>
+                <button
+                  type="button"
+                  data-testid="git-merge"
+                  disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                  onClick={() => void model.runMerge({ op: 'start' })}
+                >
+                  Merge
+                </button>
+                <button
+                  type="button"
+                  data-testid="git-rebase"
+                  disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                  onClick={() => void model.runRebase({ op: 'start' })}
+                >
+                  Rebase
+                </button>
+                <button
+                  type="button"
+                  data-testid="git-status-refresh"
+                  disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                  onClick={model.runStatus}
+                >
+                  {t('状态', 'Status')}
+                </button>
+                {snapshot.config.enablePullRequest && (
+                  <button
+                    type="button"
+                    data-testid="git-pr"
+                    className="gf-git-pr-btn"
+                    disabled={snapshot.busy || snapshot.running || !snapshot.target}
+                    onClick={() => {
+                      void model.runPullRequest({
+                        op: 'create',
+                        title: snapshot.message.trim() || undefined,
+                      })
+                    }}
+                  >
+                    Pull Request
+                  </button>
+                )}
+                {snapshot.canCancel && (
+                  <button type="button" className="gf-git-cancel" onClick={() => void model.cancel()}>
+                    {t('取消任务', 'Cancel task')}
+                  </button>
+                )}
+              </div>
+            </>
+          )}
         </>
       )}
-      {snapshot.running && <div className="gf-git-running" data-testid="git-running" role="status">{t('任务进行中…', 'Task running…')}</div>}
+
+      {snapshot.running && (
+        <div className="gf-git-running" data-testid="git-running" role="status">
+          {snapshot.pushPipeline.active && snapshot.pushPipeline.text
+            ? snapshot.pushPipeline.text
+            : t('任务进行中…', 'Task running…')}
+        </div>
+      )}
       {artifact && (
-        <div className="gf-git-task-outcome" data-testid="git-task-result"
-          data-uncertain={outcome.uncertain ? 'true' : 'false'}>
+        <div
+          className="gf-git-task-outcome"
+          data-testid="git-task-result"
+          data-uncertain={outcome.uncertain ? 'true' : 'false'}
+        >
           {outcome.uncertain && (
-            <div className="gf-git-task-uncertain" data-testid="git-task-uncertain"
-              data-state={outcome.state || undefined} role="note">
+            <div
+              className="gf-git-task-uncertain"
+              data-testid="git-task-uncertain"
+              data-state={outcome.state || undefined}
+              role="note"
+            >
               <div className="gf-git-task-uncertain-title">{outcome.title}</div>
               <div className="gf-git-task-uncertain-state" data-testid="git-task-uncertain-state">{outcome.stateLabel}</div>
               <div className="gf-git-task-uncertain-detail">{outcome.detail}</div>
               <div className="gf-git-task-uncertain-actions">
                 {outcome.verifyActions.map((action) => (
-                  <button key={action.id} type="button" className="gf-git-task-verify"
+                  <button
+                    key={action.id}
+                    type="button"
+                    className="gf-git-task-verify"
                     data-testid={`git-task-verify-${action.id}`}
                     disabled={snapshot.busy || snapshot.running || !snapshot.target}
-                    onClick={() => verifyTask(action.id)}>
+                    onClick={() => verifyTask(action.id)}
+                  >
                     {action.label}
                   </button>
                 ))}
@@ -1027,8 +1506,9 @@ function GitSidebarPanel({ model }: { model: GitModel }) {
               </div>
             </div>
           )}
-          <div className="gf-git-task-result" data-testid="git-task-result-text"
-            hidden={!outcome.resultText}>{outcome.resultText}</div>
+          <div className="gf-git-task-result" data-testid="git-task-result-text" hidden={!showRawOutcome}>
+            {showRawOutcome ? outcome.resultText : ''}
+          </div>
         </div>
       )}
     </section>

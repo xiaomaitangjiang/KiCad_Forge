@@ -60,6 +60,25 @@ async function main() {
     const { cdp, origin } = session
     const records = []
     try {
+      const setDevMode = async (enabled) => {
+        await cdp.eval('[...document.querySelectorAll(".activitybar .nav-item")].find((item) => item.title === "设置" || item.getAttribute("aria-label") === "Settings")?.click()')
+        await waitFor(() => cdp.eval('Boolean(document.querySelector("[data-settings-tab=plugins]"))'), 10000, 'Settings plugins tab')
+        await cdp.eval('document.querySelector("[data-settings-tab=plugins]")?.click()')
+        await waitFor(() => cdp.eval('Boolean(document.querySelector(\'[data-testid="plugin-open-settings-com.kicad_forge.git_version"]\'))'), 10000, 'Git plugin card settings button')
+        if (!(await cdp.eval('Boolean(document.querySelector("[data-testid=plugin-config-developerMode]"))'))) {
+          await cdp.eval('document.querySelector(\'[data-testid="plugin-open-settings-com.kicad_forge.git_version"]\')?.click()')
+        }
+        await waitFor(() => cdp.eval('Boolean(document.querySelector("[data-testid=plugin-config-developerMode]") && !document.querySelector("[data-testid=plugin-config-developerMode]").disabled)'), 10000, 'developerMode toggle loaded')
+        const current = await cdp.eval('document.querySelector("[data-testid=plugin-config-developerMode]")?.getAttribute("aria-checked")')
+        if (current !== String(enabled)) {
+          await cdp.eval('document.querySelector("[data-testid=plugin-config-developerMode]")?.click()')
+          await waitFor(() => cdp.eval(`document.querySelector("[data-testid=plugin-config-developerMode]")?.getAttribute("aria-checked") === ${JSON.stringify(String(enabled))} && !document.querySelector("[data-testid=plugin-config-developerMode]")?.disabled`), 10000, `developerMode=${enabled} persisted`)
+        }
+        await cdp.eval('[...document.querySelectorAll(".center-tab")].find((tab) => tab.textContent.includes("设置") || tab.textContent.includes("Settings"))?.querySelector(".center-tab-close")?.click()')
+        await cdp.eval('[...document.querySelectorAll(".activitybar .nav-item")].find((item) => item.title === "Git")?.click()')
+        await waitFor(() => cdp.eval('Boolean(document.querySelector("[data-testid=git-panel]"))'), 10000, 'return to Git panel')
+      }
+
       const added = await json(`${origin}/api/component-libraries`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -72,6 +91,11 @@ async function main() {
       await waitFor(() => cdp.eval('Boolean([...document.querySelectorAll(".activitybar .nav-item")].find((item) => item.title === "Git"))'), 20000, 'Git activity')
       await cdp.eval('[...document.querySelectorAll(".activitybar .nav-item")].find((item) => item.title === "Git")?.click()')
       await waitFor(() => cdp.eval('Boolean(document.querySelector("[data-testid=git-panel] [data-testid=git-target]"))'), 20000, 'Git sidebar panel')
+      // Default mode hides developer-only tabs & buttons on initial open
+      check(await cdp.eval('document.querySelector("[data-testid=git-panel]")?.dataset.mode === "default"'),
+        'Git panel should start in denoised Default Mode')
+      check(await cdp.eval('document.querySelector("[data-testid=git-tab-history]") === null && document.querySelector("[data-testid=git-commit]") === null && document.querySelector("[data-testid=git-pr]") === null'),
+        'Developer-only controls leaked into Default Mode')
       await waitFor(() => cdp.eval(`(() => {
         const select = document.querySelector('[data-testid=git-target]')
         const option = [...(select?.options || [])].find((item) => item.value === ${JSON.stringify(libraryDir)})
@@ -81,6 +105,10 @@ async function main() {
         select.dispatchEvent(new Event('change', { bubbles: true }))
         return select.value === option.value
       })()`), 10000, 'synthetic Git component library option')
+
+      // Enable Developer Mode for full commit / history / cancel / uncertain tests
+      await setDevMode(true)
+      await waitFor(() => cdp.eval('document.querySelector("[data-testid=git-panel]")?.dataset.mode === "developer"'), 10000, 'Git panel switches to Developer Mode')
 
       const tasks = async () => {
         const response = await json(`${origin}/api/plugins/com.kicad_forge.git_version/tasks`)
@@ -95,7 +123,11 @@ async function main() {
         return true
       })()`)
       async function run(action, text) {
-        await waitFor(() => cdp.eval('[...document.querySelectorAll(".gf-git-actions button")].every((button) => !button.disabled)'), 15000, `${action} idle`)
+        await waitFor(() => cdp.eval(`(() => {
+          const button = [...document.querySelectorAll('.gf-git-panel button')]
+            .find((item) => item.textContent.trim() === ${JSON.stringify(text)})
+          return Boolean(button && !button.disabled)
+        })()`), 15000, `${action} idle`)
         const before = new Set((await tasks()).map((task) => task.task_id))
         check(await click(text), `${action}: button missing or disabled`)
         const record = await waitFor(async () => {
@@ -365,6 +397,11 @@ async function main() {
         'timeout commit was duplicated')
       writeFileSync(path.join(results, 'git-write.m3.json'), `${JSON.stringify({ task: timeoutCommit, ui: uncertainUi, bottom: bottomUncertain }, null, 2)}\n`)
       console.log('uncertain timeout: passed')
+      // Switch back to Default Mode and verify clean denoised primary push UI (preserving uncertain card)
+      await setDevMode(false)
+      await waitFor(() => cdp.eval('document.querySelector("[data-testid=git-panel]")?.dataset.mode === "default"'), 10000, 'Git panel restores Default Mode')
+      check(await cdp.eval('document.querySelector("[data-testid=git-push-primary]") !== null && document.querySelector("[data-testid=git-tab-history]") === null && document.querySelector("[data-testid=git-task-uncertain]") !== null'),
+        'Default mode toggle did not hide developer controls while keeping uncertain status')
       check(session.errors.length === 0, `Git panel console errors: ${session.errors.join(' | ')}`)
     } finally { await stop(session) }
   })
