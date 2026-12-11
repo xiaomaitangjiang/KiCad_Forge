@@ -1,4 +1,10 @@
 name: CI (Build & Test)
+run-name: >-
+  CI · ${{
+    github.event_name == 'pull_request'
+    && format('PR #{0} ({1} -> {2})', github.event.pull_request.number, github.head_ref, github.base_ref)
+    || format('{0} {1}', github.event_name, github.ref_name)
+  }}
 
 on:
   push:
@@ -29,6 +35,11 @@ jobs:
 
       - name: Test release tag preflight
         run: python3 -B -m unittest tests.python.test_release_tag -v
+
+      - name: Check workflow, PR and test-charter governance
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 -B scripts/check_spec_governance.py
 
       - name: Check release PR source and version
         if: github.event_name == 'pull_request' && github.base_ref == 'release'

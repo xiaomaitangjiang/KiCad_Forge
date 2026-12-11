@@ -1,0 +1,23 @@
+#!/usr/bin/env sh
+set -eu
+
+find_python() {
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; assert sys.version_info[0] == 3" >/dev/null 2>&1; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+PY="$(find_python || true)"
+if [ -z "$PY" ]; then
+  if command -v py >/dev/null 2>&1 && py -3 -c "import sys" >/dev/null 2>&1; then
+    exec py -3 -B scripts/git_hook_check.py pre-commit
+  fi
+  echo "[pre-commit] Python 3 is required to run scripts/git_hook_check.py" >&2
+  exit 1
+fi
+
+exec "$PY" -B scripts/git_hook_check.py pre-commit
