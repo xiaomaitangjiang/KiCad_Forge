@@ -1,9 +1,9 @@
 // Tests for Kicad_Forge_ID: determinism, collision resistance, regeneration
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
 #include "../src/core/model/symbol.h"
 
+#include <set>
 #include <string>
 
 using namespace kforge::core;

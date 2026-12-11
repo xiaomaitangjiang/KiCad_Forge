@@ -166,3 +166,30 @@ test('issue_type and sort changes clear selection while showAll keeps keyword an
   assert.equal(model.getSnapshot().query.issue_type, '')
   assert.equal(model.getSnapshot().query.issue_only, false)
 })
+
+test('switchWorkspaceQuery resets synchronously and refreshes with the latest query after save', async () => {
+  const { createSymbolRefresher, switchWorkspaceQuery } = await import('../../src/models/symbol-browser.ts')
+  const events = []
+  const query = { search: 'q1', targetLib: 'lib1' }
+  const load = (search, lib) => { events.push(['load', search, lib]); return Promise.resolve() }
+  const refresh = createSymbolRefresher(load, () => query)
+  let release
+  const save = () => new Promise(resolve => { release = resolve })
+  const switching = switchWorkspaceQuery({
+    resetQuery: (search, lib) => {
+      query.search = search
+      query.targetLib = lib
+      events.push(['reset', search, lib])
+    },
+    loadFresh: (search, lib) => load(search, lib),
+    save,
+    refresh,
+  })
+  assert.deepEqual(events[0], ['reset', '', ''])
+  await new Promise(resolve => setImmediate(resolve))
+  query.search = 'q2'
+  query.targetLib = 'lib2'
+  release()
+  await switching
+  assert.deepEqual(events.filter(e => e[0] === 'load').map(e => [e[1], e[2]]), [['', ''], ['q2', 'lib2']])
+})

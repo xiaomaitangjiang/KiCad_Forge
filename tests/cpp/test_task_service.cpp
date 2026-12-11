@@ -1,6 +1,5 @@
 // Tests for kforge::plugin::TaskService (phase 4): admission, cancellation /
 // commit arbitration, retention, phases, revisions, real-process integration.
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 #include "interface/api/event_hub.h"
 #include "interface/api/import_progress_throttle.h"
@@ -888,8 +887,10 @@ TEST_CASE_FIXTURE(Fixture, "completed workers are reclaimed during normal task a
     CHECK(tasks.list_for_plugin("short").size() == limits.max_retained);
     CHECK(kforge::plugin::TaskServiceTestAccess::owned_workers(tasks) <=
           limits.max_global_concurrent);
+    CHECK(tasks.worker_count() <= limits.max_global_concurrent);
     tasks.shutdown_all();
     CHECK(kforge::plugin::TaskServiceTestAccess::owned_workers(tasks) == 0);
+    CHECK(tasks.worker_count() == 0);
 }
 
 TEST_CASE_FIXTURE(Fixture, "thread start failure rolls back task registration and admission counters")
@@ -1040,26 +1041,4 @@ TEST_CASE_FIXTURE(Fixture, "shutdown releases worker ownership while a runner is
     shutdown.join();
     CHECK(nested_finished.load());
     CHECK(nested_rejected.load());
-}
-
-TEST_CASE_FIXTURE(Fixture, "T4.13 completed workers are reaped while the service stays alive")
-{
-    TaskLimits limits;
-    limits.max_retained = 4;
-    TaskService tasks(nullptr, limits);
-    for (int index = 0; index < 120; ++index)
-    {
-        auto reply = tasks.submit("reap", "quick", true,
-                                  [](TaskService::Context&)
-                                  {
-                                      return nlohmann::json{{"ok", true}, {"n", 1}};
-                                  });
-        REQUIRE(reply.ok);
-        auto record = tasks.wait_terminal(reply.task_id);
-        REQUIRE(record.has_value());
-        CHECK(record->state == TaskState::Succeeded);
-    }
-    CHECK(tasks.worker_count() <= 4);
-    tasks.shutdown_all();
-    CHECK(tasks.worker_count() == 0);
 }

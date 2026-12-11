@@ -6,7 +6,6 @@ import { api, setLoadingCallback } from '../../src/api.ts'
 import { committedRefreshOutcome, configFrom, emptySample, isMatchingReport, isMatchingSamplePreview, newMatchingEntry,
   parseMatchingRead, sameMatchingContent, sampleBody, validateMatchingDraft, matchingErrorMessage,
   matchingMessage, translateMatchingMessage } from '../../src/lib/typeMatching.ts'
-import { resolveMode, validateOutcome } from '../browser/run-lcsc-browser.mjs'
 
 const rule = { id: 'r1', field: 'reference', pattern: '^R', priority: 2147483647,
   case_sensitive: false, enabled: true, type_id: 'custom:relay' }
@@ -183,18 +182,6 @@ test('实际API请求：save完整DTO、apply仅版本、sample键存在、reloa
     assert.equal(calls[1].url, '/api/component-type-matching/apply')
   } finally { globalThis.fetch = original }
 })
-
-test('runner：type-matching独立显式模式、互斥、非0结果严格校验', () => {
-  assert.equal(resolveMode(['--type-matching'], { KFORGE_LCSC_MODE: 'legacy' }), 'type-matching')
-  for (const args of [['--type-matching', '--legacy'], ['--type-matching', '--types']]) {
-    assert.throws(() => resolveMode(args, {}))
-  }
-  assert.throws(() => validateOutcome({ mode: 'type-matching', results: [] }, 'type-matching'))
-  assert.throws(() => validateOutcome({ mode: 'types', results: [{ name: 'x', ok: true }] }, 'type-matching'))
-  assert.throws(() => validateOutcome({ mode: 'type-matching', results: [null] }, 'type-matching'))
-  assert.equal(validateOutcome({ mode: 'type-matching', results: [{ name: '真实组件', ok: true }] }, 'type-matching').length, 1)
-})
-
 
 test('匹配翻译：已有消息按当前语言渲染，后端诊断与用户原文保持原样', async () => {
   const resources = Object.fromEntries(['zh', 'en'].map(language => [language, { translation:

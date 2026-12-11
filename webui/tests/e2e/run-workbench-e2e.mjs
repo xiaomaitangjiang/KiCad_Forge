@@ -1,7 +1,8 @@
 // 真实 WebView2 工作台验收：尺寸、键盘、拖动、持久化、坏状态与重复操作开销。
 // KFORGE_BUILD_ROOT=<empty-data package> node webui/tests/e2e/run-workbench-e2e.mjs
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { check, runAppFixture } from '../support/plugin-e2e-harness.mjs'
 
 const KEY = 'workbench.layout.v1'
@@ -152,7 +153,7 @@ async function capture(cdp, results, name) {
   }
 }
 
-await runAppFixture('workbench-e2e', async ({ launch, stop, json, waitFor, results }) => {
+await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor, results }) => {
   let session = await launch()
   let { cdp, origin } = session
   await waitForWorkbench(cdp, waitFor)
@@ -690,4 +691,179 @@ await runAppFixture('workbench-e2e', async ({ launch, stop, json, waitFor, resul
     domNodes: { before: nodesBefore, after: nodesAfter },
     steady: { before: steadyBefore, after: steadyAfter, elapsedMs: Date.now() - steadyStarted },
   }, null, 2))
+
+  // --- Home tab close/reopen, split collapse & empty-center persistence (merged from run-home-tab-e2e.mjs) ---
+  const tabState = () => cdp.eval(`(() => ({
+    labels: [...document.querySelectorAll('.center-tab-label')].map(node => node.textContent.trim()),
+    active: document.querySelector('.center-tab.active .center-tab-label')?.textContent.trim() || null,
+    closable: [...document.querySelectorAll('[data-center-tab-close]')].map(node => node.dataset.centerTabClose),
+    groups: document.querySelectorAll('[data-center-group]').length,
+    placeholder: Boolean(document.querySelector('[data-testid=center-empty-open-home]')),
+  }))()`)
+  await setLayout(json, origin, defaultLayout())
+  await reload(cdp, waitFor)
+  await setViewport(cdp, 1280, 900)
+  let hState = await tabState()
+  check(hState.labels.length === 1 && hState.labels[0] === '全部元件', 'home tab missing: ' + JSON.stringify(hState))
+  check(hState.closable.includes('kf:symbols'), 'home tab must expose a close button: ' + JSON.stringify(hState))
+
+  await cdp.eval('document.querySelector(".toolbar input")?.focus()')
+  await cdp.send('Input.insertText', { text: 'Alpha' })
+  await waitFor(() => cdp.eval('document.querySelector(".toolbar input")?.value === "Alpha"'), 3000, 'search value before closing home')
+  await cdp.eval('document.querySelector(".center-tab.active .center-tab-close")?.click()')
+  await waitFor(() => cdp.eval('document.querySelectorAll(".center-tab-label").length === 0'), 4000, 'home tab closes')
+  hState = await tabState()
+  check(hState.groups === 1 && hState.placeholder, 'closed home must leave one empty group with a reopen entry: ' + JSON.stringify(hState))
+  check(await cdp.eval('!document.querySelector(".toolbar")'), 'closing home must unmount the symbol page')
+
+  await cdp.eval(`[...document.querySelectorAll('.topbar-trigger')].find(node => node.textContent.trim() === '编辑')?.click()`)
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".topbar-dropdown"))'), 3000, 'edit menu after closing home')
+  const homeCommands = await cdp.eval(`(() => {
+    const items = [...document.querySelectorAll('.topbar-item')]
+    const pick = (label) => items.find(node => node.textContent.trim().startsWith(label))
+    return { copy: pick('复制')?.disabled, cut: pick('剪切')?.disabled, paste: pick('粘贴')?.disabled, undo: pick('撤销')?.disabled, redo: pick('重做')?.disabled }
+  })()`)
+  check(homeCommands.copy === true && homeCommands.cut === true && homeCommands.paste === true
+    && homeCommands.undo === true && homeCommands.redo === true,
+  'closed home must disable background object commands: ' + JSON.stringify(homeCommands))
+  await cdp.eval(`[...document.querySelectorAll('.topbar-trigger')].find(node => node.textContent.trim() === '编辑')?.click()`)
+
+  await waitFor(async () => {
+    const saved = await readLayout(json, origin)
+    const group = saved.center?.groups?.[0]
+    return saved.center?.groups?.length === 1 && group?.pages?.length === 0 && group?.active === null
+  }, 4000, 'closed home persisted')
+
+  await cdp.eval(`[...document.querySelectorAll('.sidebar-navigation .nav-item')].find(node => node.textContent.includes('全部元件'))?.click()`)
+  await waitFor(() => cdp.eval('document.querySelectorAll(".center-tab-label").length === 1'), 4000, 'home reopens from sidebar')
+  check(await cdp.eval('document.querySelector(".toolbar input")?.value === "Alpha"'), 'reopening must keep the search query')
+
+  await cdp.eval(`document.querySelector('.activitybar button[aria-label="设置"]')?.click()`)
+  await waitFor(() => cdp.eval('document.querySelector(".center-tab.active .center-tab-label")?.textContent.trim() === "设置"'), 4000, 'settings active before issue shortcut')
+  await cdp.eval(`[...document.querySelectorAll('.sidebar-navigation .nav-item')].find(node => node.textContent.includes('问题'))?.click()`)
+  await waitFor(() => cdp.eval('document.querySelector(".center-tab.active .center-tab-label")?.textContent.trim() === "全部元件"'), 4000, 'issue entry reopens home')
+  await cdp.eval(`[...document.querySelectorAll('.sidebar-navigation .nav-item')].find(node => node.textContent.includes('问题'))?.click()`)
+  await cdp.eval('document.querySelector(\'[data-center-tab-close="kf:settings"]\')?.click()')
+  await waitFor(() => cdp.eval('!document.querySelector(\'[data-center-tab-close="kf:settings"]\')'), 3000, 'settings closed before split')
+
+  await cdp.eval('document.querySelector(\'[data-center-group="g1"] [data-center-split="row"]\')?.click()')
+  await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 2'), 4000, 'split creates a second group')
+  await cdp.eval(`document.querySelector('.activitybar button[aria-label="设置"]')?.click()`)
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(\'[data-center-group="g2"] [data-center-tab-close="kf:settings"]\'))'), 5000, 'settings opens in the active empty group')
+  await cdp.eval('document.querySelector(\'[data-center-group="g1"] [data-center-tab-close="kf:symbols"]\')?.click()')
+  await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 1'), 4000, 'closing home collapses the empty secondary group')
+  await cdp.eval('document.querySelector(\'[data-center-tab-close="kf:settings"]\')?.click()')
+  await waitFor(() => cdp.eval('document.querySelectorAll(".center-tab-label").length === 0'), 4000, 'closing the last page leaves an empty group')
+  await waitFor(async () => {
+    const saved = await readLayout(json, origin)
+    return saved.center?.groups?.length === 1 && saved.center.groups[0].pages.length === 0
+  }, 4000, 'empty last group persisted')
+  await reload(cdp, waitFor)
+  await setViewport(cdp, 1280, 900)
+  await waitFor(() => cdp.eval('Boolean(document.querySelector("[data-testid=center-empty-open-home]"))'), 5000, 'empty center survives reload')
+  await cdp.eval('document.querySelector("[data-testid=center-empty-open-home]")?.click()')
+  await waitFor(() => cdp.eval('document.querySelectorAll(".center-tab-label").length === 1'), 4000, 'placeholder reopens home')
+
+  // --- O1 legacy bottom panel output -> tasks migration (merged from run-delivery-review-e2e.mjs) ---
+  const bottomTabs = (targetCdp) => targetCdp.eval(`[...document.querySelectorAll('.bottom-panel-tabs [role=tab]')].map((tab) => ({
+    view: tab.dataset.view || '',
+    selected: tab.getAttribute('aria-selected') === 'true',
+  }))`)
+  const assertMigratedTabs = (tabs, label) => {
+    check(JSON.stringify(tabs.map(t => t.view)) === JSON.stringify(['tasks', 'problems']),
+      `${label}: bottom tabs must be tasks/problems only, got ${JSON.stringify(tabs)}`)
+    check(tabs.find(t => t.view === 'tasks')?.selected === true,
+      `${label}: migrated output layout must select tasks: ${JSON.stringify(tabs)}`)
+  }
+  await setLayout(json, origin, {
+    version: 1,
+    primarySidebar: { visible: true, width: 280, activeViewId: 'kf:workspace' },
+    auxiliarySidebar: { visible: true, width: 280, activeViewId: null },
+    bottomPanel: { visible: true, height: 300, activeViewId: 'output' },
+  })
+  await reload(cdp, waitFor)
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".bottom-panel"))'), 5000, 'migrated bottom panel')
+  assertMigratedTabs(await bottomTabs(cdp), 'legacy output load')
+  const migratedHeight = await cdp.eval(`document.querySelector('.bottom-panel')?.getBoundingClientRect().height || 0`)
+  check(Math.abs(migratedHeight - 300) <= 2, `legacy bottom height lost: ${migratedHeight}`)
+  check(await cdp.eval('!document.querySelector(".bottom-panel-tabs [data-view=output]")'), 'legacy output tab still rendered')
+  check(await cdp.eval('document.body.innerText.includes("输出") === false'), 'legacy output entry text still visible')
+  await key(cdp, { key: 'j', code: 'KeyJ', vk: 74, modifiers: MOD.ctrl })
+  await waitFor(() => cdp.eval('!document.querySelector(".bottom-panel")'), 3000, 'hide migrated bottom panel')
+  await key(cdp, { key: 'j', code: 'KeyJ', vk: 74, modifiers: MOD.ctrl })
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".bottom-panel"))'), 3000, 'show migrated bottom panel')
+  const migratedSaved = await waitFor(async () => {
+    const layout = await readLayout(json, origin)
+    return layout.bottomPanel?.activeViewId === 'tasks' ? layout : null
+  }, 5000, 'migrated bottom tab saved')
+  check(migratedSaved.bottomPanel.visible === true && migratedSaved.bottomPanel.height === 300,
+    `migration changed visibility/height: ${JSON.stringify(migratedSaved.bottomPanel)}`)
+
+  // --- Startup symbol table: empty -> auto-import -> UUID/counts -> dark narrow no-overflow (D4) ---
+  await setLayout(json, origin, defaultLayout())
+  const source = path.join(root, 'fixture-symbols')
+  mkdirSync(source, { recursive: true })
+  const addedPkg = await json(`${origin}/api/component-libraries`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'add', name: 'Startup fixture', symbol_path: source }),
+  })
+  check(addedPkg.ok, 'fixture package registration failed')
+  await json(`${origin}/api/config`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ active_component_library: addedPkg.library.id }),
+  })
+  await reload(cdp, waitFor)
+  const tableShell = (targetCdp) => targetCdp.eval(`(() => {
+    const node = document.querySelector('.symbol-table-shell')
+    if (!node) return null
+    const style = getComputedStyle(node)
+    return {
+      border: parseFloat(style.borderTopWidth), color: style.borderTopColor,
+      hasRows: Boolean(node.querySelector('[data-symbol-id]')), hasHeader: Boolean(node.querySelector('.symbol-list-head')),
+      overflow: document.documentElement.scrollWidth > innerWidth,
+    }
+  })()`)
+  await waitFor(() => cdp.eval(`Boolean(document.querySelector('.symbol-table-shell .empty-state'))`), 15000, 'empty symbol table')
+  const emptyShell = await tableShell(cdp)
+  check(emptyShell.border > 0 && !emptyShell.hasRows, `empty table: ${JSON.stringify(emptyShell)}`)
+  await stop(session)
+
+  const db = new DatabaseSync(path.join(root, 'data', 'meta.db'))
+  try { db.exec("UPDATE component_libraries SET enabled=0 WHERE id='default'") }
+  finally { db.close() }
+
+  writeFileSync(path.join(source, 'Startup.kicad_sym'),
+    '(kicad_symbol_lib (version 20231120) (generator kicad_symbol_editor) ' +
+    '(symbol "StartupFixturePart" (property "Reference" "U") (property "Value" "StartupFixturePart")) ' +
+    '(symbol "OtherFixture" (property "Reference" "R") (property "Value" "OtherFixture")))\n')
+  const readLogs = () => readdirSync(path.join(root, 'data')).filter(name => /^forge.*\.log$/.test(name))
+    .map(name => readFileSync(path.join(root, 'data', name), 'utf8')).join('\n')
+
+  const imported = await launch({ autoImport: true })
+  try {
+    await waitFor(() => /Auto-import done: \+[12] new symbols/.test(readLogs()), 20000, 'startup import committed the fixture library')
+    await waitFor(() => imported.cdp.eval(`!document.querySelector('.modal-overlay') &&
+      [...document.querySelectorAll('.symbol-card')].some(row => row.textContent.includes('StartupFixturePart'))`), 20000, 'imported component table')
+    const lightShell = await tableShell(imported.cdp)
+    check(lightShell.border > 0 && lightShell.hasHeader && !lightShell.overflow, `light table: ${JSON.stringify(lightShell)}`)
+    await imported.cdp.eval("document.querySelector('.toolbar-search').focus()")
+    await imported.cdp.send('Input.insertText', { text: 'StartupFixturePart' })
+    await waitFor(() => imported.cdp.eval(`document.querySelectorAll('[data-symbol-id]').length === 1 &&
+      document.querySelector('[data-symbol-id]').textContent.includes('StartupFixturePart')`), 8000, 'filtered list')
+    const symId = await imported.cdp.eval("document.querySelector('[data-symbol-id]').dataset.symbolId")
+    await imported.cdp.eval("document.querySelector('[data-symbol-id]').click()")
+    await waitFor(() => imported.cdp.eval(`document.querySelector('.inspector-header-title h4')?.textContent === 'StartupFixturePart'
+      && globalThis.__KF_APP_RUNTIME__.services.workspace.getSnapshot().selectedSymbolId === ${JSON.stringify(symId)}
+      && document.querySelector('[data-testid=sidebar-all-symbols-count]')?.textContent === '2'
+      && document.querySelector('.selection-count')?.textContent.trim() === '已选择 1 / 当前结果 1'`), 8000, 'selected UUID, details and sidebar counts')
+    await imported.cdp.eval("localStorage.setItem('kf-dark', '1')")
+    await reload(imported.cdp, waitFor)
+    await setViewport(imported.cdp, 600, 800)
+    await waitFor(() => imported.cdp.eval(`document.querySelector('.app')?.classList.contains('dark') && Boolean(document.querySelector('[data-symbol-id]'))`), 15000, 'dark narrow component table')
+    const darkShell = await tableShell(imported.cdp)
+    check(darkShell.border > 0 && darkShell.hasHeader && darkShell.color !== lightShell.color && !darkShell.overflow,
+      `dark narrow table: ${JSON.stringify(darkShell)}`)
+  } finally {
+    await stop(imported)
+  }
 })

@@ -69,19 +69,9 @@ VAGUE_PR_SUMMARIES = frozenset({
     "wip",
 })
 
-# Historical legacy allowlist cleared in Phase 1 (test/prune-and-consolidate-suites).
-LEGACY_SSR_UNIT_ALLOWLIST = frozenset({
-    "footprint-matching-ui.test.mjs",
-    "plugins-and-settings-ui.test.mjs",
-    "problems-and-exempt-ui.test.mjs",
-    "sidebar-types-ui.test.mjs",
-    "status-ui.test.mjs",
-    "symbol-table-slots.test.mjs",
-})
-LEGACY_DIST_GREP_ALLOWLIST = frozenset({
-    "host-dist-deps.test.mjs",
-    "plugin-bundles.test.mjs",
-})
+# Zero-tolerance BW-005 enforcement (Phase 1 cleared all legacy allowlists).
+LEGACY_SSR_UNIT_ALLOWLIST: frozenset[str] = frozenset()
+LEGACY_DIST_GREP_ALLOWLIST: frozenset[str] = frozenset()
 
 SOURCE_REPLACE_RE = re.compile(r"\bsource\.replace\s*\(")
 DIST_GREP_RE = re.compile(

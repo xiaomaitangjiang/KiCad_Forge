@@ -6,17 +6,6 @@ export type LcscTaskApi = ReturnType<typeof createTaskApi>
 // Bridge between the migrated LCSC modal's legacy `api.executePlugin` calls and
 // the host's per-plugin task service. Pure functions so the mapping is testable
 // without a browser or a real LCSC download.
-export async function waitTask(tasks: TasksContract, task: TaskSnapshot & {task_id?: string}) {
-  let current = task
-  while (!['succeeded', 'failed', 'cancelled'].includes(current?.state)) {
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    const next = await tasks.get(current.id ?? current.task_id)
-    if (!next) break
-    current = next
-  }
-  return current
-}
-
 export function createTaskApi({ tasks, libraries, footprints, imports }: Services) {
   const pending = new Set<() => void>()
   let generation = 0

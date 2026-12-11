@@ -1,6 +1,5 @@
 // Tests for kforge::plugin::PluginManager: discovery, load/unload,
 // shutdown idempotency, multi-path merge, and the create_default() factory.
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
 #include "../src/plugin/plugin_manager.h"
@@ -833,19 +832,6 @@ TEST_CASE_FIXTURE(Fixture, "FIX05 a fast execution does not wait for a concurren
     auto slow_res = slow.get();
     REQUIRE(slow_res.has_value());
     CHECK(slow_res->find("\"slow\": true") != std::string::npos);
-}
-
-// 这两个环境检查访问真实应用路径，需显式 --no-skip 才运行。
-TEST_CASE_FIXTURE(Fixture, "create_default smoke" * doctest::skip())
-{
-    auto pm = kforge::plugin::PluginManager::create_default();
-    CHECK(pm != nullptr);
-}
-
-TEST_CASE_FIXTURE(Fixture, "platform helpers smoke" * doctest::skip())
-{
-    CHECK_FALSE(kforge::util::get_exe_dir().empty());
-    CHECK_FALSE(kforge::util::get_data_dir().empty());
 }
 
 // ------------------------------------------------------------
