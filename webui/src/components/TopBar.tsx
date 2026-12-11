@@ -1,7 +1,8 @@
 import Icon from '../ui/Icon.tsx'
 import AboutModal from './topbar/AboutModal.tsx'
 import { useNativeWindow } from './topbar/useNativeWindow.ts'
-import type { useWorkbenchLayout } from '../workbench/useWorkbenchLayout.ts'
+import type { WorkbenchController } from '../stores/workbenchStore.ts'
+import { notify } from '../stores/dialogStore.ts'
 import type { AppInfo } from '../models/workspace.ts'
 import { asApiError } from '../api.ts'
 import { useEffect, useRef, useState } from 'react'
@@ -32,7 +33,7 @@ const EMPTY_STATES = {
 /// 顶栏：KIFORGE 字标 + 编辑/帮助/关于菜单。
 /// 编辑命令统一交给 editingRuntime：菜单打开前冻结目标与选区，
 /// 快捷键、菜单、对象列表右键共用同一份可用状态（ED-001/002/003）。
-export default function TopBar({ toastMsg, controller = null, editScopeKey = '' }: {toastMsg(message: string): void; controller?: ReturnType<typeof useWorkbenchLayout> | null; editScopeKey?: string}) {
+export default function TopBar({ toastMsg = notify, controller = null, editScopeKey = '' }: {toastMsg?(message: string): void; controller?: WorkbenchController | null; editScopeKey?: string}) {
   const { t } = useTranslation()
   const [openMenu, setOpenMenu] = useState<string | null>(null)
   const [frozenEdit, setFrozenEdit] = useState<ReturnType<typeof editingRuntime.freeze> | null>(null)

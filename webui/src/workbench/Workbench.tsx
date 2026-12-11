@@ -1,8 +1,8 @@
-import type { useWorkbenchLayout } from './useWorkbenchLayout.ts'
+import type { WorkbenchController } from '../stores/workbenchStore.ts'
 type SidebarProps = React.ComponentProps<typeof Sidebar>
 type BottomProps = React.ComponentProps<typeof BottomPanel>
 interface Props {
-  controller: ReturnType<typeof useWorkbenchLayout>
+  controller: WorkbenchController
   activities?: SidebarProps['activities']
   sidebarProps: SidebarProps
   main: React.ReactNode; inspector: React.ReactNode; statusbar: React.ReactNode

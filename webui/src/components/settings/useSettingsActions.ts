@@ -4,6 +4,7 @@ import { asApiError } from '../../api.ts'
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../../api.ts'
+import { notify } from '../../stores/dialogStore.ts'
 export interface SettingsProps {
   settings: WorkspaceSettings
   setSettings(value: WorkspaceSettings): void
@@ -13,7 +14,7 @@ export interface SettingsProps {
   refreshSymbols(): void
   loadLibraries(): void
   loadStatus(): void
-  toastMsg(message: string): void
+  toastMsg?(message: string): void
   showConfirm(message: string): Promise<boolean>
   onRequestDelete(value: { kind: 'component'; lib: ComponentLibrary }): void
   onOpenTool?(key: string): void
@@ -26,7 +27,7 @@ export interface SettingsProps {
   loadPlugins?(): void
 }
 
-export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibraries, loadStatus, toastMsg, showConfirm, onRequestDelete, settings, setSettings, onClose }: SettingsProps) {
+export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibraries, loadStatus, toastMsg = notify, showConfirm, onRequestDelete, settings, setSettings, onClose }: SettingsProps) {
   const [editingId, setEditingId] = useState<string | null>(null)  // which library is being edited
   const [draftName, setDraftName] = useState('')
   const [draftSym, setDraftSym] = useState('')

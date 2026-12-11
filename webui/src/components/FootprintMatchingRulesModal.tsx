@@ -40,7 +40,9 @@ function splitCsv(text: string) {
   return text.split(',').map(s => s.trim()).filter(Boolean)
 }
 
-export default function FootprintMatchingRulesModal({ inline = false, onClose, onSaved, onOpenAutoMatch, toastMsg }: Props) {
+import { notify } from '../stores/dialogStore.ts'
+
+export default function FootprintMatchingRulesModal({ inline = false, onClose, onSaved, onOpenAutoMatch, toastMsg = notify }: Props) {
   const { t } = useTranslation()
   const [tab, setTab] = useState<SectionTab>('rules')
   const [loading, setLoading] = useState(true)

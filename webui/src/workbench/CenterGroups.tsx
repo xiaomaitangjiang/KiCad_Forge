@@ -1,8 +1,9 @@
-import type { CenterGroup, CenterTree, useCenterNavigation } from './useCenterNavigation.ts'
+import type { CenterGroup, CenterTree } from './center-tree.ts'
+import type { CenterController } from '../stores/workbenchStore.ts'
 import type { Breadcrumb, CenterTab } from './CenterWorkspace.tsx'
 type Panels = React.RefObject<Map<string, ReturnType<typeof usePanelRef>>>
 interface Props {
-  center: ReturnType<typeof useCenterNavigation>
+  center: CenterController
   tabFor(key: string): CenterTab
   breadcrumbFor(key: string | null): Breadcrumb
   breadcrumbTrailingFor?(key: string | null): React.ReactNode

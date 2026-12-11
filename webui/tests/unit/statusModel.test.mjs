@@ -288,3 +288,21 @@ test('formatStatusCount preserves FW-019 unknown placeholder and real zero seman
   assert.equal(formatStatusCount({ known: true, symbols: 22854, footprints: 15472 }, 'symbols', 'zh'), '22,854')
   assert.equal(formatStatusCount({ known: true, symbols: 22854, footprints: 15472 }, 'footprints', 'en'), '15,472')
 })
+
+test('重复无变更心跳不递增 revision 也不触发订阅者重渲染', () => {
+  const model = activeModel()
+  const payload = { ok: true, symbols: 4, footprints: 2, instance_id: 'host-1', data_revision: 1 }
+  let notifications = 0
+  const off = model.subscribe(() => { notifications += 1 })
+  model.observeHeartbeat({ token: model.beginHeartbeat(), payload })
+  const firstSnap = model.getSnapshot()
+  assert.equal(notifications, 1)
+  model.observeHeartbeat({ token: model.beginHeartbeat(), payload: { ...payload } })
+  assert.equal(notifications, 1)
+  assert.equal(model.getSnapshot(), firstSnap)
+  assert.equal(model.getSnapshot().revision, firstSnap.revision)
+  model.observeHeartbeat({ token: model.beginHeartbeat(), payload: { ...payload, data_revision: 2 } })
+  assert.equal(notifications, 2)
+  assert.equal(model.getSnapshot().revision, firstSnap.revision + 1)
+  off()
+})

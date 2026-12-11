@@ -23,6 +23,7 @@ const PACKAGES = [
   { name: '@deepseek-ai/cosmokit', file: 'cosmokit' },
   { name: '@standard-schema/spec', file: 'standard-schema-spec' },
   { name: 'react-resizable-panels', file: 'react-resizable-panels', licenseFile: 'LICENSE.md' },
+  { name: 'zustand', file: 'zustand' },
 ]
 
 const mode = process.argv.includes('--generate') ? 'generate' : 'verify'
@@ -111,7 +112,8 @@ if (mode === 'generate') {
   for (const item of PACKAGES.filter(
     (entry) =>
       entry.name === '@deepseek-ai/dsh-client-ui-slots' ||
-      entry.name === 'react-resizable-panels',
+      entry.name === 'react-resizable-panels' ||
+      entry.name === 'zustand',
   )) {
     const declared = pkg.dependencies?.[item.name]
     if (declared !== lock.packages[item.name].version) {

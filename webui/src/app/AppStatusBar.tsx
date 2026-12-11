@@ -1,25 +1,38 @@
+import { useMemo, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
+import { asApiError } from '../api.ts'
 import Icon from '../ui/Icon.tsx'
 import { formatNumber } from '../lib/format.ts'
+import { taskOverview } from '../plugin-host/task-overview.ts'
+import { useDialogStore } from '../stores/dialogStore.ts'
+import { useSymbolBrowserStore } from '../stores/symbolBrowserStore.ts'
+import { useWorkbenchStore } from '../stores/workbenchStore.ts'
+import { deriveBottomProblems } from './selectors.ts'
 
-interface Props {
-  resultTotal: number
-  workspaceTotal: number
-  selectionCount: number
-  taskCount: number
-  totalProblemsCount: number
-  errorMessage?: string
-  autoMatch(): void
-  showDuplicates(): void
-  checkCorrespondence(): void
-  clearSymbolSelection(): void
-  openBottomPanel(panel: 'tasks' | 'problems'): void
-}
-
-export default function AppStatusBar({ resultTotal, workspaceTotal, selectionCount, taskCount,
-  totalProblemsCount, errorMessage, clearSymbolSelection, openBottomPanel,
-  autoMatch, showDuplicates, checkCorrespondence }: Props) {
+export default function AppStatusBar() {
   const { t, i18n } = useTranslation()
+  const browserSnap = useSymbolBrowserStore((s) => s.browserSnap)
+  const librariesError = useSymbolBrowserStore((s) => s.librariesError)
+  const compTypesError = useSymbolBrowserStore((s) => s.compTypesError)
+  const issues = useSymbolBrowserStore((s) => s.issues)
+  const clearSymbolSelection = useSymbolBrowserStore((s) => s.clearSymbolSelection)
+  const runAutoMatch = useSymbolBrowserStore((s) => s.runAutoMatch)
+  const checkCorrespondence = useSymbolBrowserStore((s) => s.checkCorrespondence)
+  const openBottomPanel = useWorkbenchStore((s) => s.openBottomPanel)
+  const setDuplicateScanOpen = useDialogStore((s) => s.setDuplicateScanOpen)
+  const taskSnapshot = useSyncExternalStore(taskOverview.subscribe, taskOverview.getSnapshot, taskOverview.getSnapshot)
+
+  const symbolsError = browserSnap.page.error ? asApiError(browserSnap.page.error) : null
+  const resultTotal = browserSnap.page.total ?? 0
+  const workspaceTotal = browserSnap.page.facets?.workspace_total ?? resultTotal
+  const selectionCount = browserSnap.selection.ids.length
+  const errorMessage = (symbolsError || (librariesError ? asApiError(librariesError) : null))?.message
+
+  const { totalProblemsCount } = useMemo(
+    () => deriveBottomProblems({ symbolsError, librariesError, compTypesError, issues, tasks: taskSnapshot.tasks }),
+    [symbolsError, librariesError, compTypesError, issues, taskSnapshot.tasks],
+  )
+
   return (
     <div className="statusbar">
       <span className="statusbar-results" data-testid="status-results">
@@ -38,7 +51,6 @@ export default function AppStatusBar({ resultTotal, workspaceTotal, selectionCou
             onClick={clearSymbolSelection}>{t('app.clearSelection')}</button>
         </span>
       )}
-      {/* 加载失败要显示出来：空列表和「请求挂了」不是一回事 */}
       {errorMessage !== undefined && (
         <span className="statusbar-error">
           {t('status.loadFailed', { error: errorMessage })}
@@ -50,7 +62,7 @@ export default function AppStatusBar({ resultTotal, workspaceTotal, selectionCou
           onClick={() => openBottomPanel('tasks')}
           title={t('workbench.tasks')}>
           <Icon name="tasks" size={12} />
-          <span>{t('status.tasks', { count: formatNumber(taskCount, i18n.language) })}</span>
+          <span>{t('status.tasks', { count: formatNumber(taskSnapshot.tasks.length, i18n.language) })}</span>
         </button>
         <button type="button" className="statusbar-button" data-testid="status-problems"
           onClick={() => openBottomPanel('problems')}
@@ -61,11 +73,11 @@ export default function AppStatusBar({ resultTotal, workspaceTotal, selectionCou
       </span>
       <span className="statusbar-tools" role="group" aria-label={t('status.tools')}>
         <button type="button" className="statusbar-button statusbar-tool" data-testid="status-automatch"
-          aria-label={t('status.autoMatch')} title={t('status.autoMatch')} onClick={autoMatch}>
+          aria-label={t('status.autoMatch')} title={t('status.autoMatch')} onClick={runAutoMatch}>
           <Icon name="footprintMatch" size={14} />
         </button>
         <button type="button" className="statusbar-button statusbar-tool" data-testid="status-duplicates"
-          aria-label={t('status.duplicates')} title={t('status.duplicates')} onClick={showDuplicates}>
+          aria-label={t('status.duplicates')} title={t('status.duplicates')} onClick={() => setDuplicateScanOpen(true)}>
           <Icon name="layers" size={14} />
         </button>
         <button type="button" className="statusbar-button statusbar-tool" data-testid="status-check"
