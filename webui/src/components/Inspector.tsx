@@ -3,11 +3,11 @@ import { Modal } from './Dialog.tsx'
 import type { SymbolRow } from '../models/symbol-response.ts'
 import type { Match } from '../models/binding-response.ts'
 import type { TypeMap } from '../lib/typeMetadata.ts'
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { PluginTabs } from './PluginSlot.tsx'
 import { inspectorService } from '../services/inspector.ts'
-import { loadGraphicPreview } from '../services/graphicPreview.ts'
+import { useGraphicPreviewQuery } from '../queries/useGraphicPreviewQuery.ts'
 import { createInspectorModel } from '../models/inspector.ts'
 import SymbolSettings, { type SettingsSection } from './SymbolSettings.tsx'
 import { SymbolMatchModal } from './Modals.ts'
@@ -33,37 +33,20 @@ interface InspectorProps {
 }
 function GraphicPreview({ src, title, error }: { src: string; title: string; error: string }) {
   const { t } = useTranslation()
-  const [failure, setFailure] = useState<string | null>(null)
-  const [image, setImage] = useState('')
-  const [attempt, setAttempt] = useState(0)
+  const { url: image, error: loadError, refetch } = useGraphicPreviewQuery(src)
+  const [decodeFailedFor, setDecodeFailedFor] = useState('')
   const [expanded, setExpanded] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const expandLabel = t('inspector.expandPreview', { title })
-  useEffect(() => {
-    const controller = new AbortController()
-    let url = ''
-    setImage('')
-    setFailure(null)
-    loadGraphicPreview(src, controller.signal).then(blob => {
-      if (controller.signal.aborted) return
-      url = URL.createObjectURL(blob)
-      setImage(url)
-    }).catch((cause: unknown) => {
-      if (!controller.signal.aborted) setFailure(cause instanceof Error ? cause.message : '')
-    })
-    return () => {
-      controller.abort()
-      if (url) URL.revokeObjectURL(url)
-    }
-  }, [src, attempt])
-  const onImageError = () => { setExpanded(false); setFailure('') }
+  const failure = loadError !== null ? loadError : (decodeFailedFor === src ? '' : null)
+  const onImageError = () => { setExpanded(false); setDecodeFailedFor(src) }
   return (
     <figure className="inspector-graphic">
       <figcaption>{title}</figcaption>
       {failure !== null ? (
         <div className="inspector-graphic-error" role="status">
           {error} {failure}
-          <button type="button" onClick={() => setAttempt(value => value + 1)}>{t('inspector.retryPreview')}</button>
+          <button type="button" onClick={() => { setDecodeFailedFor(''); void refetch() }}>{t('inspector.retryPreview')}</button>
         </div>
       ) : (
         <button type="button" ref={trigger} disabled={!image} aria-busy={!image} className="inspector-graphic-trigger"

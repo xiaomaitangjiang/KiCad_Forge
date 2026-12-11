@@ -1,12 +1,11 @@
 /* eslint-disable react/only-export-components -- 浏览器测试薄壳，无产品组件导出 */
 // 真实 React + act + API 包装；夹具只存合成数据和编排响应，不实现匹配器。
-import { act, StrictMode, useState } from 'react'
+import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import i18n from '../../src/i18n'
 import App from '../../src/App'
 import TypeMatchingModal from '../../src/components/TypeMatchingModal'
 import { ClassifyResultModal } from '../../src/components/Modals'
-import { useRequest } from '../../src/hooks/useData'
 import { useTypeMatching } from '../../src/hooks/useTypeMatching'
 import { committedRefreshOutcome } from '../../src/lib/typeMatching'
 import { buildTypeMap } from '../../src/lib/typeMetadata'
@@ -565,70 +564,6 @@ async function databasePreview() {
   assert($('[aria-label="预览结果"]').textContent.includes('"  "'), '报告显示 Reference 两个空格原文')
 }
 
-// useRequest 仅暴露真实状态和调用入口，不复制请求代次或发布规则。
-let requestModel, requestQueue
-function RequestProbe() {
-  requestModel = useRequest(() => {
-    const pending = deferred(); requestQueue.push(pending); return pending.promise
-  })
-  return <output>{JSON.stringify({ data: requestModel.data, loading: requestModel.loading,
-    error: requestModel.error?.message })}</output>
-}
-async function requestProbe(strict = false) {
-  requestQueue = []; requestModel = null
-  mount(strict ? <StrictMode><RequestProbe /></StrictMode> : <RequestProbe />)
-  await settle(1)
-}
-async function trackedLegacy() {
-  await requestProbe()
-  requestQueue[0].resolve('initial'); await settle()
-  const tracked = start(() => requestModel.loadTracked())
-  const legacy = start(() => requestModel.load())
-  requestQueue[1].resolve('old tracked'); await settle()
-  equal((await tracked).status, 'superseded', 'legacy 请求与 tracked 共享代次')
-  assert(requestModel.loading, '旧 finally 不能提前结束新请求 loading')
-  equal(requestModel.data, 'initial', '旧结果不发布')
-  requestQueue[2].resolve('new legacy'); await settle()
-  equal(await legacy, 'new legacy', 'legacy 保留返回新数据契约')
-  equal(requestModel.data, 'new legacy', 'legacy 当前结果发布')
-  const oldLegacy = start(() => requestModel.load())
-  const newTracked = start(() => requestModel.loadTracked())
-  requestQueue[4].resolve('new tracked'); await settle()
-  equal((await newTracked).status, 'published', 'tracked 当前结果发布')
-  requestQueue[3].resolve('old legacy'); await settle()
-  equal(await oldLegacy, 'old legacy', 'legacy 旧调用仍返回自己的数据')
-  equal(requestModel.data, 'new tracked', 'legacy 旧数据不能反向覆盖 tracked')
-}
-async function requestFailures() {
-  await requestProbe(); requestQueue[0].resolve('kept'); await settle()
-  const failed = start(() => requestModel.loadTracked())
-  requestQueue[1].reject(new Error('CURRENT_FAIL')); await settle()
-  equal((await failed).status, 'failed', '当前失败回报 failed')
-  equal(requestModel.error.message, 'CURRENT_FAIL', '当前失败原因发布')
-  equal(requestModel.data, 'kept', '失败保留已发布数据')
-  const old = start(() => requestModel.loadTracked())
-  const recent = start(() => requestModel.loadTracked())
-  requestQueue[2].reject(new Error('OLD_FAIL')); await settle()
-  equal((await old).status, 'superseded', '旧失败回报 superseded')
-  equal(requestModel.error.message, 'CURRENT_FAIL', '旧失败不覆盖当前错误')
-  assert(requestModel.loading, '旧失败 finally 不结束新 loading')
-  requestQueue[3].resolve('recovered'); await settle()
-  equal((await recent).status, 'published', '成功恢复')
-  equal(requestModel.error, null, '当前成功清除错误')
-}
-async function strictUnmount() {
-  await requestProbe(true)
-  assert(requestQueue.length === 2, `StrictMode 应触发两次 effect，实际 ${requestQueue.length}`)
-  requestQueue[1].resolve('strict current'); await settle()
-  requestQueue[0].resolve('strict stale'); await settle()
-  equal(requestModel.data, 'strict current', 'StrictMode 清理后的旧响应不得发布')
-  const held = start(() => requestModel.loadTracked())
-  const snapshot = requestModel.data
-  unmount(); requestQueue[2].resolve('after unmount'); await settle()
-  equal((await held).status, 'superseded', '卸载后 tracked 结果 superseded')
-  equal(requestModel.data, snapshot, '卸载后不发布状态')
-}
-
 async function openSettingsTools() {
   const settings = activityBarItem('设置')
   assert(settings, '夹具无效：活动栏里没有「设置」入口')
@@ -1136,9 +1071,6 @@ const cases = [
   ['部分 HTTP 报告：三项刷新等待全部、failed 读取重试', () => partialRefresh('failed')],
   ['部分 HTTP 报告：superseded 不当成功、读取重试', () => partialRefresh('superseded')],
   ['数据库草稿预览：报告原文、不保存不应用', databasePreview],
-  ['真实 useRequest：tracked / legacy 共用代次、旧 finally', trackedLegacy],
-  ['真实 useRequest：当前与旧失败、保留数据、恢复', requestFailures],
-  ['真实 useRequest：StrictMode 及卸载隔离', strictUnmount],
   ['真实 App：设置入口→保存→DB 预览→应用→五视图与 Inspector', appFlow],
   ['真实 App：新增 Unknown 后显式 reload 以同版本再次应用', appNewUnknownSameRevision],
   ['自动分类：范围默认、同名子库、查询变化与冻结回执', classifyScopeAndFrozenLabel],

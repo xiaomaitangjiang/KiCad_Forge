@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, asApiError } from '../api.ts'
 import { useSymbolScope } from '../hooks/useSymbolScope.ts'
-import { loadGraphicPreview } from '../services/graphicPreview.ts'
+import { useGraphicPreviewQuery } from '../queries/useGraphicPreviewQuery.ts'
 import type { ComponentLibrary, SuggestedMatch, SymbolLibrary } from '../models/workspace.ts'
 import { Modal } from './Dialog.tsx'
 import SymbolScopeSelect from './SymbolScopeSelect.tsx'
@@ -23,28 +23,10 @@ interface Props {
 
 function FootprintMiniPreview({ footprintId, title }: { footprintId: string; title: string }) {
   const { t } = useTranslation()
-  const [src, setSrc] = useState('')
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    const controller = new AbortController()
-    let objectUrl = ''
-    setSrc('')
-    setFailed(false)
-    loadGraphicPreview(`/api/footprints/${encodeURIComponent(footprintId)}/graphics?format=svg`, controller.signal)
-      .then(blob => {
-        if (controller.signal.aborted) return
-        objectUrl = URL.createObjectURL(blob)
-        setSrc(objectUrl)
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed(true)
-      })
-    return () => {
-      controller.abort()
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-    }
-  }, [footprintId])
+  const { url: src, error } = useGraphicPreviewQuery(
+    `/api/footprints/${encodeURIComponent(footprintId)}/graphics?format=svg`,
+  )
+  const failed = error !== null
 
   return (
     <div className="fp-match-preview-box" data-testid={`fp-match-preview-${footprintId}`}>

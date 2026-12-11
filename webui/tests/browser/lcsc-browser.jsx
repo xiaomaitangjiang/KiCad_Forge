@@ -7,13 +7,13 @@
 // 运行入口：专用 LcscImportModal 流程（`node ...run-lcsc-browser.mjs`）。
 // 旧的 two_step/--legacy 兼容界面已删除。
 
-import { act, StrictMode, useState } from 'react'
+import { act, StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 import i18n from '../../src/i18n'
 import '../../src/App.css'
-import { useRequest } from '../../src/hooks/useData'
+import { fetchTrackedQuery } from '../../src/queries/useWorkspaceQueries'
 import { api } from '../../src/api'
 import { isProblemSymbol } from '../../src/lib/footprintStatus'
 
@@ -262,10 +262,28 @@ const harnessApi = {
 // （失败返回 null）。用它证明「刷新失败 → 不能当成功关闭」是与真实接口契约
 // 对齐的行为，而不是测试夹具自己的镜像。
 function RealHost() {
-  const { data: compLibs, load: loadCompLibraries } = useRequest(api.compLibraries)
-  const { load: loadSymbols } = useRequest(api.symbols)
-  const { load: loadLibraries } = useRequest(api.libraries)
-  const { load: loadStatus } = useRequest(api.status)
+  const [compLibs, setCompLibs] = useState([])
+  const loadCompLibraries = async () => {
+    const out = await fetchTrackedQuery(['lcsc-real-comp-libs'], () => api.compLibraries())
+    if (out.status === 'published') {
+      setCompLibs(Array.isArray(out.data) ? out.data : [])
+      return out.data
+    }
+    return null
+  }
+  const loadSymbols = async () => {
+    const out = await fetchTrackedQuery(['lcsc-real-symbols'], () => api.symbols())
+    return out.status === 'published' ? out.data : null
+  }
+  const loadLibraries = async () => {
+    const out = await fetchTrackedQuery(['lcsc-real-libraries'], () => api.libraries())
+    return out.status === 'published' ? out.data : null
+  }
+  const loadStatus = async () => {
+    const out = await fetchTrackedQuery(['lcsc-real-status'], () => api.status())
+    return out.status === 'published' ? out.data : null
+  }
+  useEffect(() => { void loadCompLibraries() }, [])
   return (
     <LcscImportModal
       pluginAction={PLUGIN_ACTION}

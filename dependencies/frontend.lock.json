@@ -48,7 +48,15 @@
       "license": "MIT",
       "license_file": "resources/licenses/zustand-LICENSE",
       "license_sha256": "c1e6e266563517467b1bf874817d23e426f3149252bd7d42758cd697514b8417"
+    },
+    "@tanstack/react-query": {
+      "version": "5.108.7",
+      "resolved": "https://registry.npmjs.org/@tanstack/react-query/-/react-query-5.108.7.tgz",
+      "integrity": "sha512-vM3UWn7Q+0GYWrYl3ijwJMr6M77tbZfxNZjnsgT2yYAbr3D5jL7JqfLS/yWCICeAc3TWLCIvshTxH0i3+vqL5A==",
+      "license": "MIT",
+      "license_file": "resources/licenses/tanstack-react-query-LICENSE",
+      "license_sha256": "a405ee70c632bb938acb7ac5f210e814409b3760ea9d2329d8ed8ffcfd11a0e7"
     }
   },
-  "generated_at": "2026-12-11T06:07:01.308Z"
+  "generated_at": "2026-12-11T07:06:17.437Z"
 }
