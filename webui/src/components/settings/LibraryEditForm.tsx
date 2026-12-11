@@ -1,13 +1,42 @@
-import { useTranslation } from 'react-i18next';
-import Icon from '../../ui/Icon.tsx';
-import type { SettingsActions } from './useSettingsActions.ts';
+import { useMemo } from 'react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { useTranslation } from 'react-i18next'
+import { createLibraryEditSchema, type LibraryEditValues } from '../../forms/schemas.ts'
+import Icon from '../../ui/Icon.tsx'
+import type { SettingsActions } from './useSettingsActions.ts'
 
 export function LibraryEditForm({ actions, isNew }: { actions: SettingsActions; isNew: boolean }) {
   const { t } = useTranslation()
-  const { editingId, busy, draftName, draftSym, draftFp, draftM3d, nameError, setDraftName, setDraftSym, setDraftFp, setDraftM3d, setNameError, saveLib, cancelEdit, browseFolder } = actions
+  const { editingId, editInitialValues, busy, saveLib, cancelEdit, browseFolder, setActionError } = actions
   const idPrefix = isNew ? 'settings-new-lib' : `settings-edit-lib-${editingId}`
+
+  const requiredMsg = t('toast.required', { label: t('settings.libName') })
+  const schema = useMemo(() => createLibraryEditSchema(requiredMsg), [requiredMsg])
+  const {
+    register,
+    handleSubmit,
+    setValue,
+    formState: { errors },
+  } = useForm<LibraryEditValues>({
+    defaultValues: editInitialValues,
+    resolver: zodResolver(schema),
+  })
+
+  const onValid = (values: LibraryEditValues) => {
+    setActionError('')
+    void saveLib(values)
+  }
+
+  const onInvalid = () => {
+    if (errors.name?.message) setActionError(errors.name.message)
+    else setActionError(requiredMsg)
+  }
+
+  const nameError = errors.name?.message || ''
+
   return (
-    <div className="settings-lib-form">
+    <form className="settings-lib-form" onSubmit={handleSubmit(onValid, onInvalid)} noValidate>
       <h4 className="settings-lib-form-title">
         {isNew ? t('settings.addCompLib') : t('settings.editCompLib')}
       </h4>
@@ -19,10 +48,9 @@ export function LibraryEditForm({ actions, isNew }: { actions: SettingsActions; 
           <input
             id={`${idPrefix}-name`}
             className={`settings-input${nameError ? ' has-error' : ''}`}
-            value={draftName}
-            onChange={e => { setDraftName(e.target.value); if (nameError) setNameError('') }}
             placeholder={t('settings.namePlaceholder')}
             autoFocus={isNew}
+            {...register('name')}
           />
           {nameError ? <div className="settings-field-error" role="alert">{nameError}</div> : null}
         </div>
@@ -35,12 +63,11 @@ export function LibraryEditForm({ actions, isNew }: { actions: SettingsActions; 
           <input
             id={`${idPrefix}-sym`}
             className="settings-input is-mono"
-            value={draftSym}
-            onChange={e => setDraftSym(e.target.value)}
             placeholder="D:\KiCad\MyParts\symbols"
+            {...register('symbol_path')}
           />
           <button type="button" className="btn btn-sm settings-browse-btn"
-            onClick={() => browseFolder(setDraftSym)}>
+            onClick={() => browseFolder((path) => setValue('symbol_path', path, { shouldDirty: true }))}>
             <Icon name="folder" size={13} />
             <span>{t('settings.browse')}</span>
           </button>
@@ -53,12 +80,11 @@ export function LibraryEditForm({ actions, isNew }: { actions: SettingsActions; 
           <input
             id={`${idPrefix}-fp`}
             className="settings-input is-mono"
-            value={draftFp}
-            onChange={e => setDraftFp(e.target.value)}
             placeholder="D:\KiCad\MyParts\footprints.pretty"
+            {...register('footprint_path')}
           />
           <button type="button" className="btn btn-sm settings-browse-btn"
-            onClick={() => browseFolder(setDraftFp)}>
+            onClick={() => browseFolder((path) => setValue('footprint_path', path, { shouldDirty: true }))}>
             <Icon name="folder" size={13} />
             <span>{t('settings.browse')}</span>
           </button>
@@ -71,12 +97,11 @@ export function LibraryEditForm({ actions, isNew }: { actions: SettingsActions; 
           <input
             id={`${idPrefix}-m3d`}
             className="settings-input is-mono"
-            value={draftM3d}
-            onChange={e => setDraftM3d(e.target.value)}
             placeholder={t('settings.optionalPlaceholder')}
+            {...register('model_3d_path')}
           />
           <button type="button" className="btn btn-sm settings-browse-btn"
-            onClick={() => browseFolder(setDraftM3d)}>
+            onClick={() => browseFolder((path) => setValue('model_3d_path', path, { shouldDirty: true }))}>
             <Icon name="folder" size={13} />
             <span>{t('settings.browse')}</span>
           </button>
@@ -86,11 +111,11 @@ export function LibraryEditForm({ actions, isNew }: { actions: SettingsActions; 
         <button type="button" className="btn btn-sm" onClick={cancelEdit}>
           {t('plugin.cancel')}
         </button>
-        <button type="button" className="btn-primary btn-sm" disabled={!!busy} onClick={saveLib}>
+        <button type="submit" className="btn-primary btn-sm" disabled={!!busy}>
           <Icon name={isNew ? 'plus' : 'check'} size={13} />
           <span>{isNew ? t('types.add') : t('types.save')}</span>
         </button>
       </div>
-    </div>
+    </form>
   )
 }

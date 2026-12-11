@@ -72,7 +72,31 @@
       "license": "MIT",
       "license_file": "resources/licenses/tanstack-react-virtual-LICENSE",
       "license_sha256": "a405ee70c632bb938acb7ac5f210e814409b3760ea9d2329d8ed8ffcfd11a0e7"
+    },
+    "react-hook-form": {
+      "version": "7.93.0",
+      "resolved": "https://registry.npmjs.org/react-hook-form/-/react-hook-form-7.93.0.tgz",
+      "integrity": "sha512-2SOCGeOwo6l9e9ztFj43WaqfxHYmum0hPtESqbfLxMJVdcDtHk6SU0Jp5ErBDNYilCO6hRJeMu79cqZuMQAhsA==",
+      "license": "MIT",
+      "license_file": "resources/licenses/react-hook-form-LICENSE",
+      "license_sha256": "e8eeb472f0a5889c2c51625b86a3f9b8630680adb9f49a125352e2e426392780"
+    },
+    "@hookform/resolvers": {
+      "version": "7.0.13",
+      "resolved": "https://registry.npmjs.org/@hookform/resolvers/-/resolvers-7.0.13.tgz",
+      "integrity": "sha512-iENtifcixV7urLY4uH6icSmqafR5s3yrjjGpqJ9lCtM6tJBS3UM/SfIHaUeLW6lAr3CBa6g36laNQHe+wVHzlA==",
+      "license": "MIT",
+      "license_file": "resources/licenses/hookform-resolvers-LICENSE",
+      "license_sha256": "e8eeb472f0a5889c2c51625b86a3f9b8630680adb9f49a125352e2e426392780"
+    },
+    "zod": {
+      "version": "4.6.7",
+      "resolved": "https://registry.npmjs.org/zod/-/zod-4.6.7.tgz",
+      "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==",
+      "license": "MIT",
+      "license_file": "resources/licenses/zod-LICENSE",
+      "license_sha256": "3f1189b28e3866e0d979968d466b78f813f76827cfdca1fbb124cc0a5c8841f8"
     }
   },
-  "generated_at": "2026-12-11T09:52:38.650Z"
+  "generated_at": "2026-12-11T11:20:57.903Z"
 }

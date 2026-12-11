@@ -208,6 +208,7 @@ async function startVite(tempRoot) {
         '@base-ui/react/tabs', '@base-ui/react/switch', '@base-ui/react/toast',
         'use-sync-external-store/shim', 'use-sync-external-store/shim/with-selector',
         'react-resizable-panels',
+        'react-hook-form', '@hookform/resolvers/zod', 'zod',
       ],
     },
     server: { host: '127.0.0.1', port: 0, strictPort: false, fs: { strict: true } },

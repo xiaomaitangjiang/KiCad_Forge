@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite'
-import react from '@vitejs/plugin-react'
+import react, { reactCompilerPreset } from '@vitejs/plugin-react'
+import babel from '@rolldown/plugin-babel'
 import { fileURLToPath, URL } from 'node:url'
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url))
@@ -7,7 +8,7 @@ const here = (path) => fileURLToPath(new URL(path, import.meta.url))
 // Build the host app, the prototype page and the shared runtime entries in one
 // Rollup graph so React/SlotCore are emitted once into shared chunks.
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), babel({ presets: [reactCompilerPreset()] })],
   optimizeDeps: {
     include: [
       'use-sync-external-store/shim',
@@ -43,6 +44,7 @@ export default defineConfig({
           if (id.includes('packages/plugin-sdk')) return 'plugin-sdk'
           if (id.includes('dsh-client-ui-slots')) return 'slot-core'
           if (id.includes('node_modules/@base-ui') || id.includes('node_modules/@tanstack')) return 'ui-vendor'
+          if (id.includes('node_modules/react-hook-form') || id.includes('node_modules/@hookform') || id.includes('node_modules/zod')) return 'forms-vendor'
           if (id.includes('node_modules/i18next') || id.includes('node_modules/react-i18next')) return 'i18n'
           if (id.includes('node_modules/react-dom')) return 'react-dom'
           if (id.includes('node_modules/react')) return 'react'

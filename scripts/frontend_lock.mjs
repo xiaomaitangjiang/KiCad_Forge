@@ -27,6 +27,9 @@ const PACKAGES = [
   { name: '@tanstack/react-query', file: 'tanstack-react-query' },
   { name: '@base-ui/react', file: 'base-ui-react' },
   { name: '@tanstack/react-virtual', file: 'tanstack-react-virtual' },
+  { name: 'react-hook-form', file: 'react-hook-form' },
+  { name: '@hookform/resolvers', file: 'hookform-resolvers' },
+  { name: 'zod', file: 'zod' },
 ]
 
 const mode = process.argv.includes('--generate') ? 'generate' : 'verify'
@@ -119,7 +122,10 @@ if (mode === 'generate') {
       entry.name === 'zustand' ||
       entry.name === '@tanstack/react-query' ||
       entry.name === '@base-ui/react' ||
-      entry.name === '@tanstack/react-virtual',
+      entry.name === '@tanstack/react-virtual' ||
+      entry.name === 'react-hook-form' ||
+      entry.name === '@hookform/resolvers' ||
+      entry.name === 'zod',
   )) {
     const declared = pkg.dependencies?.[item.name]
     if (declared !== lock.packages[item.name].version) {
