@@ -43,6 +43,7 @@ await i18n.use(initReactI18next).init({
 let server
 let SymbolCardRow
 let BottomPanel
+let Toolbar
 
 before(async () => {
   server = await createServer({
@@ -53,6 +54,7 @@ before(async () => {
   })
   ;({ default: SymbolCardRow } = await server.ssrLoadModule('/src/components/symbols/SymbolCardRow.tsx'))
   ;({ default: BottomPanel } = await server.ssrLoadModule('/src/workbench/BottomPanel.tsx'))
+  ;({ default: Toolbar } = await server.ssrLoadModule('/src/components/Toolbar.tsx'))
 })
 
 after(async () => {
@@ -163,4 +165,24 @@ test('BottomPanel problems view renders issue type filter chips, recheck action 
   assert.match(html, /data-testid="bottom-problem-jump-sym-1"/)
   assert.match(html, /data-testid="bottom-problem-jump-sym-2"/)
   assert.doesNotMatch(html, /data-testid="bottom-problem-jump-undefined"/)
+})
+
+test('Toolbar renders all backend-supported status issue filter options with unified kf-select class', () => {
+  const html = render(React.createElement(Toolbar, {
+    status: {},
+    search: '',
+    setSearch() {},
+    loadSymbols() {},
+    onSelectType() {},
+    onSelectIssueType() {},
+    onSortByChange() {},
+  }))
+  assert.match(html, /class="kf-select toolbar-select" data-testid="toolbar-issue-filter"/)
+  for (const code of [
+    'ok', 'any', 'footprint_any', 'model_any',
+    'footprint_unassigned', 'footprint_not_found', 'footprint_ambiguous', 'footprint_stale', 'footprint_check_failed',
+    'model_unassigned', 'model_stale', 'model_check_failed',
+  ]) {
+    assert.match(html, new RegExp(`value="${code}"`), `Toolbar status filter should contain ${code}`)
+  }
 })

@@ -150,6 +150,11 @@ async function main() {
       }),
     })
     check(added.ok === true, 'library add failed: ' + JSON.stringify(added))
+    const gitCfg = await json(origin + '/api/plugin-config/com.kicad_forge.git_version', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ developerMode: true }),
+    })
+    check(gitCfg.ok !== false, 'git developerMode enable failed: ' + JSON.stringify(gitCfg))
     await reload(cdp, waitFor)
     await setViewport(cdp, 1280, 900)
 
@@ -197,6 +202,7 @@ async function main() {
     }
 
     const openHistory = async () => {
+      await waitFor(() => cdp.eval('Boolean(document.querySelector("[data-testid=git-tab-history]"))'), 15000, 'history tab')
       await cdp.eval('document.querySelector("[data-testid=git-tab-history]").click()')
       await waitFor(() => cdp.eval('Boolean(document.querySelector("[data-testid=git-history-range]"))'), 15000, 'history range')
       await waitFor(() => cdp.eval('Boolean(document.querySelector(".gf-git-history-list .gf-git-history-row"))'), 20000, 'history rows')

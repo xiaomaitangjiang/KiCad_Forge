@@ -1,11 +1,12 @@
 import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import { CENTER_HOME, CENTER_SETTINGS, CENTER_TYPES, CENTER_MATCHING } from '../workbench/useCenterNavigation.ts'
+import { CENTER_HOME, CENTER_SETTINGS, CENTER_TYPES, CENTER_MATCHING, CENTER_FOOTPRINT_MATCHING } from '../workbench/useCenterNavigation.ts'
 import { appPluginRuntime } from '../plugin-host/app-host.ts'
 import { PluginEntry } from '../plugin-host/slot-host.ts'
 
 import { SettingsModal, TypeModal } from '../components/Modals.ts'
 import TypeMatchingModal from '../components/TypeMatchingModal.tsx'
+import FootprintMatchingRulesModal from '../components/FootprintMatchingRulesModal.tsx'
 import SymbolsPage from '../components/SymbolsPage.tsx'
 import type { useWorkspaceNavigation } from './useWorkspaceNavigation.ts'
 import type { useLibraryActions } from './useLibraryActions.ts'
@@ -43,8 +44,8 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
     sortBy, sortDir, setSortBy, setSortDir, toggleSort, targetLib, symbolsLoading,
     symbolsError, scrollRequest } = data.list
   const { activeFilters, selectAllSymbols, selectType, selectIssueType, typeList, libraryNames,
-    openSettings, clearSearch } = navigation
-  const { showConfirm, setPendingDeleteLib, setShowPlugins, saveComponentType, removeComponentType,
+    openSettings, clearSearch, runAutoMatch } = navigation
+  const { showConfirm, setPendingDeleteLib, saveComponentType, removeComponentType,
     togglePluginEnabled } = actions
   const { refreshMatchingViews, beginMatchingWrite, endMatchingWrite } = matching
   const { t } = useTranslation()
@@ -52,6 +53,7 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
     [CENTER_SETTINGS]: t('settings.title'),
     [CENTER_TYPES]: t('types.componentTypes'),
     [CENTER_MATCHING]: t('matching.title'),
+    [CENTER_FOOTPRINT_MATCHING]: t('settings.footprintMatching'),
   }), [t])
   const tabFor = useCallback((key: string) => {
     if (key === CENTER_HOME) return { id: key, label: t('sidebar.allSymbols'), closable: true }
@@ -62,16 +64,18 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
     }
     return { id: key, label: centerPageLabels[key] || key, closable: true }
   }, [centerPageLabels, t, viewEntries])
-  // 内建页有固定父链：设置 → 元件类型 → 匹配规则。
+  // 内建页有固定父链：设置 → 元件类型 → 匹配规则；设置 → 封装匹配。
   const breadcrumbFor = useCallback((active: string | null) => {
     const workspace = { label: t('sidebar.workspaceTitle'), page: CENTER_HOME }
     const settings = { label: t('settings.title'), page: CENTER_SETTINGS }
     const types = { label: t('types.componentTypes'), page: CENTER_TYPES }
     const matching = { label: t('matching.title'), page: CENTER_MATCHING }
+    const footprintMatching = { label: t('settings.footprintMatching'), page: CENTER_FOOTPRINT_MATCHING }
     if (!active) return [workspace]
     if (active === CENTER_SETTINGS) return [workspace, settings]
     if (active === CENTER_TYPES) return [workspace, settings, types]
     if (active === CENTER_MATCHING) return [workspace, settings, types, matching]
+    if (active === CENTER_FOOTPRINT_MATCHING) return [workspace, settings, footprintMatching]
     const tab = tabFor(active)
     return tab?.label ? [workspace, { label: tab.label, page: active }] : [workspace]
   }, [t, tabFor])
@@ -105,8 +109,8 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
         onRequestDelete: setPendingDeleteLib, workspaceId: activeLib, dark, onToggleTheme: toggleDark,
         plugins: data.extensions.plugins, loadPlugins, onTogglePlugin: togglePluginEnabled,
         onOpenTool: (tool) => { const tools: Record<string, () => void> = {
-          plugins:   () => { loadPlugins(); setShowPlugins(true) },
           compTypes: () => { loadCompTypes(); center.select(CENTER_TYPES) },
+          footprintMatching: () => { center.select(CENTER_FOOTPRINT_MATCHING) },
         }; tools[tool]?.() }}} />
     )
     if (key === CENTER_TYPES) return (
@@ -124,6 +128,12 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
         onRefreshCommitted={refreshMatchingViews} status={status}
         beginWrite={beginMatchingWrite} endWrite={endMatchingWrite}
         packages={compLibraries} libraries={libraries} activePackageId={activeLib} />
+    )
+    if (key === CENTER_FOOTPRINT_MATCHING) return (
+      <FootprintMatchingRulesModal inline
+        onClose={() => center.close(CENTER_FOOTPRINT_MATCHING)}
+        onOpenAutoMatch={runAutoMatch}
+        toastMsg={toastMsg} />
     )
     return (
       <SymbolsPage toolbar={{

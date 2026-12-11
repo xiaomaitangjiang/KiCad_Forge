@@ -5,17 +5,30 @@ import type {
   FootprintMatchingConfig,
   FootprintMatchingException,
   FootprintMatchingRule,
+  FootprintMatchingWeights,
   FootprintPackageAlias,
   SuggestedMatch,
 } from '../models/workspace.ts'
+import CenterPage from '../workbench/CenterPage.tsx'
 import { Modal } from './Dialog.tsx'
 import Icon from '../ui/Icon.tsx'
 
 type SectionTab = 'rules' | 'aliases' | 'exceptions' | 'settings'
 
+const WEIGHT_FIELDS: Array<{ key: keyof FootprintMatchingWeights; labelKey: string }> = [
+  { key: 'ki_fp_filter', labelKey: 'footprintMatch.weight.ki_fp_filter' },
+  { key: 'rule_match', labelKey: 'footprintMatch.weight.rule_match' },
+  { key: 'package_token', labelKey: 'footprintMatch.weight.package_token' },
+  { key: 'pin_count_exact', labelKey: 'footprintMatch.weight.pin_count_exact' },
+  { key: 'name_similarity', labelKey: 'footprintMatch.weight.name_similarity' },
+  { key: 'same_component_library', labelKey: 'footprintMatch.weight.same_component_library' },
+]
+
 interface Props {
+  inline?: boolean
   onClose(): void
   onSaved?(): void
+  onOpenAutoMatch?(): void
   toastMsg?(message: string): void
 }
 
@@ -27,7 +40,7 @@ function splitCsv(text: string) {
   return text.split(',').map(s => s.trim()).filter(Boolean)
 }
 
-export default function FootprintMatchingRulesModal({ onClose, onSaved, toastMsg }: Props) {
+export default function FootprintMatchingRulesModal({ inline = false, onClose, onSaved, onOpenAutoMatch, toastMsg }: Props) {
   const { t } = useTranslation()
   const [tab, setTab] = useState<SectionTab>('rules')
   const [loading, setLoading] = useState(true)
@@ -238,8 +251,8 @@ export default function FootprintMatchingRulesModal({ onClose, onSaved, toastMsg
       .filter(({ item }) => !needle || [item.id, item.key, item.target_footprint].join(' ').toLowerCase().includes(needle))
   }, [draft, needle])
 
-  return (
-    <Modal title={t('footprintMatch.rulesTitle')} className="fp-rules-modal" onClose={onClose}>
+  const content = (
+    <>
       <div className="fp-rules-header">
         <div className="fp-rules-tabs" role="tablist">
           {([
@@ -254,6 +267,13 @@ export default function FootprintMatchingRulesModal({ onClose, onSaved, toastMsg
           ))}
         </div>
         <div className="fp-rules-header-actions">
+          {onOpenAutoMatch && (
+            <button type="button" className="btn-ghost btn-sm" data-testid="fp-rules-open-automatch"
+              onClick={onOpenAutoMatch}>
+              <Icon name="footprintMatch" size={13} />
+              <span>{t('footprintMatch.title')}</span>
+            </button>
+          )}
           <span className="fp-rules-rev">
             {t('footprintMatch.revision', { revision })}
             {dirty ? ` · ${t('footprintMatch.unsaved')}` : ''}
@@ -346,6 +366,45 @@ export default function FootprintMatchingRulesModal({ onClose, onSaved, toastMsg
                         onChange={e => updateRule(index, { footprint_pattern: e.target.value })} />
                     </label>
                   </div>
+                  <details className="fp-rule-advanced" data-testid={`fp-rule-advanced-${item.id}`}>
+                    <summary>{t('footprintMatch.advancedConditions')}</summary>
+                    <div className="fp-rule-grid fp-rule-advanced-grid">
+                      <label>
+                        <span>{t('footprintMatch.sourceField')}</span>
+                        <select className="kf-select" value={item.when.field || 'name'}
+                          onChange={e => updateRule(index, { when: { ...item.when, field: e.target.value } })}>
+                          <option value="name">{t('matching.field.name')}</option>
+                          <option value="value">{t('matching.field.value')}</option>
+                          <option value="mpn">{t('matching.field.model')}</option>
+                          <option value="description">{t('matching.field.description')}</option>
+                        </select>
+                      </label>
+                      <label>
+                        <span>{t('footprintMatch.pinCountMin')}</span>
+                        <input type="number" min="0" className="kf-input" value={item.when.pin_count_min}
+                          onChange={e => updateRule(index, {
+                            when: { ...item.when, pin_count_min: Math.max(0, Number.parseInt(e.target.value, 10) || 0) },
+                          })} />
+                      </label>
+                      <label>
+                        <span>{t('footprintMatch.pinCountMax')}</span>
+                        <input type="number" min="0" className="kf-input" value={item.when.pin_count_max}
+                          onChange={e => updateRule(index, {
+                            when: { ...item.when, pin_count_max: Math.max(0, Number.parseInt(e.target.value, 10) || 0) },
+                          })} />
+                      </label>
+                      <label>
+                        <span>{t('footprintMatch.excludePattern')}</span>
+                        <input type="text" className="kf-input is-mono" value={item.exclude_pattern}
+                          onChange={e => updateRule(index, { exclude_pattern: e.target.value })} />
+                      </label>
+                    </div>
+                    <label className="fp-rule-inline fp-rule-case-check">
+                      <input type="checkbox" checked={item.when.case_sensitive}
+                        onChange={e => updateRule(index, { when: { ...item.when, case_sensitive: e.target.checked } })} />
+                      <span>{t('footprintMatch.caseSensitive')}</span>
+                    </label>
+                  </details>
                 </div>
               ))}
             </div>
@@ -462,6 +521,16 @@ export default function FootprintMatchingRulesModal({ onClose, onSaved, toastMsg
                   } : prev)} />
               </label>
               <label className="fp-setting-row">
+                <span>{t('footprintMatch.topKPerSymbol')}</span>
+                <input type="number" min="1" max="50" className="kf-input fp-num-input"
+                  data-testid="fp-setting-top-k"
+                  value={draft.settings.top_k_per_symbol}
+                  onChange={e => setDraft(prev => prev ? {
+                    ...prev,
+                    settings: { ...prev.settings, top_k_per_symbol: Math.max(1, Number.parseInt(e.target.value, 10) || 1) },
+                  } : prev)} />
+              </label>
+              <label className="fp-setting-row">
                 <span>{t('footprintMatch.useFpFilters')}</span>
                 <input type="checkbox" checked={draft.settings.use_ki_fp_filters}
                   onChange={e => setDraft(prev => prev ? {
@@ -469,6 +538,29 @@ export default function FootprintMatchingRulesModal({ onClose, onSaved, toastMsg
                     settings: { ...prev.settings, use_ki_fp_filters: e.target.checked },
                   } : prev)} />
               </label>
+              <div className="fp-weights-section" data-testid="fp-settings-weights">
+                <h4>{t('footprintMatch.weightsTitle')}</h4>
+                <div className="fp-weights-grid">
+                  {WEIGHT_FIELDS.map(({ key, labelKey }) => (
+                    <label key={key} className="fp-setting-row">
+                      <span>{t(labelKey)}</span>
+                      <input type="number" step="0.05" min="0" max="1" className="kf-input fp-num-input"
+                        data-testid={`fp-weight-${key}`}
+                        value={draft.settings.weights?.[key] ?? 0}
+                        onChange={e => {
+                          const val = Number.parseFloat(e.target.value)
+                          setDraft(prev => prev ? {
+                            ...prev,
+                            settings: {
+                              ...prev.settings,
+                              weights: { ...prev.settings.weights, [key]: Number.isFinite(val) ? val : 0 },
+                            },
+                          } : prev)
+                        }} />
+                    </label>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
 
@@ -515,6 +607,20 @@ export default function FootprintMatchingRulesModal({ onClose, onSaved, toastMsg
           </div>
         </div>
       )}
+    </>
+  )
+
+  if (inline) {
+    return (
+      <CenterPage title={t('footprintMatch.rulesTitle')} className="matching-page fp-rules-page">
+        {content}
+      </CenterPage>
+    )
+  }
+
+  return (
+    <Modal title={t('footprintMatch.rulesTitle')} className="fp-rules-modal" onClose={onClose}>
+      {content}
     </Modal>
   )
 }

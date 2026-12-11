@@ -20,10 +20,10 @@ export function UtilitiesTab({ actions, settings, onOpenTool, workspaceId, dark,
         <UtilBox title={t('settings.tools')} desc="">
           <div className="settings-util-tools">
             {[
-              ['plugins', t('sidebar.plugins')],
               ['compTypes', t('sidebar.componentTypesMenu')],
+              ['footprintMatching', t('settings.footprintMatching')],
             ].map(([key, label]) => (
-              <button key={key} type="button" className="btn btn-sm"
+              <button key={key} type="button" className="btn btn-sm" data-testid={`settings-tool-${key}`}
                 onClick={() => { if (!inline) onClose(); onOpenTool(key) }}>{label}</button>
             ))}
           </div>

@@ -8,6 +8,12 @@ import type { BottomProblem } from '../workbench/BottomPanel.tsx'
 import { CENTER_SETTINGS } from '../workbench/useCenterNavigation.ts'
 import type { AppData } from './useAppData.ts'
 
+const VALID_SYMBOL_ISSUE_FILTERS = new Set([
+  'any', 'ok', 'footprint_any', 'model_any',
+  'footprint_unassigned', 'footprint_not_found', 'footprint_ambiguous', 'footprint_stale', 'footprint_check_failed',
+  'model_unassigned', 'model_stale', 'model_check_failed',
+])
+
 export function activeWorkspaceId(configured: string | undefined, libraries: readonly {id: string}[]) {
   if (configured === '') return ''
   return libraries.find(lib => lib.id === configured)?.id ?? libraries[0]?.id ?? ''
@@ -109,9 +115,10 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
     }
   }
 
-  function filterProblemsInList() {
+  function filterProblemsInList(issueCode?: string) {
     center.ensureHomeOpen()
-    setIssueFilter(true)
+    const target = issueCode && VALID_SYMBOL_ISSUE_FILTERS.has(issueCode) ? issueCode : 'any'
+    setIssueType(target)
     setFilter('')
     clearSymbolSelection()
   }

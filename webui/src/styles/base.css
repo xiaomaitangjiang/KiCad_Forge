@@ -1,6 +1,7 @@
 :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .kf-icon { flex: 0 0 auto; display: inline-block; vertical-align: middle; }
 .error-boundary-icon { color: var(--warning); }
+.is-mono { font-family: var(--mono); font-size: var(--fs-xs); }
 
 .app {
   font: 13px/1.5 var(--font);

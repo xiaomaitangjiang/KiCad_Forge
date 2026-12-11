@@ -189,7 +189,7 @@ test('SidebarNavigation：徽标支持占位串以及 title/aria-label 说明', 
   const html = render(React.createElement(SidebarNavigation, {
     activeAll: true, activeIssues: false, allCount: '…',
     allCountTitle: t('app.loadingSymbols'), allCountLabel: `${t('sidebar.allSymbols')}: …`,
-    issuesCount: 0, matchesCount: 0,
+    issuesCount: 0,
   }))
   const badge = byTestId(html, 'sidebar-all-symbols-count')
   assert.equal(badge.text, '…')

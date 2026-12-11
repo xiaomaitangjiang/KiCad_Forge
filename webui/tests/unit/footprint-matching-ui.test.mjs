@@ -70,6 +70,10 @@ test('seed config/footprint_matching.json is valid and packaged in distribution 
   assert.ok(Array.isArray(seed.rules) && seed.rules.length >= 5)
   assert.ok(Array.isArray(seed.package_aliases) && seed.package_aliases.length >= 10)
   assert.ok(typeof seed.settings?.min_score === 'number')
+  assert.ok(typeof seed.settings?.top_k_per_symbol === 'number')
+  for (const key of ['ki_fp_filter', 'rule_match', 'package_token', 'pin_count_exact', 'name_similarity', 'same_component_library']) {
+    assert.ok(typeof seed.settings?.weights?.[key] === 'number', `seed.settings.weights.${key} should be numeric`)
+  }
 
   const stagePy = fs.readFileSync(path.join(projectRoot, 'scripts/stage_distribution.py'), 'utf8')
   assert.match(stagePy, /footprint_matching\.json/)
@@ -84,20 +88,34 @@ test('AutoFootprintMatchModal renders scope selector, confidence filter, rules b
     activePackageId: 'pkg-1',
     onClose() {},
     onApplied() {},
+    onOpenRules() {},
     toastMsg() {},
   }))
   assert.match(html, /自动封装匹配/)
   assert.match(html, /data-testid="fp-match-open-rules"/)
   assert.match(html, /data-testid="fp-match-list"/)
   assert.match(html, /data-testid="fp-match-apply"/)
+  assert.match(html, /modal-footer/)
 })
 
-test('FootprintMatchingRulesModal renders tabs and save/reload controls', () => {
-  const html = render(React.createElement(FootprintMatchingRulesModal, {
+test('FootprintMatchingRulesModal renders tabs and save/reload controls in modal and inline center-page modes', () => {
+  const modalHtml = render(React.createElement(FootprintMatchingRulesModal, {
     onClose() {},
   }))
-  assert.match(html, /封装匹配规则/)
-  assert.match(html, /data-testid="fp-rules-save"/)
-  assert.match(html, /封装别名/)
-  assert.match(html, /精确特例/)
+  assert.match(modalHtml, /封装匹配规则/)
+  assert.match(modalHtml, /data-testid="fp-rules-save"/)
+  assert.match(modalHtml, /封装别名/)
+  assert.match(modalHtml, /精确特例/)
+  assert.match(modalHtml, /fp-rules-modal/)
+  assert.doesNotMatch(modalHtml, /data-testid="fp-rules-open-automatch"/)
+
+  const inlineHtml = render(React.createElement(FootprintMatchingRulesModal, {
+    inline: true,
+    onClose() {},
+    onOpenAutoMatch() {},
+  }))
+  assert.match(inlineHtml, /center-page-surface matching-page fp-rules-page/)
+  assert.doesNotMatch(inlineHtml, /modal-overlay/)
+  assert.match(inlineHtml, /data-testid="fp-rules-open-automatch"/)
+  assert.match(inlineHtml, /自动封装匹配/)
 })

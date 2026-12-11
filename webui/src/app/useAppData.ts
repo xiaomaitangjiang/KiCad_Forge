@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import { asApiError } from '../api.ts'
 import type { SymbolSortBy, SymbolSortDir } from '../models/symbol-response.ts'
 import { useEditableSymbolBrowser } from '../hooks/useObjectEditing.ts'
-import { useStatus, useLibraries, usePlugins, useIssues, useMatches, useSettings, useComponentLibraries } from '../hooks/useData.ts'
+import { useStatus, useLibraries, usePlugins, useIssues, useSettings, useComponentLibraries } from '../hooks/useData.ts'
 import { useComponentTypes } from '../hooks/useComponentTypes.ts'
 import { usePluginEntries } from '../hooks/usePluginEntries.ts'
 import type SymbolsPage from '../components/SymbolsPage.tsx'
@@ -77,7 +77,6 @@ export function useAppData(toastMsg: (message: string) => void) {
   const list = useSymbolList(toastMsg)
   const library = useLibraries()
   const extensions = usePlugins()
-  const matchesData = useMatches()
   const config = useSettings()
   const packages = useComponentLibraries()
   const activeLib = activeWorkspaceId(config.settings.active_component_library, packages.compLibraries)
@@ -89,7 +88,7 @@ export function useAppData(toastMsg: (message: string) => void) {
   const viewEntries = usePluginEntries('app.view')
   const taskSnapshot = useSyncExternalStore(taskOverview.subscribe, taskOverview.getSnapshot, taskOverview.getSnapshot)
   const librariesError = library.librariesError ? asApiError(library.librariesError) : null
-  return { counts, list, library, extensions, problems, matchesData, config, packages, types,
+  return { counts, list, library, extensions, problems, config, packages, types,
     workbench, center, sidebarActivities, viewEntries, taskSnapshot, activeLib, librariesError }
 }
 

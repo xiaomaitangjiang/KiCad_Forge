@@ -20,7 +20,7 @@ interface Props {
   totalProblems?: number | null
   onSelectProblem?(problem: BottomProblem): void
   onRecheckProblems?(): void
-  onFilterProblemsInList?(): void
+  onFilterProblemsInList?(issueType?: string): void
 }
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -234,7 +234,7 @@ export default function BottomPanel({
                       type="button"
                       className="bottom-panel-action-btn"
                       data-testid="bottom-problems-filter-list"
-                      onClick={onFilterProblemsInList}
+                      onClick={() => onFilterProblemsInList(activeProblemFilter || 'any')}
                     >
                       {t('workbench.filterInList')}
                     </button>

@@ -10,7 +10,7 @@ import { useDarkMode } from './hooks/useDarkMode.ts'
 import { useSymbolScope } from './hooks/useSymbolScope.ts'
 import TopBar from './components/TopBar.tsx'
 import Workbench from './workbench/Workbench.tsx'
-import { CENTER_HOME, CENTER_TYPES } from './workbench/useCenterNavigation.ts'
+import { CENTER_HOME, CENTER_TYPES, CENTER_FOOTPRINT_MATCHING } from './workbench/useCenterNavigation.ts'
 import { OverlayProvider } from './workbench/overlay.tsx'
 import CenterGroups from './workbench/CenterGroups.tsx'
 import Inspector from './components/Inspector.tsx'
@@ -36,7 +36,6 @@ export default function App() {
   const { libraries, loadLibraries, loadLibrariesTracked } = data.library
   const { plugins } = data.extensions
   const { issues } = data.problems
-  const { matches } = data.matchesData
   const { settings } = data.config
   const { compLibraries } = data.packages
   const { typeMap } = data.types
@@ -89,7 +88,7 @@ export default function App() {
               allCount: formattedSymbolTotal,
               allCountTitle: libraryStatsNotice || undefined,
               allCountLabel: `${t('sidebar.allSymbols')}: ${formattedSymbolTotal}`,
-              issuesCount: issues.length, matchesCount: matches.length,
+              issuesCount: issues.length,
               onSelectAll: selectAllSymbols, onSelectIssues: selectIssues,
             },
             types: { items: typeList, scopeKey: sidebarTypeScope, metadata: typeMap, selectedId: filter,
@@ -106,7 +105,7 @@ export default function App() {
           )}
           inspector={<Inspector {...{
             selected, selectionCount: selection.ids.length, onClearSelection: clearSymbolSelection,
-            classify: openClassify, onDeleteSymbol: deleteSymbol, onRefresh: refreshSymbols, toastMsg, typeMap, workspaceId: activeLib, libraryNames,
+            onDeleteSymbol: deleteSymbol, onRefresh: refreshSymbols, toastMsg, typeMap, workspaceId: activeLib, libraryNames,
           }} />}
           bottomTasks={taskSnapshot.tasks}
           bottomProblems={bottomProblems}
@@ -141,6 +140,7 @@ export default function App() {
           activeLibraryId: targetLib,
           onClose: () => setShowAutoMatch(false),
           onApplied: () => { void refreshSymbols(); void loadStatus(); void data.problems.loadIssues() },
+          onOpenRules: () => { setShowAutoMatch(false); center.select(CENTER_FOOTPRINT_MATCHING) },
           toastMsg,
         } : null}
         paste={pasteIntent && { intent: pasteIntent, libraries: pasteTargets,
@@ -149,6 +149,7 @@ export default function App() {
           onBeforeCommit: beforePasteCommit,
           onCommitted: onPasteCommitted }}
         plugins={showPlugins ? { plugins, loadPlugins: data.extensions.loadPlugins,
+          settings, workspaceId: activeLib,
           onClose: () => setShowPlugins(false), onTogglePlugin: togglePluginEnabled } : null}
         confirm={confirmState.open ? { ...confirmState, title: confirmState.title || t('confirm.title'),
           confirmLabel: confirmState.confirmLabel || t('confirm.ok'), cancelLabel: t('confirm.cancel'),

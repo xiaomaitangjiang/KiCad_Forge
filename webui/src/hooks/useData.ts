@@ -1,4 +1,4 @@
-import type { WorkspaceSettings } from '../models/workspace.ts'
+import type { Issue, WorkspaceSettings } from '../models/workspace.ts'
 import { useState, useEffect, useMemo, useCallback, useSyncExternalStore } from 'react'
 import { api } from '../api.ts'
 import { createStatusModel } from '../lib/desktopSession.ts'
@@ -79,18 +79,36 @@ export function usePlugins() {
 }
 
 export function useIssues(componentLibraryId = '') {
-  const { data: issues, load: loadIssues, loadTracked: loadIssuesTracked, setData: setIssues } = useRequest(
-    (scope?: { component_library_id?: string; library_id?: string; include_orphans?: boolean }) =>
-      api.check(scope ?? (componentLibraryId ? { component_library_id: componentLibraryId } : {})),
+  const { data: result, load, loadTracked, setData } = useRequest(
+    async (scope?: { component_library_id?: string; library_id?: string; include_orphans?: boolean }) => {
+      const target = scope ?? (componentLibraryId ? { component_library_id: componentLibraryId } : {})
+      const list = await api.check(target)
+      if (!Array.isArray(list)) return null
+      return { scope: componentLibraryId, items: list }
+    },
     [componentLibraryId],
-    Array.isArray,
+    value => value !== null && Array.isArray(value.items),
   )
-  return { issues: Array.isArray(issues) ? issues : [], loadIssues, loadIssuesTracked, setIssues }
-}
-
-export function useMatches() {
-  const { data: matches, load: loadMatches } = useRequest(() => api.autoMatch(), [], undefined, false)
-  return { matches: Array.isArray(matches) ? matches : [], loadMatches }
+  const issues = result && result.scope === componentLibraryId ? result.items : []
+  const loadIssues = useCallback(async (scope?: { component_library_id?: string; library_id?: string; include_orphans?: boolean }) => {
+    const res = await load(scope)
+    return res ? res.items : null
+  }, [load])
+  const loadIssuesTracked = useCallback(async (scope?: { component_library_id?: string; library_id?: string; include_orphans?: boolean }) => {
+    const outcome = await loadTracked(scope)
+    if (outcome.status === 'published' && 'data' in outcome && outcome.data) {
+      return { ...outcome, data: outcome.data.items }
+    }
+    return outcome
+  }, [loadTracked])
+  const setIssues = useCallback((next: Issue[] | null | ((old: Issue[] | null) => Issue[] | null)) => {
+    setData(prev => {
+      const current = prev && prev.scope === componentLibraryId ? prev.items : []
+      const resolved = typeof next === 'function' ? next(current) : next
+      return resolved === null ? null : { scope: componentLibraryId, items: resolved }
+    })
+  }, [componentLibraryId, setData])
+  return { issues, loadIssues, loadIssuesTracked, setIssues }
 }
 
 export function useSettings() {

@@ -400,13 +400,16 @@
   cursor: pointer;
 }
 .bottom-panel-filter-chip:hover { border-color: var(--accent); color: var(--text); }
-.bottom-panel-filter-chip.active { background: var(--accent-soft, rgba(184, 68, 53, 0.12)); border-color: var(--accent); color: var(--accent); }
+.bottom-panel-filter-chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .bottom-panel-filter-count { font-variant-numeric: tabular-nums; opacity: 0.85; }
 .bottom-panel-problem-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .bottom-panel-action-btn {
-  padding: 2px 8px;
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
   border: 1px solid var(--sep);
-  border-radius: 5px;
+  border-radius: var(--radius);
   background: transparent;
   color: var(--text2);
   font: inherit;

@@ -11,12 +11,16 @@ const ISSUE_OPTIONS = [
   { value: '', labelKey: 'toolbar.allStatuses' },
   { value: 'ok', labelKey: 'toolbar.statusOk' },
   { value: 'any', labelKey: 'toolbar.statusAllIssues' },
+  { value: 'footprint_any', labelKey: 'toolbar.statusFootprintIssues' },
+  { value: 'model_any', labelKey: 'toolbar.statusModelIssues' },
   { value: 'footprint_unassigned', labelKey: 'issueType.footprint_unassigned' },
   { value: 'footprint_not_found', labelKey: 'issueType.footprint_not_found' },
   { value: 'footprint_ambiguous', labelKey: 'issueType.footprint_ambiguous' },
   { value: 'footprint_stale', labelKey: 'issueType.footprint_stale' },
+  { value: 'footprint_check_failed', labelKey: 'issueType.footprint_check_failed' },
   { value: 'model_unassigned', labelKey: 'issueType.model_unassigned' },
   { value: 'model_stale', labelKey: 'issueType.model_stale' },
+  { value: 'model_check_failed', labelKey: 'issueType.model_check_failed' },
 ] as const
 
 const SORT_OPTIONS: { value: SymbolSortBy; labelKey: string }[] = [
@@ -100,7 +104,7 @@ export default function Toolbar({
         <div className="toolbar-controls" data-testid="toolbar-controls">
           {onSelectType && (
             <select
-              className="toolbar-select"
+              className="kf-select toolbar-select"
               data-testid="toolbar-type-filter"
               aria-label={t('toolbar.filterType')}
               title={t('toolbar.filterType')}
@@ -115,7 +119,7 @@ export default function Toolbar({
           )}
           {onSelectIssueType && (
             <select
-              className="toolbar-select"
+              className="kf-select toolbar-select"
               data-testid="toolbar-issue-filter"
               aria-label={t('toolbar.filterStatus')}
               title={t('toolbar.filterStatus')}
@@ -130,7 +134,7 @@ export default function Toolbar({
           {onSortByChange && (
             <div className="toolbar-sort-group">
               <select
-                className="toolbar-select toolbar-sort-select"
+                className="kf-select toolbar-select toolbar-sort-select"
                 data-testid="toolbar-sort-by"
                 aria-label={t('toolbar.sortLabel')}
                 title={t('toolbar.sortLabel')}

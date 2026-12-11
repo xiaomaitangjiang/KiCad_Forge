@@ -15,8 +15,30 @@ interface Props extends Pick<SettingsProps, 'settings' | 'workspaceId'> {
   host?: typeof appPluginRuntime.host
 }
 
+function isZhLanguage(lang: string | undefined) {
+  return Boolean(lang && /^zh\b/i.test(lang))
+}
+
+function localizedFieldText(
+  zh: string | undefined,
+  en: string | undefined,
+  fallback: string | undefined,
+  lang: string | undefined,
+  defaultValue = '',
+) {
+  return (isZhLanguage(lang) ? (zh || fallback || en) : (en || fallback || zh)) || defaultValue
+}
+
+function localizedEnumLabel(field: Schema, option: unknown, lang: string | undefined) {
+  const key = String(option)
+  const entry = field.enumLabels?.[key]
+  if (!entry) return key
+  if (typeof entry === 'string') return entry
+  return (isZhLanguage(lang) ? (entry.zh || entry.en) : (entry.en || entry.zh)) || key
+}
+
 function ConfigForm({ pluginId, schema, loader }: { pluginId: string; schema: Schema; loader: typeof appPluginRuntime.loader }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const configApi = loader.getConfigApi(pluginId)
   const subscribe = configApi ? (listener: () => void) => configApi.subscribe(listener) : () => () => {}
   const getSnapshot = () => configApi?.getSnapshot() ?? {}
@@ -34,10 +56,11 @@ function ConfigForm({ pluginId, schema, loader }: { pluginId: string; schema: Sc
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setSaving(false) }
   }
-  return <div className="plugin-config-form" data-testid={`plugin-settings-${pluginId}`} aria-busy={saving}>
+  return <div className="plugin-config-form" aria-busy={saving}>
     {Object.entries(schema.properties ?? {}).map(([key, field]) => {
       const id = `plugin-config-${pluginId}-${key}`
-      const label = field.title || key
+      const label = localizedFieldText(field.title_zh, field.title_en, field.title, i18n.language, key)
+      const description = localizedFieldText(field.description_zh, field.description_en, field.description, i18n.language)
       const value = config[key]
       return <label className="plugin-config-field" key={key} htmlFor={id}>
         <span>{label}</span>
@@ -51,13 +74,15 @@ function ConfigForm({ pluginId, schema, loader }: { pluginId: string; schema: Sc
         ) : field.enum ? (
           <select id={id} className="kf-select" value={String(value ?? '')} disabled={saving}
             onChange={event => void update(key, event.target.value)}>
-            {field.enum.map((option, index) => <option key={index} value={String(option)}>{String(option)}</option>)}
+            {field.enum.map((option, index) => (
+              <option key={index} value={String(option)}>{localizedEnumLabel(field, option, i18n.language)}</option>
+            ))}
           </select>
-        ) : <input id={id} type={field.type === 'number' || field.type === 'integer' ? 'number' : 'text'}
+        ) : <input id={id} className="kf-input" type={field.type === 'number' || field.type === 'integer' ? 'number' : 'text'}
           value={String(value ?? '')} disabled={saving}
           onChange={event => void update(key, field.type === 'number' || field.type === 'integer'
             ? Number(event.target.value) : event.target.value)} />}
-        {field.description && <small>{field.description}</small>}
+        {description && <small>{description}</small>}
       </label>
     })}
     {error && <p className="settings-error-msg" role="alert">{error}</p>}
@@ -84,7 +109,7 @@ export function PluginsPanel({ plugins, onTogglePlugin, loadPlugins, settings, w
       const enabled = live?.enabled ?? plugin.enabled !== false
       const descriptor = loader.getDescriptor(plugin.id)
       const schema = descriptor?.config?.schema ?? descriptor?.config
-      const custom = schema ? undefined : loader.getSettingsEntry(plugin.id)
+      const custom = loader.getSettingsEntry(plugin.id)
       const hasSettings = Boolean(schema || custom)
       const open = openId === plugin.id
       return <article key={plugin.id} className={`plugin-card${enabled ? '' : ' disabled'}`} data-testid={`plugin-card-${plugin.id}`}>
@@ -114,7 +139,7 @@ export function PluginsPanel({ plugins, onTogglePlugin, loadPlugins, settings, w
           {hasSettings && <button type="button" className="btn btn-sm" data-testid={`plugin-open-settings-${plugin.id}`}
             aria-expanded={open} onClick={() => setOpenId(open ? null : plugin.id)}>{t('plugin.settings')}</button>}
         </div>
-        {open && <div className="plugin-settings-body">
+        {open && <div className="plugin-settings-body" data-testid={`plugin-settings-${plugin.id}`}>
           {schema && <ConfigForm pluginId={plugin.id} schema={schema} loader={loader} />}
           {custom && <PluginEntry host={host} slot="settings.section" entry={custom}
             ownerProps={{ settings, workspaceId: workspaceId || null }} />}

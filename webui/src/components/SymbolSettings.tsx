@@ -96,6 +96,7 @@ export default function SymbolSettings({
   const [modelQ, setModelQ] = useState('')
   const [modelFormat, setModelFormat] = useState('')
   const [modelAvailableOnly, setModelAvailableOnly] = useState(true)
+  const [modelWorkspaceOnly, setModelWorkspaceOnly] = useState(false)
   const [modelResults, setModelResults] = useState<Candidate[]>([])
   const [modelSearchError, setModelSearchError] = useState('')
 
@@ -178,7 +179,7 @@ export default function SymbolSettings({
     sessionRef.current += 1
     if (!open) return
     setFpQ(''); setFpLib(''); setMatchPins(false); setFpAvailableOnly(true); setFpWorkspaceOnly(false)
-    setModelQ(''); setModelFormat(''); setModelAvailableOnly(true)
+    setModelQ(''); setModelFormat(''); setModelAvailableOnly(true); setModelWorkspaceOnly(false)
     setFpResults([]); setModelResults([])
     setFpSearchError(''); setModelSearchError('')
     setPendingFp(null); setPendingModel(null)
@@ -215,14 +216,14 @@ export default function SymbolSettings({
 
   function selectFp(fp: Candidate) {
     if (!footprintView(fp).available || locked) return
-    if (binding?.footprint_id === fp.id) { setPendingFp(null); return }
+    if (pendingFp?.id === fp.id || binding?.footprint_id === fp.id) { setPendingFp(null); return }
     setPendingFp(fp)
   }
 
   function selectModel(m: Candidate) {
     if (!canPickModel) return
     if (m.model_status && m.model_status !== 'available') return
-    if (binding?.model_id === m.id) { setPendingModel(null); return }
+    if (pendingModel?.id === m.id || binding?.model_id === m.id) { setPendingModel(null); return }
     setPendingModel(m)
   }
 
@@ -325,7 +326,7 @@ export default function SymbolSettings({
           <div className="settings-filter-bar" data-testid="settings-fp-filters">
             <input
               ref={fpInputRef}
-              className="modal-search"
+              className="kf-input modal-search"
               value={fpQ}
               onChange={e => void searchFp(e.target.value, {
                 library: fpLib, matchPins, availableOnly: fpAvailableOnly, workspaceOnly: fpWorkspaceOnly,
@@ -446,10 +447,10 @@ export default function SymbolSettings({
           <div className="settings-filter-bar" data-testid="settings-model-filters">
             <input
               ref={modelInputRef}
-              className="modal-search"
+              className="kf-input modal-search"
               value={modelQ}
               onChange={e => void searchModel(e.target.value, {
-                format: modelFormat, availableOnly: modelAvailableOnly, workspaceOnly: fpWorkspaceOnly,
+                format: modelFormat, availableOnly: modelAvailableOnly, workspaceOnly: modelWorkspaceOnly,
               })}
               placeholder={t('inspector.searchModel')}
               disabled={!canPickModel}
@@ -463,7 +464,7 @@ export default function SymbolSettings({
                 const next = e.target.value
                 setModelFormat(next)
                 void searchModel(modelQ, {
-                  format: next, availableOnly: modelAvailableOnly, workspaceOnly: fpWorkspaceOnly,
+                  format: next, availableOnly: modelAvailableOnly, workspaceOnly: modelWorkspaceOnly,
                 })
               }}
             >
@@ -477,11 +478,25 @@ export default function SymbolSettings({
                   const next = e.target.checked
                   setModelAvailableOnly(next)
                   void searchModel(modelQ, {
-                    format: modelFormat, availableOnly: next, workspaceOnly: fpWorkspaceOnly,
+                    format: modelFormat, availableOnly: next, workspaceOnly: modelWorkspaceOnly,
                   })
                 }} />
               <span>{t('symbolSettings.availableOnly')}</span>
             </label>
+            {workspaceId ? (
+              <label className="settings-filter-check">
+                <input type="checkbox" checked={modelWorkspaceOnly} disabled={!canPickModel}
+                  data-testid="settings-model-workspace-only"
+                  onChange={e => {
+                    const next = e.target.checked
+                    setModelWorkspaceOnly(next)
+                    void searchModel(modelQ, {
+                      format: modelFormat, availableOnly: modelAvailableOnly, workspaceOnly: next,
+                    })
+                  }} />
+                <span>{t('symbolSettings.currentWorkspaceOnly')}</span>
+              </label>
+            ) : null}
           </div>
 
           <div className="modal-results">
@@ -492,20 +507,31 @@ export default function SymbolSettings({
             )}
             {modelResults.map(m => {
               const unavailable = Boolean(m.model_status && m.model_status !== 'available')
+              const state = modelView({
+                footprint_status: 'available',
+                model_status: m.model_status || 'available',
+                model_reason: m.model_reason,
+              })
               const selectable = canPickModel && !unavailable
               const isStaged = pendingModel?.id === m.id
+              const isCurrent = !pendingModel && binding?.model_id === m.id
               return (
                 <div
                   key={m.id}
                   className={`search-popover-item${selectable ? '' : ' disabled'}${isStaged ? ' is-selected' : ''}`}
                   data-testid={`settings-model-${m.id}`}
+                  data-status={m.model_status || 'available'}
                   data-selectable={selectable ? 'true' : 'false'}
+                  aria-selected={isStaged || isCurrent}
                   onClick={() => selectable && selectModel(m)}
                 >
                   <span className="search-popover-name">{m.name}</span>
                   <span className="settings-row-trailing">
                     {isStaged && <span className="settings-selected-badge">{t('symbolSettings.selected')}</span>}
                     {m.format != null && <span className="search-popover-extra">{m.format}</span>}
+                    {unavailable && (
+                      <span className={`status-note ${state.tone}`}>{t(state.labelKey)}</span>
+                    )}
                   </span>
                 </div>
               )
@@ -519,10 +545,10 @@ export default function SymbolSettings({
               ? t('symbolSettings.pendingCount', { count: changeCount })
               : t('symbolSettings.unchanged')}
           </span>
-          <div className="modal-actions">
+          <div className="modal-actions modal-footer-actions">
             {changeCount > 0 ? (
               <>
-                <button type="button" onClick={() => { setPendingFp(null); setPendingModel(null) }}>
+                <button type="button" className="btn" onClick={() => { setPendingFp(null); setPendingModel(null) }}>
                   {t('symbolSettings.clearSelection')}
                 </button>
                 <button type="button" className="btn-primary" data-testid="settings-apply-btn"
@@ -531,7 +557,7 @@ export default function SymbolSettings({
                 </button>
               </>
             ) : (
-              <button type="button" onClick={onClose}>{t('inspector.close')}</button>
+              <button type="button" className="btn" onClick={onClose}>{t('inspector.close')}</button>
             )}
           </div>
         </div>

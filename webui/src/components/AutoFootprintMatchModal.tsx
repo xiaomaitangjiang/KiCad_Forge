@@ -16,6 +16,7 @@ interface Props {
   activeLibraryId?: string
   onClose(): void
   onApplied(): void
+  onOpenRules?(): void
   toastMsg(message: string): void
 }
 
@@ -70,7 +71,7 @@ function formatReasonBadge(reason: string, t: (key: string, opts?: Record<string
 }
 
 export default function AutoFootprintMatchModal({
-  packages, libraries, activePackageId, activeLibraryId = '', onClose, onApplied, toastMsg,
+  packages, libraries, activePackageId, activeLibraryId = '', onClose, onApplied, onOpenRules, toastMsg,
 }: Props) {
   const { t } = useTranslation()
   const scopeModel = useSymbolScope(packages, libraries, activePackageId, t, activeLibraryId)
@@ -85,12 +86,13 @@ export default function AutoFootprintMatchModal({
   const [applying, setApplying] = useState(false)
   const [showRules, setShowRules] = useState(false)
 
-  const scopeParams = scopeModel.scope?.params
+  const scopeKey = scopeModel.scope?.key ?? ''
+  const scopeParams = useMemo(() => scopeModel.scope?.params || {}, [scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps
   const runMatch = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
-      const body = { ...(scopeParams || {}), limit: 300 }
+      const body = { ...scopeParams, limit: 300 }
       const list = await api.autoMatch(body)
       const rows = Array.isArray(list) ? list : []
       setMatches(rows)
@@ -208,7 +210,7 @@ export default function AutoFootprintMatchModal({
             {loading ? t('footprintMatch.matching') : t('footprintMatch.rematch')}
           </button>
           <button type="button" className="btn btn-sm" data-testid="fp-match-open-rules"
-            onClick={() => setShowRules(true)} disabled={applying}>
+            onClick={() => { if (onOpenRules) onOpenRules(); else setShowRules(true) }} disabled={applying}>
             <Icon name="gear" size={13} />
             <span>{t('footprintMatch.rulesBtn')}</span>
           </button>
@@ -285,11 +287,11 @@ export default function AutoFootprintMatchModal({
           </div>
         </div>
 
-        <div className="fp-match-footer">
+        <div className="modal-footer fp-match-footer">
           <span className="fp-match-summary">
             {t('footprintMatch.selectedSummary', { selected: selectedItems.length, total: visibleMatches.length })}
           </span>
-          <div className="fp-match-footer-actions">
+          <div className="modal-footer-actions fp-match-footer-actions">
             <button type="button" className="btn" onClick={onClose} disabled={applying}>
               {t('inspector.close')}
             </button>
