@@ -13,6 +13,7 @@ import DuplicateScanModal from '../components/DuplicateScanModal.tsx'
 import PasteTargetDialog from '../components/PasteTargetDialog.tsx'
 import EditRefreshNotice from '../editing/EditRefreshNotice.tsx'
 import { useSymbolScope } from '../hooks/useSymbolScope.ts'
+import ToastHost from '../ui/ToastHost.tsx'
 import { CENTER_FOOTPRINT_MATCHING } from '../workbench/center-tree.ts'
 import { useDialogStore } from '../stores/dialogStore.ts'
 import { useSymbolBrowserStore } from '../stores/symbolBrowserStore.ts'
@@ -42,7 +43,6 @@ function ClassifyScopeModalHost() {
 
 export default function AppModalHost() {
   const { t } = useTranslation()
-  const toast = useDialogStore((s) => s.toast)
   const duplicateScanOpen = useDialogStore((s) => s.duplicateScanOpen)
   const setDuplicateScanOpen = useDialogStore((s) => s.setDuplicateScanOpen)
   const autoMatchOpen = useDialogStore((s) => s.autoMatchOpen)
@@ -95,7 +95,7 @@ export default function AppModalHost() {
 
   return (
     <>
-      <div id="toast" className={toast ? 'show' : ''}>{toast}</div>
+      <ToastHost />
       <EditRefreshNotice
         editRefresh={editRefresh}
         retryEditRefresh={retryEditRefresh}

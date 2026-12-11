@@ -11,9 +11,11 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@base-ui/react": "1.9.0",
     "@deepseek-ai/dsh-client-ui-slots": "0.2.1-rc.2",
     "@kiforge/plugin-sdk": "file:packages/plugin-sdk",
     "@tanstack/react-query": "5.108.7",
+    "@tanstack/react-virtual": "3.14.34",
     "i18next": "^26.3.6",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",

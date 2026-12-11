@@ -8,7 +8,6 @@ import AppModalHost from './app/AppModalHost.tsx'
 import PluginModal from './app/PluginModal.tsx'
 import { appPluginRuntime } from './plugin-host/app-host.ts'
 import { useWorkbenchStore } from './stores/workbenchStore.ts'
-import { OverlayProvider } from './workbench/overlay.tsx'
 import './App.css'
 import './ui/controls.css'
 import './plugin-slots.css'
@@ -22,16 +21,14 @@ export default function App() {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <OverlayProvider>
-        <div className={dark ? 'app dark' : 'app'}>
-          <div id="app-modal-root" />
-          <AppTopBar />
-          <div className="app-body">
-            <AppWorkbench />
-          </div>
-          <AppModalHost />
+      <div className={dark ? 'app dark' : 'app'}>
+        <div id="app-modal-root" />
+        <AppTopBar />
+        <div className="app-body">
+          <AppWorkbench />
         </div>
-      </OverlayProvider>
+        <AppModalHost />
+      </div>
     </QueryClientProvider>
   )
 }

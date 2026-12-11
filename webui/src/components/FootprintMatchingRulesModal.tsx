@@ -41,6 +41,7 @@ function splitCsv(text: string) {
 }
 
 import { notify } from '../stores/dialogStore.ts'
+import { Tabs } from '../ui/Tabs.tsx'
 
 export default function FootprintMatchingRulesModal({ inline = false, onClose, onSaved, onOpenAutoMatch, toastMsg = notify }: Props) {
   const { t } = useTranslation()
@@ -256,18 +257,22 @@ export default function FootprintMatchingRulesModal({ inline = false, onClose, o
   const content = (
     <>
       <div className="fp-rules-header">
-        <div className="fp-rules-tabs" role="tablist">
+        <Tabs.Root
+          value={tab}
+          onValueChange={(value) => { if (typeof value === 'string') setTab(value as SectionTab) }}
+          render={<Tabs.List className="fp-rules-tabs" />}
+        >
           {([
             ['rules', t('footprintMatch.tabRules')],
             ['aliases', t('footprintMatch.tabAliases')],
             ['exceptions', t('footprintMatch.tabExceptions')],
             ['settings', t('footprintMatch.tabSettings')],
           ] as [SectionTab, string][]).map(([id, label]) => (
-            <button key={id} type="button" role="tab" aria-selected={tab === id}
-              className={`fp-rules-tab${tab === id ? ' active' : ''}`}
-              onClick={() => setTab(id)}>{label}</button>
+            <Tabs.Tab key={id} value={id} className={`fp-rules-tab${tab === id ? ' active' : ''}`}>
+              {label}
+            </Tabs.Tab>
           ))}
-        </div>
+        </Tabs.Root>
         <div className="fp-rules-header-actions">
           {onOpenAutoMatch && (
             <button type="button" className="btn-ghost btn-sm" data-testid="fp-rules-open-automatch"

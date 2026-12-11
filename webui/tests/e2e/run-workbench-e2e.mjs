@@ -315,7 +315,12 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
   const hasSettingsPage = '[...document.querySelectorAll("[data-center-tab-close]")].some((node) => node.dataset.centerTabClose === "kf:settings")'
   await cdp.eval(`document.querySelector('.activitybar button[aria-label="设置"]')?.click()`)
   await waitFor(() => cdp.eval(hasSettingsPage), 4000, 'settings center page opens')
-  await cdp.eval('document.querySelector(\'.center-group[data-center-group="g1"] [data-center-split="row"]\')?.click()')
+  const clickGroupMenuAction = async (groupId, selector) => {
+    await cdp.eval(`document.querySelector('.center-group[data-center-group="${groupId}"] .center-group-menu-trigger')?.click()`)
+    await waitFor(() => cdp.eval(`Boolean(document.querySelector('${selector}'))`), 3000, `group menu action ${selector}`)
+    await cdp.eval(`document.querySelector('${selector}')?.click()`)
+  }
+  await clickGroupMenuAction('g1', '[data-center-split="row"]')
   await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 2'), 4000, 'group split creates second group')
   let groupState = await groupSnapshot()
   check(groupState.groups.length === 2, 'split should keep two groups: ' + JSON.stringify(groupState))
@@ -326,7 +331,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     close?.closest('.center-tab')?.querySelector('.center-tab-label')?.click()
   })()`)
   await waitFor(() => cdp.eval('document.querySelector(\'.center-group[data-center-group="g1"]\')?.dataset.centerGroupActive === "true"'), 3000, 'first group activates')
-  await cdp.eval('document.querySelector(\'.center-group[data-center-group="g1"] [data-center-move-next]\')?.click()')
+  await clickGroupMenuAction('g1', '[data-center-move-next]')
   await waitFor(() => cdp.eval('[...document.querySelectorAll(\'.center-group[data-center-group="g2"] [data-center-tab-close]\')].some((node) => node.dataset.centerTabClose === "kf:settings")'), 4000, 'page moves to next group')
   groupState = await groupSnapshot()
   check(groupState.groups[1].closable.includes('kf:settings'), 'settings should move into g2: ' + JSON.stringify(groupState))
@@ -363,7 +368,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     'settings must stay in g2 after resize reload: ' + JSON.stringify(groupState))
   await cdp.eval('document.querySelector(\'.center-group[data-center-group="g2"] [data-center-tab-close="kf:settings"]\')?.click()')
   await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 1'), 4000, 'closing the only g2 page collapses the group')
-  await cdp.eval('document.querySelector(\'.center-group[data-center-group="g1"] [data-center-split="row"]\')?.click()')
+  await clickGroupMenuAction('g1', '[data-center-split="row"]')
   await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 2'), 4000, 'split again for persistence')
   await cdp.eval(`document.querySelector('.activitybar button[aria-label="设置"]')?.click()`)
   const reopenedGroup = await cdp.eval(`document.querySelector('[data-center-group][data-center-group-active="true"]')?.dataset.centerGroup`)
@@ -746,7 +751,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
   await cdp.eval('document.querySelector(\'[data-center-tab-close="kf:settings"]\')?.click()')
   await waitFor(() => cdp.eval('!document.querySelector(\'[data-center-tab-close="kf:settings"]\')'), 3000, 'settings closed before split')
 
-  await cdp.eval('document.querySelector(\'[data-center-group="g1"] [data-center-split="row"]\')?.click()')
+  await clickGroupMenuAction('g1', '[data-center-split="row"]')
   await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 2'), 4000, 'split creates a second group')
   await cdp.eval(`document.querySelector('.activitybar button[aria-label="设置"]')?.click()`)
   await waitFor(() => cdp.eval('Boolean(document.querySelector(\'[data-center-group="g2"] [data-center-tab-close="kf:settings"]\'))'), 5000, 'settings opens in the active empty group')
