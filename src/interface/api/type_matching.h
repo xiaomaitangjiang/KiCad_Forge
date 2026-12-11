@@ -204,6 +204,8 @@ inline nlohmann::json type_matching_result_json(const services::ClassificationSe
     return {{"name", result.symbol_name},
             {"type_id", result.type_id}, {"type", result.type_name},
             {"symbol_id", result.symbol_id},
+            {"library_id", result.library_id},
+            {"component_library_id", result.component_library_id},
             {"status", result.status}, {"reason", result.reason}, {"evidence", result.evidence},
             {"raw_type_id", result.raw_type_id}, {"sample", type_matching_sample_json(result.sample)},
             {"candidate_type_id", result.candidate_type_id},

@@ -11,7 +11,7 @@ import { useTypeMatching } from '../../src/hooks/useTypeMatching'
 import { committedRefreshOutcome } from '../../src/lib/typeMatching'
 import { buildTypeMap } from '../../src/lib/typeMetadata'
 import { setLoadingCallback } from '../../src/api'
-import { symbolPageResponse } from './symbol-page-fixture.js'
+import { symbolPageResponse, verifySelectionResponse } from './symbol-page-fixture.js'
 import '../../src/App.css'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -104,15 +104,7 @@ function route(call) {
     footprint_reason: '', model_status: 'unassigned', footprint_id: '', model_id: '' }
   if (method === 'POST' && path === '/api/symbols/verify-selection') {
     const rows = [symbol(backend.known), ...backend.extraSymbols]
-    const ids = Array.isArray(body?.ids) ? body.ids : []
-    return {
-      matched_ids: rows.filter(row => ids.includes(row.id)).map(row => row.id),
-      anchor_index: rows.some(row => row.id === body?.anchor_id)
-        ? rows.findIndex(row => row.id === body.anchor_id) : null,
-      locked_ids: [],
-      instance_id: 'fixture',
-      data_revision: call.symbolRevision,
-    }
+    return verifySelectionResponse(rows, body, call.symbolRevision)
   }
   const reads = {
     '/api/status': backend.status || { symbols: 1, footprints: 0, models_3d: 0 },
@@ -240,7 +232,15 @@ async function loadAndDirty() {
   dirty()
   assert(button('应用到未分类元件').disabled, '有草稿禁止应用')
   assert(!button('保存配置').disabled, '有效草稿可保存')
-  assert($('.matching-modal').textContent.includes('PCRE2'), '显示宿主引擎语义')
+  const modalText = $('.matching-modal').textContent
+  assert(modalText.includes('精确特例优先'), '前一段匹配优先级说明仍可见')
+  assert(!modalText.includes('PCRE2 8-bit'), 'PCRE2 引擎说明整段已移除')
+  assert($$('.matching-modal .matching-hint').every(node => node.textContent.trim().length > 0), '原位置无空段落')
+  await language('en'); await settle()
+  const enText = $('.matching-modal').textContent
+  assert(enText.includes('Exact exceptions'), '英文匹配优先级说明仍可见')
+  assert(!enText.includes('PCRE2 8-bit'), '英文 PCRE2 引擎说明整段已移除')
+  await language('zh'); await settle()
 }
 async function pagedRulesAndScopedPreview() {
   backend.config = { ...config(), rules: Array.from({ length: 65 }, (_, index) => ({
@@ -770,6 +770,93 @@ async function classifyInvalidScopeAndLimitedDetails() {
   input(modal.querySelector('input[type="search"]'), 'Limited detail 101')
   assert(modal.textContent.includes('当前筛选没有匹配的明细') && modal.textContent.includes('101'), '筛选不改变全量统计')
 }
+async function classifyCrossScopeViewAndLocate() {
+  backend.packages = [
+    { id: 'pkg-a', name: 'Package A', symbol_path: 'A:/Symbols' },
+    { id: 'pkg-b', name: 'Package B', symbol_path: 'B:/Symbols' },
+  ]
+  backend.libraries = [
+    { id: 'lib-a', name: 'SubA', component_library_id: 'pkg-a', file_path: 'A:/Symbols/SubA.kicad_sym' },
+    { id: 'lib-b', name: 'SubB', component_library_id: 'pkg-b', file_path: 'B:/Symbols/SubB.kicad_sym' },
+  ]
+  backend.settings = { active_component_library: 'pkg-a' }
+  backend.known = true
+  backend.extraSymbols = [
+    { ...symbol(false), id: 'u-b-1', name: 'UNCLASSIFIED_B1', library_id: 'lib-b', component_library_id: 'pkg-b', type_id: '', type: '' },
+    { ...symbol(false), id: 'u-b-2', name: 'UNCLASSIFIED_B2', library_id: 'lib-b', component_library_id: 'pkg-b', type_id: 'Unknown', type: 'Unknown' },
+  ]
+  await appClassifyReady()
+
+  // Type a search keyword and enable issue filter in pkg-a, then jump via ClassifyScopeModal to SubB (in pkg-b)
+  input($('.toolbar input'), 'NO_MATCH_KEYWORD'); await settle()
+  const issueSelect = $('[data-testid="toolbar-issue-filter"]')
+  act(() => { issueSelect.value = 'ok'; issueSelect.dispatchEvent(new Event('change', { bubbles: true })) })
+  await settle()
+
+  click($('[data-testid="sidebar-auto-classify"]')); await settle()
+  const scopeSelect = scopeModal().querySelector('select')
+  act(() => { scopeSelect.value = 'library:lib-b'; scopeSelect.dispatchEvent(new Event('change', { bubbles: true })) })
+  click($('[data-testid="scope-view-unclassified"]')); await settle(6)
+
+  assert(!scopeModal(), '点击查看仍未分类后关闭启动窗口')
+  equal($('.toolbar input').value, '', '跨范围查看未分类清空搜索词')
+  equal($('[data-testid="toolbar-issue-filter"]').value, '', '跨范围查看未分类清空状态筛选')
+  equal($('[data-testid="toolbar-type-filter"]').value, 'Unknown', '跨范围查看未分类设置 type_id=Unknown')
+  equal(backend.settings.active_component_library, 'pkg-b', '跨包选择子库同步更新工作库包配置')
+  equal($$('.symbol-card').map(node => node.dataset.symbolId).join(','), 'u-b-1,u-b-2', '准确列出 SubB 全部 2 条未分类元件')
+
+  // Now run classification returning 0 updates + 100 protected details + 2 unmatched outside details,
+  // verify busy disables buttons during refresh, zero-update summary is not "分类完成",
+  // and row locate + result-view-unclassified both work.
+  const truncatedZeroReport = report()
+  truncatedZeroReport.summary = {
+    ...truncatedZeroReport.summary,
+    total: 102, protected_count: 100, matched: 0, unmatched: 2, would_update: 0, type_updated: 0,
+  }
+  truncatedZeroReport.details = [
+    {
+      ...truncatedZeroReport.details[0],
+      symbol_id: 'u-b-1', library_id: 'lib-b', component_library_id: 'pkg-b',
+      name: 'UNCLASSIFIED_B1', status: 'unmatched', is_protected: false,
+      type_id: 'Unknown', type: 'Unknown', candidate_type_id: '',
+      would_update: false, write_status: 'not_eligible', reason: 'no matching rule',
+    },
+    ...Array.from({ length: 99 }, (_, index) => ({
+      ...truncatedZeroReport.details[0],
+      symbol_id: `prot-${index + 1}`, library_id: 'lib-b', component_library_id: 'pkg-b',
+      name: `PROT_${index + 1}`, status: 'protected', is_protected: true,
+      type_id: TYPE, type: TYPES[1].name, write_status: 'not_eligible',
+    })),
+  ]
+  once('/api/classify', () => truncatedZeroReport)
+  const refreshGate = hold('/api/symbols', 'GET')
+  click($('[data-testid="sidebar-auto-classify"]')); await settle()
+  click(button('开始分类')); await settle()
+
+  const modal = classifyModal()
+  assert(modal, '打开分类结果窗口')
+  assert($('[data-testid="result-view-unclassified"]').disabled, '刷新进行中禁用查看仍未分类按钮')
+  assert($('[data-testid="classify-locate-u-b-1"]').disabled, '刷新进行中禁用明细定位按钮')
+  assert(modal.querySelector('[data-testid="classification-summary"]').textContent.includes('未更新任何元件类型'),
+    '零更新且有未匹配时摘要不呈现为分类成功')
+
+  refreshGate.resolve([symbol(true), ...backend.extraSymbols]); await settle(6)
+  assert(!$('[data-testid="result-view-unclassified"]').disabled, '刷新结束后解除查看仍未分类禁用')
+  assert(!$('[data-testid="classify-locate-u-b-1"]').disabled, '刷新结束后解除明细定位禁用')
+
+  // Click "查看仍未分类" from result modal -> finds both unclassified rows even though details were truncated
+  click($('[data-testid="result-view-unclassified"]')); await settle(6)
+  assert(!classifyModal(), '点击查看仍未分类后关闭结果弹窗')
+  equal($$('.symbol-card').map(node => node.dataset.symbolId).join(','), 'u-b-1,u-b-2', '截断兜底列出范围内全部仍未分类元件')
+
+  // Run again and test row-level locate by UUID + library ownership
+  once('/api/classify', () => truncatedZeroReport)
+  click($('[data-testid="sidebar-auto-classify"]')); await settle()
+  click(button('开始分类')); await settle(6)
+  click($('[data-testid="classify-locate-u-b-1"]')); await settle(6)
+  assert(!classifyModal(), '定位成功后关闭结果弹窗')
+  assert($('.inspector h4')?.textContent === 'UNCLASSIFIED_B1', 'Inspector 精准定位到目标 UUID 元件')
+}
 async function legacyPartialRefresh(httpStatus) {
   await appClassifyReady()
   click($('.symbol-card')); await settle()
@@ -1056,6 +1143,7 @@ const cases = [
   ['真实 App：新增 Unknown 后显式 reload 以同版本再次应用', appNewUnknownSameRevision],
   ['自动分类：范围默认、同名子库、查询变化与冻结回执', classifyScopeAndFrozenLabel],
   ['自动分类：失效范围需重选，按包写入及最多 100 条报告筛选', classifyInvalidScopeAndLimitedDetails],
+  ['自动分类：跨范围查看仍未分类、刷新禁用保护、明细定位与零更新摘要', classifyCrossScopeViewAndLocate],
   ['旧分类真实 App：HTTP 500部分提交报告、顺序读取、只重试失败来源', () => legacyPartialRefresh(500)],
   ['旧分类真实 App：HTTP 200部分提交报告、顺序读取、只重试失败来源', () => legacyPartialRefresh(200)],
   ['旧分类真实 App：正常结果与并发点击单次写入', legacyClassifySingleWrite],

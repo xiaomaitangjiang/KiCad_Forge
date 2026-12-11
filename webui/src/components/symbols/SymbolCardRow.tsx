@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next'
 import { footprintView, modelIsUsable } from '../../lib/footprintStatus.ts'
-import { typeColorOf, typeLabelOf } from '../../lib/typeMetadata.ts'
+import { isUnclassifiedTypeId, typeColorOf, typeDisplayLabel } from '../../lib/typeMetadata.ts'
 import { isSelected } from '../../editing/selection-model.ts'
 import { PluginSlot } from '../PluginSlot.tsx'
 import Icon from '../../ui/Icon.tsx'
@@ -39,11 +39,8 @@ export default function SymbolCardRow({ s, index, selection, pendingCutIds, type
     (pendingCut ? ' pending-cut' : '')
 
   const rawTypeId = s.type_id || s.type || ''
-  const isUnclassified = !rawTypeId || rawTypeId === 'Unknown'
-  const resolvedLabel = typeLabelOf(typeMap, rawTypeId, s.type)
-  const typeText = isUnclassified
-    ? (resolvedLabel && resolvedLabel !== 'Unknown' ? resolvedLabel : t('app.typeUnknown'))
-    : resolvedLabel
+  const isUnclassified = isUnclassifiedTypeId(rawTypeId)
+  const typeText = typeDisplayLabel(typeMap, rawTypeId, t('app.typeUnknown'), s.type)
   const typeColor = isUnclassified ? '' : typeColorOf(typeMap, rawTypeId)
   const fpRef = fp.reference || ''
   const fpClass = `symbol-fp-cell${!fpRef ? ' is-empty' : (fp.tone === 'bad' ? ' is-bad' : '')}`

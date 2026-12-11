@@ -51,16 +51,17 @@ export default function App() {
   const { loading, formattedSymbolTotal, libraryStatsText, libraryStatsNotice } = useAppBootstrap(data, matching, toastMsg)
   const navigation = useWorkspaceNavigation(data, toastMsg)
   const { openPluginView, pasteTargets, switchWorkspace, selectLibrary, showDuplicateScan, setShowDuplicateScan,
-    locateDuplicate, showAutoMatch, setShowAutoMatch, selectAllSymbols, selectIssues, selectType,
+    locateSymbol, locateDuplicate, showAutoMatch, setShowAutoMatch, selectAllSymbols, selectIssues, selectType,
+    selectUnclassified, viewUnclassifiedInScope,
     openSettings, sidebarTypeScope, typeList, unclassifiedCount, libraryNames, bottomProblems, totalProblemsCount,
     checkCorrespondence, selectProblem, filterProblemsInList, runAutoMatch } = navigation
   const actions = useLibraryActions(data, editing, toastMsg)
   const { showPlugins, setShowPlugins, pendingDeleteLib, setPendingDeleteLib, confirmState, handleConfirmYes,
     handleConfirmNo, confirmDeleteLib, deleteSymbol, requestDeleteLibrary, togglePluginEnabled } = actions
   const classifyScope = useSymbolScope(compLibraries, libraries, settings.active_component_library ?? activeLib, t, targetLib)
-  const {classifyResult, setClassifyResult, showClassifyScope, setShowClassifyScope,
-    classifyRefresh, refreshClassifyViews, openClassify, classify, classifyLock, classifyReadLock} =
-    useClassification({classifyScope, refreshMatchingViews, status, beginMatchingWrite, endMatchingWrite, toastMsg})
+  const { classifyResult, showClassifyScope, classifyRefresh, classifyBusy, canCloseClassifyResult,
+    openClassify, closeClassifyScope, closeClassifyResult, classify, refreshClassifyViews } =
+    useClassification({ classifyScope, refreshMatchingViews, status, beginMatchingWrite, endMatchingWrite, toastMsg })
   const pages = useCenterPages({ data, navigation, actions, matching, pendingCut, openClassify,
     libraryStatsText, libraryStatsNotice, dark, toggleDark, toastMsg })
 
@@ -92,7 +93,7 @@ export default function App() {
               onSelectAll: selectAllSymbols, onSelectIssues: selectIssues,
             },
             types: { items: typeList, scopeKey: sidebarTypeScope, metadata: typeMap, selectedId: filter,
-              unclassifiedCount, onSelect: selectType, onClassify: openClassify,
+              unclassifiedCount, onSelect: selectType, onSelectUnclassified: selectUnclassified, onClassify: openClassify,
               onOpenTypes: () => { data.types.reload(); center.select(CENTER_TYPES) } },
             libraries: { items: libraries, workspaceId: activeLib, selectedId: targetLib,
                          onSelect: selectLibrary, onDeleteRequest: requestDeleteLibrary },
@@ -128,11 +129,30 @@ export default function App() {
           onLocate: locateDuplicate, packages: compLibraries, libraries,
           activePackageId: settings.active_component_library ?? activeLib, status } : null}
         scope={showClassifyScope ? { model: classifyScope, onStart: classify,
-          onClose: () => { setShowClassifyScope(false); classifyScope.setSelection(null) } } : null}
+          onViewUnclassified: scopeParams => { closeClassifyScope(); viewUnclassifiedInScope(scopeParams) },
+          onClose: closeClassifyScope } : null}
         classification={classifyResult && { result: classifyResult, refresh: classifyRefresh ?? undefined,
-          onRetryRefresh: () => refreshClassifyViews(), onClose: () => {
-            if (!classifyLock.current && !classifyReadLock.current) setClassifyResult(null)
-          } }}
+          busy: classifyBusy, typeMap,
+          onRetryRefresh: () => refreshClassifyViews(),
+          onViewUnclassified: () => {
+            if (!canCloseClassifyResult) return
+            const targetScope = classifyResult.scopeParams || {}
+            if (closeClassifyResult()) viewUnclassifiedInScope(targetScope)
+          },
+          onLocateSymbol: async row => {
+            if (!row.symbol_id || classifyBusy) return
+            const ownerPkgId = row.component_library_id
+              ?? (row.library_id ? libraries.find(lib => lib.id === row.library_id)?.component_library_id : undefined)
+              ?? classifyResult.scopeParams?.component_library_id
+              ?? ''
+            await locateSymbol({
+              symbolId: row.symbol_id,
+              libraryId: row.library_id || '',
+              componentLibraryId: ownerPkgId,
+            })
+            closeClassifyResult()
+          },
+          onClose: () => { closeClassifyResult() } }}
         autoMatch={showAutoMatch ? {
           packages: compLibraries,
           libraries,

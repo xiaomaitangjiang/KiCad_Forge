@@ -12,7 +12,7 @@ import { createInspectorModel } from '../models/inspector.ts'
 import SymbolSettings, { type SettingsSection } from './SymbolSettings.tsx'
 import { SymbolMatchModal } from './Modals.ts'
 import { footprintStatusOf, footprintView, modelStatusOf, modelView } from '../lib/footprintStatus.ts'
-import { typeColorOf, typeLabelOf, typeMetaOf } from '../lib/typeMetadata.ts'
+import { typeColorOf, typeDisplayLabel, typeMetaOf } from '../lib/typeMetadata.ts'
 import Icon from '../ui/Icon.tsx'
 
 import RelationCard from './inspector/RelationCard.tsx'
@@ -157,11 +157,7 @@ export default function Inspector({
   const typeId = selected.type_id || selected.type
   const configuredIcon = typeMetaOf(typeMap, typeId)?.icon || ''
   const typeColor = typeColorOf(typeMap, typeId)
-  const rawTypeLabel = typeLabelOf(typeMap, typeId, selected.type)
-  const isUnclassified = !typeId || typeId === 'Unknown'
-  const typeLabel = isUnclassified
-    ? (rawTypeLabel && rawTypeLabel !== 'Unknown' ? rawTypeLabel : t('app.typeUnknown'))
-    : (rawTypeLabel || t('app.typeUnknown'))
+  const typeLabel = typeDisplayLabel(typeMap, typeId, t('app.typeUnknown'), selected.type)
   const sourceLibName = libraryNames?.[selected.library_id || ''] || selected.library_id || ''
 
   const locked = !!selected.locked

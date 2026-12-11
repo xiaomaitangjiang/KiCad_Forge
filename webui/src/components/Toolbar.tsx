@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { PluginSlot } from './PluginSlot.tsx'
 import { usePluginEntries } from '../hooks/usePluginEntries.ts'
-import { typeLabelOf } from '../lib/typeMetadata.ts'
+import { isUnclassifiedTypeId, typeDisplayLabel, UNCLASSIFIED_TYPE_ID } from '../lib/typeMetadata.ts'
 import type { TypeMap } from '../lib/typeMetadata.ts'
 import type { SymbolSortBy, SymbolSortDir } from '../models/symbol-response.ts'
 import Icon from '../ui/Icon.tsx'
@@ -72,16 +72,15 @@ export default function Toolbar({
   const typeOptions = useMemo(() => {
     const items: { id: string; label: string }[] = []
     const seen = new Set<string>()
+    const unknownLabel = t('app.typeUnknown')
     for (const [id, fallback] of typeList) {
-      if (!id || seen.has(id)) continue
-      seen.add(id)
-      const label = id === 'Unknown'
-        ? (typeLabelOf(typeMap, id, fallback) !== 'Unknown' ? typeLabelOf(typeMap, id, fallback) : t('app.typeUnknown'))
-        : (typeLabelOf(typeMap, id, fallback) || id)
-      items.push({ id, label })
+      const normalizedId = isUnclassifiedTypeId(id) ? UNCLASSIFIED_TYPE_ID : id
+      if (seen.has(normalizedId)) continue
+      seen.add(normalizedId)
+      items.push({ id: normalizedId, label: typeDisplayLabel(typeMap, normalizedId, unknownLabel, fallback) })
     }
     if (typeId && !seen.has(typeId)) {
-      items.unshift({ id: typeId, label: typeLabelOf(typeMap, typeId, typeId) || typeId })
+      items.unshift({ id: typeId, label: typeDisplayLabel(typeMap, typeId, unknownLabel, typeId) })
     }
     return items
   }, [typeList, typeMap, typeId, t])

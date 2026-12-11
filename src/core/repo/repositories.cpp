@@ -1,4 +1,5 @@
 #include "core/repo/repositories.h"
+#include "core/model/type_registry.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -755,9 +756,13 @@ util::Error symbol_query_error(sqlite3* db) {
     return util::Error::make<Kind::DbError>("Query symbol summaries: " + std::string(sqlite3_errmsg(db)));
 }
 
+constexpr auto kUnclassified = "COALESCE(s.component_type, '') IN ('', 'Unknown')";
+
 util::Result<ScopedStmt> prepare_symbol_query(sqlite3* db, const SymbolQueryFilter& filter,
                                               std::string_view projection, std::string_view suffix = {},
                                               bool include_lock = false) {
+    const bool filter_unclassified =
+        filter.type_id == core::builtin_component_id(core::ComponentType::Unknown);
     std::string sql = "SELECT ";
     sql += projection;
     sql += " FROM symbols s";
@@ -771,7 +776,9 @@ util::Result<ScopedStmt> prepare_symbol_query(sqlite3* db, const SymbolQueryFilt
         sql += " AND s.library_id = :library";
     if (!filter.component_library_id.empty())
         sql += " AND s.library_id IN (SELECT id FROM libraries WHERE component_library_id = :component)";
-    if (!filter.type_id.empty())
+    if (filter_unclassified)
+        sql += std::string(" AND ") + kUnclassified;
+    else if (!filter.type_id.empty())
         sql += " AND s.component_type = :type";
     sql += suffix;
     ScopedStmt stmt;
@@ -784,11 +791,11 @@ util::Result<ScopedStmt> prepare_symbol_query(sqlite3* db, const SymbolQueryFilt
     bind_filter(":keyword", filter.keyword.empty() ? "" : "%" + filter.keyword + "%");
     bind_filter(":library", filter.library_id);
     bind_filter(":component", filter.component_library_id);
-    bind_filter(":type", filter.type_id);
+    if (!filter_unclassified)
+        bind_filter(":type", filter.type_id);
     return stmt;
 }
 
-constexpr auto kUnclassified = "COALESCE(s.component_type, '') IN ('', 'Unknown')";
 constexpr auto kClassificationColumns =
     "s.id, s.library_id, s.name, s.default_value, s.mpn, s.description, "
     "s.component_type, s.properties_json, COALESCE(l.component_library_id, '')";
