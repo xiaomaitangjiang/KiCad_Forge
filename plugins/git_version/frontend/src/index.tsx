@@ -7,7 +7,7 @@ import type {
 } from './model'
 import { GRAPH_RAIL_WIDTH, groupRefs, laneCenter, layoutGraph, localBranches, matchCommits } from './graph'
 import { useLanguage, useT } from './i18n'
-import { describeTaskOutcome } from './task-outcome'
+import { describeTaskOutcome, summarizeDefaultModeError } from './task-outcome'
 import type { TaskVerificationActionId } from './task-outcome'
 import type { GraphRow } from './graph'
 import { ChangedItemsList } from './ChangedItemsList'
@@ -1174,13 +1174,18 @@ function GitSidebarPanel({ model }: { model: GitModel }) {
     || snapshot.detail.phase !== 'idle'
     || snapshot.fileDiff.phase !== 'idle'
   const outcome = describeTaskOutcome(snapshot.task, language)
+  const conflictTask = inConflict && (snapshot.task?.result as Record<string, unknown> | undefined)?.code === 'conflict'
+  const defaultModeError = !isDeveloper && !outcome.uncertain && !conflictTask
+    ? summarizeDefaultModeError(snapshot.task, language)
+    : null
   const hideRedundantDefaultSuccess = !isDeveloper
     && outcome.state === 'succeeded'
     && Boolean(snapshot.pushPipeline.text)
   const showRawOutcome = outcome.uncertain || (
     Boolean(outcome.resultText)
+    && !defaultModeError
     && !hideRedundantDefaultSuccess
-    && !(inConflict && (snapshot.task?.result as Record<string, unknown> | undefined)?.code === 'conflict')
+    && !conflictTask
   )
 
   const verifyTask = (action: TaskVerificationActionId) => {
@@ -1504,6 +1509,17 @@ function GitSidebarPanel({ model }: { model: GitModel }) {
                 ))}
                 <span className="gf-git-task-readonly">{outcome.readOnlyNote}</span>
               </div>
+            </div>
+          )}
+          {defaultModeError && (
+            <div className="gf-git-task-friendly-error" data-testid="git-task-friendly-error" role="alert">
+              <div className="gf-git-task-friendly-summary">{defaultModeError.summary}</div>
+              {defaultModeError.detail && (
+                <details className="gf-git-task-friendly-details">
+                  <summary>{t('查看详情', 'Details')}</summary>
+                  <pre className="gf-git-task-result">{defaultModeError.detail}</pre>
+                </details>
+              )}
             </div>
           )}
           <div className="gf-git-task-result" data-testid="git-task-result-text" hidden={!showRawOutcome}>

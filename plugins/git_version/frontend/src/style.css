@@ -91,7 +91,7 @@
   color: var(--tag-fg, #56605f);
   white-space: nowrap;
 }
-.gf-git-badge.clean { color: var(--green, #347559); }
+.gf-git-badge.clean { color: var(--green, #347559); background: var(--ok-soft, rgba(52, 117, 89, 0.12)); }
 .gf-git-badge.dirty { color: var(--accent, #b84435); background: var(--accent-soft, #f9ece8); }
 .gf-git-badge.muted { color: var(--text2, #687176); }
 .gf-git-ahead,
@@ -161,6 +161,7 @@
 }
 .gf-git-notice.warn {
   border-color: var(--gf-git-warn, #7a5518);
+  background: var(--warning-soft, rgba(160, 108, 22, 0.12));
   color: var(--gf-git-warn, #7a5518);
 }
 .gf-git-muted { color: var(--text2, #687176); font-size: 11px; }
@@ -617,6 +618,32 @@
   color: var(--red, #b23b2e);
   border: 1px solid var(--sep, #e2e5e1);
 }
+.gf-git-task-friendly-error {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--red, #b23b2e);
+  border-radius: var(--radius, 6px);
+  background: var(--danger-soft, rgba(178, 59, 46, 0.1));
+  font-size: 11px;
+  line-height: 1.45;
+}
+.gf-git-task-friendly-summary {
+  color: var(--red, #b23b2e);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.gf-git-task-friendly-details > summary {
+  cursor: pointer;
+  color: var(--text2, #687176);
+  font-size: 10.5px;
+  user-select: none;
+}
+.gf-git-task-friendly-details > .gf-git-task-result {
+  margin-top: 4px;
+}
 /* Uncertain writes keep the original failed result and add a read-only review
    affordance. The emphasis is amber, not an error red, because the outcome is
    unknown rather than known to have failed. */
@@ -635,8 +662,8 @@
   padding: 6px 7px 7px;
   border: 1px solid var(--gf-git-warn, #7a5518);
   border-left-width: 3px;
-  border-radius: 5px;
-  background: transparent;
+  border-radius: var(--radius, 6px);
+  background: var(--warning-soft, rgba(160, 108, 22, 0.12));
   font-size: 11px;
 }
 .gf-git-task-uncertain-title {
@@ -692,7 +719,7 @@
 .gf-git-panel button {
   min-height: 28px;
   padding: 4px 8px;
-  border-radius: 5px;
+  border-radius: var(--radius, 6px);
   border: 1px solid var(--sep, #e2e5e1);
   background: transparent;
   color: var(--text, #222);
@@ -701,16 +728,16 @@
 }
 .gf-git-panel button:hover:not(:disabled) { background: var(--hover, rgba(128, 128, 128, 0.16)); }
 .gf-git-panel button:disabled { opacity: 0.45; cursor: default; }
-.gf-git-primary {
+.gf-git-panel button.gf-git-primary {
   width: 100%;
   min-height: 32px;
-  background: var(--accent, #b84435) !important;
-  border-color: var(--accent, #b84435) !important;
-  color: var(--accent-contrast, #fff) !important;
-  font-weight: 600 !important;
-  border-radius: 6px !important;
+  background: var(--accent, #b84435);
+  border-color: var(--accent, #b84435);
+  color: var(--accent-contrast, #fff);
+  font-weight: 600;
+  border-radius: var(--radius, 6px);
 }
-.gf-git-primary:hover:not(:disabled) { background: var(--accent-hover, #a33a2d) !important; }
+.gf-git-panel button.gf-git-primary:hover:not(:disabled) { background: var(--accent-hover, #a33a2d); }
 .gf-git-actions {
   flex: 0 0 auto;
   display: grid;
@@ -750,7 +777,7 @@
 .gf-git-panel textarea:focus-visible,
 .gf-git-history-list:focus-visible,
 .gf-git-graph-scroll:focus-visible {
-  outline: 2px solid var(--accent, #b84435);
+  outline: 2px solid var(--focus-ring, var(--accent, #b84435));
   outline-offset: 1px;
 }
 .gf-git-history-list:focus-visible { outline-offset: -2px; }
@@ -965,10 +992,12 @@
 }
 .gf-git-pipeline-status.step-done {
   border-color: var(--green, #347559);
+  background: var(--ok-soft, rgba(52, 117, 89, 0.12));
   color: var(--green, #347559);
 }
 .gf-git-pipeline-status.step-error {
   border-color: var(--red, #b23b2e);
+  background: var(--danger-soft, rgba(178, 59, 46, 0.12));
   color: var(--red, #b23b2e);
 }
 .gf-git-actions.gf-git-default-secondary {
@@ -1041,7 +1070,7 @@
   padding: 5px 7px;
   background: var(--panel, #fcfcfa);
   border: 1px solid var(--sep, #e2e5e1);
-  border-radius: 5px;
+  border-radius: var(--radius, 6px);
   min-width: 0;
 }
 .gf-git-conflict-row button.selected {
@@ -1075,7 +1104,8 @@
 .gf-git-conflict-state.chosen-ours,
 .gf-git-conflict-state.chosen-theirs {
   color: var(--green, #347559);
-  border: 1px solid var(--green, #347559);
+  background: var(--ok-soft, rgba(52, 117, 89, 0.12));
+  border: 1px solid transparent;
 }
 .gf-git-conflict-stage {
   display: flex;

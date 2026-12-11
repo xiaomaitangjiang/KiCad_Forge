@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { describeTaskOutcome } from '../../../plugins/git_version/frontend/src/task-outcome.ts'
+import { describeTaskOutcome, summarizeDefaultModeError } from '../../../plugins/git_version/frontend/src/task-outcome.ts'
 
 const uncertainTask = {
   id: 'task-1',
@@ -115,4 +115,73 @@ test('Git ordinary tasks keep the historical result text rules and malformed inp
   assert.equal(malformed.resultText, '')
   assert.equal(malformed.stateLabel, '状态：未知')
   assert.equal(malformed.title, '结果待核对')
+})
+
+test('summarizeDefaultModeError translates common Git failures in zh/en and keeps raw detail', () => {
+  const nonFf = summarizeDefaultModeError({
+    state: 'failed',
+    error: '! [rejected] main -> main (non-fast-forward)\nhint: Updates were rejected because the tip of your current branch is behind',
+    result: { code: 'rejected_non_ff' },
+  }, 'zh')
+  assert.ok(nonFf)
+  assert.match(nonFf.summary, /Fetch.*Merge/)
+  assert.match(nonFf.detail, /non-fast-forward/)
+
+  const nonFfEn = summarizeDefaultModeError({
+    state: 'failed',
+    error: '! [rejected] main -> main (fetch first)',
+  }, 'en')
+  assert.ok(nonFfEn)
+  assert.match(nonFfEn.summary, /Fetch and merge/i)
+
+  const auth = summarizeDefaultModeError({
+    state: 'failed',
+    error: 'git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.',
+  }, 'zh')
+  assert.ok(auth)
+  assert.match(auth.summary, /身份验证|权限/)
+  assert.match(auth.detail, /Permission denied/)
+
+  const network = summarizeDefaultModeError({
+    state: 'failed',
+    error: 'fatal: unable to access https://example.com/repo.git: Could not resolve host: example.com',
+  }, 'en')
+  assert.ok(network)
+  assert.match(network.summary, /Could not reach the remote repository/i)
+
+  const timeout = summarizeDefaultModeError({
+    state: 'failed',
+    error: 'Git 操作超时（120 秒）',
+    result: { code: 'timeout' },
+  }, 'zh')
+  assert.ok(timeout)
+  assert.match(timeout.summary, /超时/)
+
+  const nonEmpty = summarizeDefaultModeError({
+    state: 'failed',
+    error: '目标目录非空，请选择空目录以避免覆盖现有文件',
+    result: { code: 'destination_not_empty' },
+  }, 'en')
+  assert.ok(nonEmpty)
+  assert.match(nonEmpty.summary, /not empty/i)
+
+  const noUpstream = summarizeDefaultModeError({
+    state: 'failed',
+    error: 'fatal: The current branch feat has no upstream branch.',
+  }, 'zh')
+  assert.ok(noUpstream)
+  assert.match(noUpstream.summary, /尚未关联远程分支/)
+
+  const shortFriendly = summarizeDefaultModeError({
+    state: 'failed',
+    error: '分支名不能为空',
+  }, 'zh')
+  assert.deepEqual(shortFriendly, { summary: '分支名不能为空', detail: '' })
+})
+
+test('summarizeDefaultModeError never alters uncertain writes or succeeded tasks (FW-027)', () => {
+  assert.equal(summarizeDefaultModeError(uncertainTask, 'zh'), null)
+  assert.equal(summarizeDefaultModeError(uncertainTask, 'en'), null)
+  assert.equal(summarizeDefaultModeError({ state: 'succeeded', result: { output: 'ok' } }, 'zh'), null)
+  assert.equal(summarizeDefaultModeError(null, 'zh'), null)
 })

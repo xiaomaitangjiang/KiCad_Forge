@@ -15,28 +15,45 @@
     "properties": {
       "developerMode": {
         "type": "boolean",
-        "title": "开发者模式",
+        "title": "Developer Mode",
+        "title_zh": "开发者模式",
+        "title_en": "Developer Mode",
         "default": false
       },
       "enablePullRequest": {
         "type": "boolean",
-        "title": "启用 Pull Request",
+        "title": "Enable Pull Request",
+        "title_zh": "启用 Pull Request",
+        "title_en": "Enable Pull Request",
         "default": false
       },
       "defaultRemote": {
         "type": "string",
-        "title": "默认远程仓库",
+        "title": "Default Remote",
+        "title_zh": "默认远程仓库",
+        "title_en": "Default Remote",
         "default": "origin"
       },
       "prProvider": {
         "type": "string",
-        "title": "Pull Request 平台",
+        "title": "Pull Request Platform",
+        "title_zh": "Pull Request 平台",
+        "title_en": "Pull Request Platform",
         "enum": ["auto", "github", "gitlab", "gitea", "custom"],
+        "enumLabels": {
+          "auto": { "zh": "自动识别", "en": "Auto" },
+          "github": "GitHub",
+          "gitlab": "GitLab",
+          "gitea": "Gitea",
+          "custom": { "zh": "自定义", "en": "Custom" }
+        },
         "default": "auto"
       },
       "customPrUrlTemplate": {
         "type": "string",
-        "title": "自定义 PR 链接模板",
+        "title": "Custom PR URL Template",
+        "title_zh": "自定义 PR 链接模板",
+        "title_en": "Custom PR URL Template",
         "default": ""
       }
     }
