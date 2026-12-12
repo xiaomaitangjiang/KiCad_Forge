@@ -87,14 +87,15 @@ async function verifyConcurrentUploads(origin, agent) {
     })
     return { started, finish: () => { request.end(body.slice(1)); return complete } }
   })
+  let errors
   try {
     await Promise.all(uploads.map(upload => upload.started))
     await checkStatus(origin, agent)
     await verifyClosedGraphicsResponse(origin, 429, Buffer.byteLength(body), agent)
   } finally {
-    const errors = await Promise.all(uploads.map(upload => upload.finish()))
-    for (const error of errors) if (error) throw error
+    errors = await Promise.all(uploads.map(upload => upload.finish()))
   }
+  for (const error of errors) if (error) throw error
 }
 
 async function main() {
