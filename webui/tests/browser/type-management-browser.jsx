@@ -2760,7 +2760,7 @@ const harness = {
     await scenario('绿控制：真实 App 挂载并显示 K_TEST 卡片与 Inspector', controlAppMounts)
     await scenario('Inspector：单击元件就显示分页已检查的状态，并自动更新绑定结果', inspectorShowsCheckedPageStatus)
     await scenario('Inspector：显示符号与封装图，并隔离选中元件的预览', inspectorShowsComponentGraphics)
-    await scenario('Inspector：搜索浮层 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
+    await scenario('Inspector：器件设置弹窗 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
     await scenario('红：Sidebar 类型行应使用类型配置图标', sidebarUsesConfiguredIcon)
     await scenario('红：Inspector 图标应使用类型配置图标', inspectorUsesConfiguredIcon)
     await scenario('红：App 启动应加载元件类型表', appLoadsComponentTypesOnStart)
