@@ -6,6 +6,9 @@ export interface HostDiagnostic {
 export interface Schema {
   type?: string; properties?: Record<string, Schema>; required?: string[]
   default?: unknown; enum?: unknown[]; schema?: Schema
+  title?: string; title_zh?: string; title_en?: string
+  description?: string; description_zh?: string; description_en?: string
+  enumLabels?: Record<string, string | { zh?: string; en?: string }>
 }
 export interface Requirement {contract: string; range?: string; perPluginOnly?: boolean}
 export interface Descriptor {

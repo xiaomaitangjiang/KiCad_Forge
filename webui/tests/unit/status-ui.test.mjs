@@ -121,17 +121,15 @@ function renderRealStatus() {
 
 const t = i18n.t.bind(i18n)
 
-test('App SSR：首次统计未知时中心页/状态栏/侧栏都显示占位而不是空或 0', () => {
+test('App SSR：首次统计未知时中心页/侧栏显示占位，状态栏不重复全库统计', () => {
   const html = renderRealStatus()
   const center = byTestId(html, 'center-library-counts')
   assert.equal(center.text, '… 元件 · … 封装')
   assert.equal(center.attribute('title'), t('app.loadingSymbols'))
   assert.equal(center.attribute('aria-label'), `${t('sidebar.allSymbols')}: … 元件 · … 封装`)
 
-  const statusbar = byTestId(html, 'status-library-counts')
-  assert.equal(statusbar.text, '全库 … 符号 · … 封装')
-  assert.equal(statusbar.attribute('title'), t('app.loadingSymbols'))
-  assert.equal(statusbar.attribute('role'), 'status')
+  assert.equal(html.includes('status-library-counts'), false)
+  assert.equal(html.includes('全库 … 符号 · … 封装'), false)
 
   const badge = byTestId(html, 'sidebar-all-symbols-count')
   assert.equal(badge.text, '…')
@@ -144,7 +142,6 @@ test('App SSR：真实 0 显示 0，不会被当成未知或空', () => {
   const center = byTestId(html, 'center-library-counts')
   assert.equal(center.text, '0 元件 · 0 封装')
   assert.equal(center.attribute('aria-label'), `${t('sidebar.allSymbols')}: 0 元件 · 0 封装`)
-  assert.equal(byTestId(html, 'status-library-counts').text, '全库 0 符号 · 0 封装')
   assert.equal(byTestId(html, 'sidebar-all-symbols-count').text, '0')
 })
 
@@ -153,18 +150,17 @@ test('App SSR：后台忙时保留上一份有效计数，并用标题说明统�
   const center = byTestId(html, 'center-library-counts')
   assert.equal(center.text, '4 元件 · 2 封装')
   assert.equal(center.attribute('title'), t('lcsc.refreshReason.status'))
-  assert.equal(byTestId(html, 'status-library-counts').text, '全库 4 符号 · 2 封装')
-  assert.equal(byTestId(html, 'status-library-counts').attribute('title'), t('lcsc.refreshReason.status'))
+  assert.equal(html.includes('status-library-counts'), false)
   const badge = byTestId(html, 'sidebar-all-symbols-count')
   assert.equal(badge.text, '4')
   assert.equal(badge.attribute('title'), t('lcsc.refreshReason.status'))
   assert.equal(badge.attribute('aria-label'), `${t('sidebar.allSymbols')}: 4`)
 })
 
-test('App SSR：大库数量在页头、状态栏与侧栏统一做千分位格式化', () => {
+test('App SSR：大库数量在页头与侧栏统一做千分位格式化', () => {
   const html = mockStatus({ known: true, stale: false, reason: null, error: null, symbols: 22854, footprints: 15472 })
   assert.equal(byTestId(html, 'center-library-counts').text, '22,854 元件 · 15,472 封装')
-  assert.equal(byTestId(html, 'status-library-counts').text, '全库 22,854 符号 · 15,472 封装')
+  assert.equal(html.includes('status-library-counts'), false)
   assert.equal(byTestId(html, 'sidebar-all-symbols-count').text, '22,854')
 })
 
@@ -173,15 +169,27 @@ test('App SSR：统计读取失败时保留旧计数，不显示虚假 0 或空�
   const center = byTestId(html, 'center-library-counts')
   assert.equal(center.text, '4 元件 · 2 封装')
   assert.equal(center.attribute('title'), t('status.loadFailed', { error: '网络错误' }))
-  assert.equal(byTestId(html, 'status-library-counts').attribute('title'), t('status.loadFailed', { error: '网络错误' }))
   assert.equal(byTestId(html, 'sidebar-all-symbols-count').text, '4')
+})
+
+test('App SSR：状态栏三个工具图标具备完整可访问名称且无全库统计', () => {
+  const html = renderRealStatus()
+  for (const [id, label] of [['status-automatch', t('status.autoMatch')],
+    ['status-duplicates', t('status.duplicates')], ['status-check', t('status.check')]]) {
+    const button = byTestId(html, id)
+    assert.equal(button.attribute('aria-label'), label)
+    assert.equal(button.attribute('title'), label)
+    assert.match(button.text, /<svg/)
+  }
+  assert.equal(html.includes('status-library-counts'), false)
+  assert.equal(html.includes('全库'), false)
 })
 
 test('SidebarNavigation：徽标支持占位串以及 title/aria-label 说明', () => {
   const html = render(React.createElement(SidebarNavigation, {
     activeAll: true, activeIssues: false, allCount: '…',
     allCountTitle: t('app.loadingSymbols'), allCountLabel: `${t('sidebar.allSymbols')}: …`,
-    issuesCount: 0, matchesCount: 0,
+    issuesCount: 0,
   }))
   const badge = byTestId(html, 'sidebar-all-symbols-count')
   assert.equal(badge.text, '…')

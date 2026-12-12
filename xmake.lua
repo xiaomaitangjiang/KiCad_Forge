@@ -209,6 +209,8 @@ end)
 internal_static_lib("kforge_correspondence", function ()
     add_files("src/correspondence/**.cpp")
     add_deps("kforge_model", {public = true})
+    add_deps("kforge_classifier", {public = true})
+    add_deps("kforge_util", {public = true})
 end)
 
 internal_static_lib("kforge_storage", function ()

@@ -13,13 +13,17 @@ interface Props {
   scopeKey: string
   metadata: import('../../lib/typeMetadata.ts').TypeMap
   selectedId?: string
+  unclassifiedCount: number
   onSelect(id: string): void
+  onClassify(): void
+  onOpenTypes(): void
 }
 
-export default function SidebarTypeFilter({ items, scopeKey, metadata, selectedId, onSelect }: Props) {
+export default function SidebarTypeFilter({ items, scopeKey, metadata, selectedId, unclassifiedCount, onSelect, onClassify, onOpenTypes }: Props) {
   const { t, i18n } = useTranslation()
   const [expanded, setExpanded] = useState(false)
   const [query, setQuery] = useState('')
+  const [hintDismissed, setHintDismissed] = useState(false)
   const searchable = items.length > 12
   const filter = searchable ? query.trim().toLowerCase() : ''
   const visible = useMemo(() => items.filter(([id, name]) => !filter ||
@@ -49,13 +53,38 @@ export default function SidebarTypeFilter({ items, scopeKey, metadata, selectedI
 
   return (
     <div className="section sidebar-types">
-      <button type="button" className="section-title section-toggle" title={t('sidebar.typeCountScope')}
-        aria-expanded={expanded}
-        onClick={() => setExpanded(v => !v)}>
-        <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />
-        <span>{t('sidebar.componentTypes')}</span>
-        <span className="section-count">{formatNumber(items.length, i18n.language)}</span>
-      </button>
+      <div className="sidebar-types-heading">
+        <button type="button" className="section-title section-toggle" title={t('sidebar.typeCountScope')}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(v => !v)}>
+          <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />
+          <span>{t('sidebar.componentTypes')}</span>
+          <span className="section-count">{formatNumber(items.length, i18n.language)}</span>
+        </button>
+        <button type="button" className={`icon-btn sidebar-classify${unclassifiedCount > 0 ? ' attention' : ''}`}
+          data-testid="sidebar-auto-classify" aria-label={t('toolbar.autoClassify')} title={t('toolbar.autoClassify')}
+          onClick={onClassify}>
+          <Icon name="sparkles" size={14} />
+          {unclassifiedCount > 0 && <span className="sidebar-classify-badge" data-testid="unclassified-count">
+            {formatNumber(unclassifiedCount, i18n.language)}
+          </span>}
+        </button>
+        <button type="button" className="icon-btn" data-testid="sidebar-open-types"
+          aria-label={t('sidebar.manageTypes')} title={t('sidebar.manageTypes')} onClick={onOpenTypes}>
+          <Icon name="gear" size={14} />
+        </button>
+      </div>
+      {expanded && unclassifiedCount > 0 && !hintDismissed && (
+        <div className="sidebar-types-hint" data-testid="unclassified-hint">
+          <span>{t('sidebar.unclassified', { count: formatNumber(unclassifiedCount, i18n.language) })}</span>
+          <button type="button" className="sidebar-classify-now" data-testid="classify-now" onClick={onClassify}>
+            {t('sidebar.classifyNow')}
+          </button>
+          <button type="button" className="icon-btn" data-testid="dismiss-unclassified-hint"
+            aria-label={t('sidebar.dismissHint')} title={t('sidebar.dismissHint')}
+            onClick={() => setHintDismissed(true)}><Icon name="close" size={11} /></button>
+        </div>
+      )}
       {/* 图标/名称/颜色一律取自同一份类型配置；认不出的历史 ID 原样显示 */}
       {expanded && searchable && <div className="sidebar-library-filter">
         <Icon name="search" size={12} className="sidebar-filter-icon" />

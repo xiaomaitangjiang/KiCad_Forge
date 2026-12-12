@@ -21,12 +21,14 @@ struct sqlite3_stmt;
 
 namespace kforge::storage {
 
-/// @brief Keyword and foreign-key filters accepted by repository queries.
+/// @brief Keyword, foreign-key, and sort parameters accepted by repository queries.
 struct SymbolQueryFilter {
     std::string keyword;
     std::string library_id;
     std::string component_library_id;
     std::string type_id;
+    std::string sort_by{"name"};
+    bool sort_desc{false};
 };
 
 /// @brief Restricts a query to one component library and/or symbol library.
@@ -68,6 +70,21 @@ struct DuplicateSymbolRow {
 /// @brief Lightweight symbol row used by list pages.
 struct SymbolSummaryRow {
     core::Symbol symbol;
+    bool locked{};
+};
+
+/// @brief Symbol row returned for correspondence checking with library context.
+struct CheckSymbolRow {
+    core::Symbol symbol;
+    std::string library_name;
+    std::string component_library_id;
+};
+
+/// @brief Symbol row returned for rule-based footprint matching.
+struct MatchingSymbolRow {
+    core::Symbol symbol;
+    std::string library_name;
+    std::string component_library_id;
     bool locked{};
 };
 
@@ -159,9 +176,14 @@ public:
         const SymbolQueryFilter& filter) const;
     /// 对应关系检查只读身份/名称/封装引用/电源标记，跳过属性 JSON 与引脚定义。
     util::Result<std::vector<core::Symbol>> find_all_for_check();
+    /// 带库归属上下文与作用域过滤的检查查询，用于统一检查口径与问题定位。
+    util::Result<std::vector<CheckSymbolRow>> find_for_check(const SymbolScope& scope = {});
     /// 自动匹配候选：只读判分所需字段，并在 SQL 层截断。
     /// limit == 0 表示不截断；排序与 find_all 一致（name）。
     util::Result<std::vector<core::Symbol>> find_for_matching(size_t limit);
+    /// 外部 JSON 规则引擎自动封装匹配查询（支持库作用域、读取 ki_fp_filters 与锁定状态）。
+    util::Result<std::vector<MatchingSymbolRow>> find_for_footprint_matching(
+        const SymbolScope& scope = {});
     /// 导入关联核对只需身份与引用，避免载入每个符号的属性 JSON。
     struct FootprintReferenceRow {
         std::string id;

@@ -688,10 +688,15 @@ util::Result<std::vector<core::Symbol>> SymbolRepository::find_all() {
 util::Result<std::vector<core::Symbol>> SymbolRepository::find_summaries(
     const std::string& keyword, const core::Uuid& library_id) {
     // 列顺序固定：0:id 1:library_id 2:name 3:default_value 4:footprint_ref
-    // 5:pin_count 6:mpn 7:component_type
+    // 5:pin_count 6:mpn 7:component_type 8:is_power 9:reference_prefix 10:_on_board
     std::string sql =
         "SELECT id, library_id, name, default_value, footprint_ref, pin_count, mpn, "
-        "component_type FROM symbols";
+        "component_type, is_power, reference_prefix, "
+        "CASE WHEN is_power = 0 AND COALESCE(footprint_ref, '') = '' "
+        "AND INSTR(COALESCE(properties_json, ''), '_on_board') > 0 "
+        "AND json_valid(properties_json) "
+        "THEN COALESCE(json_extract(properties_json, '$._on_board'), '') ELSE '' END "
+        "FROM symbols";
     const bool has_keyword = !keyword.empty();
     if (has_keyword) {
         sql += library_id.empty() ? " WHERE " : " WHERE library_id = ?4 AND ";
@@ -731,6 +736,10 @@ util::Result<std::vector<core::Symbol>> SymbolRepository::find_summaries(
         if (pins > 0) sym.set_property("_pin_count", std::to_string(pins));
         sym.set_mpn(col_text(stmt, 6));
         sym.component_type_id = col_text(stmt, 7);
+        sym.set_power(col_int(stmt, 8) != 0);
+        sym.set_reference_prefix(col_text(stmt, 9));
+        auto on_board = col_text(stmt, 10);
+        if (!on_board.empty()) sym.set_property("_on_board", std::move(on_board));
         result.push_back(std::move(sym));
     }
     if (rc != SQLITE_DONE) {
@@ -945,13 +954,37 @@ util::Result<std::vector<DuplicateSymbolRow>> SymbolRepository::duplicate_scan_r
     return rows;
 }
 
+struct SqlSortSpec {
+    const char* expr;
+    bool numeric;
+};
+
+SqlSortSpec resolve_symbol_sort(const std::string& sort_by) {
+    if (sort_by == "pins") return {"COALESCE(s.pin_count, 0)", true};
+    if (sort_by == "type") return {"COALESCE(s.component_type, '')", false};
+    if (sort_by == "footprint") return {"COALESCE(s.footprint_ref, '')", false};
+    if (sort_by == "mpn") return {"COALESCE(s.mpn, '')", false};
+    return {"s.name", false};
+}
+
+std::string symbol_order_by(const SymbolQueryFilter& filter) {
+    const auto spec = resolve_symbol_sort(filter.sort_by);
+    return std::string(" ORDER BY ") + spec.expr + (filter.sort_desc ? " DESC" : " ASC") + ", s.id ASC";
+}
+
 util::Result<std::vector<SymbolSummaryRow>> SymbolRepository::page_summaries(
     const SymbolQueryFilter& filter, int64_t offset, int64_t limit) const {
+    const std::string suffix = symbol_order_by(filter) + " LIMIT :limit OFFSET :offset";
     auto stmt = prepare_symbol_query(
         db_, filter,
         "s.id, s.library_id, s.name, s.default_value, s.footprint_ref, "
-        "s.pin_count, s.mpn, s.component_type, COALESCE(c.locked, 0)",
-        " ORDER BY s.name, s.id LIMIT :limit OFFSET :offset", true);
+        "s.pin_count, s.mpn, s.component_type, COALESCE(c.locked, 0), "
+        "s.is_power, s.reference_prefix, "
+        "CASE WHEN s.is_power = 0 AND COALESCE(s.footprint_ref, '') = '' "
+        "AND INSTR(COALESCE(s.properties_json, ''), '_on_board') > 0 "
+        "AND json_valid(s.properties_json) "
+        "THEN COALESCE(json_extract(s.properties_json, '$._on_board'), '') ELSE '' END",
+        suffix, true);
     if (!stmt)
         return std::unexpected(stmt.error());
     bind_page(*stmt, offset, limit);
@@ -973,6 +1006,11 @@ util::Result<std::vector<SymbolSummaryRow>> SymbolRepository::page_summaries(
         sym.set_mpn(col_text(*stmt, 6));
         sym.component_type_id = col_text(*stmt, 7);
         row.locked = col_int(*stmt, 8) != 0;
+        sym.set_power(col_int(*stmt, 9) != 0);
+        sym.set_reference_prefix(col_text(*stmt, 10));
+        auto on_board = col_text(*stmt, 11);
+        if (!on_board.empty())
+            sym.set_property("_on_board", std::move(on_board));
     }
     if (rc != SQLITE_DONE)
         return std::unexpected(symbol_query_error(db_));
@@ -981,8 +1019,8 @@ util::Result<std::vector<SymbolSummaryRow>> SymbolRepository::page_summaries(
 
 util::Result<std::vector<core::Uuid>> SymbolRepository::page_ids(
     const SymbolQueryFilter& filter, int64_t offset, int64_t limit) const {
-    auto stmt = prepare_symbol_query(db_, filter, "s.id",
-                                     " ORDER BY s.name, s.id LIMIT :limit OFFSET :offset");
+    const std::string suffix = symbol_order_by(filter) + " LIMIT :limit OFFSET :offset";
+    auto stmt = prepare_symbol_query(db_, filter, "s.id", suffix);
     if (!stmt)
         return std::unexpected(stmt.error());
     bind_page(*stmt, offset, limit);
@@ -993,8 +1031,8 @@ util::Result<std::vector<SymbolMembership>> SymbolRepository::match_ids(
     const SymbolQueryFilter& filter, const std::vector<core::Uuid>& ids) const {
     if (ids.empty())
         return std::vector<SymbolMembership>{};
-    auto stmt = prepare_symbol_query(db_, filter, "s.id, COALESCE(c.locked, 0)",
-        " AND s.id IN (SELECT value FROM json_each(:ids)) ORDER BY s.name, s.id", true);
+    const std::string suffix = " AND s.id IN (SELECT value FROM json_each(:ids))" + symbol_order_by(filter);
+    auto stmt = prepare_symbol_query(db_, filter, "s.id, COALESCE(c.locked, 0)", suffix, true);
     if (!stmt)
         return std::unexpected(stmt.error());
     bind_text(*stmt, sqlite3_bind_parameter_index(*stmt, ":ids"), nlohmann::json(ids).dump());
@@ -1009,7 +1047,8 @@ util::Result<std::vector<SymbolMembership>> SymbolRepository::match_ids(
 
 util::Result<std::optional<int64_t>> SymbolRepository::locate_summary(
     const SymbolQueryFilter& filter, const core::Uuid& id) const {
-    auto target = prepare_symbol_query(db_, filter, "s.name", " AND s.id = :target");
+    const auto spec = resolve_symbol_sort(filter.sort_by);
+    auto target = prepare_symbol_query(db_, filter, spec.expr, " AND s.id = :target");
     if (!target)
         return std::unexpected(target.error());
     bind_text(*target, sqlite3_bind_parameter_index(*target, ":target"), id);
@@ -1018,10 +1057,18 @@ util::Result<std::optional<int64_t>> SymbolRepository::locate_summary(
         return std::nullopt;
     if (rc != SQLITE_ROW)
         return std::unexpected(symbol_query_error(db_));
-    auto before = prepare_symbol_query(db_, filter, "COUNT(*)", " AND (s.name, s.id) < (:name, :id)");
+
+    const char* op = filter.sort_desc ? ">" : "<";
+    const std::string pred = std::string(" AND (") + spec.expr + " " + op + " :val OR (" +
+                             spec.expr + " = :val AND s.id < :id))";
+    auto before = prepare_symbol_query(db_, filter, "COUNT(*)", pred);
     if (!before)
         return std::unexpected(before.error());
-    bind_text(*before, sqlite3_bind_parameter_index(*before, ":name"), col_text(*target, 0));
+    const int val_idx = sqlite3_bind_parameter_index(*before, ":val");
+    if (spec.numeric)
+        sqlite3_bind_int64(*before, val_idx, sqlite3_column_int64(*target, 0));
+    else
+        bind_text(*before, val_idx, col_text(*target, 0));
     bind_text(*before, sqlite3_bind_parameter_index(*before, ":id"), id);
     if (sqlite3_step(*before) != SQLITE_ROW)
         return std::unexpected(symbol_query_error(db_));
@@ -1053,29 +1100,52 @@ util::Result<std::vector<std::pair<std::string, int64_t>>> SymbolRepository::cou
 }
 
 util::Result<std::vector<core::Symbol>> SymbolRepository::find_all_for_check() {
-    const char* sql =
-        "SELECT id, name, footprint_ref, is_power FROM symbols ORDER BY name";
-
+    auto rows = find_for_check({});
+    if (!rows) return std::unexpected(rows.error());
     std::vector<core::Symbol> result;
+    result.reserve(rows->size());
+    for (auto& row : *rows) result.push_back(std::move(row.symbol));
+    return result;
+}
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Find all symbols for check prepare: " + std::string(sqlite3_errmsg(db_))));
-    }
+util::Result<std::vector<CheckSymbolRow>> SymbolRepository::find_for_check(
+    const SymbolScope& scope) {
+    const SymbolQueryFilter filter{
+        .library_id = scope.library_id,
+        .component_library_id = scope.component_library_id,
+    };
+    auto stmt = prepare_symbol_query(
+        db_, filter,
+        "s.id, s.library_id, s.name, s.footprint_ref, s.is_power, "
+        "s.reference_prefix, s.component_type, "
+        "CASE WHEN s.is_power = 0 AND COALESCE(s.footprint_ref, '') = '' "
+        "AND INSTR(COALESCE(s.properties_json, ''), '_on_board') > 0 "
+        "AND json_valid(s.properties_json) "
+        "THEN COALESCE(json_extract(s.properties_json, '$._on_board'), '') ELSE '' END, "
+        "COALESCE(l.name, ''), COALESCE(l.component_library_id, '')",
+        " ORDER BY s.name, s.id", true);
+    if (!stmt) return std::unexpected(stmt.error());
 
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        core::Symbol sym;
-        sym.set_id(col_text(stmt, 0));
-        sym.set_name(col_text(stmt, 1));
-        sym.set_footprint(col_text(stmt, 2));
-        sym.set_power(col_int(stmt, 3) != 0);
-        result.push_back(std::move(sym));
+    std::vector<CheckSymbolRow> result;
+    int rc;
+    while ((rc = sqlite3_step(*stmt)) == SQLITE_ROW) {
+        auto& row = result.emplace_back();
+        auto& sym = row.symbol;
+        sym.set_id(col_text(*stmt, 0));
+        sym.set_library_id(col_text(*stmt, 1));
+        sym.set_name(col_text(*stmt, 2));
+        sym.set_footprint(col_text(*stmt, 3));
+        sym.set_power(col_int(*stmt, 4) != 0);
+        sym.set_reference_prefix(col_text(*stmt, 5));
+        sym.component_type_id = col_text(*stmt, 6);
+        auto on_board = col_text(*stmt, 7);
+        if (!on_board.empty()) sym.set_property("_on_board", std::move(on_board));
+        row.library_name = col_text(*stmt, 8);
+        row.component_library_id = col_text(*stmt, 9);
     }
     if (rc != SQLITE_DONE) {
         return std::unexpected(util::Error::make<Kind::DbError>(
-            "Find all symbols for check step: " + std::string(sqlite3_errmsg(db_))));
+            "Find symbols for check step: " + std::string(sqlite3_errmsg(db_))));
     }
     return result;
 }
@@ -1109,6 +1179,59 @@ util::Result<std::vector<core::Symbol>> SymbolRepository::find_for_matching(size
     if (rc != SQLITE_DONE) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Find symbols for matching step: " + std::string(sqlite3_errmsg(db_))));
+    }
+    return result;
+}
+
+util::Result<std::vector<MatchingSymbolRow>> SymbolRepository::find_for_footprint_matching(
+    const SymbolScope& scope) {
+    const SymbolQueryFilter filter{
+        .library_id = scope.library_id,
+        .component_library_id = scope.component_library_id,
+    };
+    auto stmt = prepare_symbol_query(
+        db_, filter,
+        "s.id, s.library_id, s.name, s.default_value, s.mpn, s.description, "
+        "s.footprint_ref, s.is_power, s.reference_prefix, s.pin_count, s.component_type, "
+        "CASE WHEN s.is_power = 0 AND COALESCE(s.footprint_ref, '') = '' "
+        "AND INSTR(COALESCE(s.properties_json, ''), '_on_board') > 0 "
+        "AND json_valid(s.properties_json) "
+        "THEN COALESCE(json_extract(s.properties_json, '$._on_board'), '') ELSE '' END, "
+        "CASE WHEN INSTR(COALESCE(s.properties_json, ''), 'ki_fp_filters') > 0 "
+        "AND json_valid(s.properties_json) "
+        "THEN COALESCE(json_extract(s.properties_json, '$.ki_fp_filters'), '') ELSE '' END, "
+        "COALESCE(l.name, ''), COALESCE(l.component_library_id, ''), COALESCE(c.locked, 0)",
+        " ORDER BY s.name, s.id", true);
+    if (!stmt) return std::unexpected(stmt.error());
+
+    std::vector<MatchingSymbolRow> result;
+    int rc;
+    while ((rc = sqlite3_step(*stmt)) == SQLITE_ROW) {
+        auto& row = result.emplace_back();
+        auto& sym = row.symbol;
+        sym.set_id(col_text(*stmt, 0));
+        sym.set_library_id(col_text(*stmt, 1));
+        sym.set_name(col_text(*stmt, 2));
+        sym.set_default_value(col_text(*stmt, 3));
+        sym.set_mpn(col_text(*stmt, 4));
+        sym.set_description(col_text(*stmt, 5));
+        sym.set_footprint(col_text(*stmt, 6));
+        sym.set_power(col_int(*stmt, 7) != 0);
+        sym.set_reference_prefix(col_text(*stmt, 8));
+        const int pins = col_int(*stmt, 9);
+        if (pins > 0) sym.set_property("_pin_count", std::to_string(pins));
+        sym.component_type_id = col_text(*stmt, 10);
+        auto on_board = col_text(*stmt, 11);
+        if (!on_board.empty()) sym.set_property("_on_board", std::move(on_board));
+        auto fp_filters = col_text(*stmt, 12);
+        if (!fp_filters.empty()) sym.set_property("ki_fp_filters", std::move(fp_filters));
+        row.library_name = col_text(*stmt, 13);
+        row.component_library_id = col_text(*stmt, 14);
+        row.locked = col_int(*stmt, 15) != 0;
+    }
+    if (rc != SQLITE_DONE) {
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            "Find symbols for footprint matching step: " + std::string(sqlite3_errmsg(db_))));
     }
     return result;
 }
@@ -1486,7 +1609,7 @@ util::Result<std::vector<core::Footprint>> FootprintRepository::find_all() {
 
 util::Result<std::vector<core::Footprint>> FootprintRepository::find_all_for_index() {
     const char* sql =
-        "SELECT id, name, library_path, source_key, footprint_lib_name "
+        "SELECT id, name, library_path, source_key, footprint_lib_name, pad_count "
         "FROM footprints ORDER BY name";
 
     std::vector<core::Footprint> result;
@@ -1505,6 +1628,8 @@ util::Result<std::vector<core::Footprint>> FootprintRepository::find_all_for_ind
         fp.set_library_path(col_text(stmt, 2));
         fp.set_source_key(col_text(stmt, 3));
         fp.set_footprint_lib_name(col_text(stmt, 4));
+        const int pads = col_int(stmt, 5);
+        if (pads > 0) fp.set_property("_pad_count", std::to_string(pads));
         result.push_back(std::move(fp));
     }
     if (rc != SQLITE_DONE) {

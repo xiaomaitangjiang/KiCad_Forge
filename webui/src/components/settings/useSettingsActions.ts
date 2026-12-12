@@ -1,5 +1,5 @@
 import type { LibraryMutation } from '../../models/api-requests.ts'
-import type { ComponentLibrary, WorkspaceSettings, ActionReceipt } from '../../models/workspace.ts'
+import type { ComponentLibrary, WorkspaceSettings, ActionReceipt, InstalledPlugin } from '../../models/workspace.ts'
 import { asApiError } from '../../api.ts'
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -17,10 +17,13 @@ export interface SettingsProps {
   showConfirm(message: string): Promise<boolean>
   onRequestDelete(value: { kind: 'component'; lib: ComponentLibrary }): void
   onOpenTool?(key: string): void
+  onTogglePlugin?(plugin: InstalledPlugin): void
   workspaceId?: string | null
   dark?: boolean
   onToggleTheme?(): void
   inline?: boolean
+  plugins?: InstalledPlugin[]
+  loadPlugins?(): void
 }
 
 export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibraries, loadStatus, toastMsg, showConfirm, onRequestDelete, settings, setSettings, onClose }: SettingsProps) {

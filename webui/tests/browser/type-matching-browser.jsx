@@ -281,7 +281,7 @@ async function pagedRulesAndScopedPreview() {
 
 async function duplicateScanCancelScopeAndLocate() {
   await appClassifyReady()
-  click(button('重复元件扫描')); await settle()
+  click($('[data-testid="status-duplicates"]')); await settle()
   const openScan = hold('/api/duplicate-symbols/scan')
   click(button('开始扫描')); await settle()
   equal(openScan.call.body, {}, '全库时发送空范围')
@@ -711,12 +711,12 @@ async function appClassifyReady() {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
   }
   await settle()
-  assert(button('自动分类'), '真实工具栏分类入口存在')
+  assert($('[data-testid="sidebar-auto-classify"]'), '真实侧栏分类入口存在')
 }
 const classifyModal = () => $$('[role="dialog"]').find(node => node.getAttribute('aria-label') === '分类结果')
 const scopeModal = () => $$('[role="dialog"]').find(node => node.getAttribute('aria-label') === '自动分类')
 function startClassification(times = 1) {
-  click(button('自动分类'))
+  click($('[data-testid="sidebar-auto-classify"]'))
   click(button('开始分类'), times)
 }
 async function classifyScopeAndFrozenLabel() {
@@ -726,12 +726,13 @@ async function classifyScopeAndFrozenLabel() {
     { ...defaultLibraries[0], id: 'fixture-library-b', component_library_id: 'pkg-b', file_path: 'B:/Symbols/Synthetic.kicad_sym' }]
   backend.settings = { active_component_library: 'pkg-a' }
   await appClassifyReady()
-  assert($('.toolbar-classify-scope').textContent.includes('A:/Symbols'), '工具栏显示当前具体库包')
-  click(button('自动分类'))
+  assert(!$('.toolbar-classify-scope'), '工具栏不再显示自动分类作用域')
+  assert(!$('.toolbar').textContent.includes('自动分类'), '工具栏不再重复自动分类入口')
+  click($('[data-testid="sidebar-auto-classify"]'))
   equal(scopeModal().querySelector('select').value, 'package:pkg-a', '默认当前元件库包')
   click(scopeModal().querySelector('.modal-close'))
   click($$('.sidebar-library-label').find(node => node.textContent === 'Synthetic').closest('button')); await settle()
-  click(button('自动分类'))
+  click($('[data-testid="sidebar-auto-classify"]'))
   const select = scopeModal().querySelector('select')
   equal(select.value, 'library:fixture-library', '优先当前符号子库')
   const options = [...select.options].filter(option => option.value.startsWith('library:'))
@@ -750,7 +751,7 @@ async function classifyInvalidScopeAndLimitedDetails() {
   backend.packages = [{ id: 'pkg-a', name: 'Current package' }]
   backend.settings = { active_component_library: 'removed-package' }
   await appClassifyReady()
-  click(button('自动分类'))
+  click($('[data-testid="sidebar-auto-classify"]'))
   assert(button('开始分类').disabled && scopeModal().querySelector('[role="alert"]'), '失效范围需要重选')
   equal(posts('/api/classify').length, 0, '失效范围不扩大为全库写入')
   const scope = scopeModal().querySelector('select')
@@ -786,7 +787,7 @@ async function legacyPartialRefresh(httpStatus) {
   const sources = ['/api/symbols', '/api/libraries', '/api/status']
   const checkBefore = posts('/api/check').length
   const gates = sources.map(path => hold(path, 'GET'))
-  click(button('自动分类'))
+  click($('[data-testid="sidebar-auto-classify"]'))
   equal(posts('/api/classify').length, 0, '先展示执行范围')
   click(button('开始分类')); await settle()
   const modal = classifyModal()
@@ -825,7 +826,7 @@ async function legacyPartialRefresh(httpStatus) {
   assert(button('重试刷新视图'), '提供读取重试入口')
   click(classifyModal().querySelector('.modal-close')); await settle()
   assert(!classifyModal(), '刷新失败的报告可关闭')
-  click(button('自动分类'), 2); await settle()
+  click($('[data-testid="sidebar-auto-classify"]'), 2); await settle()
   equal(posts('/api/classify').length, 1, '关闭后再点分类只重开待刷新报告，不再写入')
   assert(classifyModal()?.textContent.includes('synthetic legacy partial commit'), '重开保留原部分报告与原因')
   assert(button('重试刷新视图'), '重开仍提供只读刷新')
@@ -836,13 +837,20 @@ async function legacyPartialRefresh(httpStatus) {
   assert(classifyModal().textContent.includes('界面同步完成'), '待同步来源发布后完成')
   assert($('.inspector').textContent.includes(TYPES[1].name), '旧分类部分提交也同步当前Inspector')
 }
+async function waitForPendingReport() {
+  const deadline = performance.now() + 4000
+  while (!classifyModal()?.textContent.includes('待刷新') && performance.now() < deadline) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  }
+}
+
 async function heartbeatRecoversOnlyStatus() {
   await appClassifyReady()
   backend.status = { ok: true, busy: true }
   once('/api/classify', () => report({ instance_id: 'fixture', data_revision: 22 }))
   once('/api/libraries', () => { throw new Error('library unavailable') }, 'GET')
   startClassification()
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 420)) })
+  await waitForPendingReport()
   const pending = classifyModal()
   assert(pending?.textContent.includes('待刷新'), '统计 busy 与库读取失败保留报告')
   backend.status = { ok: true, instance_id: 'fixture', data_revision: 21, symbols: 1, footprints: 0 }
@@ -862,7 +870,7 @@ async function hostRestartReconcilesReceipt() {
   backend.status = { ok: true, busy: true }
   once('/api/classify', () => report({ instance_id: 'fixture', data_revision: 22 }))
   startClassification()
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 420)) })
+  await waitForPendingReport()
   assert(classifyModal()?.textContent.includes('待刷新'), '旧宿主统计忙时保留回执')
   const librariesBefore = calls('/api/libraries').length
   backend.status = { ok: true, instance_id: 'new-host', data_revision: 1, symbols: 1, footprints: 0 }

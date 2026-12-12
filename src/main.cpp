@@ -1,6 +1,7 @@
 #include "core/db/db_service.hpp"
 #include "core/model/type_registry.h"
 #include "interface/api/api_server.h"
+#include "interface/api/footprint_matching.h"
 #include "interface/api/import_manager.h"
 #include "interface/api/type_matching.h"
 #include "platform/app_window.h"
@@ -86,6 +87,11 @@ static int run_server(bool headless, bool auto_import, int64_t heartbeat_timeout
             classifier::TypeMatchingStore::instance(),
             (std::filesystem::path(data_dir) / "config" / "component_type_matching.json").string(),
             (std::filesystem::path(util::get_resource_dir()) / "config" / "component_type_matching.json")
+                .string()),
+        launcher::emplace<api::FootprintMatchingStartup>(
+            correspondence::FootprintMatchingStore::instance(),
+            (std::filesystem::path(data_dir) / "config" / "footprint_matching.json").string(),
+            (std::filesystem::path(util::get_resource_dir()) / "config" / "footprint_matching.json")
                 .string()),
         launcher::emplace<api::ImportManager>(), launcher::emplace<api::ApiServer>());
 

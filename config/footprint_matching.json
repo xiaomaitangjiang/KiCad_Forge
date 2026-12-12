@@ -1,0 +1,335 @@
+{
+  "schema_version": 1,
+  "revision": 0,
+  "settings": {
+    "min_score": 0.45,
+    "top_k_per_symbol": 5,
+    "use_ki_fp_filters": true,
+    "allow_ep_pad_delta": 1,
+    "weights": {
+      "ki_fp_filter": 0.55,
+      "rule_match": 0.45,
+      "package_token": 0.35,
+      "pin_count_exact": 0.25,
+      "name_similarity": 0.20,
+      "same_component_library": 0.10
+    }
+  },
+  "exceptions": [],
+  "package_aliases": [
+    {
+      "id": "alias-smd-passive",
+      "enabled": true,
+      "canonical": "SMD_CHIP",
+      "patterns": ["\\b(0201|0402|0603|0805|1206|1210|1812|2010|2512)\\b"],
+      "prefer_footprint_libs": ["Resistor_SMD", "Capacitor_SMD", "Inductor_SMD", "LED_SMD"],
+      "footprint_prefix": ""
+    },
+    {
+      "id": "alias-soic",
+      "enabled": true,
+      "canonical": "SOIC",
+      "patterns": ["\\b(?:SOIC|SOP|SO)[-_ ]?(\\d+)\\b"],
+      "prefer_footprint_libs": ["Package_SO"],
+      "footprint_prefix": "SOIC-"
+    },
+    {
+      "id": "alias-tssop",
+      "enabled": true,
+      "canonical": "TSSOP",
+      "patterns": ["\\b(?:TSSOP|HTSSOP)[-_ ]?(\\d+)\\b"],
+      "prefer_footprint_libs": ["Package_SO"],
+      "footprint_prefix": "TSSOP-"
+    },
+    {
+      "id": "alias-ssop",
+      "enabled": true,
+      "canonical": "SSOP",
+      "patterns": ["\\b(?:SSOP|QSOP)[-_ ]?(\\d+)\\b"],
+      "prefer_footprint_libs": ["Package_SO"],
+      "footprint_prefix": "SSOP-"
+    },
+    {
+      "id": "alias-msop",
+      "enabled": true,
+      "canonical": "MSOP",
+      "patterns": ["\\b(?:MSOP|VSSOP)[-_ ]?(\\d+)\\b"],
+      "prefer_footprint_libs": ["Package_SO"],
+      "footprint_prefix": "MSOP-"
+    },
+    {
+      "id": "alias-lqfp",
+      "enabled": true,
+      "canonical": "LQFP",
+      "patterns": ["\\b(?:LQFP|TQFP|QFP)[-_ ]?(\\d+)\\b"],
+      "prefer_footprint_libs": ["Package_QFP"],
+      "footprint_prefix": "LQFP-"
+    },
+    {
+      "id": "alias-qfn",
+      "enabled": true,
+      "canonical": "QFN",
+      "patterns": ["\\b(?:QFN|VQFN|WQFN|UQFN|MLF)[-_ ]?(\\d+)\\b"],
+      "prefer_footprint_libs": ["Package_DFN_QFN"],
+      "footprint_prefix": "QFN-"
+    },
+    {
+      "id": "alias-dfn",
+      "enabled": true,
+      "canonical": "DFN",
+      "patterns": ["\\b(?:DFN|WSON|VSON|TDFN)[-_ ]?(\\d+)\\b"],
+      "prefer_footprint_libs": ["Package_DFN_QFN"],
+      "footprint_prefix": "DFN-"
+    },
+    {
+      "id": "alias-bga",
+      "enabled": true,
+      "canonical": "BGA",
+      "patterns": ["\\b(?:BGA|FBGA|TFBGA|UFBGA|WLCSP)[-_ ]?(\\d+)\\b"],
+      "prefer_footprint_libs": ["Package_BGA", "Package_CSP"],
+      "footprint_prefix": ""
+    },
+    {
+      "id": "alias-dip",
+      "enabled": true,
+      "canonical": "DIP",
+      "patterns": ["\\b(?:DIP|PDIP|CDIP)[-_ ]?(\\d+)\\b"],
+      "prefer_footprint_libs": ["Package_DIP"],
+      "footprint_prefix": "DIP-"
+    },
+    {
+      "id": "alias-sot23",
+      "enabled": true,
+      "canonical": "SOT-23",
+      "patterns": ["\\bSOT[-_ ]?23(?:[-_ ]?(\\d+))?\\b"],
+      "prefer_footprint_libs": ["Package_TO_SOT_SMD"],
+      "footprint_prefix": "SOT-23"
+    },
+    {
+      "id": "alias-sot223",
+      "enabled": true,
+      "canonical": "SOT-223",
+      "patterns": ["\\bSOT[-_ ]?223\\b"],
+      "prefer_footprint_libs": ["Package_TO_SOT_SMD"],
+      "footprint_prefix": "SOT-223"
+    },
+    {
+      "id": "alias-sot89",
+      "enabled": true,
+      "canonical": "SOT-89",
+      "patterns": ["\\bSOT[-_ ]?89\\b"],
+      "prefer_footprint_libs": ["Package_TO_SOT_SMD"],
+      "footprint_prefix": "SOT-89"
+    },
+    {
+      "id": "alias-to252",
+      "enabled": true,
+      "canonical": "TO-252",
+      "patterns": ["\\b(?:TO[-_ ]?252|DPAK)\\b"],
+      "prefer_footprint_libs": ["Package_TO_SOT_SMD"],
+      "footprint_prefix": "TO-252"
+    },
+    {
+      "id": "alias-to263",
+      "enabled": true,
+      "canonical": "TO-263",
+      "patterns": ["\\b(?:TO[-_ ]?263|D2PAK)\\b"],
+      "prefer_footprint_libs": ["Package_TO_SOT_SMD"],
+      "footprint_prefix": "TO-263"
+    },
+    {
+      "id": "alias-to220",
+      "enabled": true,
+      "canonical": "TO-220",
+      "patterns": ["\\bTO[-_ ]?220\\b"],
+      "prefer_footprint_libs": ["Package_TO_SOT_THT"],
+      "footprint_prefix": "TO-220"
+    },
+    {
+      "id": "alias-to92",
+      "enabled": true,
+      "canonical": "TO-92",
+      "patterns": ["\\bTO[-_ ]?92\\b"],
+      "prefer_footprint_libs": ["Package_TO_SOT_THT"],
+      "footprint_prefix": "TO-92"
+    },
+    {
+      "id": "alias-sod",
+      "enabled": true,
+      "canonical": "SOD",
+      "patterns": ["\\bSOD[-_ ]?(123|323|523|80|923)\\b"],
+      "prefer_footprint_libs": ["Diode_SMD"],
+      "footprint_prefix": "D_SOD-"
+    },
+    {
+      "id": "alias-diode-sm",
+      "enabled": true,
+      "canonical": "DO-214",
+      "patterns": ["\\b(SMA|SMB|SMC|DO[-_ ]?214A[ABC]?)\\b"],
+      "prefer_footprint_libs": ["Diode_SMD"],
+      "footprint_prefix": "D_"
+    },
+    {
+      "id": "alias-usb",
+      "enabled": true,
+      "canonical": "USB",
+      "patterns": ["\\bUSB[-_ ]?(?:C|Type[-_ ]?C|Micro|Mini|A|B)\\b"],
+      "prefer_footprint_libs": ["Connector_USB"],
+      "footprint_prefix": "USB_"
+    },
+    {
+      "id": "alias-jst",
+      "enabled": true,
+      "canonical": "JST",
+      "patterns": ["\\bJST[-_ ]?(XH|PH|SH|GH|EH|ZH)\\b"],
+      "prefer_footprint_libs": ["Connector_JST"],
+      "footprint_prefix": "JST_"
+    },
+    {
+      "id": "alias-pinheader",
+      "enabled": true,
+      "canonical": "PinHeader",
+      "patterns": ["\\b(?:PinHeader|Conn_01x|Conn_02x|Header)\\b"],
+      "prefer_footprint_libs": ["Connector_PinHeader_2.54mm", "Connector_PinHeader_2.00mm", "Connector_PinHeader_1.27mm"],
+      "footprint_prefix": "PinHeader_"
+    }
+  ],
+  "rules": [
+    {
+      "id": "rule-resistor-smd",
+      "enabled": true,
+      "priority": 900,
+      "when": {
+        "component_types": ["Resistor"],
+        "pin_count_min": 2,
+        "pin_count_max": 2,
+        "field": "name",
+        "pattern": "(?:0201|0402|0603|0805|1206|1210|2512|^R(?:$|_|[- ]))",
+        "case_sensitive": false
+      },
+      "prefer_footprint_libs": ["Resistor_SMD"],
+      "footprint_pattern": "^R_(?:0201|0402|0603|0805|1206|1210|2512)_",
+      "exclude_pattern": "Array|Network",
+      "score_boost": 0.45
+    },
+    {
+      "id": "rule-capacitor-smd",
+      "enabled": true,
+      "priority": 900,
+      "when": {
+        "component_types": ["Capacitor"],
+        "pin_count_min": 2,
+        "pin_count_max": 2,
+        "field": "name",
+        "pattern": "(?:0201|0402|0603|0805|1206|1210|1812|^C(?:$|_|[- ]))",
+        "case_sensitive": false
+      },
+      "prefer_footprint_libs": ["Capacitor_SMD"],
+      "footprint_pattern": "^C_(?:0201|0402|0603|0805|1206|1210|1812)_",
+      "exclude_pattern": "Array|Elec",
+      "score_boost": 0.45
+    },
+    {
+      "id": "rule-inductor-smd",
+      "enabled": true,
+      "priority": 880,
+      "when": {
+        "component_types": ["Inductor"],
+        "pin_count_min": 2,
+        "pin_count_max": 2,
+        "field": "name",
+        "pattern": "(?:0402|0603|0805|1206|^L(?:$|_|[- ]))",
+        "case_sensitive": false
+      },
+      "prefer_footprint_libs": ["Inductor_SMD"],
+      "footprint_pattern": "^L_",
+      "exclude_pattern": "",
+      "score_boost": 0.42
+    },
+    {
+      "id": "rule-led-smd",
+      "enabled": true,
+      "priority": 880,
+      "when": {
+        "component_types": ["LED"],
+        "pin_count_min": 2,
+        "pin_count_max": 2,
+        "field": "name",
+        "pattern": "(?:LED|0402|0603|0805|1206)",
+        "case_sensitive": false
+      },
+      "prefer_footprint_libs": ["LED_SMD"],
+      "footprint_pattern": "^LED_(?:0402|0603|0805|1206)_",
+      "exclude_pattern": "",
+      "score_boost": 0.42
+    },
+    {
+      "id": "rule-diode-smd",
+      "enabled": true,
+      "priority": 860,
+      "when": {
+        "component_types": ["Diode"],
+        "pin_count_min": 2,
+        "pin_count_max": 2,
+        "field": "name",
+        "pattern": "(?:SOD|SMA|SMB|SMC|1N4148|SS14|SS34|B5819|BAT54)",
+        "case_sensitive": false
+      },
+      "prefer_footprint_libs": ["Diode_SMD"],
+      "footprint_pattern": "^D_(?:SOD-|SMA|SMB|SMC)",
+      "exclude_pattern": "",
+      "score_boost": 0.42
+    },
+    {
+      "id": "rule-transistor-sot23",
+      "enabled": true,
+      "priority": 840,
+      "when": {
+        "component_types": ["Transistor", "MOSFET"],
+        "pin_count_min": 3,
+        "pin_count_max": 3,
+        "field": "name",
+        "pattern": "(?:SOT[-_ ]?23|2N7002|AO340|BSS138|MMBT|BC84|S8050|S8550)",
+        "case_sensitive": false
+      },
+      "prefer_footprint_libs": ["Package_TO_SOT_SMD"],
+      "footprint_pattern": "^SOT-23$",
+      "exclude_pattern": "",
+      "score_boost": 0.45
+    },
+    {
+      "id": "rule-ic-soic",
+      "enabled": true,
+      "priority": 820,
+      "when": {
+        "component_types": ["IC", "Amplifier", "Regulator", "MCU", "Memory", "Interface", "Logic"],
+        "pin_count_min": 8,
+        "pin_count_max": 28,
+        "field": "name",
+        "pattern": "(?:SOIC|SOP|LM358|NE555|AT24C|CH340|MAX485|MCP2551)",
+        "case_sensitive": false
+      },
+      "prefer_footprint_libs": ["Package_SO"],
+      "footprint_pattern": "^SOIC-\\d+_",
+      "exclude_pattern": "",
+      "score_boost": 0.40
+    },
+    {
+      "id": "rule-connector-header",
+      "enabled": true,
+      "priority": 800,
+      "when": {
+        "component_types": ["Connector"],
+        "pin_count_min": 1,
+        "pin_count_max": 80,
+        "field": "name",
+        "pattern": "(?:Conn_0[12]x|PinHeader|Header)",
+        "case_sensitive": false
+      },
+      "prefer_footprint_libs": ["Connector_PinHeader_2.54mm"],
+      "footprint_pattern": "^PinHeader_[12]x\\d+_P2\\.54mm_",
+      "exclude_pattern": "",
+      "score_boost": 0.40
+    }
+  ]
+}

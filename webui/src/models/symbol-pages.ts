@@ -1,5 +1,5 @@
 import { parsePage, parseVerification } from './symbol-response.ts'
-import type { Facets, PageRequest, RowPage, SymbolQuery, SymbolRow, SymbolVersion, TypeCount, VerifyRequest } from './symbol-response.ts'
+import type { Facets, PageRequest, RowPage, SymbolQuery, SymbolRow, SymbolSortBy, SymbolSortDir, SymbolVersion, TypeCount, VerifyRequest } from './symbol-response.ts'
 
 interface PageSnapshot {
   key: string | null
@@ -28,13 +28,24 @@ interface PageServices {
 export const SYMBOL_PAGE_SIZE = 200
 const MAX_IDS_PER_REQUEST = 500
 
+const VALID_SORT_BY = new Set<SymbolSortBy>(['name', 'pins', 'type', 'footprint', 'mpn', 'status'])
+
 export function symbolQuery(query: Partial<SymbolQuery> = {}): SymbolQuery {
+  const issue_type = typeof query.issue_type === 'string'
+    ? query.issue_type
+    : (query.issue_only === true ? 'any' : '')
+  const issue_only = issue_type === 'any'
+  const sort_by: SymbolSortBy = query.sort_by && VALID_SORT_BY.has(query.sort_by) ? query.sort_by : 'name'
+  const sort_dir: SymbolSortDir = query.sort_dir === 'desc' ? 'desc' : 'asc'
   return {
     q: query.q || '',
     library: query.library || '',
     component_library_id: query.component_library_id || '',
     type_id: query.type_id || '',
-    issue_only: query.issue_only === true,
+    issue_only,
+    issue_type,
+    sort_by,
+    sort_dir,
   }
 }
 

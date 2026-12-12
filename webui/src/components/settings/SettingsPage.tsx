@@ -6,9 +6,10 @@ import { Modal } from '../Dialog.tsx'
 import { useSettingsActions, type SettingsProps } from './useSettingsActions.ts'
 import { LibraryPathsTab } from './LibraryPathsTab.tsx'
 import { UtilitiesTab } from './UtilitiesTab.tsx'
+import { PluginsPanel } from './PluginsPanel.tsx'
 
 export function SettingsModal(props: SettingsProps) {
-  const { inline, onClose, compLibraries } = props
+  const { inline, onClose, compLibraries, plugins = [], loadPlugins, onTogglePlugin } = props
   const actions = useSettingsActions(props)
   const { busy, actionError } = actions
   const { t } = useTranslation()
@@ -26,19 +27,22 @@ export function SettingsModal(props: SettingsProps) {
       <fieldset disabled={!!busy} className="settings-fieldset" aria-busy={!!busy}>
       <div className="settings-layout">
         <div className="settings-nav" role="tablist" aria-label={t('settings.title')}>
-          {['paths','utils'].map(k => (
+          {['paths','plugins','utils'].map(k => (
             <button key={k} type="button" role="tab"
               aria-selected={tab === k}
               data-settings-tab={k}
               className={`settings-nav-btn${tab === k ? ' active' : ''}`}
               onClick={() => setTab(k)}>
-              <Icon name={k === 'paths' ? 'folder' : 'wrench'} size={14} />
-              <span>{k === 'paths' ? t('settings.libraryPaths') : t('settings.utilities')}</span>
+              <Icon name={k === 'paths' ? 'folder' : k === 'plugins' ? 'plugin' : 'wrench'} size={14} />
+              <span>{k === 'paths' ? t('settings.libraryPaths') : k === 'plugins' ? t('settings.plugins') : t('settings.utilities')}</span>
             </button>
           ))}
         </div>
         <div className="settings-body">
-          {tab === 'paths' ? <LibraryPathsTab actions={actions} compLibraries={compLibraries} /> : <UtilitiesTab {...props} actions={actions} />}
+          {tab === 'paths' ? <LibraryPathsTab actions={actions} compLibraries={compLibraries} />
+            : tab === 'plugins' ? <PluginsPanel plugins={plugins} loadPlugins={loadPlugins}
+              onTogglePlugin={onTogglePlugin} settings={props.settings} workspaceId={props.workspaceId} />
+            : <UtilitiesTab {...props} actions={actions} />}
         </div>
       </div>
       </fieldset>

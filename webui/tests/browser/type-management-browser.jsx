@@ -24,7 +24,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 import i18n from '../../src/i18n'
 import '../../src/App.css'
 import App from '../../src/App'
-import { appPluginRuntime } from '../../src/plugin-host/app-host.ts'
+import { appPluginRuntime } from '../../src/plugin-host/app-host'
 import { createDefaultWorkbenchLayout, WORKBENCH_LAYOUT_KEY } from '../../src/workbench/layout.ts'
 import { viewPageKey } from '../../src/workbench/useCenterNavigation.ts'
 import { ImportingModal, SettingsModal, TypeModal } from '../../src/components/Modals'
@@ -34,6 +34,9 @@ import { useComponentTypes } from '../../src/hooks/useComponentTypes'
 import Sidebar from '../../src/components/Sidebar'
 import ActivityBar from '../../src/workbench/ActivityBar'
 import { buildTypeMap } from '../../src/lib/typeMetadata'
+import { PluginsPanel } from '../../src/components/settings/PluginsPanel'
+import { createPluginLoader } from '../../src/plugin-host/loader'
+import { createSlotHost } from '../../src/plugin-host/slot-host'
 
 // ============================================================
 // 固定合成数据（全是测试字符串，不读用户库 / 数据库 / 真实配置）
@@ -88,6 +91,7 @@ function makeResponse(payload, status = 200) {
 
 const backend = {
   types: [],        // GET /api/component-types 的真实来源（写请求会改它）
+  plugins: [], pluginConfig: {}, pluginRevision: 0,
   addSeq: 0,
 }
 
@@ -172,6 +176,17 @@ function holdNext(path, method = null) {
 }
 
 function payloadFor(method, path, call) {
+  if (path === '/api/plugin-diagnostics') return { status: 200, payload: [] }
+  if (path === '/api/plugins') return { status: 200, payload: backend.plugins }
+  if (path.startsWith('/api/plugin-config/')) {
+    if (method === 'POST') backend.pluginConfig = call.body
+    return { status: 200, payload: { config: backend.pluginConfig } }
+  }
+  if (path.endsWith('/state') && method === 'POST') {
+    const plugin = backend.plugins.find(item => `/api/plugins/${item.id}/state` === path)
+    if (plugin) plugin.enabled = call.body.enabled
+    return { status: 200, payload: { enabled: call.body.enabled, revision: ++backend.pluginRevision } }
+  }
   if (method === 'POST' && path === '/api/component-types') return applyComponentWrite(call)
   if (method === 'POST' && path === '/api/package-types') return applyPackageWrite(call)
   if (path.endsWith('/binding')) return { status: 200, payload: BINDING }
@@ -189,10 +204,11 @@ function payloadFor(method, path, call) {
     '/api/component-libraries': [],           // 不切具体工作库，避免按归属过滤掉符号
     '/api/config': { active_component_library: '' },
     '/api/editing/history': { ok: true, can_undo: false, can_redo: false, undo: null, redo: null, entries: [] },
-    '/api/plugins': [],
+    '/api/plugins': backend.plugins,
     '/api/check': [],
     '/api/automatch': [],
     '/api/footprints/search': [],
+    '/api/footprints/libraries': [],
     '/api/models/search': [],
     '/api/component-types': backend.types,
     '/api/import-status': { importing: false, symbols: 1, footprints: 0 },
@@ -605,21 +621,22 @@ async function inspectorShowsComponentGraphics() {
   assertEq(images().length, 0, '新符号失败后清除旧符号和封装图')
 }
 
-// 搜索浮层走统一浮层栈：Escape 只关它，并把焦点还给打开它的字段。
+// 器件设置弹窗走统一浮层栈：Escape 关闭弹窗，并把焦点还给打开它的字段。
 async function inspectorPopoverClosesOnEscape() {
   await mountApp()
   click(symbolCard('K_TEST'))
   await waitUntil(() => $('.inspector h4')?.textContent === 'K_TEST', 4000, 'Inspector 显示选中的 K_TEST')
   await waitUntil(() => countCalls(`/api/symbols/${SYMBOL.id}/binding`) > 0, 4000, 'Inspector 拉取符号绑定')
   const field = $('[data-testid="fp-state-unassigned"]')
-  assert(field, '夹具无效：未分配封装应渲染 p-state 字段')
+  assert(field, '夹具无效：未分配封装应渲染 fp-state 字段')
+  field.focus()
   click(field)
-  await waitUntil(() => $('.search-popover'), 4000, '点封装字段打开搜索浮层')
-  assert(document.activeElement?.classList.contains('search-popover-input'),
-    `搜索浮层打开后焦点在输入框（实际：${document.activeElement?.tagName}.${document.activeElement?.className}）`)
+  await waitUntil(() => $('.symbol-settings-modal'), 4000, '点封装字段打开器件设置弹窗')
+  await waitUntil(() => document.activeElement?.classList.contains('modal-search'),
+    4000, `器件设置打开后焦点在搜索框（实际：${document.activeElement?.tagName}.${document.activeElement?.className}）`)
   pressEscape()
-  await waitUntil(() => !$('.search-popover'), 4000, 'Escape 关闭搜索浮层')
-  assertEq(document.activeElement, field, '关闭后焦点回到打开浮层的字段')
+  await waitUntil(() => !$('.symbol-settings-modal'), 4000, 'Escape 关闭器件设置弹窗')
+  assertEq(document.activeElement, field, '关闭后焦点回到打开弹窗的字段')
 }
 
 // 红：Sidebar 类型行应显示类型配置里的 icon（当前走内置 TYPE_ICONS[id] || '○'）
@@ -1469,7 +1486,8 @@ function makeRecorder() {
 const wsGroup = (o = {}) => ({ items: [], selectedId: '', onSelect: () => {}, ...o })
 const navGroup = (o = {}) => ({ activeAll: false, activeIssues: false, allCount: 0, issuesCount: 0,
   matchesCount: 0, onSelectAll: null, onSelectIssues: () => {}, onAutoMatch: () => {}, ...o })
-const typesGroup = (o = {}) => ({ items: [], metadata: buildTypeMap([]), selectedId: '', onSelect: () => {}, ...o })
+const typesGroup = (o = {}) => ({ items: [], scopeKey: '', metadata: buildTypeMap([]), selectedId: '',
+  unclassifiedCount: 0, onSelect: () => {}, onClassify: () => {}, onOpenTypes: () => {}, ...o })
 const libsGroup = (o = {}) => ({ items: [], workspaceId: '', selectedId: '',
   onSelect: () => {}, onDeleteRequest: () => {}, ...o })
 function sidebarProps(overrides = {}) {
@@ -1746,7 +1764,7 @@ async function sidebarNavigationIntents() {
   await settle(1)
   assertEq(sidebarNavItem('全部元件').querySelector('.badge').textContent, '7', '全部徽标显示元件总数')
   assertEq(sidebarNavItem('问题').querySelector('.badge').textContent, '3', '问题徽标显示问题数')
-  assertEq(sidebarNavItem('匹配').querySelector('.badge').textContent, '2', '匹配徽标显示匹配数')
+  assertEq(sidebarNavItem('匹配'), undefined, '匹配导航入口已移除')
   assert(sidebarNavItem('全部元件').classList.contains('active'),
     '没有筛选也没有问题筛选时「全部」高亮')
   assert(!sidebarNavItem('问题').classList.contains('active'), '未开问题筛选时问题行不高亮')
@@ -1759,9 +1777,6 @@ async function sidebarNavigationIntents() {
   await settle(1)
   assertEq(c.names().slice(1).join('|'), 'onSelectIssues', '「问题」只发一个意图')
 
-  click(sidebarNavItem('匹配'))
-  await settle(1)
-  assertEq(c.names().slice(2).join('|'), 'onAutoMatch', '「匹配」只发一个意图')
 
   // onSelectAll 可缺省：没有它时其余两个意图照发，不能崩
   rerenderSidebar({
@@ -1770,7 +1785,7 @@ async function sidebarNavigationIntents() {
   await settle(1)
   click(sidebarNavItem('全部元件'))
   await settle(1)
-  assertEq(c.names().slice(3).join('|'), '', '没有 onSelectAll 时点击仍不报错，也不发别的意图')
+  assertEq(c.names().slice(2).join('|'), '', '没有 onSelectAll 时点击仍不报错，也不发别的意图')
 
   // 问题筛选打开时问题行高亮（沿用原有 active 条件，本轮只做结构拆分）
   rerenderSidebar({ navigation: navGroup({ activeIssues: true, issuesCount: 1 }) })
@@ -1930,17 +1945,17 @@ async function appIssuesAndAutoMatchClearSelection() {
   click(symbolCard('K_TEST'))
   await waitUntil(() => $('.inspector h4')?.textContent === 'K_TEST', 4000, '重新选中 K_TEST')
   const matchesBefore = countCalls('/api/automatch')
-  click(sidebarNavItem('匹配'))
-  await waitUntil(() => countCalls('/api/automatch') > matchesBefore, 4000, '「匹配」真的发起了自动匹配')
-  assertEq($('.inspector h4'), null, '「匹配」清掉选中')
+  click(byTestId('status-automatch'))
+  await waitUntil(() => countCalls('/api/automatch') > matchesBefore, 4000, '状态栏图标真的发起了自动匹配')
+  assert(!$('.inspector h4'), '「自动匹配」清掉选中')
 }
 
 /// 自动匹配是全量启发式计算：首屏不能无条件发起，只有用户点「匹配」才发
 async function appAutoMatchIsLazyOnMount() {
   await mountApp()
   assertEq(countCalls('/api/automatch'), 0, '首屏不自动发起自动匹配')
-  click(sidebarNavItem('匹配'))
-  await waitUntil(() => countCalls('/api/automatch') === 1, 4000, '点击「匹配」才发起一次自动匹配')
+  click(byTestId('status-automatch'))
+  await waitUntil(() => countCalls('/api/automatch') === 1, 4000, '点击状态栏图标才发起一次自动匹配')
 }
 
 /// 设置入口：先读配置，再开弹窗（顺序与语义都在 App 的 handler 里）
@@ -1954,6 +1969,72 @@ async function appSettingsEntryLoadsConfigThenOpens() {
   assert(close, '设置页签要有可关闭入口')
   click(close)
   await waitUntil(() => !$('.settings-page'), 4000, '关闭设置页签')
+}
+
+async function sidebarUnclassifiedClassification() {
+  const c = makeRecorder()
+  mountSidebar({ types: typesGroup({ unclassifiedCount: 3,
+    onClassify: c.rec('onClassify'), onOpenTypes: c.rec('onOpenTypes') }) })
+  await settle(1)
+  assertEq(byTestId('unclassified-count')?.textContent, '3', '标题显示未分类数量')
+  click(sidebarTypeTitle())
+  await settle(1)
+  assert(byTestId('unclassified-hint'), '展开显示未分类引导')
+  assertEq(c.names().join('|'), '', '展开绝不触发分类或写库')
+  click(byTestId('classify-now'))
+  assertEq(c.names().join('|'), 'onClassify', '立即分类只调用范围确认回调')
+  click(byTestId('dismiss-unclassified-hint'))
+  assert(!byTestId('unclassified-hint'), '当前会话可关闭引导')
+  click(byTestId('sidebar-open-types'))
+  assertEq(c.names().join('|'), 'onClassify|onOpenTypes', '齿轮打开类型管理')
+  rerenderSidebar({ types: typesGroup({ unclassifiedCount: 0 }) })
+  await settle(1)
+  assert(!byTestId('unclassified-hint'), '零未分类不显示引导')
+  assert(!byTestId('unclassified-count'), '零未分类不显示角标')
+}
+
+async function appUnclassifiedCountMergesEmptyAndUnknown() {
+  stubPath('/api/symbols', () => ({ payload: [
+    { ...clone(SYMBOL), id: 'empty-type', type_id: '', type: '' },
+    { ...clone(SYMBOL), id: 'unknown-type', type_id: 'Unknown', type: 'Unknown' },
+    clone(SYMBOL),
+  ] }))
+  await mountApp()
+  assertEq(byTestId('unclassified-count')?.textContent, '2', '未分类计数合并空 type_id 与 Unknown')
+}
+
+async function pluginSettingsAndSwitch() {
+  backend.plugins = [{ id: 'fixture.config', name: 'Fixture Config', version: '1.0.0', enabled: true, revision: 0,
+    engines: { sdk: '^1.0.0' },
+    config: { type: 'object', properties: { enabled: { type: 'boolean', title: 'Enabled option', default: false },
+      mode: { type: 'string', enum: ['safe', 'fast'], default: 'safe' } } },
+    frontend: { entry_url: '/tests/fixtures/plugin-settings.js', version: '1.0.0' } }]
+  const host = createSlotHost({ additionalSlots: [{ name: 'settings.section', kind: 'list' }] })
+  host.registerShell()
+  const loader = createPluginLoader({ host, fetchImpl: (...args) => window.fetch(...args) })
+  await loader.loadAll()
+  mount(<PluginsPanel plugins={backend.plugins} loader={loader} host={host} settings={{}}
+    onTogglePlugin={plugin => loader.setEnabled(plugin.id, plugin.enabled === false)} />)
+  await settle(2)
+  const toggle = byTestId('plugin-toggle-fixture.config')
+  assertEq(toggle.getAttribute('role'), 'switch', '开关有 switch 语义')
+  assertEq(toggle.getAttribute('aria-checked'), 'true', '启用状态可访问')
+  const openSettings = byTestId('plugin-open-settings-fixture.config')
+  assert(openSettings, `插件有设置入口；卡片=${byTestId('plugin-card-fixture.config')?.outerHTML}；快照=${JSON.stringify(appPluginRuntime.loader.getSnapshot())}；请求=${JSON.stringify(net.calls.filter(call => call.path.includes('plugin')).map(call => call.path))}`)
+  click(openSettings)
+  await waitUntil(() => byTestId('plugin-config-enabled'), 4000, 'schema 设置表单已展开')
+  await act(async () => { byTestId('plugin-config-enabled').click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  await settle(2)
+  assertEq(lastPost('/api/plugin-config/fixture.config').body.enabled, true, '设置通过配置 API 持久化')
+  assertEq(globalThis.__pluginConfigSeen.enabled, true, '运行中插件实时收到配置订阅')
+  assertEq(backend.pluginConfig.mode, 'safe', '保留未修改字段')
+  await act(async () => { byTestId('plugin-toggle-fixture.config').click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  await settle(2)
+  assertEq(byTestId('plugin-toggle-fixture.config').getAttribute('aria-checked'), 'false', '停用开关同步')
+  assertEq(loader.getSnapshot().find(item => item.id === 'fixture.config').status, 'disabled', '运行态已停用')
+  assert(loader.hasSettingsSection('fixture.config'), '停用后仍保留自定义设置归属')
+  assert(loader.getSettingsEntry('fixture.config'), '停用后仍可打开已发现的自定义设置')
+  await act(async () => { await loader.dispose() })
 }
 
 // ============================================================
@@ -2491,6 +2572,7 @@ async function finish() {
 
 function resetBackend() {
   backend.types = [clone(RELAY), clone(RESISTOR)]
+  backend.plugins = []; backend.pluginConfig = {}; backend.pluginRevision = 0
   backend.addSeq = 0
 }
 
@@ -2506,7 +2588,7 @@ async function scenario(name, fn) {
   try {
     await fn()
   } catch (cause) {
-    error = String(cause?.message || cause)   // 业务断言照实记为红，不吞
+    error = String(cause?.stack || cause)   // 业务断言照实记为红，不吞
   }
   for (const note of await finish()) {
     error = error ? `${error} ｜ 收尾：${note}` : `收尾失败：${note}`
@@ -2549,11 +2631,12 @@ const harness = {
     await scenario('导入进度：未知扫描总量不显示/0，只显示已处理文件数', importingUnknownTotalIsNotZeroTotal)
     await scenario('导入进度：SSE连接停用轮询、推送更新并支持断线回退轮询', importingUsesSseAndFallsBack)
     if (onlyImportProgress) return { mode: 'types', results }
+    await scenario('插件：schema 设置持久化、实时订阅与停用开关', pluginSettingsAndSwitch)
     await scenario('延迟插件启动保留已保存页签并在面板打开时恢复任务', delayedPluginStartup)
     await scenario('绿控制：真实 App 挂载并显示 K_TEST 卡片与 Inspector', controlAppMounts)
     await scenario('Inspector：单击元件就显示分页已检查的状态，并自动更新绑定结果', inspectorShowsCheckedPageStatus)
     await scenario('Inspector：显示符号与封装图，并隔离选中元件的预览', inspectorShowsComponentGraphics)
-    await scenario('Inspector：搜索浮层 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
+    await scenario('Inspector：器件设置弹窗 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
     await scenario('红：Sidebar 类型行应使用类型配置图标', sidebarUsesConfiguredIcon)
     await scenario('红：Inspector 图标应使用类型配置图标', inspectorUsesConfiguredIcon)
     await scenario('红：App 启动应加载元件类型表', appLoadsComponentTypesOnStart)
@@ -2595,14 +2678,16 @@ const harness = {
     await scenario('Sidebar：53 个类型在短窗内独立滚动和搜索', sidebarLargeTypeListScrolls)
     await scenario('Sidebar：真实 App 延迟类型筛选时保留侧栏位置及全部类型计数', sidebarKeepsScrollDuringTypeRefresh)
     await scenario('Sidebar：库行点击选中，删除只请求删除且不触发选中', sidebarLibraryRowSelectAndDelete)
-    await scenario('Sidebar：全部/问题/匹配各发一个意图，可选 onSelectAll 与徽标', sidebarNavigationIntents)
+    await scenario('Sidebar：全部/问题各发一个意图，匹配入口已移除', sidebarNavigationIntents)
+    await scenario('Sidebar：展开不写库，立即分类复用回调，零计数隐藏引导', sidebarUnclassifiedClassification)
+    await scenario('Sidebar：未分类计数合并空类型与 Unknown', appUnclassifiedCountMergesEmptyAndUnknown)
     await scenario('活动栏：设置入口只发打开意图', sidebarSettingsEntry)
     await scenario('Sidebar：没有工作库/插件/符号库/类型时正常渲染', sidebarEmptyDataRenders)
     await scenario('设置：语言走真实 i18n、深色模式按切换意图，收尾恢复 zh', settingsLanguageAndTheme)
     await scenario('真实 App：点类型行清掉详情并按稳定 ID 过滤', appTypeRowClearsInspectorAndFiltersById)
     await scenario('真实 App：全部保留关键词、清掉目标库/筛选/选中且只刷新一次', appAllKeepsKeywordAndClearsLibrary)
-    await scenario('真实 App：问题/匹配都清掉选中，匹配真的发起自动匹配', appIssuesAndAutoMatchClearSelection)
-    await scenario('真实 App：自动匹配不在首屏发起，点击「匹配」才请求', appAutoMatchIsLazyOnMount)
+    await scenario('真实 App：问题/自动匹配清掉选中，状态栏图标发起自动匹配', appIssuesAndAutoMatchClearSelection)
+    await scenario('真实 App：自动匹配不在首屏发起，点击状态栏图标才请求', appAutoMatchIsLazyOnMount)
     await scenario('真实 App：设置入口先读配置再开弹窗', appSettingsEntryLoadsConfigThenOpens)
     await scenario('U04 真实 App：同 UUID 实际类型刷新同步卡片、Sidebar 和 Inspector', selectedRefreshPublishesNewType)
     await scenario('U04 真实 App：等待期间选 B，刷新保留 B 并更新 B 的类型', selectedRefreshKeepsLatestSelection)

@@ -22,6 +22,7 @@ interface TypesProps {
   onRetryLoad?(): void
   canWrite?: boolean
   onOpenMatching?(): void
+  onClassify?(): void
   inline?: boolean
 }
 import { useState, useRef, useCallback } from 'react'
@@ -109,7 +110,7 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
       <div className="type-form">
         <label className="type-field">
           <span className="type-field-label">{t('types.name')}</span>
-          <input className="type-input" data-testid="type-name" value={name} disabled={saving}
+          <input className="kf-input type-input" data-testid="type-name" value={name} disabled={saving}
             onChange={e => { setName(e.target.value); setError('') }} />
         </label>
 
@@ -121,7 +122,7 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
               style={normalizeColor(color) ? { color: normalizeColor(color) ?? undefined } : undefined}>
               {icon || TYPE_ICON_PLACEHOLDER}
             </span>
-            <input id="type-editor-icon" className="type-input" value={icon} disabled={saving}
+            <input id="type-editor-icon" className="kf-input type-input" value={icon} disabled={saving}
               aria-describedby="type-editor-icon-hint" maxLength={TYPE_ICON_MAX_BYTES}
               onChange={e => { setIcon(e.target.value); setError('') }} />
           </div>
@@ -152,7 +153,7 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
         )}
         {error && <div className="type-error" role="alert" data-testid="type-editor-error">{error}</div>}
       </div>
-      <div className="btn-row" style={{ marginTop: 16, display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+      <div className="btn-row type-editor-actions">
         <button className="btn-ghost" data-testid="type-editor-cancel" disabled={saving} onClick={requestClose}>
           {t('types.cancel')}
         </button>
@@ -168,7 +169,7 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
 export function TypeModal({
   title, items, onClose, onRemove, onSave,
   loading, loadError, stale, onRetryLoad, canWrite = true,
-  onOpenMatching, inline = false,
+  onOpenMatching, onClassify, inline = false,
 }: TypesProps) {
   const [query, setQuery] = useState('')
   const [editor, setEditor] = useState<Pick<EditorProps, "mode" | "entry"> | null>(null)   // null | { mode, entry }
@@ -256,7 +257,18 @@ export function TypeModal({
             onClick={() => onRetryLoad?.()}>{t('types.retryLoad')}</button>
         </div>
       )}
-      <input className="types-search" type="search" value={query}
+      <div className="types-actions">
+        {onClassify && <button className="btn-ghost" data-testid="types-auto-classify"
+          disabled={!!pendingRemove || editorBusy} onClick={onClassify}>
+          <Icon name="sparkles" size={13} /> {t('toolbar.autoClassify')}
+        </button>}
+        {onOpenMatching && <button className="btn-ghost" disabled={!!pendingRemove || editorBusy}
+          onClick={onOpenMatching}>{t('classifying.matchingRules')}</button>}
+        <button className="btn-primary btn-sm" data-testid="type-add-open"
+          disabled={!!pendingRemove || writeBlocked || editorBusy}
+          onClick={() => setEditor({ mode: 'add' })}>{t('types.add')}</button>
+      </div>
+      <input className="kf-input types-search" type="search" value={query}
         aria-label={t('types.search')} placeholder={t('types.search')}
         onChange={event => setQuery(event.target.value)}
         onKeyDown={event => {
@@ -269,7 +281,7 @@ export function TypeModal({
         {filter && list.length === 0 && <p className="matching-hint">{t('types.noSearchResults')}</p>}
         {list.map((item,i)=>(<div key={item.id || i} className="rule-item" data-testid={item.id ? `type-row-${item.id}` : undefined}>
           <span className="type-icon" aria-hidden="true"
-            style={item.color?{color:item.color,fontSize:16,width:24}:{fontSize:16,width:24}}>{item.icon||'○'}</span>
+            style={item.color ? { color: item.color } : undefined}>{item.icon||'○'}</span>
           <span className="rule-name">{item.name}</span>
           <button type="button" className="icon-btn type-edit"
               aria-label={`${t('types.edit')} ${item.name||''}`} title={t('types.edit')}
@@ -286,14 +298,7 @@ export function TypeModal({
           </button>
         </div>))}
       </div>
-      <div style={{display:'flex',gap:8,marginTop:16}}>
-        {onOpenMatching && <button className="btn-ghost" disabled={!!pendingRemove || editorBusy}
-          onClick={onOpenMatching}>{t('classifying.matchingRules')}</button>}
-        <button className="btn-primary" data-testid="type-add-open"
-          style={{padding:'6px 14px',fontSize:12}} disabled={!!pendingRemove || writeBlocked || editorBusy}
-          onClick={()=>setEditor({ mode:'add' })}>{t('types.add')}</button>
-      </div>
-      <p style={{fontSize:11,color:'var(--text2)',marginTop:8}}>{t('types.saveHint')}</p>
+      <p className="type-save-hint">{t('types.saveHint')}</p>
       {editor && (
         <TypeEditorModal mode={editor.mode} entry={editor.entry}
           onClose={closeEditor} onSubmit={handleSubmit}

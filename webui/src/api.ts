@@ -1,7 +1,7 @@
 import type { ConfigPatch, LibraryMutation, TypeMutation, SaveMatchingRequest, PreviewMatchingRequest, ApplyMatchingRequest, LibraryScope } from './models/api-requests.ts'
 import type { PasteBody, MoveBody } from './editing/transfer.ts'
 import type { Envelope, CutReceipt, HistorySnapshot, HistoryReceipt } from './editing/transfer.ts'
-import type { ActionReceipt, AppInfo, DuplicateReport, DuplicateGroup, ComponentLibrary, InstalledPlugin, Issue, SuggestedMatch, SymbolLibrary, WorkspaceSettings } from './models/workspace.ts'
+import type { ActionReceipt, AppInfo, DuplicateReport, DuplicateGroup, ComponentLibrary, FootprintMatchingConfig, FootprintMatchingState, InstalledPlugin, Issue, SuggestedMatch, SymbolLibrary, WorkspaceSettings } from './models/workspace.ts'
 import { readEditReceipt } from './editing/transfer.ts'
 import { parsePage, parseRow, parseVerification } from './models/symbol-response.ts'
 import type { PageRequest, VerifyRequest } from './models/symbol-response.ts'
@@ -106,8 +106,32 @@ export const api = {
     method: 'POST', body: JSON.stringify(scope), signal, silent: true,
   }),
   duplicateScanPage,
-  check: () => request<Issue[]>('/check', { method: 'POST' }),
-  autoMatch: () => request<SuggestedMatch[]>('/automatch', { method: 'POST' }),
+  check: (scope: LibraryScope & { include_orphans?: boolean } = {}) => request<Issue[]>('/check', {
+    method: 'POST',
+    body: JSON.stringify(scope),
+  }),
+  autoMatch: (body: LibraryScope & { limit?: number; min_score?: number } = {}, signal?: AbortSignal) => request<SuggestedMatch[]>('/automatch', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+  }),
+  footprintMatching: (signal?: AbortSignal) => request<FootprintMatchingState>('/footprint-matching', { signal }),
+  saveFootprintMatching: (body: { config: FootprintMatchingConfig; expected_revision: number }) =>
+    request<{ ok: boolean; revision?: number; error?: string }>('/footprint-matching', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  reloadFootprintMatching: (signal?: AbortSignal) => request<FootprintMatchingState>('/footprint-matching/reload', {
+    method: 'POST',
+    body: '{}',
+    signal,
+  }),
+  previewFootprintMatching: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    request<{ ok: boolean; matches: SuggestedMatch[]; error?: string }>('/footprint-matching/preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal,
+    }),
   loadConfig: () => request<WorkspaceSettings>('/config'),
   saveConfig: (s: ConfigPatch, opts: Options = {}) => request<ActionReceipt>('/config', { ...opts, method: 'POST', body: JSON.stringify(s) }),
   compTypes: () => request('/component-types'),
@@ -132,6 +156,54 @@ export const api = {
   symbolMatches: (symbolId: string, options?: Options) => request(`/symbols/${encodeURIComponent(symbolId)}/matches`, { ...options, method: 'POST' }),
   bindFootprint: (symbolId: string, fpId: string) => request(`/symbols/${encodeURIComponent(symbolId)}/bind-footprint`, { method: 'POST', body: JSON.stringify({ footprint_id: fpId }) }),
   bindModel: (fpId: string, modelId: string) => request(`/footprints/${encodeURIComponent(fpId)}/bind-model`, { method: 'POST', body: JSON.stringify({ model_id: modelId }) }),
-  searchFootprints: (q: string, near?: string, options?: Options) => request(`/footprints/search?q=${encodeURIComponent(q)}${near ? '&near=' + encodeURIComponent(near) : ''}`, options),
-  searchModels: (q: string, near?: string, options?: Options) => request(`/models/search?q=${encodeURIComponent(q)}${near ? '&near=' + encodeURIComponent(near) : ''}`, options),
+  searchFootprints: (
+    q: string,
+    near?: string,
+    options?: Options & {
+      library?: string
+      component_library_id?: string
+      pad_count?: number
+      pad_tolerance?: number
+      available_only?: boolean
+      limit?: number
+    },
+  ) => {
+    const { library, component_library_id, pad_count, pad_tolerance, available_only, limit, ...fetchOpts } = options || {}
+    const params = new URLSearchParams()
+    params.set('q', q)
+    if (near) params.set('near', near)
+    if (library) params.set('library', library)
+    if (component_library_id) params.set('component_library_id', component_library_id)
+    if (pad_count != null && pad_count > 0) params.set('pad_count', String(pad_count))
+    if (pad_tolerance != null) params.set('pad_tolerance', String(pad_tolerance))
+    if (available_only) params.set('available_only', 'true')
+    if (limit != null) params.set('limit', String(limit))
+    return request(`/footprints/search?${params}`, fetchOpts)
+  },
+  listFootprintLibraries: (componentLibraryId?: string, options?: Options) => {
+    const params = new URLSearchParams()
+    if (componentLibraryId) params.set('component_library_id', componentLibraryId)
+    const qs = params.toString()
+    return request<string[]>(`/footprints/libraries${qs ? `?${qs}` : ''}`, { silent: true, ...options })
+  },
+  searchModels: (
+    q: string,
+    near?: string,
+    options?: Options & {
+      format?: string
+      component_library_id?: string
+      available_only?: boolean
+      limit?: number
+    },
+  ) => {
+    const { format, component_library_id, available_only, limit, ...fetchOpts } = options || {}
+    const params = new URLSearchParams()
+    params.set('q', q)
+    if (near) params.set('near', near)
+    if (format) params.set('format', format)
+    if (component_library_id) params.set('component_library_id', component_library_id)
+    if (available_only) params.set('available_only', 'true')
+    if (limit != null) params.set('limit', String(limit))
+    return request(`/models/search?${params}`, fetchOpts)
+  },
 }

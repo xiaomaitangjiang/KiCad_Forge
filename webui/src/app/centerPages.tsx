@@ -1,17 +1,17 @@
 import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import { CENTER_HOME, CENTER_SETTINGS, CENTER_TYPES, CENTER_MATCHING } from '../workbench/useCenterNavigation.ts'
+import { CENTER_HOME, CENTER_SETTINGS, CENTER_TYPES, CENTER_MATCHING, CENTER_FOOTPRINT_MATCHING } from '../workbench/useCenterNavigation.ts'
 import { appPluginRuntime } from '../plugin-host/app-host.ts'
 import { PluginEntry } from '../plugin-host/slot-host.ts'
 
 import { SettingsModal, TypeModal } from '../components/Modals.ts'
 import TypeMatchingModal from '../components/TypeMatchingModal.tsx'
+import FootprintMatchingRulesModal from '../components/FootprintMatchingRulesModal.tsx'
 import SymbolsPage from '../components/SymbolsPage.tsx'
 import type { useWorkspaceNavigation } from './useWorkspaceNavigation.ts'
 import type { useLibraryActions } from './useLibraryActions.ts'
 import type { useMatchingRefresh } from '../hooks/useMatchingRefresh.ts'
 import type { useObjectEditing } from '../hooks/useObjectEditing.ts'
-import type { useSymbolScope } from '../hooks/useSymbolScope.ts'
 import type { useClassification } from '../hooks/useClassification.ts'
 import type { AppData } from './useAppData.ts'
 
@@ -21,7 +21,6 @@ interface Options {
   actions: ReturnType<typeof useLibraryActions>
   matching: ReturnType<typeof useMatchingRefresh>
   pendingCut: ReturnType<typeof useObjectEditing>['pendingCut']
-  classifyScope: ReturnType<typeof useSymbolScope>
   openClassify: ReturnType<typeof useClassification>['openClassify']
   libraryStatsText: string
   libraryStatsNotice: string
@@ -30,7 +29,7 @@ interface Options {
   toastMsg(message: string): void
 }
 
-export function useCenterPages({ data, navigation, actions, matching, pendingCut, classifyScope, openClassify,
+export function useCenterPages({ data, navigation, actions, matching, pendingCut, openClassify,
   libraryStatsText, libraryStatsNotice, dark, toggleDark, toastMsg }: Options) {
   const { center, viewEntries, activeLib, workbench } = data
   const { settings, setSettings } = data.config
@@ -41,17 +40,20 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
   const { types: compTypes, typeMap, loading: compTypesLoading, error: compTypesError, stale: compTypesStale,
     reload: loadCompTypes, canWrite: compTypesWritable } = data.types
   const { refreshSymbols, browser, search, setSearch, loadSymbols, shown, symbols, selection, selectSymbol,
-    clearSymbolSelection, symbolPage, resultTotal, symbolPages, filter, issueFilter, targetLib, symbolsLoading,
+    clearSymbolSelection, symbolPage, resultTotal, symbolPages, filter, issueFilter, issueType,
+    sortBy, sortDir, setSortBy, setSortDir, toggleSort, targetLib, symbolsLoading,
     symbolsError, scrollRequest } = data.list
-  const { checkCorrespondence, autoMatch, setShowDuplicateScan, activeFilters, selectAllSymbols, libraryNames,
-    openSettings, clearSearch } = navigation
-  const { showConfirm, setPendingDeleteLib, setShowPlugins, saveComponentType, removeComponentType } = actions
+  const { activeFilters, selectAllSymbols, selectType, selectIssueType, typeList, libraryNames,
+    openSettings, clearSearch, runAutoMatch } = navigation
+  const { showConfirm, setPendingDeleteLib, saveComponentType, removeComponentType,
+    togglePluginEnabled } = actions
   const { refreshMatchingViews, beginMatchingWrite, endMatchingWrite } = matching
   const { t } = useTranslation()
   const centerPageLabels = useMemo<Record<string, string>>(() => ({
     [CENTER_SETTINGS]: t('settings.title'),
     [CENTER_TYPES]: t('types.componentTypes'),
     [CENTER_MATCHING]: t('matching.title'),
+    [CENTER_FOOTPRINT_MATCHING]: t('settings.footprintMatching'),
   }), [t])
   const tabFor = useCallback((key: string) => {
     if (key === CENTER_HOME) return { id: key, label: t('sidebar.allSymbols'), closable: true }
@@ -62,16 +64,18 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
     }
     return { id: key, label: centerPageLabels[key] || key, closable: true }
   }, [centerPageLabels, t, viewEntries])
-  // 内建页有固定父链：设置 → 元件类型 → 匹配规则。
+  // 内建页有固定父链：设置 → 元件类型 → 匹配规则；设置 → 封装匹配。
   const breadcrumbFor = useCallback((active: string | null) => {
     const workspace = { label: t('sidebar.workspaceTitle'), page: CENTER_HOME }
     const settings = { label: t('settings.title'), page: CENTER_SETTINGS }
     const types = { label: t('types.componentTypes'), page: CENTER_TYPES }
     const matching = { label: t('matching.title'), page: CENTER_MATCHING }
+    const footprintMatching = { label: t('settings.footprintMatching'), page: CENTER_FOOTPRINT_MATCHING }
     if (!active) return [workspace]
     if (active === CENTER_SETTINGS) return [workspace, settings]
     if (active === CENTER_TYPES) return [workspace, settings, types]
     if (active === CENTER_MATCHING) return [workspace, settings, types, matching]
+    if (active === CENTER_FOOTPRINT_MATCHING) return [workspace, settings, footprintMatching]
     const tab = tabFor(active)
     return tab?.label ? [workspace, { label: tab.label, page: active }] : [workspace]
   }, [t, tabFor])
@@ -103,9 +107,10 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
       <SettingsModal inline {...{settings, setSettings, compLibraries, loadCompLibraries,
         onClose: () => center.close(CENTER_SETTINGS), refreshSymbols, loadLibraries, loadStatus, toastMsg, showConfirm,
         onRequestDelete: setPendingDeleteLib, workspaceId: activeLib, dark, onToggleTheme: toggleDark,
+        plugins: data.extensions.plugins, loadPlugins, onTogglePlugin: togglePluginEnabled,
         onOpenTool: (tool) => { const tools: Record<string, () => void> = {
-          plugins:   () => { loadPlugins(); setShowPlugins(true) },
           compTypes: () => { loadCompTypes(); center.select(CENTER_TYPES) },
+          footprintMatching: () => { center.select(CENTER_FOOTPRINT_MATCHING) },
         }; tools[tool]?.() }}} />
     )
     if (key === CENTER_TYPES) return (
@@ -114,6 +119,7 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
         loading={compTypesLoading} loadError={compTypesError} stale={compTypesStale}
         onRetryLoad={loadCompTypes} canWrite={compTypesWritable}
         onOpenMatching={() => center.select(CENTER_MATCHING)}
+        onClassify={openClassify}
         onSave={saveComponentType} onRemove={removeComponentType} />
     )
     if (key === CENTER_MATCHING) return (
@@ -123,17 +129,33 @@ export function useCenterPages({ data, navigation, actions, matching, pendingCut
         beginWrite={beginMatchingWrite} endWrite={endMatchingWrite}
         packages={compLibraries} libraries={libraries} activePackageId={activeLib} />
     )
+    if (key === CENTER_FOOTPRINT_MATCHING) return (
+      <FootprintMatchingRulesModal inline
+        onClose={() => center.close(CENTER_FOOTPRINT_MATCHING)}
+        onOpenAutoMatch={runAutoMatch}
+        toastMsg={toastMsg} />
+    )
     return (
       <SymbolsPage toolbar={{
-        classify: openClassify, classifyScopeLabel: classifyScope.scope?.label ?? t('matching.scopeUnavailable'),
-        checkCorrespondence, autoMatch, showDuplicates: () => setShowDuplicateScan(true), workspaceId: activeLib, status, search, setSearch, loadSymbols,
+        workspaceId: activeLib, status, search, setSearch, loadSymbols,
         onSearch: (q) => loadSymbols(q, browser.getSnapshot().query.library),
+        typeId: filter,
+        typeList,
+        typeMap,
+        onSelectType: selectType,
+        issueType,
+        onSelectIssueType: selectIssueType,
+        sortBy,
+        sortDir,
+        onSortByChange: setSortBy,
+        onSortDirChange: setSortDir,
         activeFilters, onClearAllFilters: selectAllSymbols,
       }} table={{
         symbols: shown ? symbols : [], selection, onSelect: selectSymbol, onClearSelection: clearSymbolSelection,
         pagination: { ...symbolPage, total: shown ? resultTotal : 0,
           rowAt: symbolPages.rowAt, loadWindow: shown ? symbolPages.loadWindow : undefined },
-        filter, issueFilter, hasLibraryFilter: Boolean(targetLib), search,
+        filter, issueFilter: Boolean(issueFilter || issueType), hasLibraryFilter: Boolean(targetLib), search,
+        sortBy, sortDir, onToggleSort: toggleSort,
         compact: Boolean(workbench.layout.compactRows),
         typeMap, workspaceId: activeLib, libraryNames,
         pendingCutIds: pendingCut ? new Set(pendingCut.ids) : undefined,

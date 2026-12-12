@@ -1,9 +1,15 @@
+export type SymbolSortBy = 'name' | 'pins' | 'type' | 'footprint' | 'mpn' | 'status'
+export type SymbolSortDir = 'asc' | 'desc'
+
 export interface SymbolQuery {
   q: string
   library: string
   component_library_id: string
   type_id: string
   issue_only: boolean
+  issue_type: string
+  sort_by: SymbolSortBy
+  sort_dir: SymbolSortDir
 }
 
 export interface PageRequest extends Partial<SymbolQuery> {
@@ -19,7 +25,7 @@ const stringFields = [
   'footprint', 'footprint_status', 'footprint_reason', 'footprint_reference', 'footprint_id',
   'footprint_resolved_reference', 'footprint_name', 'model_status', 'model_reason', 'model_id', 'model_name',
 ] as const
-const booleanFields = ['locked', 'has_footprint', 'has_3d_model'] as const
+const booleanFields = ['locked', 'has_footprint', 'has_3d_model', 'is_power', 'footprint_exempt'] as const
 export type SymbolRow = { id: string; pins?: number }
   & Partial<Record<typeof stringFields[number], string>>
   & Partial<Record<typeof booleanFields[number], boolean>>
@@ -85,9 +91,10 @@ export function parsePage(value: unknown, request: PageRequest & { fields: 'ids'
 export function parsePage(value: unknown, request: PageRequest & { fields?: undefined }): RowPage
 export function parsePage(value: unknown, request: PageRequest): IdPage | RowPage
 export function parsePage(value: unknown, request: PageRequest): IdPage | RowPage {
+  const needsSignature = Boolean(request.issue_only || request.issue_type || request.sort_by === 'status')
   if (!record(value) || !versioned(value) || !count(value.total) || !count(value.offset)
       || value.limit !== request.limit || (value.located_index != null && !count(value.located_index))
-      || (request.issue_only && typeof value.result_signature !== 'string')
+      || (needsSignature && typeof value.result_signature !== 'string')
       || ((request.include_facets || value.facets !== undefined) && !facets(value.facets))) {
     throw new TypeError('Invalid symbol page')
   }

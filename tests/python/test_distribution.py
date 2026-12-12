@@ -29,6 +29,7 @@ class DistributionTests(unittest.TestCase):
                      "config/component_type_matching.json",
                      "plugins/git_version/manifest.json", "plugins/git_version/plugin.py",
                      "plugins/lcsc_import/manifest.json", "plugins/lcsc_import/plugin.py",
+                     "config/footprint_matching.json",
                      *(f"licenses/{name}" for name in REQUIRED_LICENSES)):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +150,12 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse((self.output / "plugins/lcsc_import/fetched").exists())
         self.assertFalse((self.output / "plugins/lcsc_import/__pycache__").exists())
         self.assertTrue((self.source / "data/meta.db").is_file())
+
+    def test_missing_footprint_rules_rejects_distribution(self):
+        (self.source / "config/footprint_matching.json").unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "footprint_matching[.]json"):
+            self.stage()
+        self.assertFalse(self.output.exists())
 
     def test_missing_asset_preserves_existing_output(self):
         self.output.mkdir()

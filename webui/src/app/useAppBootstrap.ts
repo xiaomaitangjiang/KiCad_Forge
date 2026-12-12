@@ -15,10 +15,11 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
   const { t, i18n } = useTranslation()
   const { status, loadStatusTracked, beginHeartbeatStatus, publishHeartbeatStatus } = data.counts
   const { loadLibraries, loadLibrariesTracked } = data.library
+  const { loadIssues } = data.problems
   const { loadSettings, configReady } = data.config
   const { compLibrariesReady, loadCompLibraries } = data.packages
   const { browser, editCoordinator, symbolPages, selected, search, targetLib, filter,
-    issueFilter, currentSymbolQuery, loadSymbolsTracked, refreshSymbols } = data.list
+    issueFilter, issueType, sortBy, sortDir, currentSymbolQuery, loadSymbolsTracked, refreshSymbols } = data.list
   const { center, workbench, activeLib, viewEntries } = data
   // 心跳回调放进 ref：即使 useStatus 因模型重建换了函数身份，也不重启心跳会话。
   const heartbeatCallbacksRef = useRef({beginHeartbeatStatus, publishHeartbeatStatus})
@@ -86,7 +87,7 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
 
   useEffect(() => {
     if (configReady && compLibrariesReady) void symbolPages.ensure(currentSymbolQuery())
-  }, [activeLib, configReady, compLibrariesReady, currentSymbolQuery, filter, issueFilter, search, symbolPages, targetLib])
+  }, [activeLib, configReady, compLibrariesReady, currentSymbolQuery, filter, issueFilter, issueType, sortBy, sortDir, search, symbolPages, targetLib])
 
   // Frontend plugins and the legacy manifest adapter share the same outlets.
   useEffect(() => {
@@ -155,13 +156,14 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
       const visible = current.version
       if (!visible || visible.instance_id !== version.instance_id || visible.data_revision < version.data_revision) {
         void refreshSymbols()
+        void loadIssues()
       }
       return true
     },
     })
     const detach = matching.attachWatch(watch)
     return () => { detach(); watch() }
-  }, [matching, editCoordinator, loadLibraries, loadStatusTracked, refreshSymbols, symbolPages])
+  }, [matching, editCoordinator, loadIssues, loadLibraries, loadStatusTracked, refreshSymbols, symbolPages])
 
   // Keep the 1s heartbeat until the Linux and macOS external-browser sessions
   // pass the same lifecycle acceptance as WebView2 and headless mode.
@@ -179,14 +181,9 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
   // 全库统计与当前筛选结果分开：只有完整合法计数才显示数字，未知用 …，过期保留旧数字并说明。
   const libraryStatsKnown = status.known === true
   const formattedSymbolTotal = formatStatusCount(status, 'symbols', i18n.language)
-  const formattedFootprintTotal = formatStatusCount(status, 'footprints', i18n.language)
   const libraryStatsText = t('toolbar.symbolsFootprints', {
     symbols: formattedSymbolTotal,
-    footprints: formattedFootprintTotal,
-  })
-  const libraryTotalsText = t('status.libraryTotals', {
-    symbols: formattedSymbolTotal,
-    footprints: formattedFootprintTotal,
+    footprints: formatStatusCount(status, 'footprints', i18n.language),
   })
   const libraryStatsNotice = !libraryStatsKnown
     ? t('app.loadingSymbols')
@@ -195,5 +192,5 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
         ? t('status.loadFailed', { error: status.error })
         : t('lcsc.refreshReason.status'))
       : '')
-  return { loading, formattedSymbolTotal, libraryStatsText, libraryStatsNotice, libraryTotalsText }
+  return { loading, formattedSymbolTotal, libraryStatsText, libraryStatsNotice }
 }

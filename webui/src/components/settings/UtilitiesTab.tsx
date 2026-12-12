@@ -1,11 +1,18 @@
 import { useTranslation } from 'react-i18next'
-import { PluginSlot } from '../PluginSlot.tsx'
+import { usePluginEntries } from '../../hooks/usePluginEntries.ts'
+import { PluginEntry } from '../../plugin-host/slot-host.ts'
+import { appPluginRuntime } from '../../plugin-host/app-host.ts'
 import Icon from '../../ui/Icon.tsx'
 import type { SettingsProps, SettingsActions } from './useSettingsActions.ts'
 
 export function UtilitiesTab({ actions, settings, onOpenTool, workspaceId, dark, onToggleTheme, inline, onClose }: SettingsProps & { actions: SettingsActions }) {
   const { t, i18n } = useTranslation()
   const { busy, resetDatabase, importAll, saveWriteId } = actions
+  const settingsEntries = usePluginEntries('settings.section')
+  const unownedSettings = settingsEntries.filter(entry => {
+    const owner = appPluginRuntime.host.contributionFor(entry)?.pluginId
+    return !owner || !appPluginRuntime.loader.hasSettingsSection(owner)
+  })
   return (
     <div className="settings-utils-pane">
       {/* Tool entries — moved here from the sidebar */}
@@ -13,16 +20,17 @@ export function UtilitiesTab({ actions, settings, onOpenTool, workspaceId, dark,
         <UtilBox title={t('settings.tools')} desc="">
           <div className="settings-util-tools">
             {[
-              ['plugins', t('sidebar.plugins')],
               ['compTypes', t('sidebar.componentTypesMenu')],
+              ['footprintMatching', t('settings.footprintMatching')],
             ].map(([key, label]) => (
-              <button key={key} type="button" className="btn btn-sm"
+              <button key={key} type="button" className="btn btn-sm" data-testid={`settings-tool-${key}`}
                 onClick={() => { if (!inline) onClose(); onOpenTool(key) }}>{label}</button>
             ))}
           </div>
         </UtilBox>
       )}
-      <PluginSlot slot="settings.section" ownerProps={{ settings, workspaceId: workspaceId || null }} />
+      {unownedSettings.map(entry => <PluginEntry key={entry.options.id} host={appPluginRuntime.host}
+        slot="settings.section" entry={entry} ownerProps={{ settings, workspaceId: workspaceId || null }} />)}
       <UtilBox title={t('settings.resetDb')} desc={t('settings.resetDbHint')}>
         <button type="button" className="btn-danger-outline btn-sm"
           onClick={resetDatabase}>

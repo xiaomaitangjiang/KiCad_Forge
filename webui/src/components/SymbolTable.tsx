@@ -14,7 +14,7 @@ import {
 ROW_HEIGHT_COMPACT,ROW_HEIGHT_DEFAULT,VIRTUAL_OVERSCAN,VIRTUAL_ROW_THRESHOLD,useVirtualRows,
 } from './useVirtualRows.ts'
 
-import type { SymbolRow } from '../models/symbol-response.ts'
+import type { SymbolRow, SymbolSortBy } from '../models/symbol-response.ts'
 
 function escapeAttrValue(value: string) {
   const str = String(value)
@@ -29,7 +29,8 @@ function escapeAttrValue(value: string) {
 // 当前排序连续选择；右键菜单与顶栏共用同一命令服务与可用状态。
 export default function SymbolTable({
   symbols = [], pagination, selection, onSelect, onClearSelection, filter, issueFilter,
-  hasLibraryFilter = false, search = '', compact = false,
+  hasLibraryFilter = false, search = '', sortBy = 'name', sortDir = 'asc', onToggleSort,
+  compact = false,
   typeMap, workspaceId, libraryNames, pendingCutIds, loading, error, onRetry, onCommandResult,
   onOpenSettings, onClearFilters, onClearSearch, scrollRequest = null,
 }: TableProps) {
@@ -220,6 +221,28 @@ export default function SymbolTable({
       openContextMenu={openContextMenu} handleRowKeyDown={handleRowKeyDown} />
   }
 
+  const renderSortHead = (col: SymbolSortBy, label: React.ReactNode, className?: string, title?: string) => {
+    const active = sortBy === col
+    const ariaSort = active ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'
+    const indicator = active ? (sortDir === 'desc' ? ' ↓' : ' ↑') : ''
+    if (!onToggleSort) {
+      return <span className={className} title={title}>{label}</span>
+    }
+    return (
+      <button
+        type="button"
+        className={`symbol-head-sort${className ? ` ${className}` : ''}${active ? ' is-sorted' : ''}`}
+        data-testid={`symbol-sort-col-${col}`}
+        aria-sort={ariaSort}
+        title={title}
+        onClick={() => onToggleSort(col)}
+      >
+        {label}
+        {indicator ? <span className="symbol-sort-arrow" aria-hidden="true">{indicator}</span> : null}
+      </button>
+    )
+  }
+
   return (
     <div className="symbol-table-shell" data-editing-domain="symbols" onContextMenu={openBlankContextMenu}>
       {error && onRetry && (
@@ -237,12 +260,10 @@ export default function SymbolTable({
         <div className={listClasses} role="group" aria-label={t('app.symbols')}
           data-virtualized={virtualized ? 'true' : 'false'}>
           <div className="symbol-list-head">
-            <span title={t('symbolStatus.legendTooltip')}>
-              <span className="symbol-status-head-dot" aria-hidden="true" />
-            </span>
-            <span>{t('app.columnName')}</span>
-            <span className="symbol-col-fp">{t('app.columnFootprint')}</span>
-            <span className="symbol-col-type">{t('app.columnType')}</span>
+            {renderSortHead('status', <span className="symbol-status-head-dot" aria-hidden="true" />, 'symbol-col-status', t('symbolStatus.legendTooltip'))}
+            {renderSortHead('name', t('app.columnName'), 'symbol-col-main')}
+            {renderSortHead('footprint', t('app.columnFootprint'), 'symbol-col-fp')}
+            {renderSortHead('type', t('app.columnType'), 'symbol-col-type')}
             {showAccessory ? <span>{t('app.columnRelation')}</span> : null}
           </div>
           {virtualized ? (

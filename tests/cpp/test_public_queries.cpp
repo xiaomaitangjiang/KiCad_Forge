@@ -9,10 +9,13 @@
 #include "core/db/database.h"
 #include "core/io/parser/footprint_parser.h"
 #include "core/repo/repositories.h"
+#include "correspondence/footprint_matching.h"
+#include "interface/api/footprint_matching.h"
 #include "interface/api/symbol_page.h"
 #include "interface/api/status_counts.h"
 #include "interface/service/correspondence/service.h"
 #include "interface/service/classification/duplicates.h"
+#include "interface/service/library/binding.h"
 #include "../support/test_environment.h"
 
 using namespace kforge;
@@ -694,4 +697,591 @@ TEST_CASE("Classification projection preserves property decoding without interpr
         CHECK(new_sample.keywords == old_sample.keywords);
         CHECK_FALSE(light->symbol.property("_pins_json"));
     }
+}
+
+TEST_CASE("Correspondence check and symbol page issues exempt power/non-PCB symbols and unify issue codes")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "check-exempt.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    const auto fp_dir = temp.path() / "Pkg.pretty";
+    std::filesystem::create_directories(fp_dir);
+    const auto fp_file = fp_dir / "R_0603.kicad_mod";
+    std::ofstream(fp_file) << "(footprint \"R_0603\")\n";
+    const auto orphan_fp_file = fp_dir / "Orphan_FP.kicad_mod";
+    std::ofstream(orphan_fp_file) << "(footprint \"Orphan_FP\")\n";
+
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository packages(session);
+        storage::ComponentLibraryRepository::ComponentLibrary pkg_a;
+        pkg_a.id = "pkg-a";
+        pkg_a.name = "Package A";
+        REQUIRE(packages.insert(pkg_a).has_value());
+
+        storage::ComponentLibraryRepository::ComponentLibrary pkg_b;
+        pkg_b.id = "pkg-b";
+        pkg_b.name = "Package B";
+        REQUIRE(packages.insert(pkg_b).has_value());
+
+        storage::LibraryRepository libs(session);
+        core::LibraryMeta lib_a;
+        lib_a.id = "lib-a";
+        lib_a.name = "PowerAndParts";
+        lib_a.component_library_id = "pkg-a";
+        REQUIRE(libs.insert(lib_a).has_value());
+
+        core::LibraryMeta lib_b;
+        lib_b.id = "lib-b";
+        lib_b.name = "OtherLib";
+        lib_b.component_library_id = "pkg-b";
+        REQUIRE(libs.insert(lib_b).has_value());
+
+        storage::FootprintRepository fps(session);
+        core::Footprint fp;
+        fp.set_id("fp-r0603");
+        fp.set_name("R_0603");
+        fp.set_footprint_lib_name("Pkg");
+        fp.set_library_path(fp_file.string());
+        REQUIRE(fps.insert(fp).has_value());
+
+        core::Footprint orphan_fp;
+        orphan_fp.set_id("fp-orphan");
+        orphan_fp.set_name("Orphan_FP");
+        orphan_fp.set_footprint_lib_name("Pkg");
+        orphan_fp.set_library_path(orphan_fp_file.string());
+        REQUIRE(fps.insert(orphan_fp).has_value());
+
+        storage::SymbolRepository symbols(session);
+        // 1. Legacy power symbol: is_power=false in DB, only reference_prefix=#PWR
+        core::Symbol legacy_pwr;
+        legacy_pwr.set_id("sym-pwr-ref");
+        legacy_pwr.set_library_id("lib-a");
+        legacy_pwr.set_name("GND");
+        legacy_pwr.set_power(false);
+        legacy_pwr.set_reference_prefix("#PWR");
+        REQUIRE(symbols.insert(legacy_pwr).has_value());
+
+        // 2. PowerSymbol component_type
+        core::Symbol pwr_type;
+        pwr_type.set_id("sym-pwr-type");
+        pwr_type.set_library_id("lib-a");
+        pwr_type.set_name("+3V3");
+        pwr_type.set_power(false);
+        pwr_type.component_type_id = "PowerSymbol";
+        REQUIRE(symbols.insert(pwr_type).has_value());
+
+        // 3. Non-PCB symbol with _on_board=no and empty footprint
+        core::Symbol non_pcb;
+        non_pcb.set_id("sym-non-pcb");
+        non_pcb.set_library_id("lib-a");
+        non_pcb.set_name("LogoGraphic");
+        non_pcb.set_property("_on_board", "no");
+        REQUIRE(symbols.insert(non_pcb).has_value());
+
+        // 4. Normal symbol with no footprint assigned -> footprint_unassigned
+        core::Symbol missing_fp;
+        missing_fp.set_id("sym-no-fp");
+        missing_fp.set_library_id("lib-a");
+        missing_fp.set_name("R_NoFP");
+        missing_fp.set_reference_prefix("R");
+        REQUIRE(symbols.insert(missing_fp).has_value());
+
+        // 5. Normal symbol with available footprint but no 3D model -> model_unassigned
+        core::Symbol missing_model;
+        missing_model.set_id("sym-no-model");
+        missing_model.set_library_id("lib-a");
+        missing_model.set_name("R_NoModel");
+        missing_model.set_reference_prefix("R");
+        missing_model.set_footprint("Pkg:R_0603");
+        REQUIRE(symbols.insert(missing_model).has_value());
+
+        // 6. Normal symbol in pkg-b with broken footprint ref -> footprint_not_found
+        core::Symbol bad_fp;
+        bad_fp.set_id("sym-bad-fp");
+        bad_fp.set_library_id("lib-b");
+        bad_fp.set_name("U_BadFP");
+        bad_fp.set_footprint("Pkg:Missing_SOIC");
+        REQUIRE(symbols.insert(bad_fp).has_value());
+    }
+
+    // Default check_all: excludes all 3 exempt symbols and excludes orphan footprints.
+    services::CorrespondenceService svc(&db);
+    auto all_issues = svc.check_all();
+    REQUIRE(all_issues.has_value());
+    REQUIRE(all_issues->size() == 3);
+    for (const auto& issue : *all_issues)
+    {
+        CHECK(issue.entity_kind == "symbol");
+        CHECK(issue.entity_id != "sym-pwr-ref");
+        CHECK(issue.entity_id != "sym-pwr-type");
+        CHECK(issue.entity_id != "sym-non-pcb");
+        CHECK_FALSE(issue.library_id.empty());
+        CHECK_FALSE(issue.library_name.empty());
+        CHECK_FALSE(issue.component_library_id.empty());
+    }
+
+    // Scoped check_all for pkg-a returns only the 2 issues in pkg-a.
+    auto scoped_issues = svc.check_all({.component_library_id = "pkg-a"});
+    REQUIRE(scoped_issues.has_value());
+    REQUIRE(scoped_issues->size() == 2);
+    CHECK((*scoped_issues)[0].component_library_id == "pkg-a");
+    CHECK((*scoped_issues)[1].component_library_id == "pkg-a");
+    std::vector<std::string> codes;
+    for (const auto& issue : *scoped_issues) codes.push_back(issue.issue_code);
+    std::sort(codes.begin(), codes.end());
+    CHECK(codes == std::vector<std::string>{"footprint_unassigned", "model_unassigned"});
+
+    // Opt-in include_orphans appends Orphan_FP.
+    auto with_orphans = svc.check_all({.component_library_id = "pkg-a", .include_orphans = true});
+    REQUIRE(with_orphans.has_value());
+    CHECK(with_orphans->size() == 3);
+    CHECK(std::any_of(with_orphans->begin(), with_orphans->end(), [](const auto& item) {
+        return item.entity_kind == "footprint" && item.issue_code == "orphan_footprint" &&
+               item.entity_id == "fp-orphan";
+    }));
+
+    // SymbolPageReader issue_only matches the exact same non-exempt symbols and exposes footprint_exempt.
+    api::SymbolPageReader reader(db);
+    api::SymbolPageRequest issue_req;
+    issue_req.filter.component_library_id = "pkg-a";
+    issue_req.issue_only = true;
+    auto issue_page = reader.read(issue_req);
+    REQUIRE(issue_page.has_value());
+    CHECK(issue_page->at("total") == 2);
+
+    api::SymbolPageRequest all_req;
+    all_req.filter.component_library_id = "pkg-a";
+    auto all_page = reader.read(all_req);
+    REQUIRE(all_page.has_value());
+    REQUIRE(all_page->at("items").size() == 5);
+    int exempt_count = 0;
+    for (const auto& item : all_page->at("items"))
+        if (item.at("footprint_exempt").get<bool>()) ++exempt_count;
+    CHECK(exempt_count == 3);
+}
+
+TEST_CASE("SymbolPageReader supports multi-dimensional issue_type filtering, sorting, locate, and verify")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "filter-sort.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    const auto fp_dir = temp.path() / "Pkg.pretty";
+    std::filesystem::create_directories(fp_dir);
+    const auto fp_file = fp_dir / "FP_OK.kicad_mod";
+    std::ofstream(fp_file) << "(footprint \"FP_OK\")\n";
+    const auto model_file = temp.path() / "FP_OK.step";
+    std::ofstream(model_file) << "ISO-10303-21;\n";
+
+    {
+        auto session = db.session();
+        storage::LibraryRepository libs(session);
+        core::LibraryMeta lib;
+        lib.id = "lib-1";
+        lib.name = "Main";
+        REQUIRE(libs.insert(lib).has_value());
+
+        storage::FootprintRepository fps(session);
+        core::Footprint fp_ok;
+        fp_ok.set_id("fp-ok");
+        fp_ok.set_name("FP_OK");
+        fp_ok.set_footprint_lib_name("Pkg");
+        fp_ok.set_library_path(fp_file.string());
+        REQUIRE(fps.insert(fp_ok).has_value());
+
+        core::Footprint fp_nomodel;
+        fp_nomodel.set_id("fp-nomodel");
+        fp_nomodel.set_name("FP_NoModel");
+        fp_nomodel.set_footprint_lib_name("Pkg");
+        fp_nomodel.set_library_path(fp_file.string());
+        REQUIRE(fps.insert(fp_nomodel).has_value());
+
+        storage::Model3DRepository models(session);
+        core::Model3D model;
+        model.set_id("m-1");
+        model.set_file_path(model_file);
+        REQUIRE(models.insert(model).has_value());
+
+        storage::RelationshipRepository rels(session);
+        REQUIRE(rels.link_footprint_to_model("fp-ok", "m-1").has_value());
+
+        storage::SymbolRepository symbols(session);
+        auto add_sym = [&](std::string id, std::string name, int pins, std::string type_id,
+                           std::string fp, std::string mpn) {
+            core::Symbol s;
+            s.set_id(std::move(id));
+            s.set_library_id("lib-1");
+            s.set_name(std::move(name));
+            s.set_property("_pin_count", std::to_string(pins));
+            s.component_type_id = std::move(type_id);
+            s.set_footprint(std::move(fp));
+            s.set_mpn(std::move(mpn));
+            REQUIRE(symbols.insert(s).has_value());
+        };
+        add_sym("s-ok", "Alpha_OK", 2, "Resistor", "Pkg:FP_OK", "MPN-100");
+        add_sym("s-nomodel", "Beta_NoModel", 8, "IC", "Pkg:FP_NoModel", "MPN-300");
+        add_sym("s-nofp", "Gamma_NoFP", 4, "Capacitor", "", "MPN-200");
+        add_sym("s-badfp", "Delta_BadFP", 16, "IC", "Pkg:Missing", "MPN-050");
+    }
+
+    api::SymbolPageReader reader(db);
+
+    // 1. Sort by pins DESC + locate_summary accuracy
+    api::SymbolPageRequest pins_desc;
+    pins_desc.filter.sort_by = "pins";
+    pins_desc.filter.sort_desc = true;
+    pins_desc.limit = 2;
+    pins_desc.locate_id = "s-nofp";
+    auto p1 = reader.read(pins_desc);
+    REQUIRE(p1.has_value());
+    CHECK(p1->at("located_index") == 2);
+    CHECK(p1->at("offset") == 2);
+    REQUIRE(p1->at("items").size() == 2);
+    CHECK(p1->at("items")[0]["id"] == "s-nofp");
+    CHECK(p1->at("items")[1]["id"] == "s-ok");
+
+    // 2. Sort by status ASC: error (s-badfp) < warning (s-nomodel, s-nofp) < ok (s-ok)
+    api::SymbolPageRequest status_asc;
+    status_asc.filter.sort_by = "status";
+    status_asc.filter.sort_desc = false;
+    auto p_status = reader.read(status_asc);
+    REQUIRE(p_status.has_value());
+    REQUIRE(p_status->at("items").size() == 4);
+    CHECK(p_status->at("items")[0]["id"] == "s-badfp");
+    CHECK(p_status->at("items")[3]["id"] == "s-ok");
+    CHECK(p_status->contains("result_signature"));
+
+    // 3. Specific issue_type filters
+    auto read_ids = [&](const std::string& issue_type) {
+        api::SymbolPageRequest req;
+        req.issue_type = issue_type;
+        req.ids_only = true;
+        auto res = reader.read(req);
+        REQUIRE(res.has_value());
+        return res->at("ids").get<std::vector<std::string>>();
+    };
+    CHECK(read_ids("ok") == std::vector<std::string>{"s-ok"});
+    CHECK(read_ids("footprint_not_found") == std::vector<std::string>{"s-badfp"});
+    CHECK(read_ids("footprint_unassigned") == std::vector<std::string>{"s-nofp"});
+    CHECK(read_ids("model_unassigned") == std::vector<std::string>{"s-nomodel"});
+    CHECK(read_ids("footprint_any").size() == 2);
+    CHECK(read_ids("any").size() == 3);
+
+    // 4. verify-selection respects issue_type and sort_by/sort_dir
+    auto parsed_verify = api::parse_verify_symbol_selection({
+        {"query", {{"q", ""}, {"library", ""}, {"component_library_id", ""}, {"type_id", ""},
+                   {"issue_only", false}, {"issue_type", "any"}, {"sort_by", "pins"}, {"sort_dir", "desc"}}},
+        {"ids", {"s-ok", "s-badfp", "s-nofp"}},
+        {"anchor_id", "s-nofp"},
+    });
+    REQUIRE(parsed_verify.has_value());
+    auto verified = reader.verify(*parsed_verify);
+    REQUIRE(verified.has_value());
+    CHECK(verified->at("matched_ids") == nlohmann::json::array({"s-badfp", "s-nofp"}));
+    CHECK(verified->at("anchor_index") == 2);
+
+    // 5. Reject invalid parameters
+    CHECK_FALSE(api::parse_verify_symbol_selection({
+        {"query", {{"issue_type", "bogus"}}},
+        {"ids", {"s-ok"}},
+    }).has_value());
+    CHECK_FALSE(api::parse_verify_symbol_selection({
+        {"query", {{"sort_by", "drop_table"}}},
+        {"ids", {"s-ok"}},
+    }).has_value());
+    CHECK_FALSE(api::parse_verify_symbol_selection({
+        {"query", {{"sort_dir", "sideways"}}},
+        {"ids", {"s-ok"}},
+    }).has_value());
+}
+
+TEST_CASE("FootprintMatchingStore seeds, validates CAS revisions, degrades cleanly on bad JSON, and evaluates rule engine")
+{
+    test_support::TempDirectory temp;
+    const auto user_cfg = temp.path() / "config" / "footprint_matching.json";
+    const auto seed_cfg = std::filesystem::path(KFORGE_TEST_PROJECT_ROOT) / "config" / "footprint_matching.json";
+    REQUIRE(std::filesystem::exists(seed_cfg));
+
+    correspondence::FootprintMatchingStore store;
+    REQUIRE(store.load(user_cfg.string(), seed_cfg.string()).has_value());
+    CHECK(std::filesystem::exists(user_cfg));
+    CHECK(store.status().healthy);
+    CHECK(store.status().revision == 0);
+    auto snap0 = store.acquire_snapshot();
+    REQUIRE(snap0.has_value());
+    CHECK_FALSE((*snap0)->config().rules.empty());
+    CHECK_FALSE((*snap0)->config().package_aliases.empty());
+
+    // CAS save increments revision; stale expected_revision fails
+    auto modified = (*snap0)->config();
+    modified.exceptions.push_back({
+        .id = "exc-lm358",
+        .enabled = true,
+        .field = "name",
+        .key = "LM358_Custom",
+        .pin_count = 8,
+        .target_footprint = "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+    });
+    auto rev1 = store.save(user_cfg.string(), modified, 0);
+    REQUIRE(rev1.has_value());
+    CHECK(*rev1 == 1);
+    CHECK_FALSE(store.save(user_cfg.string(), modified, 0).has_value());
+
+    // Bad JSON reload preserves previous snapshot while marking unhealthy + load_error
+    {
+        std::ofstream bad(user_cfg);
+        bad << "{not valid json";
+    }
+    CHECK_FALSE(store.reload(user_cfg.string(), seed_cfg.string()).has_value());
+    CHECK_FALSE(store.status().healthy);
+    CHECK_FALSE(store.status().load_error.empty());
+    CHECK(store.current_snapshot() != nullptr);
+
+    // Restore valid JSON & reload
+    {
+        std::ofstream restored(user_cfg);
+        restored << correspondence::serialize_footprint_matching_json(modified).dump(2);
+    }
+    REQUIRE(store.reload(user_cfg.string(), seed_cfg.string()).has_value());
+    CHECK(store.status().healthy);
+
+    // Build test DB with footprints (valid + stale) and symbols (ki_fp_filters, rule, EP pad, power, already assigned)
+    auto opened = storage::Database::open(temp.path() / "fp-match.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    const auto res_dir = temp.path() / "Resistor_SMD.pretty";
+    const auto so_dir = temp.path() / "Package_SO.pretty";
+    const auto qfn_dir = temp.path() / "Package_DFN_QFN.pretty";
+    std::filesystem::create_directories(res_dir);
+    std::filesystem::create_directories(so_dir);
+    std::filesystem::create_directories(qfn_dir);
+    const auto r0603_file = res_dir / "R_0603_1608Metric.kicad_mod";
+    const auto soic8_file = so_dir / "SOIC-8_3.9x4.9mm_P1.27mm.kicad_mod";
+    const auto qfn16_ep_file = qfn_dir / "QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
+    std::ofstream(r0603_file) << "(footprint \"R_0603_1608Metric\")\n";
+    std::ofstream(soic8_file) << "(footprint \"SOIC-8_3.9x4.9mm_P1.27mm\")\n";
+    std::ofstream(qfn16_ep_file) << "(footprint \"QFN-16-1EP_3x3mm_P0.5mm\")\n";
+
+    {
+        auto session = db.session();
+        storage::LibraryRepository libs(session);
+        core::LibraryMeta lib;
+        lib.id = "lib-m";
+        lib.name = "MatchLib";
+        REQUIRE(libs.insert(lib).has_value());
+
+        storage::FootprintRepository fps(session);
+        auto add_fp = [&](std::string id, std::string name, std::string lib_name,
+                          const std::filesystem::path& path, int pads) {
+            core::Footprint fp;
+            fp.set_id(std::move(id));
+            fp.set_name(std::move(name));
+            fp.set_footprint_lib_name(std::move(lib_name));
+            fp.set_library_path(path.string());
+            fp.set_property("_pad_count", std::to_string(pads));
+            REQUIRE(fps.insert(fp).has_value());
+        };
+        add_fp("fp-r0603", "R_0603_1608Metric", "Resistor_SMD", r0603_file, 2);
+        add_fp("fp-soic8", "SOIC-8_3.9x4.9mm_P1.27mm", "Package_SO", soic8_file, 8);
+        add_fp("fp-qfn16-ep", "QFN-16-1EP_3x3mm_P0.5mm", "Package_DFN_QFN", qfn16_ep_file, 17);
+        add_fp("fp-stale", "SOIC-8_Stale", "Package_SO", so_dir / "Missing.kicad_mod", 8);
+
+        storage::SymbolRepository syms(session);
+        // 1. Resistor matched by rule + pin count
+        core::Symbol r_sym;
+        r_sym.set_id("sym-r0603");
+        r_sym.set_library_id("lib-m");
+        r_sym.set_name("R_0603");
+        r_sym.component_type_id = "Resistor";
+        r_sym.set_property("_pin_count", "2");
+        REQUIRE(syms.insert(r_sym).has_value());
+
+        // 2. QFN-16 matched via ki_fp_filters + EP pad delta (16 pins -> 17 pads)
+        core::Symbol qfn_sym;
+        qfn_sym.set_id("sym-qfn16");
+        qfn_sym.set_library_id("lib-m");
+        qfn_sym.set_name("Sensor_QFN16");
+        qfn_sym.component_type_id = "IC";
+        qfn_sym.set_property("_pin_count", "16");
+        qfn_sym.set_property("ki_fp_filters", "QFN*16*3x3*");
+        REQUIRE(syms.insert(qfn_sym).has_value());
+
+        // 3. Exception match
+        core::Symbol exc_sym;
+        exc_sym.set_id("sym-exc");
+        exc_sym.set_library_id("lib-m");
+        exc_sym.set_name("LM358_Custom");
+        exc_sym.set_property("_pin_count", "8");
+        REQUIRE(syms.insert(exc_sym).has_value());
+
+        // 4. Power symbol must be skipped
+        core::Symbol pwr_sym;
+        pwr_sym.set_id("sym-pwr");
+        pwr_sym.set_library_id("lib-m");
+        pwr_sym.set_name("GND");
+        pwr_sym.set_power(true);
+        REQUIRE(syms.insert(pwr_sym).has_value());
+
+        // 5. Already available footprint must be skipped in batch automatch
+        core::Symbol ok_sym;
+        ok_sym.set_id("sym-ok");
+        ok_sym.set_library_id("lib-m");
+        ok_sym.set_name("R_0603_Bound");
+        ok_sym.component_type_id = "Resistor";
+        ok_sym.set_property("_pin_count", "2");
+        ok_sym.set_footprint("Resistor_SMD:R_0603_1608Metric");
+        REQUIRE(syms.insert(ok_sym).has_value());
+    }
+
+    auto active_snap = store.acquire_snapshot();
+    REQUIRE(active_snap.has_value());
+    services::CorrespondenceService svc(&db);
+    auto suggestions = svc.suggest_matches({}, active_snap->get());
+    REQUIRE(suggestions.has_value());
+    REQUIRE(suggestions->size() == 3);
+
+    auto find_for = [&](std::string_view sym_id) -> const correspondence::MatchSuggestion* {
+        for (const auto& m : *suggestions)
+            if (m.symbol_id == sym_id) return &m;
+        return nullptr;
+    };
+
+    const auto* m_exc = find_for("sym-exc");
+    REQUIRE(m_exc != nullptr);
+    CHECK(m_exc->footprint_id == "fp-soic8");
+    CHECK(m_exc->matched_rule_id == "exc-lm358");
+    CHECK(m_exc->footprint_status == "available");
+
+    const auto* m_r = find_for("sym-r0603");
+    REQUIRE(m_r != nullptr);
+    CHECK(m_r->footprint_id == "fp-r0603");
+    CHECK(m_r->footprint_ref == "Resistor_SMD:R_0603_1608Metric");
+
+    const auto* m_qfn = find_for("sym-qfn16");
+    REQUIRE(m_qfn != nullptr);
+    CHECK(m_qfn->footprint_id == "fp-qfn16-ep");
+    CHECK(std::find(m_qfn->reasons.begin(), m_qfn->reasons.end(), "ki_fp_filter") != m_qfn->reasons.end());
+    CHECK(std::find(m_qfn->reasons.begin(), m_qfn->reasons.end(), "pin_count_ep") != m_qfn->reasons.end());
+
+    // API preview helper for an ad-hoc sample
+    api::FootprintMatchingContext ctx{db, store, user_cfg.string(), seed_cfg.string()};
+    auto [preview_status, preview_body] = api::footprint_matching_preview(ctx, {
+        {"sample", {{"name", "R_0603"}, {"component_type", "Resistor"}, {"pin_count", 2}}},
+        {"limit", 5},
+    });
+    CHECK(preview_status == 200);
+    CHECK(preview_body.at("ok") == true);
+    REQUIRE_FALSE(preview_body.at("matches").empty());
+    CHECK(preview_body.at("matches")[0].at("footprint_id") == "fp-r0603");
+}
+
+TEST_CASE("SymbolBindingManager filters footprints by library, pad count, workspace and models by format")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "binding-search.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    const auto pkg_a_fp = temp.path() / "pkg_a" / "footprints";
+    const auto pkg_b_fp = temp.path() / "pkg_b" / "footprints";
+    const auto pkg_a_3d = temp.path() / "pkg_a" / "models";
+    std::filesystem::create_directories(pkg_a_fp / "Resistor_SMD.pretty");
+    std::filesystem::create_directories(pkg_a_fp / "Package_SO.pretty");
+    std::filesystem::create_directories(pkg_b_fp / "Package_QFN.pretty");
+    std::filesystem::create_directories(pkg_a_3d);
+
+    const auto r_file = pkg_a_fp / "Resistor_SMD.pretty" / "R_0603.kicad_mod";
+    const auto so_file = pkg_a_fp / "Package_SO.pretty" / "SOIC-8.kicad_mod";
+    const auto qfn_file = pkg_b_fp / "Package_QFN.pretty" / "QFN-16.kicad_mod";
+    const auto step_file = pkg_a_3d / "R_0603.step";
+    const auto wrl_file = pkg_a_3d / "R_0603.wrl";
+    std::ofstream(r_file) << "(footprint \"R_0603\")\n";
+    std::ofstream(so_file) << "(footprint \"SOIC-8\")\n";
+    std::ofstream(qfn_file) << "(footprint \"QFN-16\")\n";
+    std::ofstream(step_file) << "STEP\n";
+    std::ofstream(wrl_file) << "#VRML\n";
+
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository pkgs(session);
+        storage::ComponentLibraryRepository::ComponentLibrary a;
+        a.id = "pkg-a";
+        a.name = "PkgA";
+        a.footprint_path = pkg_a_fp.string();
+        a.model_3d_path = pkg_a_3d.string();
+        REQUIRE(pkgs.insert(a).has_value());
+
+        storage::ComponentLibraryRepository::ComponentLibrary b;
+        b.id = "pkg-b";
+        b.name = "PkgB";
+        b.footprint_path = pkg_b_fp.string();
+        REQUIRE(pkgs.insert(b).has_value());
+
+        storage::FootprintRepository fps(session);
+        auto add_fp = [&](std::string id, std::string name, std::string lib_name,
+                          const std::filesystem::path& file, int pads) {
+            core::Footprint fp;
+            fp.set_id(std::move(id));
+            fp.set_name(std::move(name));
+            fp.set_footprint_lib_name(std::move(lib_name));
+            fp.set_library_path(file.string());
+            fp.set_property("_pad_count", std::to_string(pads));
+            REQUIRE(fps.insert(fp).has_value());
+        };
+        add_fp("fp-r", "R_0603", "Resistor_SMD", r_file, 2);
+        add_fp("fp-so", "SOIC-8", "Package_SO", so_file, 8);
+        add_fp("fp-qfn", "QFN-16", "Package_QFN", qfn_file, 17);
+
+        storage::Model3DRepository models(session);
+        core::Model3D m_step;
+        m_step.set_id("m-step");
+        m_step.set_file_path(step_file);
+        m_step.set_format("step");
+        REQUIRE(models.insert(m_step).has_value());
+
+        core::Model3D m_wrl;
+        m_wrl.set_id("m-wrl");
+        m_wrl.set_file_path(wrl_file);
+        m_wrl.set_format("wrl");
+        REQUIRE(models.insert(m_wrl).has_value());
+    }
+
+    services::SymbolBindingManager mgr(db);
+
+    auto all_libs = mgr.list_footprint_libraries();
+    REQUIRE(all_libs.has_value());
+    CHECK(*all_libs == std::vector<std::string>{"Package_QFN", "Package_SO", "Resistor_SMD"});
+
+    auto pkg_a_libs = mgr.list_footprint_libraries("pkg-a");
+    REQUIRE(pkg_a_libs.has_value());
+    CHECK(*pkg_a_libs == std::vector<std::string>{"Package_SO", "Resistor_SMD"});
+
+    auto by_lib = mgr.search_footprints({.limit = 10, .library = "Package_SO"});
+    REQUIRE(by_lib.has_value());
+    REQUIRE(by_lib->size() == 1);
+    CHECK((*by_lib)[0].id == "fp-so");
+
+    auto by_pads = mgr.search_footprints({.limit = 10, .pad_count = 16, .pad_tolerance = 1});
+    REQUIRE(by_pads.has_value());
+    REQUIRE(by_pads->size() == 1);
+    CHECK((*by_pads)[0].id == "fp-qfn");
+
+    auto by_pkg = mgr.search_footprints({.limit = 10, .component_library_id = "pkg-a"});
+    REQUIRE(by_pkg.has_value());
+    CHECK(by_pkg->size() == 2);
+
+    auto step_only = mgr.search_models({.limit = 10, .format = "step", .component_library_id = "pkg-a"});
+    REQUIRE(step_only.has_value());
+    REQUIRE(step_only->size() == 1);
+    CHECK((*step_only)[0].id == "m-step");
+
+    auto wrl_only = mgr.search_models({.limit = 10, .format = "wrl"});
+    REQUIRE(wrl_only.has_value());
+    REQUIRE(wrl_only->size() == 1);
+    CHECK((*wrl_only)[0].id == "m-wrl");
 }

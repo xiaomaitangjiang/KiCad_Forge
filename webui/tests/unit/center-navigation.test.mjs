@@ -3,8 +3,9 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  CENTER_HOME, CENTER_SETTINGS, MAX_CENTER_GROUPS, MAX_CENTER_HISTORY, MAX_CENTER_TABS, centerNavigationReducer,
-  useCenterNavigation, createCenterNavigation, pageViewId, parseCenterState, serializeCenterState, viewPageKey,
+  CENTER_HOME, CENTER_SETTINGS, CENTER_FOOTPRINT_MATCHING, MAX_CENTER_GROUPS, MAX_CENTER_HISTORY, MAX_CENTER_TABS,
+  centerNavigationReducer, useCenterNavigation, createCenterNavigation, pageViewId, parseCenterState,
+  serializeCenterState, viewPageKey,
 } from '../../src/workbench/useCenterNavigation.ts'
 
 const select = (state, key) => centerNavigationReducer(state, { type: 'select', key })
@@ -291,4 +292,28 @@ test('the navigation hook exposes the complete persisted center snapshot', () =>
   }
   renderToStaticMarkup(createElement(Probe))
   assert.deepEqual(snapshot, serializeCenterState(createCenterNavigation()))
+})
+
+test('built-in footprint matching center page supports select, back, close, prune and persistence', () => {
+  let state = select(createCenterNavigation(), CENTER_SETTINGS)
+  state = select(state, CENTER_FOOTPRINT_MATCHING)
+  assert.equal(state.active, CENTER_FOOTPRINT_MATCHING)
+  assert.deepEqual(state.tabs, [CENTER_HOME, CENTER_SETTINGS, CENTER_FOOTPRINT_MATCHING])
+
+  const snapshot = serializeCenterState(state)
+  const parsed = parseCenterState(snapshot)
+  assert.equal(parsed.recovered, false)
+  assert.equal(parsed.state.active, CENTER_FOOTPRINT_MATCHING)
+  assert.deepEqual(parsed.state.tabs, [CENTER_HOME, CENTER_SETTINGS, CENTER_FOOTPRINT_MATCHING])
+
+  const pruned = prune(parsed.state, [])
+  assert.equal(pruned.active, CENTER_FOOTPRINT_MATCHING)
+  assert.ok(pruned.tabs.includes(CENTER_FOOTPRINT_MATCHING))
+
+  const backed = back(state)
+  assert.equal(backed.active, CENTER_SETTINGS)
+
+  const closed = close(state, CENTER_FOOTPRINT_MATCHING)
+  assert.equal(closed.tabs.includes(CENTER_FOOTPRINT_MATCHING), false)
+  assert.equal(closed.active, CENTER_SETTINGS)
 })

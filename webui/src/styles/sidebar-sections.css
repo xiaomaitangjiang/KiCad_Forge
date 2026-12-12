@@ -109,6 +109,15 @@
   max-height: 40%;
 }
 .sidebar-types .section-title, .sidebar-types .sidebar-library-filter { flex-shrink: 0; }
+.sidebar-types-heading { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.sidebar-types-heading .section-toggle { flex: 1; min-width: 0; }
+.sidebar-types-heading .icon-btn { width: 24px; height: 24px; padding: 3px; position: relative; flex-shrink: 0; }
+.sidebar-classify.attention { color: var(--accent); }
+.sidebar-classify-badge { position: absolute; top: -4px; right: -5px; min-width: 14px; padding: 0 3px; border-radius: 8px; background: var(--accent); color: var(--content); font-size: 9px; line-height: 14px; font-weight: 600; }
+.sidebar-types-hint { display: flex; align-items: center; gap: 6px; flex-shrink: 0; padding: 5px 6px; margin-bottom: 4px; border-radius: 5px; background: var(--accent-soft); color: var(--text2); font-size: var(--fs-xs); }
+.sidebar-types-hint > span { flex: 1; min-width: 0; }
+.sidebar-types-hint .icon-btn { padding: 2px; }
+.sidebar-classify-now { border: 0; background: transparent; color: var(--accent); font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .sidebar-type-list { position: relative; min-height: 0; overflow-y: auto; overflow-anchor: none; }
 .sidebar-libraries { display: flex; flex-direction: column; flex: 1; min-height: 70px; }
 .sidebar-library-filter {

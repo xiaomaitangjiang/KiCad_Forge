@@ -7,6 +7,9 @@ interface Props {
   sidebarProps: SidebarProps
   main: React.ReactNode; inspector: React.ReactNode; statusbar: React.ReactNode
   bottomTasks?: BottomProps['tasks']; bottomProblems?: BottomProps['problems']; bottomProblemsTotal?: number | null
+  onSelectProblem?: BottomProps['onSelectProblem']
+  onRecheckProblems?: BottomProps['onRecheckProblems']
+  onFilterProblemsInList?: BottomProps['onFilterProblemsInList']
   onOpenSettings(): void
   host?: SidebarProps['host']
 }
@@ -39,6 +42,9 @@ export default function Workbench({
   bottomTasks = [],
   bottomProblems = [],
   bottomProblemsTotal = null,
+  onSelectProblem,
+  onRecheckProblems,
+  onFilterProblemsInList,
   onOpenSettings,
   host,
 }: Props) {
@@ -247,6 +253,9 @@ export default function Workbench({
           tasks={bottomTasks}
           problems={bottomProblems}
           totalProblems={bottomProblemsTotal}
+          onSelectProblem={onSelectProblem}
+          onRecheckProblems={onRecheckProblems}
+          onFilterProblemsInList={onFilterProblemsInList}
         />
       </Panel>
     </Group>

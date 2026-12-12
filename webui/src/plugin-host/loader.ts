@@ -54,6 +54,17 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
   }
   const plugins: PluginRecord[] = []
   const availableProviders = new Map<string, PluginRecord>()
+  const discoveredSettingsOwners = new Set<string>()
+  const discoveredSettingsEntries = new Map<string, Parameters<SlotHost['renderEntry']>[0]>()
+  host.subscribe('settings.section', () => {
+    for (const entry of host.entries('settings.section')) {
+      const owner = host.contributionFor(entry)?.pluginId
+      if (owner) {
+        discoveredSettingsOwners.add(owner)
+        discoveredSettingsEntries.set(owner, entry)
+      }
+    }
+  })
   const runtimeChecks: {reactSame: boolean | null; reactVersion: string | null; pluginReactVersion: string | null | undefined} = {
     reactSame: null,
     reactVersion: null,
@@ -310,13 +321,7 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
       record.legacyRequires = (definition.inject ?? []).map(contract => ({ contract, range: '*' }))
       if (record.legacyRequires.length) warnDeprecated(host, identity, warnedPlugins)
       if (!requirementsReady(record)) return
-      const configApi =
-        record.configApi ??
-        (record.configApi = createConfigApi({
-          pluginId: record.id,
-          schema: record.descriptor.config?.schema ?? record.descriptor.config ?? {},
-          remote: configRemote(record.id),
-        }))
+      const configApi = getConfigApi(record.id)!
       await configApi.load().catch(() => undefined)
       if (!isCurrent() || !requirementsReady(record)) return
       const scope = createPluginScope({
@@ -486,6 +491,27 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
     return remote
   }
 
+  function getDescriptor(id: string) {
+    return find(id)?.descriptor
+  }
+  function getConfigApi(id: string) {
+    const record = find(id)
+    if (!record) return undefined
+    const schema = record.descriptor.config?.schema ?? record.descriptor.config ?? {}
+    if (!record.configApi) {
+      record.configApi = createConfigApi({ pluginId: id, schema, remote: configRemote(id) })
+    }
+    return record.configApi
+  }
+  function hasSettingsSection(id: string) {
+    return discoveredSettingsOwners.has(id)
+      || host.entries('settings.section').some(entry => host.contributionFor(entry)?.pluginId === id)
+  }
+  function getSettingsEntry(id: string) {
+    return discoveredSettingsEntries.get(id)
+      ?? host.entries('settings.section').find(entry => host.contributionFor(entry)?.pluginId === id)
+  }
+
   async function dispose() {
     disposed = true
     await Promise.all([...plugins].reverse().map(disposeRecord))
@@ -512,6 +538,10 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
   return {
     loadAll,
     setEnabled,
+    getDescriptor,
+    getConfigApi,
+    hasSettingsSection,
+    getSettingsEntry,
     dispose,
     subscribe(listener: () => void) {
       listeners.add(listener)

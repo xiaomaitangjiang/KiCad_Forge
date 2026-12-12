@@ -21,7 +21,7 @@ async function until(predicate) {
 
 function fixture(t, { delayImport = false, configGates = [], stateApi = null, enabled = true, apply = '', externalDependency = false, definition, sibling = false } = {}) {
   const key = `__kfLifecycle${++sequence}`
-  const state = { applied: 0, disposed: 0, contexts: [], configs: 0, requests: [], importGate: deferred(), applyGate: deferred() }
+  const state = { applied: 0, disposed: 0, contexts: [], configs: 0, requests: [], storedConfig: {}, importGate: deferred(), applyGate: deferred() }
   globalThis[key] = state
   const previousLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
   const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
@@ -47,7 +47,7 @@ function fixture(t, { delayImport = false, configGates = [], stateApi = null, en
     const other = `export default { apply(ctx) { ctx.on('dispose', () => globalThis['${key}'].otherDisposed = true) } }; //`
     manifests.push({ ...manifest, id: 'sibling', frontend: { entry_url: `data:text/javascript,${encodeURIComponent(other)}` } })
   }
-  const host = createSlotHost()
+  const host = createSlotHost({ additionalSlots: [{ name: 'settings.section', kind: 'list' }] })
   const off = host.registerShell()
   const loader = createPluginLoader({ host, stateApi, fetchImpl: async (url, options = {}) => {
     state.requests.push({ url, options })
@@ -57,7 +57,8 @@ function fixture(t, { delayImport = false, configGates = [], stateApi = null, en
     else if (url.startsWith('/api/plugin-config/')) {
       const index = state.configs++
       if (configGates[index]) await configGates[index].promise
-      body = { config: {} }
+      if (options.method === 'POST') state.storedConfig = JSON.parse(options.body)
+      body = { config: state.storedConfig }
     } else throw new Error(`Unexpected lifecycle request: ${url}`)
     return { ok: true, status: 200, json: async () => body }
   } })
@@ -229,6 +230,53 @@ test('many rapid enable toggles during import create only one live generation', 
   assert.equal(f.state.applied, 1)
   assert.equal(f.record().status, 'active')
   assert.equal(f.styles.size, 1)
+})
+
+test('descriptor and config API are shared by disabled settings and activation', async (t) => {
+  const f = fixture(t, { enabled: false })
+  await f.loading
+  assert.equal(f.loader.getDescriptor(f.id), f.loader.getDescriptor(f.id))
+  const configApi = f.loader.getConfigApi(f.id)
+  assert.ok(configApi)
+  assert.equal(f.loader.getConfigApi(f.id), configApi)
+  assert.equal(f.loader.getConfigApi('missing'), undefined)
+  await configApi.set({ retries: 2 })
+  await f.loader.setEnabled(f.id, true)
+  assert.equal(f.state.contexts[0].config, configApi)
+  assert.equal(f.state.contexts[0].config.getSnapshot().retries, 2)
+  assert.equal(f.state.configs, 2)
+  await f.loader.setEnabled(f.id, false)
+  assert.equal(f.loader.getConfigApi(f.id), configApi)
+})
+
+test('custom settings ownership survives disable for the plugin card', async (t) => {
+  const f = fixture(t)
+  await f.loading
+  const dispose = f.host.register({ name: 'settings.section', kind: 'list' },
+    { id: 'custom', render: () => null }, { id: f.id, version: '1.0.0' })
+  assert.equal(f.loader.hasSettingsSection(f.id), true)
+  const entry = f.loader.getSettingsEntry(f.id)
+  assert.ok(entry)
+  await f.loader.setEnabled(f.id, false)
+  assert.equal(f.loader.hasSettingsSection(f.id), true)
+  assert.equal(f.loader.getSettingsEntry(f.id), entry)
+  dispose()
+})
+
+test('Python-only descriptors expose reusable config without importing a frontend', async (t) => {
+  const manifest = { id: 'python-only', name: 'Python only', enabled: false,
+    config: { type: 'object', properties: { mode: { type: 'string', default: 'safe' } } } }
+  const host = createSlotHost()
+  const loader = createPluginLoader({ host, fetchImpl: async (url) => ({
+    ok: true, json: async () => url === '/api/plugins' ? [manifest] : [],
+  }) })
+  t.after(() => loader.dispose())
+  await loader.loadAll()
+  assert.equal(loader.getDescriptor('python-only').name, 'Python only')
+  const configApi = loader.getConfigApi('python-only')
+  assert.equal(loader.getConfigApi('python-only'), configApi)
+  await configApi.set({ mode: 'fast' })
+  assert.equal(configApi.getSnapshot().mode, 'fast')
 })
 
 test('the loader config adapter writes the committed object instead of the plugin id', async (t) => {

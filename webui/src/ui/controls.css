@@ -45,6 +45,43 @@
 
 .kf-select:disabled { opacity: 0.55; cursor: default; }
 .kf-select::-ms-expand { display: none; }
+.kf-select-sm {
+  height: 28px;
+  line-height: 26px;
+  font-size: var(--fs-sm);
+}
+
+/* Shared text / search / numeric input control. */
+.kf-input {
+  box-sizing: border-box;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  font: var(--fs-sm) var(--font);
+  color: var(--text);
+  background: var(--input);
+  border: 1px solid var(--sep);
+  border-radius: var(--radius);
+  outline: none;
+  transition: border-color .12s, box-shadow .12s;
+}
+.kf-input::placeholder { color: var(--text3); }
+.kf-input:hover:not(:disabled):not([readonly]) { border-color: var(--text3); }
+.kf-input:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: -1px;
+}
+.kf-input:disabled { opacity: 0.55; cursor: default; }
+.kf-input-sm {
+  height: 28px;
+  padding: 0 8px;
+}
+
+/* Brand-consistent native checkboxes and radio buttons (Modern Web Guidance). */
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--accent);
+}
 
 /* Optional enhanced picker where WebView2 exposes the customizable select
    primitives. The base rule above remains the fallback: no rule here is needed
@@ -78,4 +115,11 @@
   .kf-select option:hover,
   .kf-select option:focus { background: var(--hover); }
   .kf-select option:checked { background: var(--accent-soft); color: var(--text); }
+}
+
+/* Keep monospace utility winning over .kf-input / .kf-select font shorthands. */
+.kf-input.is-mono,
+.kf-select.is-mono {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
 }
