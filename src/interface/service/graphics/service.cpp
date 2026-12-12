@@ -3,6 +3,7 @@
 #include "core/db/database.h"
 #include "core/db/source_key.h"
 #include "core/graphics/footprint_scene_parser.h"
+#include "core/graphics/symbol_lib_merge.h"
 #include "interface/service/library/footprint_resolver.h"
 
 #include <array>
@@ -260,6 +261,40 @@ json execute(storage::Database& database, Operation operation, const json& reque
                 ancestors.push_back(parent);
             return {{"ok", true}, {"symbol_name", name}, {"ancestors", std::move(ancestors)},
                     {"content", library.extract(name)}};
+        }
+        if (operation == Operation::LibraryMerge) {
+            auto opt_lib = [&](std::string_view key) -> std::optional<std::string_view> {
+                const auto it = request.find(key);
+                if (it == request.end() || it->is_null()) return std::nullopt;
+                return content(*it, library_bytes);
+            };
+            std::map<std::string, std::string, std::less<>> resolutions;
+            if (const auto it = request.find("resolutions"); it != request.end() && !it->is_null()) {
+                if (!it->is_object()) bad_request("resolutions must be a JSON object");
+                for (const auto& [sym_name, choice] : it->items()) {
+                    if (!choice.is_string()) bad_request("Resolution choice must be a string");
+                    resolutions.emplace(sym_name, choice.get<std::string>());
+                }
+            }
+            auto merged = merge_symbol_libraries(
+                opt_lib("base_content"), opt_lib("ours_content"), opt_lib("theirs_content"),
+                resolutions, check);
+            json conflicts = json::array();
+            for (const auto& c : merged.conflicts) {
+                conflicts.push_back({
+                    {"name", c.name},
+                    {"kind", c.kind},
+                    {"ours_source", c.ours_source ? json(*c.ours_source) : json(nullptr)},
+                    {"theirs_source", c.theirs_source ? json(*c.theirs_source) : json(nullptr)},
+                });
+            }
+            json out = {
+                {"ok", true},
+                {"auto_merged_count", merged.auto_merged_count},
+                {"conflicts", std::move(conflicts)},
+            };
+            if (merged.merged_content) out["merged_content"] = *merged.merged_content;
+            return out;
         }
 
         const bool symbol = operation == Operation::Symbol || operation == Operation::SymbolDiff;

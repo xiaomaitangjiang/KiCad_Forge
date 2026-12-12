@@ -316,3 +316,64 @@ test('commands preserve a refresh rejection and do not report a completed refres
   await assert.rejects(() => host.commands.run('refreshAll'), (error) => error === failure)
   assert.equal(laterCalls, 0)
 })
+
+test('commands expose openUrl, pickFolder cancel handling, and importComponentLibrary', async () => {
+  const calls = []
+  let pickReply = { ok: true, path: 'D:/Libs/Cloned' }
+  const host = createHostServices({
+    api: {
+      openUrl: async (url) => { calls.push(['openUrl', url]); return { ok: true } },
+      pickFolder: async () => pickReply,
+      saveCompLibrary: async (body) => { calls.push(['saveCompLibrary', body]); return { ok: true } },
+    },
+  })
+  await host.commands.openUrl('https://github.com/org/repo')
+  assert.equal(await host.commands.pickFolder(), 'D:/Libs/Cloned')
+  pickReply = { ok: false, path: '' }
+  assert.equal(await host.commands.pickFolder(), null)
+  pickReply = { ok: false, error: 'Dialog failed' }
+  await assert.rejects(() => host.commands.pickFolder(), /Dialog failed/)
+  await host.commands.importComponentLibrary('lib-1')
+  assert.deepEqual(calls, [
+    ['openUrl', 'https://github.com/org/repo'],
+    ['saveCompLibrary', { action: 'import' }],
+  ])
+})
+
+test('registerComponentLibrary registers package, optionally imports, and refreshes component libraries', async () => {
+  const calls = []
+  let compRefreshCount = 0
+  const host = createHostServices({
+    getRefresh: () => ({
+      componentLibraries: async () => { compRefreshCount += 1 },
+    }),
+    api: {
+      saveCompLibrary: async (body) => {
+        calls.push(body)
+        if (body.action === 'add') return { ok: true, library: { id: 'comp-new', name: body.name } }
+        return { ok: true, imported_symbols: 3, imported_footprints: 2 }
+      },
+    },
+  })
+  const created = await host.libraries.registerComponentLibrary({
+    name: 'Cloned Parts',
+    symbolPath: 'D:/Libs/ClonedParts',
+    importNow: true,
+  })
+  assert.equal(created.id, 'comp-new')
+  assert.equal(created.name, 'Cloned Parts')
+  assert.equal(created.symbolPath, 'D:/Libs/ClonedParts')
+  assert.equal(created.footprintPath, 'D:/Libs/ClonedParts')
+  assert.equal(compRefreshCount, 1)
+  assert.deepEqual(calls, [
+    {
+      action: 'add',
+      name: 'Cloned Parts',
+      symbol_path: 'D:/Libs/ClonedParts',
+      footprint_path: 'D:/Libs/ClonedParts',
+      model_3d_path: '',
+      enabled: true,
+    },
+    { action: 'import' },
+  ])
+})

@@ -1,7 +1,7 @@
 import type {CommandsContract, FootprintsContract, GraphicsContract, LibrariesContract, PluginContext, SymbolsContract, SymbolSnapshot, WorkspaceSnapshot} from '@kiforge/plugin-sdk'
 type Fields = Record<string, string>
 type Row = Record<string, unknown>
-export type Refresh = Partial<Record<'symbols' | 'libraries' | 'status', () => unknown>>
+export type Refresh = Partial<Record<'symbols' | 'libraries' | 'status' | 'componentLibraries', () => unknown>>
 type Options = {getRefresh?: () => Refresh; api?: typeof hostApi; overlays?: PluginContext['overlays']}
 // Host-side query contracts and refresh commands. Task/import contracts have
 // separate clients because they carry plugin-bound identities and lifecycles.
@@ -212,6 +212,31 @@ export function createHostServices({ getRefresh = () => ({}), api = hostApi, ove
         ...(value.case_sensitive === undefined ? {} : { caseSensitive: value.case_sensitive }),
       }
     },
+    async registerComponentLibrary(input) {
+      const response = record(await api.saveCompLibrary({
+        action: 'add',
+        name: input.name,
+        symbol_path: input.symbolPath,
+        footprint_path: input.footprintPath || input.symbolPath,
+        model_3d_path: input.model3dPath || '',
+        enabled: true,
+      }))
+      const created = record(response.library)
+      if (typeof created.id !== 'string' || !created.id) throw invalidResponse()
+      if (input.importNow) {
+        assertSuccess(await api.saveCompLibrary({ action: 'import' }))
+      }
+      await getRefresh()?.componentLibraries?.()
+      return {
+        id: created.id,
+        name: typeof created.name === 'string' ? created.name : input.name,
+        symbolPath: input.symbolPath,
+        footprintPath: input.footprintPath || input.symbolPath,
+        enabled: true,
+        locked: false,
+        isProtected: false,
+      }
+    },
   }
 
   const footprints: FootprintsContract = {
@@ -232,6 +257,22 @@ export function createHostServices({ getRefresh = () => ({}), api = hostApi, ove
         if (typeof refresh[source] !== 'function') throw new Error(`Refresh ${source} is not available`)
       }
       for (const source of sources) await refresh[source]!()
+    },
+    async openUrl(url) {
+      assertWriteSuccess(await api.openUrl(url))
+    },
+    async pickFolder() {
+      const result = await api.pickFolder() as unknown
+      if (result === null || typeof result !== 'object' || Array.isArray(result)) throw invalidResponse()
+      const row = result as Row
+      if (row.ok === false) {
+        if (typeof row.error === 'string' && row.error) assertSuccess(row)
+        return null
+      }
+      return typeof row.path === 'string' && row.path ? row.path : null
+    },
+    async importComponentLibrary() {
+      assertSuccess(await api.saveCompLibrary({ action: 'import' }))
     },
   }
 

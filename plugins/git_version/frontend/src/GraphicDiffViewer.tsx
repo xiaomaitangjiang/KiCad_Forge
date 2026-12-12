@@ -1,5 +1,7 @@
 import * as React from 'react'
-import type { GraphicBox, PluginModalProps } from '@kiforge/plugin-sdk'
+import type {
+  FootprintGraphicDiffResult, GraphicBox, GraphicView, PluginModalProps, SymbolGraphicDiffResult,
+} from '@kiforge/plugin-sdk'
 import type { CanvasState, GitGraphicModel, GraphicItem } from './graphic-model'
 import { useT } from './i18n'
 
@@ -132,131 +134,352 @@ function GraphicCanvas({ source, title, empty, box, camera, update, overlay = fa
   </figure>
 }
 
+export type GraphicDiffPayload = SymbolGraphicDiffResult | FootprintGraphicDiffResult
+
+export interface GraphicDiffLabels {
+  compare?: string
+  overlay?: string
+  before?: string
+  after?: string
+  beforeOpacity?: string
+  afterOpacity?: string
+  missingBefore?: string
+  missingAfter?: string
+  emptyBefore?: string
+  emptyAfter?: string
+  unchanged?: string
+  unchangedViews?: string
+  textFallback?: string
+}
+
+export function GraphicDiffView({
+  title,
+  ariaLabel,
+  data,
+  loading,
+  cancelling = false,
+  error = '',
+  errorCode,
+  canvas,
+  setCanvas,
+  Modal,
+  onCancel,
+  onRetry,
+  onRefreshList,
+  onChangeView,
+  onText,
+  labels = {},
+  testIdPrefix = 'git-graphic',
+}: {
+  title: string
+  ariaLabel?: string
+  data: GraphicDiffPayload | null
+  loading: boolean
+  cancelling?: boolean
+  error?: string
+  errorCode?: string
+  canvas: CanvasState
+  setCanvas: (value: CanvasState) => void
+  Modal?: React.ComponentType<PluginModalProps>
+  onCancel?: () => void
+  onRetry: () => void
+  onRefreshList?: () => void
+  onChangeView: (view: Partial<GraphicView>) => void
+  onText?: () => void
+  labels?: GraphicDiffLabels
+  testIdPrefix?: string
+}) {
+  const t = useT()
+  const [expanded, setExpanded] = React.useState(false)
+  if (!data) {
+    return (
+      <section className="gf-graphic-diff" aria-label={ariaLabel ?? title}>
+        {loading
+          ? (
+            <div role="status">
+              {t('正在读取图形…', 'Reading graphic…')}{' '}
+              {onCancel && (
+                <button type="button" disabled={cancelling} onClick={onCancel}>
+                  {cancelling ? t('正在取消…', 'Cancelling…') : t('取消', 'Cancel')}
+                </button>
+              )}
+            </div>
+          )
+          : (
+            <div role="status">
+              {error || t('图形读取已取消', 'Graphic read cancelled')}
+              <div className="gf-graphic-tools">
+                <button type="button" onClick={() => errorCode === 'stale_source' && onRefreshList ? onRefreshList() : onRetry()}>
+                  {errorCode === 'stale_source' && onRefreshList ? t('刷新列表', 'Refresh list') : t('重试', 'Retry')}
+                </button>
+                {onText && (
+                  <button type="button" onClick={onText}>{labels.textFallback ?? t('查看文本差异', 'View patch')}</button>
+                )}
+              </div>
+            </div>
+          )}
+      </section>
+    )
+  }
+
+  const beforeLabel = labels.before ?? t('改前', 'Before')
+  const afterLabel = labels.after ?? t('改后', 'After')
+  const modes = [
+    ['compare', labels.compare ?? t('前后', 'Compare')],
+    ['overlay', labels.overlay ?? t('叠加', 'Overlay')],
+    ['before', beforeLabel],
+    ['after', afterLabel],
+  ] as const
+  const zoom = (amount: number) => setCanvas({ ...canvas, zoom: Math.min(32, Math.max(0.25, amount)) })
+  const reset = () => setCanvas({ ...canvas, x: 0, y: 0, zoom: 1 })
+  const layerGroups = 'layers' in data ? [...new Set(data.layers.map(layer => layer.group))].sort() : []
+  const layers = (name: string) => setCanvas({
+    ...canvas,
+    hidden: canvas.hidden.includes(name)
+      ? canvas.hidden.filter(layer => layer !== name)
+      : [...canvas.hidden, name],
+  })
+  const isOtherView = 'changedViews' in data && data.changedViews.length > 0
+    && !data.changedViews.some(view => view.unit === data.activeUnit && view.bodyStyle === data.activeBodyStyle)
+
+  const preview = (modal: boolean) => (
+    <section
+      className={'gf-graphic-diff' + (canvas.highlight ? ' highlight' : '')}
+      data-testid={modal ? `${testIdPrefix}-modal-view` : `${testIdPrefix}-view`}
+      aria-label={ariaLabel ?? title}
+    >
+      <div className="gf-graphic-tools" aria-label={t('对比模式', 'Comparison mode')}>
+        {modes.map(([mode, label]) => (
+          <button
+            type="button"
+            key={mode}
+            aria-pressed={canvas.mode === mode}
+            onClick={() => setCanvas({ ...canvas, mode })}
+          >
+            {label}
+          </button>
+        ))}
+        {!modal && Modal && (
+          <button type="button" data-testid={`${testIdPrefix}-enlarge`} onClick={() => setExpanded(true)}>
+            {t('放大', 'Expand')}
+          </button>
+        )}
+      </div>
+      <div className="gf-graphic-tools">
+        <button type="button" aria-label={t('缩小', 'Zoom out')} onClick={() => zoom(canvas.zoom / 1.25)}>−</button>
+        <button type="button" aria-label={t('恢复 100%', 'Reset to 100%')} onClick={reset}>{Math.round(canvas.zoom * 100)}%</button>
+        <button type="button" aria-label={t('放大图形', 'Zoom in')} onClick={() => zoom(canvas.zoom * 1.25)}>+</button>
+        <button type="button" onClick={reset}>{t('适配', 'Fit')}</button>
+        <label>
+          <input
+            type="checkbox"
+            checked={canvas.highlight}
+            onChange={event => setCanvas({ ...canvas, highlight: event.target.checked })}
+          />
+          {t('高亮差异', 'Highlight changes')}
+        </label>
+      </div>
+      {canvas.mode === 'overlay' && (
+        <div className="gf-overlay-controls">
+          {([
+            ['beforeOpacity', 'removed', labels.beforeOpacity ?? t('改前不透明度', 'Before opacity')],
+            ['afterOpacity', 'added', labels.afterOpacity ?? t('改后不透明度', 'After opacity')],
+          ] as const).map(([field, revision, label]) => (
+            <label key={field}>
+              <span className={'gf-overlay-key ' + revision}>{label}</span>
+              <input
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                value={canvas[field]}
+                aria-label={label}
+                aria-valuetext={canvas[field] + '%'}
+                onChange={event => setCanvas({ ...canvas, [field]: event.currentTarget.valueAsNumber })}
+              />
+              <span>{canvas[field]}%</span>
+            </label>
+          ))}
+        </div>
+      )}
+      {'units' in data && (data.units.length > 1 || data.bodyStyles.length > 1) && (
+        <div className="gf-graphic-tools">
+          {data.units.length > 1 && (
+            <label>
+              {t('单元', 'Unit')}{' '}
+              <select
+                value={data.activeUnit}
+                onChange={event => onChangeView({ unit: Number(event.target.value) })}
+              >
+                {data.units.map(unit => (
+                  <option key={unit} value={unit}>
+                    {unit}{data.changedUnits.includes(unit) ? ' •' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {data.bodyStyles.length > 1 && (
+            <label>
+              {t('体样式', 'Body style')}{' '}
+              <select
+                value={data.activeBodyStyle}
+                onChange={event => onChangeView({ unit: data.activeUnit, bodyStyle: Number(event.target.value) })}
+              >
+                {data.bodyStyles.map(style => (
+                  <option key={style.id} value={style.id}>
+                    {style.name || style.id}{data.changedViews.some(view => view.unit === data.activeUnit && view.bodyStyle === style.id) ? ' •' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+      )}
+      {layerGroups.length > 0 && (
+        <details className="gf-graphic-layers">
+          <summary>{t('图层', 'Layers')}</summary>
+          <div className="gf-graphic-tools">
+            {layerGroups.map(layer => (
+              <label key={layer}>
+                <input type="checkbox" checked={!canvas.hidden.includes(layer)} onChange={() => layers(layer)} />
+                {layer}
+              </label>
+            ))}
+          </div>
+          {'layers' in data && data.layers.some(layer => layer.id !== layer.group) && (
+            <div className="gf-graphic-tools">
+              {data.layers.filter(layer => layer.id !== layer.group).map(layer => (
+                <label key={layer.id}>
+                  <input
+                    type="checkbox"
+                    checked={!canvas.hidden.includes(layer.group) && !canvas.hidden.includes(layer.id)}
+                    disabled={canvas.hidden.includes(layer.group)}
+                    onChange={() => layers(layer.id)}
+                  />
+                  {layer.id}
+                </label>
+              ))}
+            </div>
+          )}
+        </details>
+      )}
+      {loading && onCancel && (
+        <div role="status">
+          {t('正在读取视图…', 'Reading view…')}
+          <button type="button" onClick={onCancel}>{t('取消', 'Cancel')}</button>
+        </div>
+      )}
+      <div
+        className={'gf-graphic-frames ' + canvas.mode}
+        data-mode={canvas.mode}
+        style={canvas.mode === 'overlay'
+          ? { '--gf-before-opacity': canvas.beforeOpacity / 100, '--gf-after-opacity': canvas.afterOpacity / 100 } as React.CSSProperties
+          : undefined}
+      >
+        {(canvas.mode === 'compare' || canvas.mode === 'before') && (
+          <GraphicCanvas
+            key="before"
+            title={beforeLabel}
+            source={data.beforeSvg}
+            box={data.viewBox}
+            camera={canvas}
+            update={setCanvas}
+            empty={data.resolvedBefore
+              ? (labels.missingBefore ?? t('改前缺少此单元或样式', 'View absent before'))
+              : (labels.emptyBefore ?? t('新增对象', 'New object'))}
+          />
+        )}
+        {(canvas.mode === 'compare' || canvas.mode === 'after') && (
+          <GraphicCanvas
+            key="after"
+            title={afterLabel}
+            source={data.afterSvg}
+            box={data.viewBox}
+            camera={canvas}
+            update={setCanvas}
+            empty={data.resolvedAfter
+              ? (labels.missingAfter ?? t('改后缺少此单元或样式', 'View absent after'))
+              : (labels.emptyAfter ?? t('对象已删除', 'Object deleted'))}
+          />
+        )}
+        {canvas.mode === 'overlay' && (
+          <GraphicCanvas
+            key="overlay"
+            overlay
+            title={labels.overlay ?? t('叠加图', 'Overlay')}
+            source={data.overlaySvg}
+            box={data.viewBox}
+            camera={canvas}
+            update={setCanvas}
+            empty=""
+          />
+        )}
+      </div>
+      {(!data.summary.graphicsChanged || isOtherView) && data.changeKind === 'modified' && (
+        <div className="gf-git-muted">
+          {isOtherView && 'changedViews' in data
+            ? (labels.unchangedViews ?? t('当前图面无变化。变更视图：', 'Current view unchanged. Changed views: '))
+              + data.changedViews.map(view => view.unit + '/' + view.bodyStyle).join(', ')
+            : (labels.unchanged ?? t('当前图面无变化', 'Current view unchanged'))}
+        </div>
+      )}
+      {data.summary.pinsChanged > 0 && (
+        <span className="gf-git-muted">{t('引脚变更 {n}', '{n} pin changes', { n: data.summary.pinsChanged })}</span>
+      )}
+      {data.summary.properties.length + data.summary.metadata.length > 0 && (
+        <dl className="gf-graphic-properties">
+          {[...data.summary.properties, ...data.summary.metadata].map((field, index) => (
+            <React.Fragment key={index}>
+              <dt>{field.name}</dt>
+              <dd>{field.before ?? '∅'} → {field.after ?? '∅'}</dd>
+            </React.Fragment>
+          ))}
+        </dl>
+      )}
+      {!modal && onText && (
+        <button type="button" className="gf-git-link-button" onClick={onText}>
+          {labels.textFallback ?? t('查看文本差异', 'View patch')}
+        </button>
+      )}
+    </section>
+  )
+
+  return (
+    <>
+      {preview(false)}
+      {expanded && Modal && (
+        <Modal title={title} className="gf-graphic-lightbox" onClose={() => setExpanded(false)}>
+          {preview(true)}
+        </Modal>
+      )}
+    </>
+  )
+}
+
 export function GraphicDiffViewer({ model, item, Modal, onText }: {
   model: GitGraphicModel; item: GraphicItem; Modal?: React.ComponentType<PluginModalProps>; onText: () => void
 }) {
-  const t = useT()
   const state = React.useSyncExternalStore(model.subscribe, model.getSnapshot, model.getSnapshot)
-  const [expanded, setExpanded] = React.useState(false)
   const { diff, canvas } = state
-  const data = diff.data
-  if (!data) return <section className="gf-graphic-diff" aria-label={item.name}>
-    {diff.phase === 'loading'
-      ? <div role="status">{t('正在读取图形…', 'Reading graphic…')} <button type="button"
-          disabled={diff.cancelling} onClick={model.cancelSelection}>
-          {diff.cancelling ? t('正在取消…', 'Cancelling…') : t('取消', 'Cancel')}</button></div>
-      : <div role="status">
-          {diff.error || t('图形读取已取消', 'Graphic read cancelled')}
-          <div className="gf-graphic-tools">
-            <button type="button" onClick={() => diff.code === 'stale_source' ? model.sync(true) : model.select(item)}>
-              {diff.code === 'stale_source' ? t('刷新列表', 'Refresh list') : t('重试', 'Retry')}
-            </button>
-            <button type="button" onClick={onText}>{t('查看文本差异', 'View patch')}</button>
-          </div>
-        </div>}
-  </section>
-
-  const modes = [
-    ['compare', t('前后', 'Compare')], ['overlay', t('叠加', 'Overlay')],
-    ['before', t('改前', 'Before')], ['after', t('改后', 'After')],
-  ] as const
-  const zoom = (amount: number) => model.setCanvas({ ...canvas, zoom: Math.min(32, Math.max(0.25, amount)) })
-  const reset = () => model.setCanvas({ ...canvas, x: 0, y: 0, zoom: 1 })
-  const layerGroups = 'layers' in data ? [...new Set(data.layers.map(layer => layer.group))].sort() : []
-  const layers = (name: string) => model.setCanvas({ ...canvas, hidden: canvas.hidden.includes(name)
-    ? canvas.hidden.filter(layer => layer !== name) : [...canvas.hidden, name] })
-  const isOtherView = 'changedViews' in data && data.changedViews.length > 0 &&
-    !data.changedViews.some(view => view.unit === data.activeUnit && view.bodyStyle === data.activeBodyStyle)
   const title = item.library ? item.library + ': ' + item.name : item.name
-  const preview = (modal: boolean) => <section className={'gf-graphic-diff' + (canvas.highlight ? ' highlight' : '')}
-    data-testid={modal ? 'git-graphic-modal-view' : 'git-graphic-view'} aria-label={title}>
-    <div className="gf-graphic-tools" aria-label={t('对比模式', 'Comparison mode')}>
-      {modes.map(([mode, title]) => <button type="button" key={mode} aria-pressed={canvas.mode === mode}
-        onClick={() => model.setCanvas({ ...canvas, mode })}>{title}</button>)}
-      {!modal && Modal && <button type="button" data-testid="git-graphic-enlarge"
-        onClick={() => setExpanded(true)}>{t('放大', 'Expand')}</button>}
-    </div>
-    <div className="gf-graphic-tools">
-      <button type="button" aria-label={t('缩小', 'Zoom out')} onClick={() => zoom(canvas.zoom / 1.25)}>−</button>
-      <button type="button" aria-label={t('恢复 100%', 'Reset to 100%')} onClick={reset}>{Math.round(canvas.zoom * 100)}%</button>
-      <button type="button" aria-label={t('放大图形', 'Zoom in')} onClick={() => zoom(canvas.zoom * 1.25)}>+</button>
-      <button type="button" onClick={reset}>{t('适配', 'Fit')}</button>
-      <label><input type="checkbox" checked={canvas.highlight}
-        onChange={event => model.setCanvas({ ...canvas, highlight: event.target.checked })} />
-        {t('高亮差异', 'Highlight changes')}</label>
-    </div>
-    {canvas.mode === 'overlay' && <div className="gf-overlay-controls">
-      {([
-        ['beforeOpacity', 'removed', t('改前不透明度', 'Before opacity')],
-        ['afterOpacity', 'added', t('改后不透明度', 'After opacity')],
-      ] as const).map(([field, revision, label]) => <label key={field}>
-        <span className={'gf-overlay-key ' + revision}>{label}</span>
-        <input type="range" min="0" max="100" step="1" value={canvas[field]}
-          aria-label={label} aria-valuetext={canvas[field] + '%'}
-          onChange={event => model.setCanvas({ ...canvas, [field]: event.currentTarget.valueAsNumber })} />
-        <span>{canvas[field]}%</span>
-      </label>)}
-    </div>}
-    {'units' in data && (data.units.length > 1 || data.bodyStyles.length > 1) &&
-      <div className="gf-graphic-tools">
-        {data.units.length > 1 && <label>{t('单元', 'Unit')} <select value={data.activeUnit}
-          onChange={event => model.changeView({ unit: Number(event.target.value) })}>
-          {data.units.map(unit => <option key={unit} value={unit}>
-            {unit}{data.changedUnits.includes(unit) ? ' •' : ''}</option>)}
-        </select></label>}
-        {data.bodyStyles.length > 1 && <label>{t('体样式', 'Body style')} <select value={data.activeBodyStyle}
-          onChange={event => model.changeView({ unit: data.activeUnit, bodyStyle: Number(event.target.value) })}>
-          {data.bodyStyles.map(style => <option key={style.id} value={style.id}>
-            {style.name || style.id}{data.changedViews.some(view => view.unit === data.activeUnit &&
-              view.bodyStyle === style.id) ? ' •' : ''}</option>)}
-        </select></label>}
-      </div>}
-    {layerGroups.length > 0 && <details className="gf-graphic-layers">
-      <summary>{t('图层', 'Layers')}</summary>
-      <div className="gf-graphic-tools">{layerGroups.map(layer => <label key={layer}>
-        <input type="checkbox" checked={!canvas.hidden.includes(layer)} onChange={() => layers(layer)} />{layer}
-      </label>)}</div>
-      {'layers' in data && data.layers.some(layer => layer.id !== layer.group) && <div className="gf-graphic-tools">
-        {data.layers.filter(layer => layer.id !== layer.group).map(layer => <label key={layer.id}>
-          <input type="checkbox" checked={!canvas.hidden.includes(layer.group) && !canvas.hidden.includes(layer.id)}
-            disabled={canvas.hidden.includes(layer.group)} onChange={() => layers(layer.id)} />{layer.id}
-        </label>)}
-      </div>}
-    </details>}
-    {diff.phase === 'loading' && <div role="status">{t('正在读取视图…', 'Reading view…')}
-      <button type="button" onClick={model.cancelSelection}>{t('取消', 'Cancel')}</button></div>}
-    <div className={'gf-graphic-frames ' + canvas.mode} data-mode={canvas.mode}
-      style={canvas.mode === 'overlay' ? {
-        '--gf-before-opacity': canvas.beforeOpacity / 100, '--gf-after-opacity': canvas.afterOpacity / 100,
-      } as React.CSSProperties : undefined}>
-      {(canvas.mode === 'compare' || canvas.mode === 'before') && <GraphicCanvas key="before"
-        title={t('改前', 'Before')} source={data.beforeSvg} box={data.viewBox} camera={canvas} update={model.setCanvas}
-        empty={data.resolvedBefore ? t('改前缺少此单元或样式', 'View absent before') : t('新增对象', 'New object')} />}
-      {(canvas.mode === 'compare' || canvas.mode === 'after') && <GraphicCanvas key="after"
-        title={t('改后', 'After')} source={data.afterSvg} box={data.viewBox} camera={canvas} update={model.setCanvas}
-        empty={data.resolvedAfter ? t('改后缺少此单元或样式', 'View absent after') : t('对象已删除', 'Object deleted')} />}
-      {canvas.mode === 'overlay' && <GraphicCanvas key="overlay" overlay title={t('叠加图', 'Overlay')}
-        source={data.overlaySvg} box={data.viewBox} camera={canvas} update={model.setCanvas} empty="" />}
-    </div>
-    {(!data.summary.graphicsChanged || isOtherView) && data.changeKind === 'modified' &&
-      <div className="gf-git-muted">{isOtherView && 'changedViews' in data
-        ? t('当前图面无变化。变更视图：', 'Current view unchanged. Changed views: ') +
-          data.changedViews.map(view => view.unit + '/' + view.bodyStyle).join(', ')
-        : t('当前图面无变化', 'Current view unchanged')}</div>}
-    {data.summary.pinsChanged > 0 && <span className="gf-git-muted">
-      {t('引脚变更 {n}', '{n} pin changes', { n: data.summary.pinsChanged })}</span>}
-    {data.summary.properties.length + data.summary.metadata.length > 0 && <dl className="gf-graphic-properties">
-      {[...data.summary.properties, ...data.summary.metadata].map((field, index) =>
-        <React.Fragment key={index}><dt>{field.name}</dt><dd>{field.before ?? '∅'} → {field.after ?? '∅'}</dd></React.Fragment>)}
-    </dl>}
-    {!modal && <button type="button" className="gf-git-link-button" onClick={onText}>
-      {t('查看文本差异', 'View patch')}</button>}
-  </section>
-
-  return <>
-    {preview(false)}
-    {expanded && Modal && <Modal title={title} className="gf-graphic-lightbox" onClose={() => setExpanded(false)}>
-      {preview(true)}
-    </Modal>}
-  </>
+  return (
+    <GraphicDiffView
+      title={title}
+      ariaLabel={item.name}
+      data={diff.data}
+      loading={diff.phase === 'loading'}
+      cancelling={diff.cancelling}
+      error={diff.error}
+      errorCode={diff.code}
+      canvas={canvas}
+      setCanvas={model.setCanvas}
+      Modal={Modal}
+      onCancel={model.cancelSelection}
+      onRetry={() => diff.code === 'stale_source' ? model.sync(true) : model.select(item)}
+      onRefreshList={() => model.sync(true)}
+      onChangeView={view => model.changeView(view)}
+      onText={onText}
+    />
+  )
 }

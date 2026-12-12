@@ -103,8 +103,9 @@ export function useAppBootstrap(data: AppData, matching: ReturnType<typeof useMa
       },
       libraries: () => requirePublished(loadLibrariesTracked(), 'libraries'),
       status: () => requirePublished(loadStatusTracked(), 'status'),
+      componentLibraries: () => loadCompLibraries(),
     })
-  }, [loadSymbolsTracked, loadLibrariesTracked, loadStatusTracked])
+  }, [loadSymbolsTracked, loadLibrariesTracked, loadStatusTracked, loadCompLibraries])
 
   useEffect(() => {
     appPluginRuntime.setScope({

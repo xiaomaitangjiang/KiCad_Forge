@@ -11,8 +11,10 @@ import i18n from 'i18next'
 import { initReactI18next, I18nextProvider } from 'react-i18next'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+const projectRoot = path.resolve(root, '..')
 const zh = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/zh.json'), 'utf8'))
 const en = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/en.json'), 'utf8'))
+const gitManifest = JSON.parse(fs.readFileSync(path.join(projectRoot, 'plugins/git_version/manifest.json'), 'utf8'))
 
 const store = new Map()
 globalThis.localStorage = {
@@ -87,20 +89,21 @@ test('UtilitiesTab exposes compTypes and footprintMatching without duplicate plu
   assert.doesNotMatch(html, /data-testid="settings-tool-plugins"/)
 })
 
-test('PluginsPanel renders switch ARIA, status pill, and settings entry when schema or custom section exists', () => {
-  const sampleConfig = {
-    type: 'object',
-    properties: {
-      developerMode: { type: 'boolean', title_zh: '开发者模式', title_en: 'Developer mode', default: false },
-      prProvider: {
-        type: 'string',
-        title_zh: 'PR 托管平台',
-        title_en: 'PR provider',
-        enum: ['auto', 'custom'],
-        enumLabels: { auto: { zh: '自动识别', en: 'Auto' }, custom: { zh: '自定义', en: 'Custom' } },
-      },
-    },
+test('git_version manifest schema declares bilingual titles and enumLabels', () => {
+  const props = gitManifest.config?.properties || {}
+  for (const key of ['developerMode', 'enablePullRequest', 'defaultRemote', 'prProvider', 'customPrUrlTemplate']) {
+    const field = props[key]
+    assert.ok(field, `manifest config should define ${key}`)
+    assert.ok(typeof field.title_zh === 'string' && field.title_zh.length > 0, `${key}.title_zh`)
+    assert.ok(typeof field.title_en === 'string' && field.title_en.length > 0, `${key}.title_en`)
   }
+  assert.equal(props.prProvider.enumLabels?.auto?.zh, '自动识别')
+  assert.equal(props.prProvider.enumLabels?.auto?.en, 'Auto')
+  assert.equal(props.prProvider.enumLabels?.custom?.zh, '自定义')
+  assert.equal(props.prProvider.enumLabels?.custom?.en, 'Custom')
+})
+
+test('PluginsPanel renders switch ARIA, status pill, and settings entry when schema or custom section exists', () => {
   const host = createSlotHost({ additionalSlots: [{ name: 'settings.section', kind: 'list' }] })
   host.registerShell()
   const customEntry = host.register('settings.section', {
@@ -117,7 +120,7 @@ test('PluginsPanel renders switch ARIA, status pill, and settings entry when sch
       enabled: true,
       status: 'active',
     }],
-    getDescriptor: (id) => (id === 'com.kicad_forge.git_version' ? { id, config: sampleConfig } : null),
+    getDescriptor: (id) => (id === 'com.kicad_forge.git_version' ? { id, config: gitManifest.config } : null),
     getSettingsEntry: (id) => (id === 'com.kicad_forge.git_version' ? customEntry : null),
     getConfigApi: () => ({
       getSnapshot: () => ({ developerMode: false, prProvider: 'auto' }),
