@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createSnapshotStore } from '@kiforge/plugin-sdk'
 import { createLcscModel } from '../../../plugins/lcsc_import/frontend/src/model.ts'
+import { createTaskApi } from '../../../plugins/lcsc_import/frontend/src/task-adapter.ts'
+import { parseSymbolLibraries, validateTargetLibrary } from '../../../plugins/lcsc_import/frontend/src/lcscImport.ts'
 
 const deferred = () => { let resolve; const promise = new Promise(yes => { resolve = yes }); return { promise, resolve } }
 const tick = () => new Promise(resolve => setImmediate(resolve))
@@ -301,4 +303,177 @@ test('LCSC keeps no-op snapshot references and does not restart reads after disp
   off(); model.dispose(); await model.start()
   assert.equal(reads, 0)
   assert.equal(model.getSnapshot(), snapshot)
+})
+
+// ---------- LCSC Task Adapter ----------
+
+function fakeTasks({ states = ['running', 'succeeded'], result = { ok: true }, error = '' } = {}) {
+  const calls = []
+  return {
+    calls,
+    async run(action, args) {
+      calls.push({ action, args })
+      const finalState = states[states.length - 1]
+      return {
+        id: 'task-1',
+        getSnapshot: () => ({ id: 'task-1', state: finalState, result, error }),
+        subscribe: () => () => {},
+        cancel: async () => ({ status: 'not_cancelable' }),
+        done: Promise.resolve({ id: 'task-1', state: finalState, result, error }),
+      }
+    },
+    async get() {
+      return { task_id: 'task-1', state: states[states.length - 1], result, error }
+    },
+  }
+}
+
+function standardHandle() {
+  let snapshot = { id: 'public-task', action: 'import', state: 'running', cancelable: true }
+  const listeners = new Set()
+  return {
+    id: snapshot.id,
+    getSnapshot: () => snapshot,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    cancel: async () => ({ status: 'cancel_requested' }),
+    publish(value) { snapshot = { ...snapshot, ...value }; for (const notify of listeners) notify() },
+    listenerCount: () => listeners.size,
+  }
+}
+
+test('adapter strips action and forwards the rest as task args', async () => {
+  const tasks = fakeTasks()
+  const api = createTaskApi({ tasks, libraries: {}, footprints: {} })
+  const wrapper = await api.executePlugin('plugin', {
+    action: 'analyze',
+    lcsc_id: 'C123',
+    target_component_library_id: 'pkg',
+  })
+  assert.deepEqual(tasks.calls[0], {
+    action: 'analyze',
+    args: { lcsc_id: 'C123', target_component_library_id: 'pkg' },
+  })
+  assert.deepEqual(wrapper, { ok: true, plugin_result: { ok: true } })
+})
+
+test('failed and cancelled tasks never look successful', async () => {
+  for (const state of ['failed', 'cancelled']) {
+    const tasks = fakeTasks({ states: [state], error: `${state} reason` })
+    const api = createTaskApi({ tasks, libraries: {}, footprints: {} })
+    const wrapper = await api.executePlugin('plugin', { action: 'import', lcsc_id: 'C1' })
+    assert.equal(wrapper.ok, false)
+    assert.match(wrapper.error, new RegExp(state))
+  }
+})
+
+test('task submission errors are surfaced as plugin errors', async () => {
+  const tasks = {
+    run: async () => { throw Object.assign(new Error('plugin_disabled'), { status: 403 }) },
+    get: async () => null,
+  }
+  const api = createTaskApi({ tasks, libraries: {}, footprints: {} })
+  const wrapper = await api.executePlugin('plugin', { action: 'import' })
+  assert.deepEqual(wrapper, { ok: false, error: 'plugin_disabled', uncertain: false })
+})
+
+test('symbol library normalization preserves snake_case parse shape and unregistered empty ids', async () => {
+  const row = { id: '', name: '空库', path: '目录/空库.kicad_sym' }
+  const api = createTaskApi({
+    tasks: {}, footprints: {}, libraries: {
+      componentSymbolLibraries: async () => ({ libraries: [row], canCreate: false, caseSensitive: false }),
+    },
+  })
+  const value = await api.componentSymbolLibraries('pkg')
+  assert.equal(value.can_create, false)
+  const catalog = parseSymbolLibraries(value)
+  assert.deepEqual(catalog, { ok: true, libraries: [row], canCreate: false, caseSensitive: false })
+  assert.equal(catalog.libraries[0].id, '')
+})
+
+test('SDK component library and footprint bridges preserve legacy fields without mutating input', async () => {
+  const compVal = {
+    id: 'pkg', name: 'Components', symbolPath: 'D:/组件/库.kicad_sym',
+    footprintPath: 'D:/组件/库.pretty', enabled: true, locked: false, isProtected: false,
+  }
+  const compBefore = structuredClone(compVal)
+  const fpVal = {
+    footprintId: 'fp-1', name: 'SOIC', padCount: 0,
+    footprintStatus: 'stale', reason: 'missing_file', score: 0,
+  }
+  const fpBefore = structuredClone(fpVal)
+  const api = createTaskApi({
+    tasks: {},
+    libraries: { componentLibraries: async () => [compVal] },
+    footprints: { search: async (...args) => { assert.deepEqual(args, ['SOIC', 'sym-1']); return [fpVal] } },
+  })
+  const [legacyComp] = await api.compLibraries()
+  assert.equal(validateTargetLibrary(legacyComp).ok, true)
+  assert.equal(legacyComp.symbol_path, compVal.symbolPath)
+  assert.equal(legacyComp.footprint_path, compVal.footprintPath)
+  assert.equal(legacyComp.is_protected, false)
+  assert.deepEqual(compVal, compBefore)
+
+  const [legacyFp] = await api.searchFootprints('SOIC', 'sym-1')
+  assert.equal(legacyFp.id, 'fp-1')
+  assert.equal(legacyFp.pad_count, 0)
+  assert.equal(legacyFp.footprint_status, 'stale')
+  assert.equal(legacyFp.footprint_reason, 'missing_file')
+  assert.deepEqual(fpVal, fpBefore)
+})
+
+test('adapter exposes the task handle and waits through public TaskHandle subscription', async () => {
+  const handle = standardHandle()
+  const api = createTaskApi({ tasks: { run: async () => handle }, libraries: {}, footprints: {} })
+  let seen = null
+  let completed = false
+  const result = api.executePlugin('plugin', { action: 'import' }, (h) => { seen = h.getSnapshot() })
+    .then((value) => { completed = true; return value })
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(seen?.id, 'public-task')
+  assert.equal(completed, false)
+  assert.equal(handle.listenerCount(), 1)
+  handle.publish({ state: 'succeeded', result: { ok: true, symbol_id: 'sym-1' } })
+  assert.deepEqual(await result, { ok: true, plugin_result: { ok: true, symbol_id: 'sym-1' } })
+  assert.equal(handle.listenerCount(), 0)
+})
+
+test('releasing the bridge removes pending subscriptions and tolerates React effect replay', async () => {
+  const handle = standardHandle()
+  let cancelled = false
+  handle.cancel = async () => { cancelled = true }
+  const api = createTaskApi({ tasks: { run: async () => handle }, libraries: {}, footprints: {} })
+  const pending = api.executePlugin('plugin', { action: 'import' })
+  await Promise.resolve()
+  assert.equal(handle.listenerCount(), 1)
+  api.dispose()
+  assert.equal(handle.listenerCount(), 0)
+  assert.equal((await pending).ok, false)
+  assert.equal(cancelled, false)
+
+  const replayHandle = standardHandle()
+  let releaseSubmission
+  let submissions = 0
+  const replayApi = createTaskApi({
+    libraries: {}, footprints: {}, tasks: {
+      run: async () => {
+        submissions += 1
+        if (submissions === 1) await new Promise((resolve) => { releaseSubmission = resolve })
+        return replayHandle
+      },
+    },
+  })
+  const earlier = replayApi.executePlugin('plugin', { action: 'import' })
+  replayApi.dispose()
+  releaseSubmission()
+  assert.equal((await earlier).ok, false)
+  assert.equal(replayHandle.listenerCount(), 0)
+  replayHandle.publish({ state: 'succeeded', result: { ok: true } })
+  assert.equal((await replayApi.executePlugin('plugin', { action: 'import' })).ok, true)
+})
+
+test('task bridge retains a host rejection message from a different realm', async () => {
+  const tasks = { async run() { throw { message: 'Target library is locked', status: 409 } } }
+  const reply = await createTaskApi({ tasks }).executePlugin('plugin', { action: 'import' })
+  assert.deepEqual(reply, { ok: false, error: 'Target library is locked', uncertain: false })
 })

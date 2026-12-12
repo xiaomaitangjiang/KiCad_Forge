@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createClassificationModel } from '../../src/models/classification.ts'
+import { createMatchingRefresh } from '../../src/models/matching-refresh.ts'
 
 function deferred() {
   let resolve
@@ -231,4 +232,65 @@ test('run rejects unavailable scope, handles plain error without report, and kee
   assert.equal(h3.model.getSnapshot().result?.error, 'batch 2 failed')
   assert.equal(h3.model.getSnapshot().result?.summary.type_updated, 2)
   assert.equal(h3.calls.refresh.length, 1)
+})
+
+// ---------- Matching Refresh ----------
+
+const publishedRefresh = { status: 'published' }
+
+function refreshFixture(overrides = {}) {
+  return createMatchingRefresh({
+    queryKey: () => 'A', status: () => ({}),
+    symbols: async () => publishedRefresh, libraries: async () => publishedRefresh,
+    readStatus: async () => publishedRefresh, begin: () => true, end() {}, ...overrides,
+  })
+}
+
+test('host change rereads symbols and libraries before confirming the receipt', async () => {
+  const calls = []
+  const flow = refreshFixture({
+    status: () => ({ version: { instance_id: 'old', data_revision: 1 } }),
+    symbols: async () => { calls.push('symbols'); return publishedRefresh },
+    libraries: async () => { calls.push('libraries'); return publishedRefresh },
+    readStatus: async () => ({ ...publishedRefresh, version: { instance_id: 'new', data_revision: 1 } }),
+  })
+  const result = await flow.refreshMatchingViews({ instance_id: 'old', data_revision: 2 }, null)
+  assert.equal(result.status, 'published')
+  assert.deepEqual(calls, ['symbols', 'libraries', 'symbols', 'libraries'])
+})
+
+test('busy reads retry and a newer query discards an in-flight refresh', async () => {
+  let calls = 0, key = 'A'
+  const flow = refreshFixture({
+    queryKey: () => key,
+    symbols: async () => (++calls === 1 ? { status: 'failed', reason: 'busy' } : publishedRefresh),
+  })
+  assert.equal((await flow.refreshMatchingViews(null, null)).status, 'published')
+  assert.equal(calls, 2)
+  const pending = flow.refreshMatchingViews(null, null)
+  key = 'B'
+  assert.equal((await pending).discarded, true)
+})
+
+test('watcher follows the shared write gate and resumes with the confirmed version', async () => {
+  const version = { instance_id: 'host', data_revision: 2 }
+  let allowed = false
+  const calls = []
+  const flow = refreshFixture({
+    begin: () => allowed, end: () => calls.push('end'),
+    readStatus: async () => ({ ...publishedRefresh, version }),
+  })
+  const detach = flow.attachWatch({ pause: () => calls.push('pause'), resume: receipt => calls.push(receipt) })
+  assert.equal(flow.beginMatchingWrite(), false)
+  assert.deepEqual(calls, [])
+  allowed = true
+  assert.ok(flow.beginMatchingWrite())
+  assert.equal(flow.canRead(), false)
+  await flow.refreshMatchingViews(version, null)
+  flow.endMatchingWrite()
+  assert.equal(flow.canRead(), true)
+  assert.deepEqual(calls, ['pause', 'end', version])
+  detach()
+  flow.beginMatchingWrite()
+  assert.deepEqual(calls, ['pause', 'end', version])
 })

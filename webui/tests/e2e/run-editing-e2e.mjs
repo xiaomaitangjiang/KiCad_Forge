@@ -319,6 +319,46 @@ await runAppFixture('editing-e2e', async ({ root, launch, stop, json, waitFor, r
   const toast = await cdp.eval('document.querySelector("#toast")?.textContent || document.body.innerText')
   check(toast.includes('剪贴板') || toast.includes('符号'), 'format failure should be visible in toast: ' + toast.slice(0, 300))
 
+  // 10) N1 刷新竞态（原 run-delivery-review-e2e.mjs）：旧刷新在途时用户改查 Gamma，旧响应不得回写。
+  await clickCard(cdp, 'Beta')
+  await key(cdp, { key: 'x', code: 'KeyX', vk: 88, modifiers: MOD.ctrl })
+  await waitFor(() => cdp.eval('document.querySelectorAll(".symbol-card.pending-cut").length === 1'), 5000, 'n1 cut marker')
+  await key(cdp, { key: 'v', code: 'KeyV', vk: 86, modifiers: MOD.ctrl })
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".paste-target-modal"))'), 5000, 'n1 move dialog')
+  await chooseTarget(cdp, 'e2e-lib-b')
+  await cdp.eval(`(() => {
+    const original = window.fetch.bind(window)
+    window.__reviewGate = { hit: 0, release: null }
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : (input && input.url) || ''
+      if (window.__reviewGate.hit === 0 && url.includes('/api/symbols')) {
+        window.__reviewGate.hit = 1
+        return new Promise((resolve, reject) => {
+          window.__reviewGate.release = () => original(input, init).then(resolve, reject)
+        })
+      }
+      return original(input, init)
+    }
+    return true
+  })()`)
+  await clickDialog(cdp, '.btn-primary')
+  await waitFor(() => cdp.eval('!document.querySelector(".paste-target-modal")'), 10000, 'n1 move commit closes dialog')
+  await waitFor(() => cdp.eval('window.__reviewGate?.hit === 1'), 15000, 'n1 refresh symbols probe paused')
+  await cdp.eval('document.querySelector(".toolbar-search")?.focus()')
+  await cdp.send('Input.insertText', { text: 'Gamma' })
+  await waitFor(() => cdp.eval('document.querySelector(".toolbar-search")?.value === "Gamma"'), 5000, 'n1 user search Gamma')
+  await waitFor(() => cdp.eval('document.querySelectorAll(".symbol-card").length === 1'), 10000, 'n1 Gamma result count')
+  const n1HistoryBefore = await json(`${origin}/api/editing/history`)
+  await cdp.eval('(() => { const release = window.__reviewGate.release; window.__reviewGate.release = null; release?.(); return true })()')
+  await sleep(1800)
+  check(await cdp.eval('document.querySelector(".toolbar-search")?.value === "Gamma"'), 'stale refresh overwrote the user query')
+  check(await cdp.eval('document.querySelectorAll(".symbol-card").length === 1'), 'stale refresh published the old symbol list')
+  const n1AfterName = await cdp.eval('document.querySelector(".symbol-card .symbol-name")?.textContent.trim()')
+  check(n1AfterName === 'Gamma', `stale refresh replaced the visible result: ${n1AfterName}`)
+  const n1HistoryAfter = await json(`${origin}/api/editing/history`)
+  check(n1HistoryAfter.count === n1HistoryBefore.count,
+    `refresh retried or replayed a write: history ${n1HistoryBefore.count} -> ${n1HistoryAfter.count}`)
+
   writeFileSync(path.join(results, 'editing-e2e-summary.json'), JSON.stringify({
     start: startSymbols.length,
     copied: alphaBefore.id,

@@ -409,40 +409,39 @@ if has_config("build_tests") then
         add_deps("kforge_services")
     target_end()
 
-    for _, name in ipairs({"test_logger", "test_launcher", "test_platform"}) do
-        target(name)
-            set_kind("binary")
-            add_files("tests/cpp/" .. name .. ".cpp")
-            register_test()
-            if name == "test_launcher" then add_files("tests/cpp/test_launcher_lifecycle.cpp") end
-        target_end()
-    end
-
-    target("test_symbol_hash")
+    target("audit_kicad_official")
         set_kind("binary")
-        add_files("tests/cpp/test_symbol_hash.cpp")
-        add_deps("kforge_model")
-        register_test()
+        set_default(false)
+        add_defines('KFORGE_TEST_PROJECT_ROOT="' .. string.gsub(os.projectdir(), "\\", "/") .. '"')
+        add_files("tests/benchmarks/audit_kicad_official.cpp")
+        add_deps("kforge_api")
+        if has_config("portable_deps") then add_packages("doctest") end
     target_end()
 
-    target("test_plugin_manager")
+    target("test_unit")
         set_kind("binary")
-        add_files("tests/cpp/test_plugin_manager.cpp")
-        add_deps("kforge_plugin")
+        add_files("tests/cpp/test_main.cpp",
+                  "tests/cpp/test_logger.cpp",
+                  "tests/cpp/test_platform.cpp",
+                  "tests/cpp/test_symbol_hash.cpp",
+                  "tests/cpp/test_graphics_core.cpp",
+                  "tests/cpp/test_app_window.cpp",
+                  "tests/cpp/test_config_store.cpp",
+                  "tests/cpp/test_text_util.cpp")
+        add_deps("kforge_graphics", "kforge_model", "kforge_util")
         register_test()
+        if is_plat("mingw") then
+            add_sysincludedirs("src/third_party/webview", "src/third_party/webview2")
+            add_defines("WEBVIEW_EDGE")
+        end
     target_end()
 
-    target("test_task_service")
+    target("test_runtime")
         set_kind("binary")
-        add_files("tests/cpp/test_task_service.cpp")
+        add_files("tests/cpp/test_main.cpp",
+                  "tests/cpp/test_plugin_manager.cpp",
+                  "tests/cpp/test_task_service.cpp")
         add_deps("kforge_plugin", "kforge_util")
-        register_test()
-    target_end()
-
-    target("test_graphics_core")
-        set_kind("binary")
-        add_files("tests/cpp/test_graphics_core.cpp")
-        add_deps("kforge_graphics")
         register_test()
     target_end()
 
@@ -453,33 +452,22 @@ if has_config("build_tests") then
         add_tests("default", {run_timeout = 120000})
     target_end()
 
-    target("test_app_window")
-        set_kind("binary")
-        add_files("tests/cpp/test_app_window.cpp")
-        register_test()
-        if is_plat("mingw") then
-            add_sysincludedirs("src/third_party/webview", "src/third_party/webview2")
-            add_defines("WEBVIEW_EDGE")
-        end
-    target_end()
-
-    target("test_service_startup")
-        set_kind("binary")
-        add_defines('KFORGE_TEST_PROJECT_ROOT="' .. string.gsub(os.projectdir(), "\\", "/") .. '"')
-        add_files("tests/cpp/test_service_startup.cpp")
-        add_deps("kforge_api")
-        register_test()
-    target_end()
-
     target("test_data_integrity")
         set_kind("binary")
         add_defines('KFORGE_TEST_PROJECT_ROOT="' .. string.gsub(os.projectdir(), "\\", "/") .. '"')
-        add_files("tests/cpp/test_config_store.cpp", "tests/cpp/test_text_util.cpp", "tests/cpp/test_library_workflows.cpp")
-        add_files("tests/cpp/test_import_contract.cpp")
-        add_files("tests/cpp/test_symbol_inheritance.cpp")
-        add_files("tests/cpp/test_graphics_service.cpp")
-        add_files("tests/cpp/test_public_queries.cpp", "tests/cpp/test_library_manifest.cpp")
-        add_files("tests/cpp/test_editing_commands.cpp")
+        add_files("tests/cpp/test_main.cpp",
+                  "tests/cpp/test_service_startup.cpp",
+                  "tests/cpp/workflows_binding.cpp",
+                  "tests/cpp/workflows_mutation.cpp",
+                  "tests/cpp/workflows_lcsc.cpp",
+                  "tests/cpp/workflows_classifier.cpp",
+                  "tests/cpp/workflows_import.cpp",
+                  "tests/cpp/test_import_contract.cpp",
+                  "tests/cpp/test_symbol_inheritance.cpp",
+                  "tests/cpp/test_graphics_service.cpp",
+                  "tests/cpp/test_public_queries.cpp",
+                  "tests/cpp/test_library_manifest.cpp",
+                  "tests/cpp/test_editing_commands.cpp")
         add_deps("kforge_api")
         register_test()
     target_end()

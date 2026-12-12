@@ -1,0 +1,1766 @@
+#include "workflows_fixture.h"
+
+TEST_CASE_FIXTURE(LibraryFixture, "binding updates source DB reference and relationship together")
+{
+    auto sym = symbol();
+    auto fp = footprint("New", "new.step");
+    services::SymbolBindingManager manager(*db);
+    auto assigned = manager.assign_footprint(sym.id(), fp.id());
+    INFO((assigned ? "success" : assigned.error().format_message()));
+    REQUIRE(assigned.has_value());
+    auto parsed = parser::SymbolLibParser::parse(file);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->items.size() == 1);
+    CHECK(parsed->items.front().footprint() == "Pkg:New");
+    {
+        auto session = db->session();
+        auto updated = storage::SymbolRepository(session).find_by_id(sym.id());
+        REQUIRE(updated.has_value());
+        CHECK(updated->footprint() == "Pkg:New");
+    }
+    auto binding = manager.get(sym.id());
+    REQUIRE(binding.has_value());
+    CHECK(binding->footprint_id == fp.id());
+    CHECK(binding->model_name == "new.step");
+    auto no_model = footprint("Bare");
+    REQUIRE(manager.assign_footprint(sym.id(), no_model.id()).has_value());
+    CHECK(manager.get(sym.id())->model_id.empty());
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "footprint repository preserves source path on insert and update")
+{
+    auto fp = footprint("New");
+    auto session = db->session();
+    storage::FootprintRepository repo(session);
+    auto saved = repo.find_by_id(fp.id());
+    REQUIRE(saved.has_value());
+    CHECK(saved->library_path() == fp.library_path());
+    fp.set_library_path((temp.path() / "Other.pretty" / "New.kicad_mod").string());
+    REQUIRE(repo.update(fp).has_value());
+    saved = repo.find_by_id(fp.id());
+    REQUIRE(saved.has_value());
+    CHECK(saved->library_path() == fp.library_path());
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "footprint reimport preserves path and reloads changed model references")
+{
+    auto directory = temp.path() / "Import.pretty";
+    auto path = directory / "Part.kicad_mod";
+    write(directory / "first.step", "first");
+    write(directory / "second.step", "second");
+    write(path, R"((footprint "Part" (model "first.step")))");
+    auto run = [&] {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::footprints_from{directory.string()} | services::execute;
+    };
+    run();
+    std::string fp_id;
+    {
+        auto session = db->session();
+        auto fp = storage::FootprintRepository(session).find_by_name("Part");
+        REQUIRE(fp.has_value());
+        CHECK(fp->library_path() == path.string());
+        fp_id = fp->id();
+    }
+    auto old_time = fs::last_write_time(path);
+    write(path, R"((footprint "Part" (model "second.step")))");
+    fs::last_write_time(path, old_time + std::chrono::seconds(2));
+    run();
+    auto session = db->session();
+    auto links = storage::RelationshipRepository(session).find_models_for_footprint(fp_id);
+    REQUIRE(links.has_value());
+    REQUIRE(links->size() == 1);
+    auto model = storage::Model3DRepository(session).find_by_id(links->front());
+    REQUIRE(model.has_value());
+    CHECK(model->file_path().filename() == "second.step");
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "binding failure preserves old link and source")
+{
+#ifdef _WIN32
+    const auto permission_path = file;
+#else
+    const auto permission_path = file.parent_path();
+#endif
+    struct RestorePermissions
+    {
+        fs::path path;
+        fs::perms original;
+        ~RestorePermissions()
+        {
+            std::error_code error;
+            fs::permissions(path, original, fs::perm_options::replace, error);
+        }
+    } restore_permissions{permission_path, fs::status(permission_path).permissions()};
+    auto sym = symbol();
+    auto old = footprint("Old");
+    auto next = footprint("New", "new.step");
+    {
+        auto session = db->session();
+        storage::RelationshipRepository relations(session);
+        REQUIRE(relations.link_symbol_to_footprint(sym.id(), old.id()).has_value());
+    }
+    bool missing = false;
+    SUBCASE("unknown footprint") { next.set_id("missing"); }
+    SUBCASE("missing source") { fs::remove(file); missing = true; }
+    SUBCASE("write failure") {
+        // Windows 的只读目标阻止替换；POSIX 要阻止父目录写入，
+        // 单独把目标文件设为只读仍可能允许原子替换目录项。
+#ifdef _WIN32
+        fs::permissions(permission_path, fs::perms::owner_read, fs::perm_options::replace);
+#else
+        fs::permissions(permission_path, fs::perms::owner_read | fs::perms::owner_exec,
+                        fs::perm_options::replace);
+#endif
+    }
+    SUBCASE("DB failure") {
+        REQUIRE(db->execute("CREATE TRIGGER reject_link BEFORE INSERT ON symbol_footprint_links BEGIN SELECT RAISE(ABORT,'test failure'); END").has_value());
+    }
+    SUBCASE("commit failure") {
+        // 钩子挂在连接上，设置完即释放 session —— 之后每次 COMMIT 都会失败
+        auto session = db->session();
+        sqlite3_commit_hook(session.handle(), [](void*) { return 1; }, nullptr);
+    }
+    SUBCASE("missing footprint source") { fs::remove(next.library_path()); }
+    SUBCASE("malformed footprint source") { write(next.library_path(), "("); }
+    services::SymbolBindingManager manager(*db);
+    CHECK_FALSE(manager.assign_footprint(sym.id(), next.id()).has_value());
+    CHECK(manager.get(sym.id())->footprint_id == old.id());
+    if (!missing) CHECK(read(file) == source);
+    auto session = db->session();
+    auto current = storage::SymbolRepository(session).find_by_id(sym.id());
+    REQUIRE(current.has_value());
+    CHECK(current->footprint() == "Pkg:Old");
+    CHECK(storage::Model3DRepository(session).count() == 0);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "binding service blocks source writes to locked libraries")
+{
+    auto sym = symbol(group(true));
+    auto fp = footprint("New");
+    services::SymbolBindingManager manager(*db);
+    CHECK_FALSE(manager.assign_footprint(sym.id(), fp.id()).has_value());
+    CHECK(read(file) == source);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "incremental import reports skipped files and preserves symbol identity")
+{
+    import();
+    std::string before_id;
+    {
+        auto session = db->session();
+        auto before = storage::SymbolRepository(session).find_all();
+        REQUIRE(before.has_value());
+        REQUIRE(before->size() == 1);
+        before_id = before->front().id();
+    }
+    auto result = import();
+    CHECK(result.symbols == 0);
+    CHECK(result.skipped == 1);
+    auto session = db->session();
+    auto after = storage::SymbolRepository(session).find_all();
+    REQUIRE(after.has_value());
+    REQUIRE(after->size() == 1);
+    CHECK(after->front().id() == before_id);
+    CHECK(read(file) == source);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "manual force import reloads unchanged files after cancellation")
+{
+    group();
+    util::ConfigStore config(temp.path() / "config.json");
+    api::ImportManager manager(*db, &config, &matching_store);
+    manager.import_all({});
+    std::string changed_id;
+    {
+        auto session = db->session();
+        auto syms = storage::SymbolRepository(session).find_all();
+        REQUIRE(syms.has_value());
+        REQUIRE(syms->size() == 1);
+        auto changed = syms->front();
+        changed.set_footprint("DB-only");
+        changed_id = changed.id();
+        REQUIRE(storage::SymbolRepository(session).update(changed).has_value());
+    }
+    manager.stop_async();
+    manager.import_all({.force = true});
+    auto session = db->session();
+    auto refreshed = storage::SymbolRepository(session).find_by_id(changed_id);
+    REQUIRE(refreshed.has_value());
+    CHECK(refreshed->footprint() == "Pkg:Old");
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "KF ID opt-in writes user libraries but preserves locked and official sources")
+{
+    bool allowed = false;
+    bool enabled = true;
+    bool locked = false;
+    bool official = false;
+    bool official_path = false;
+    SUBCASE("default off") { enabled = false; }
+    SUBCASE("user enabled") { allowed = true; }
+    SUBCASE("locked") { locked = true; }
+    SUBCASE("protected") { official = true; }
+    SUBCASE("official directory without owner") {
+        official_path = true;
+        file = temp.path() / "share" / "kicad" / "symbols" / "test.kicad_sym";
+        write(file, source);
+    }
+    auto owner = !official_path ? group(locked, official) : std::string{};
+    import(enabled, owner);
+    auto session = db->session();
+    auto rows = storage::SymbolRepository(session).find_all();
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK_FALSE(rows->front().Kicad_Forge_ID().empty());
+    if (allowed) {
+        CHECK(read(file).find("Kicad_Forge_ID") != std::string::npos);
+        auto parsed = parser::SymbolLibParser::parse(file);
+        REQUIRE(parsed.has_value());
+        CHECK(parsed->items.front().Kicad_Forge_ID() == rows->front().Kicad_Forge_ID());
+    } else CHECK(read(file) == source);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "classification updates locked-library metadata without changing its source")
+{
+    auto sym = symbol(group(true));
+    // 夹具按名字 "R" 建行，reference_prefix 停在字段默认值 "U"。
+    // 分类只认真实 Reference 属性：这里明确写入位号 R —— 产品不该为了迁就一个
+    // 名字叫 R、位号却是 U 的夹具去按型号名猜类型（前缀列只作缓存，不是来源）。
+    {
+        auto session = db->session();
+        auto stored = storage::SymbolRepository(session).find_by_id(sym.id());
+        REQUIRE(stored.has_value());
+        stored->set_reference_prefix("R");
+        stored->set_property("reference", "R");
+        REQUIRE(storage::SymbolRepository(session).update(*stored).has_value());
+        INFO("stored reference_prefix=", stored->reference_prefix(),
+             " reference=", stored->property("reference").value_or("<missing>"));
+        CHECK(stored->reference_prefix() == "R");
+        REQUIRE(stored->property("reference").has_value());
+        CHECK(*stored->property("reference") == "R");
+    }
+
+    services::ClassificationService service(db.get(), &matching_store);
+    auto result = service.classify_all();
+    REQUIRE(result.has_value());
+    CHECK(result->type_updated == 1);
+    {
+        auto session = db->session();
+        auto after = storage::SymbolRepository(session).find_by_id(sym.id());
+        REQUIRE(after.has_value());
+        CHECK(after->component_type_id == "Resistor");   // 依据是 Reference R，不是名字
+    }
+    CHECK(read(file) == source);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE footprint file root fails before writes or linking")
+{
+    const auto owner = group();
+    std::vector<std::string> phases;
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    pipe | services::symbols_from{file.parent_path().string(), owner}
+         | services::footprints_from{file.string()}
+         | services::progress{[&](const std::string& phase, int, int) { phases.push_back(phase); }};
+    const auto result = pipe | services::execute;
+    CHECK_FALSE(result.ok());
+    CHECK(result.error_count == 1);
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols") == 0);
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM imported_files") == 0);
+    CHECK(std::find(phases.begin(), phases.end(), "linking") == phases.end());
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE single symbol file imports only selected file")
+{
+    write(file.parent_path() / "Other.kicad_sym",
+          "(kicad_symbol_lib (version 20231120) (symbol \"Other\" (property \"Reference\" \"U\")))");
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    const auto result = pipe | services::symbols_from{file.string(), ""} | services::execute;
+    CHECK(result.ok());
+    CHECK(result.symbols == 1);
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name = 'R'") == 1);
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name = 'Other'") == 0);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE linking reads only symbol identity and footprint reference")
+{
+    symbol();
+    sqlite3* handle = nullptr;
+    struct RemoveAuthorizer
+    {
+        sqlite3*& handle;
+        ~RemoveAuthorizer() { if (handle) sqlite3_set_authorizer(handle, nullptr, nullptr); }
+    } cleanup{handle};
+    {
+        auto session = db->session();
+        handle = session.handle();
+        REQUIRE(sqlite3_set_authorizer(handle,
+            [](void*, int action, const char* table, const char* column, const char*, const char*)
+            {
+                return action == SQLITE_READ && table && column
+                           && std::string_view(table) == "symbols"
+                           && std::string_view(column) == "properties_json" ? SQLITE_DENY : SQLITE_OK;
+            }, nullptr) == SQLITE_OK);
+    }
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    const auto result = pipe | services::execute;
+    sqlite3_set_authorizer(handle, nullptr, nullptr);
+    CHECK(result.ok());
+    CHECK(result.error_count == 0);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE unchanged correct imported relationship is not rewritten")
+{
+    const auto sym = symbol();
+    const auto fp = footprint_in("Pkg.pretty", "Old", true, true);
+    {
+        auto session = db->session();
+        REQUIRE(storage::RelationshipRepository(session)
+                    .link_symbol_to_footprint(sym.id(), fp.id(), "imported", 1.0).has_value());
+    }
+    REQUIRE(db->execute("CREATE TRIGGER u08_no_link_delete BEFORE DELETE ON symbol_footprint_links "
+                        "BEGIN SELECT RAISE(ABORT, 'correct link must stay'); END").has_value());
+    REQUIRE(db->execute("CREATE TRIGGER u08_no_link_insert BEFORE INSERT ON symbol_footprint_links "
+                        "BEGIN SELECT RAISE(ABORT, 'correct link must stay'); END").has_value());
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    const auto result = pipe | services::execute;
+    CHECK(result.ok());
+    CHECK(result.error_count == 0);
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "clean link reconciliation skips relationship reads and retries after direct changes")
+{
+    const auto sym = symbol();
+    const auto fp = footprint_in("Pkg.pretty", "Old", true, true);
+    auto run = [&](bool force = false) {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store, force);
+        return pipe | services::execute;
+    };
+    REQUIRE(run().ok());
+    REQUIRE(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+    auto deny_link_reads = [&] {
+        auto session = db->session();
+        sqlite3_set_authorizer(session.handle(),
+            [](void*, int action, const char* table, const char*, const char*, const char*) {
+                return action == SQLITE_READ && table && std::string_view(table) == "symbol_footprint_links"
+                           ? SQLITE_DENY : SQLITE_OK;
+            }, nullptr);
+    };
+    auto allow_reads = [&] {
+        auto session = db->session();
+        sqlite3_set_authorizer(session.handle(), nullptr, nullptr);
+    };
+    deny_link_reads();
+    auto clean = run();
+    allow_reads();
+    CHECK(clean.ok());
+
+    deny_link_reads();
+    auto forced = run(true);
+    allow_reads();
+    REQUIRE_FALSE(forced.ok());
+    CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state") == 1);
+    REQUIRE(run().ok());
+    CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state") == 0);
+
+    REQUIRE(db->execute("DELETE FROM symbol_footprint_links").has_value());
+    deny_link_reads();
+    auto failed = run();
+    allow_reads();
+    CHECK_FALSE(failed.ok());
+    db.reset();
+    auto reopened = storage::Database::open(temp.path() / "test.db");
+    REQUIRE(reopened.has_value());
+    db = std::move(*reopened);
+    REQUIRE(run().ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "reconciliation notices a returning legacy file and late candidate writes")
+{
+    symbol();
+    auto candidate = footprint_in("Pkg.pretty", "Old", true, false);
+    auto run = [&] {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::execute;
+    };
+    REQUIRE(run().ok());
+    const auto path = fs::path(candidate.library_path());
+    const auto bytes = read(path);
+    fs::remove(path);
+    REQUIRE(run().ok());
+    REQUIRE(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 0);
+    write(path, bytes);
+    REQUIRE(run().ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 1);
+
+    auto writer = storage::Database::open(temp.path() / "test.db");
+    REQUIRE(writer.has_value());
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    bool changed = false;
+    pipe | services::progress{[&](const std::string& phase, int, int) {
+        if (phase == "linking")
+            changed = (*writer)->execute("UPDATE footprints SET name='Renamed'").has_value();
+    }};
+    auto result = pipe | services::execute;
+    REQUIRE(changed);
+    REQUIRE(result.ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbol_footprint_links") == 0);
+    CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state") == 0);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE cancelled footprint parse does not start every source")
+{
+    const auto directory = temp.path() / "Bounded.pretty";
+    constexpr int file_count = 64;
+    for (int i = 0; i < file_count; ++i)
+        write(directory / ("Part" + std::to_string(i) + ".kicad_mod"),
+              "(footprint \"Part" + std::to_string(i) + "\" (layer \"F.Cu\"))");
+    std::atomic<bool> cancel{false};
+    int parsed = 0;
+    services::ImportPipeline pipe(*db, &cancel, false, &matching_store);
+    pipe | services::footprints_from{directory.string()}
+         | services::progress{[&](const std::string& phase, int completed, int total)
+           {
+               if (phase != "footprints_parse") return;
+               CHECK(total == file_count);
+               CHECK(completed >= parsed);
+               parsed = completed;
+               if (completed > 0) cancel.store(true);
+           }};
+    const auto result = pipe | services::execute;
+    CHECK(parsed >= 1);
+    CHECK(parsed <= 16);
+    CHECK(result.skipped == 0);
+    CHECK(result.footprints == 0);
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints") == 0);
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM imported_files") == 0);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "async import can restart after its previous thread finished")
+{
+    group();
+    api::ImportManager manager(*db, nullptr, &matching_store);
+    for (int run = 1; run <= 2; ++run)
+    {
+        manager.start_async();
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (manager.is_running() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        REQUIRE_FALSE(manager.is_running());
+        CHECK(manager.orchestrator()->import_seq() == run);
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "manual import honors KF ID setting")
+{
+    group();
+    util::ConfigStore config(temp.path() / "config.json");
+    config.set_bool("write_kf_id_to_file", true);
+    api::ImportManager manager(*db, &config, &matching_store);
+    manager.import_all({});
+    CHECK(read(file).find("Kicad_Forge_ID") != std::string::npos);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "cancelled pipeline does not write sources or consume import snapshots")
+{
+    std::atomic<bool> cancel = true;
+    services::ImportPipeline cancelled(*db, &cancel, true, &matching_store);
+    auto result = cancelled | services::symbols_from{file.parent_path().string(), ""} | services::execute;
+    CHECK(result.symbols == 0);
+    CHECK(read(file) == source);
+    {
+        auto session = db->session();
+        auto snapshot = storage::ImportedFilesRepository(session).find_mtime(file.string());
+        REQUIRE(snapshot.has_value());
+        CHECK_FALSE(snapshot->has_value());
+    }
+    cancel = false;
+    services::ImportPipeline resumed(*db, &cancel, false, &matching_store);
+    result = resumed | services::symbols_from{file.parent_path().string(), ""} | services::execute;
+    CHECK(result.symbols == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "source protection checks complete path components")
+{
+    group(true);
+    auto session = db->session();
+    auto locked = services::source_is_locked(session, file);
+    REQUIRE(locked.has_value());
+    CHECK(*locked);
+    auto sibling = temp.path() / "symbols-extra" / "other.kicad_sym";
+    auto unlocked = services::source_is_locked(session, sibling);
+    REQUIRE(unlocked.has_value());
+    CHECK_FALSE(*unlocked);
+    CHECK_FALSE(services::source_belongs_to(temp.path() / "other", file.parent_path().string()));
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "same-name libraries from different sources stay separate")
+{
+    auto other = temp.path() / "symbols2" / "test.kicad_sym";
+    write(other, source);
+
+    auto session = db->session();
+    storage::LibraryRepository lr(session);
+    core::LibraryMeta first;
+    first.name = "test";
+    first.file_path = file;
+    core::LibraryMeta second;
+    second.name = "test";  // 显示名相同
+    second.file_path = other;
+
+    auto a = lr.upsert_by_source_key(first);
+    auto b = lr.upsert_by_source_key(second);
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK(a->id != b->id);                  // 不同来源 → 不同行
+    CHECK(a->source_key != b->source_key);
+    CHECK_FALSE(a->source_key.empty());
+
+    // 同一来源重复导入 → 保留原 UUID
+    auto again = lr.upsert_by_source_key(first);
+    REQUIRE(again.has_value());
+    CHECK(again->id == a->id);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "same source under two component libraries reports ownership conflict")
+{
+    auto owner_a = group();
+    auto owner_b = group();  // 另一个组件库，指向同一目录
+    REQUIRE(owner_a != owner_b);
+
+    auto session = db->session();
+    storage::LibraryRepository lr(session);
+    core::LibraryMeta meta;
+    meta.name = "test";
+    meta.file_path = file;
+    meta.component_library_id = owner_a;
+    auto first = lr.upsert_by_source_key(meta);
+    REQUIRE(first.has_value());
+
+    meta.component_library_id = owner_b;
+    auto conflict = lr.upsert_by_source_key(meta);
+    CHECK_FALSE(conflict.has_value());  // 不暗中改归属
+
+    auto stored = lr.find_by_source_key(first->source_key);
+    REQUIRE(stored.has_value());
+    CHECK(stored->component_library_id == owner_a);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "same-name footprints in different libraries stay separate")
+{
+    auto dir_a = temp.path() / "PkgA.pretty";
+    auto dir_b = temp.path() / "PkgB.pretty";
+    write(dir_a / "X.kicad_mod", "(footprint \"X\")");
+    write(dir_b / "X.kicad_mod", "(footprint \"X\")");
+
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    pipe | services::footprints_from{dir_a.string()};
+    pipe | services::footprints_from{dir_b.string()};
+    auto result = pipe | services::execute;
+    CHECK(result.footprints == 2);
+
+    auto session = db->session();
+    auto all = storage::FootprintRepository(session).find_all();
+    REQUIRE(all.has_value());
+    REQUIRE(all->size() == 2);
+    CHECK((*all)[0].source_key() != (*all)[1].source_key());
+    auto lib_names = {(*all)[0].footprint_lib_name(), (*all)[1].footprint_lib_name()};
+    CHECK(std::set<std::string>(lib_names.begin(), lib_names.end()) ==
+          std::set<std::string>{"PkgA", "PkgB"});
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "path ownership respects component boundaries")
+{
+    auto root = temp.path() / "libs";
+    auto inside = root / "x.kicad_sym";
+    auto sibling = temp.path() / "libs2" / "x.kicad_sym";
+    write(inside, "x");
+    write(sibling, "x");
+
+    CHECK(storage::path_belongs_to(inside, root));
+    CHECK(storage::path_belongs_to(root, root));
+    CHECK_FALSE(storage::path_belongs_to(sibling, root));  // C:/libs2 不属于 C:/libs
+    CHECK_FALSE(storage::path_belongs_to(root / ".." / "libs3", root));
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "source key backfill keys unique rows and leaves conflicts unbound")
+{
+    auto unique_file = temp.path() / "symbols3" / "unique.kicad_sym";
+    write(unique_file, source);
+    auto missing_file = temp.path() / "gone.kicad_sym";
+
+    auto session = db->session();
+    auto run = [&](const std::string& sql) {
+        REQUIRE(sqlite3_exec(session.handle(), sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    };
+    // 模拟旧库：没有来源键的同名两行 + 唯一行 + 文件已丢失的行
+    // （component_library_id 显式 NULL：空串会撞外键，仓储走的是同一个约定）
+    run("INSERT INTO libraries(id,name,file_path,component_library_id,source_key) "
+        "VALUES('old1','dup','" + file.string() + "',NULL,NULL)");
+    run("INSERT INTO libraries(id,name,file_path,component_library_id,source_key) "
+        "VALUES('old2','dup','" + file.string() + "',NULL,NULL)");
+    run("INSERT INTO libraries(id,name,file_path,component_library_id,source_key) "
+        "VALUES('old3','unique','" + unique_file.string() + "',NULL,NULL)");
+    run("INSERT INTO libraries(id,name,file_path,component_library_id,source_key) "
+        "VALUES('old4','missing','" + missing_file.string() + "',NULL,NULL)");
+
+    auto report = storage::backfill_source_keys(session.handle());
+    CHECK(report.libraries_keyed == 1);       // 只有唯一的 old3 落键
+    CHECK(report.libraries_unresolved == 1);  // 文件缺失的 old4
+    REQUIRE(report.conflicts.size() == 1);    // 同一来源两行
+
+    storage::LibraryRepository lr(session);
+    auto keyed = lr.find_by_source_key(storage::existing_source_key(unique_file));
+    REQUIRE(keyed.has_value());
+    CHECK(keyed->id == "old3");
+    // 冲突行保留 UUID 与旧路径，只把来源键留空
+    auto all = lr.find_all();
+    REQUIRE(all.has_value());
+    int unbound = 0;
+    for (auto& lib : *all)
+    {
+        if (lib.source_key.empty())
+            unbound++;
+    }
+    CHECK(unbound == 3);  // dup ×2 + missing ×1
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "stored type ids survive registry reordering")
+{
+    RegistrySnapshot restore;
+    auto sym = symbol();
+    {
+        auto session = db->session();
+        storage::SymbolRepository repo(session);
+        auto row = repo.find_by_id(sym.id());
+        REQUIRE(row.has_value());
+        row->component_type_id = "Capacitor";
+        REQUIRE(repo.update(*row).has_value());
+    }
+
+    // 换一份顺序不同的注册表：ID 才是身份，顺序变了值不能跟着变
+    core::TypeRegistry::instance().load_component_types_json(
+        R"({"types":[{"name":"Inductor"},{"name":"Capacitor"},{"name":"Resistor"},{"name":"Unknown"}]})");
+
+    auto session = db->session();
+    auto after = storage::SymbolRepository(session).find_by_id(sym.id());
+    REQUIRE(after.has_value());
+    CHECK(after->component_type_id == "Capacitor");
+    CHECK(core::TypeRegistry::instance().component_display("Capacitor") == "Capacitor");
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "unrecognized type ids survive update and reimport")
+{
+    RegistrySnapshot restore;
+    auto sym = symbol();
+    {
+        auto session = db->session();
+        storage::SymbolRepository repo(session);
+        auto row = repo.find_by_id(sym.id());
+        REQUIRE(row.has_value());
+        row->component_type_id = "custom:not-registered";
+        row->package_type_id = "custom:pkg";
+        REQUIRE(repo.update(*row).has_value());
+    }
+    // 展示层不认识这个 ID，就原样显示，不悄悄改成 Unknown
+    CHECK(core::TypeRegistry::instance().component_display("custom:not-registered") ==
+          "custom:not-registered");
+
+    // 让文件"变过"再导入：普通更新必须保留认不出的原始 ID
+    auto old_time = fs::last_write_time(file);
+    write(file, std::string(source) + "\n");
+    fs::last_write_time(file, old_time + std::chrono::seconds(2));
+    import();
+
+    auto session = db->session();
+    auto after = storage::SymbolRepository(session).find_by_id(sym.id());
+    REQUIRE(after.has_value());
+    CHECK(after->component_type_id == "custom:not-registered");
+    CHECK(after->package_type_id == "custom:pkg");
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "type deletion refuses built-ins and referenced custom types")
+{
+    RegistrySnapshot restore;
+    auto& reg = core::TypeRegistry::instance();
+    CHECK_FALSE(reg.remove_component_type("Capacitor"));  // 内置不可删
+
+    core::TypeEntry entry;
+    entry.name = "MyCustomType";
+    auto added = reg.add_component_type(entry);
+    REQUIRE(added.has_value());
+    CHECK(added->starts_with("custom:"));
+
+    auto sym = symbol();
+    {
+        auto session = db->session();
+        storage::SymbolRepository repo(session);
+        auto row = repo.find_by_id(sym.id());
+        REQUIRE(row.has_value());
+        row->component_type_id = *added;
+        REQUIRE(repo.update(*row).has_value());
+        auto references = repo.count_by_component_type(*added);
+        REQUIRE(references.has_value());
+        CHECK(*references == 1);
+    }
+    CHECK(reg.remove_component_type(*added));  // 未被引用时可以删
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "legacy type files get ids on first save")
+{
+    RegistrySnapshot restore;
+    auto path = temp.path() / "component_types.json";
+    write(path, R"({"types":[{"name":"Resistor"},{"name":"MyLegacy","icon":"x"}]})");
+
+    auto& reg = core::TypeRegistry::instance();
+    REQUIRE(reg.load_component_types(path.string()));
+    auto loaded = reg.find_component("MyLegacy");  // 旧文件的 name 原样作为 legacy ID
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->name == "MyLegacy");
+
+    REQUIRE(reg.save_component_types());
+    auto saved = read(path);
+    CHECK(saved.find("\"id\"") != std::string::npos);
+    CHECK(saved.find("\"MyLegacy\"") != std::string::npos);
+}
+
+
+TEST_CASE_FIXTURE(LibraryFixture, "source mutation rolls the file back when the business step fails")
+{
+    auto target = temp.path() / "symbols" / "mutable.kicad_sym";
+    write(target, "original");
+    {
+        auto session = db->session();
+        core::LibraryMeta meta;
+        meta.name = "mutable";
+        meta.file_path = target;
+        REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+    }
+
+    io::SourceMutationService mutations(*db);
+    auto failing = [](storage::DbSession&) -> util::Result<void>
+    {
+        return std::unexpected(util::Error::make<util::Error::Kind::DbError>("boom"));
+    };
+    auto result = mutations.apply(
+        {io::FileChange{.path = target,
+                        .content = "changed",
+                        .expected_digest = io::content_digest("original")}},
+        failing);
+    CHECK_FALSE(result.has_value());
+    CHECK(read(target) == "original");           // 文件回到原状
+    CHECK(count_rows(*db, "file_mutations") == 0);  // 日志不留残渣
+
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "committed source mutations finalize or leave a retryable applied record")
+{
+    const auto target = temp.path() / "symbols" / "finalize.kicad_sym";
+    write(target, "original");
+    {
+        auto session = db->session();
+        core::LibraryMeta meta;
+        meta.name = "finalize";
+        meta.file_path = target;
+        REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+    }
+
+    io::SourceMutationService mutations(*db);
+    bool deferred = false;
+    bool block_artifact_cleanup = false;
+    SUBCASE("clean success cannot conflict with later edits") {}
+    SUBCASE("failed log deletion can be retried after artifacts are gone")
+    {
+        REQUIRE(db->execute("CREATE TRIGGER block_finalize BEFORE DELETE ON file_mutations "
+            "WHEN OLD.state='applied' BEGIN SELECT RAISE(ABORT, 'blocked finalize'); END;").has_value());
+        deferred = true;
+    }
+    SUBCASE("artifact cleanup failure leaves a committed change and journal")
+    {
+        deferred = true;
+        block_artifact_cleanup = true;
+    }
+    SUBCASE("failure to mark the journal applied rolls back business data and the file")
+    {
+        REQUIRE(db->execute("CREATE TRIGGER block_applied BEFORE UPDATE OF state ON file_mutations "
+            "WHEN NEW.state='applied' BEGIN SELECT RAISE(ABORT, 'blocked applied transition'); END;").has_value());
+        auto failed = mutations.apply({io::FileChange{.path = target, .content = "changed",
+            .expected_digest = io::content_digest("original")}}, [&](storage::DbSession& session) -> util::Result<void> {
+            core::LibraryMeta written;
+            written.name = "rolled-back-business-library";
+            written.file_path = target.parent_path() / "rolled-back.kicad_sym";
+            auto result = storage::LibraryRepository(session).insert(written);
+            if (!result) return std::unexpected(result.error());
+            return {};
+        });
+        CHECK_FALSE(failed.has_value());
+        CHECK(read(target) == "original");
+        CHECK(count_rows(*db, "libraries") == 1);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        return;
+    }
+    fs::path blocked;
+    REQUIRE(mutations.apply({io::FileChange{.path = target, .content = "changed",
+        .expected_digest = io::content_digest("original")}},
+        [&](storage::DbSession&) -> util::Result<void> {
+            if (block_artifact_cleanup)
+            {
+                for (const auto& entry : fs::directory_iterator(target.parent_path()))
+                {
+                    if (entry.path().extension() == ".bak")
+                    {
+                        blocked = entry.path();
+                        break;
+                    }
+                }
+                REQUIRE_FALSE(blocked.empty());
+                REQUIRE(fs::remove(blocked));
+                REQUIRE(fs::create_directory(blocked));
+            }
+            return {};
+        }).has_value());
+    CHECK(read(target) == "changed");
+    CHECK(count_rows(*db, "file_mutations") == (deferred ? 1 : 0));
+    for (const auto& entry : fs::directory_iterator(target.parent_path()))
+    {
+        CHECK((entry.path().extension() != ".bak" || entry.path() == blocked));
+        CHECK(entry.path().extension() != ".tmp");
+    }
+    if (deferred)
+    {
+        if (block_artifact_cleanup)
+        {
+            CHECK(mutations.recover().conflicts == 1);
+            CHECK(count_rows(*db, "file_mutations") == 1);
+            REQUIRE(fs::remove(blocked));
+        }
+        else
+        {
+            REQUIRE(db->execute("DROP TRIGGER block_finalize").has_value());
+        }
+        CHECK(mutations.recover().finalized == 1);
+    }
+    write(target, "later user edit");
+    for (int restart = 0; restart < 2; ++restart)
+    {
+        CHECK(mutations.recover().conflicts == 0);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        CHECK(read(target) == "later user edit");
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "source mutation refuses to overwrite an externally edited file")
+{
+    auto target = temp.path() / "symbols" / "edited.kicad_sym";
+    write(target, "original");
+    {
+        auto session = db->session();
+        core::LibraryMeta meta;
+        meta.name = "edited";
+        meta.file_path = target;
+        REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+    }
+    write(target, "external edit");  // 读完之后被外部改过
+
+    io::SourceMutationService mutations(*db);
+    auto ok = [](storage::DbSession&) -> util::Result<void> { return {}; };
+    auto result = mutations.apply({io::FileChange{.path = target,
+                                                  .content = "mine",
+                                                  .expected_digest = io::content_digest("original")}},
+                                  ok);
+    CHECK_FALSE(result.has_value());
+    CHECK(read(target) == "external edit");  // 外部修改不被覆盖
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "startup recovery restores prepared mutations and clears applied ones")
+{
+    auto restored = temp.path() / "symbols" / "restored.kicad_sym";
+    auto finalized = temp.path() / "symbols" / "finalized.kicad_sym";
+    auto conflicted = temp.path() / "symbols" / "conflicted.kicad_sym";
+    write(restored, "half-written");
+    write(fs::path(restored.string() + ".bak"), "original");
+    write(finalized, "final");
+    write(fs::path(finalized.string() + ".bak"), "before");
+    write(conflicted, "someone else wrote this");
+    write(fs::path(conflicted.string() + ".bak"), "before");
+
+    // old_digest 必须是真实旧内容的摘要 —— 空摘要不是合法计划，
+    // 恢复器无从判断备份是否可信
+    auto plan = [](const std::string& path, const std::string& old_content,
+                   const std::string& new_content)
+    {
+        nlohmann::json file;
+        file["path"] = path;
+        file["temp"] = path + ".tmp";
+        file["backup"] = path + ".bak";
+        file["existed"] = true;
+        file["remove"] = false;
+        file["old_digest"] = io::content_digest(old_content);
+        file["new_digest"] = io::content_digest(new_content);
+        nlohmann::json root;
+        root["operation"] = "test";
+        root["files"] = nlohmann::json::array({file});
+        return root.dump();
+    };
+    insert_mutation_log(*db, "m-prepared", "prepared",
+                        plan(restored.string(), "original", "half-written"));
+    insert_mutation_log(*db, "m-applied", "applied",
+                        plan(finalized.string(), "before", "final"));
+    insert_mutation_log(*db, "m-conflict", "applied",
+                        plan(conflicted.string(), "before", "our-result"));
+
+    io::SourceMutationService mutations(*db);
+    auto report = mutations.recover();
+    CHECK(report.restored == 1);
+    CHECK(report.finalized == 1);
+    CHECK(report.conflicts == 1);
+    CHECK(read(restored) == "original");        // prepared 还原
+    CHECK(read(finalized) == "final");          // applied 保持结果
+    CHECK(read(conflicted) == "someone else wrote this");  // 冲突不覆盖
+    CHECK(fs::exists(fs::path(conflicted.string() + ".bak")));  // 证据保留
+    CHECK_FALSE(fs::exists(fs::path(restored.string() + ".bak")));
+    // 冲突的那条必须保留未决记录与证据，只有处理干净的两条被清掉
+    CHECK(count_rows(*db, "file_mutations") == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "library delete removes source file and rows in one mutation")
+{
+    auto target = temp.path() / "symbols" / "gone.kicad_sym";
+    write(target, source);
+    std::string lib_id;
+    {
+        auto session = db->session();
+        core::LibraryMeta meta;
+        meta.name = "gone";
+        meta.file_path = target;
+        auto inserted = storage::LibraryRepository(session).insert(meta);
+        REQUIRE(inserted.has_value());
+        lib_id = inserted->id;
+        core::Symbol sym;
+        sym.set_name("R");
+        sym.set_library_id(lib_id);
+        REQUIRE(storage::SymbolRepository(session).insert(sym).has_value());
+    }
+
+    services::LibraryService libraries(db.get(), &matching_store);
+    auto removed = libraries.delete_library(lib_id);
+    REQUIRE(removed.has_value());
+    CHECK(removed->symbols_removed == 1);
+    CHECK_FALSE(fs::exists(target));  // 文件与行一起消失
+    {
+        auto session = db->session();
+        CHECK_FALSE(storage::LibraryRepository(session).find_by_source_key(
+                        storage::existing_source_key(target))
+                        .has_value());
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "malformed candidate content never reaches the source file")
+{
+    auto target = temp.path() / "symbols" / "guard.kicad_sym";
+    write(target, "(kicad_symbol_lib (version 20231120))");
+    {
+        auto session = db->session();
+        core::LibraryMeta meta;
+        meta.name = "guard";
+        meta.file_path = target;
+        REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+    }
+
+    io::SourceMutationService mutations(*db);
+    auto ok = [](storage::DbSession&) -> util::Result<void> { return {}; };
+    auto result = mutations.apply({io::FileChange{.path = target,
+                                                  .content = "(kicad_symbol_lib (broken",
+                                                  .expected_digest =
+                                                      io::content_digest(
+                                                          "(kicad_symbol_lib (version 20231120))")}},
+                                  ok);
+    CHECK_FALSE(result.has_value());
+    CHECK(read(target) == "(kicad_symbol_lib (version 20231120))");
+    CHECK(count_rows(*db, "file_mutations") == 0);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "data version advances only on committed mutations")
+{
+    auto target = temp.path() / "symbols" / "versioned.kicad_sym";
+    write(target, "(kicad_symbol_lib (version 20231120))");
+    {
+        auto session = db->session();
+        core::LibraryMeta meta;
+        meta.name = "versioned";
+        meta.file_path = target;
+        REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+    }
+
+    auto before = db->data_version();
+    io::SourceMutationService mutations(*db);
+    auto failing = [](storage::DbSession&) -> util::Result<void>
+    {
+        return std::unexpected(util::Error::make<util::Error::Kind::DbError>("boom"));
+    };
+    CHECK_FALSE(mutations.apply({io::FileChange{.path = target,
+                                                .content = "(kicad_symbol_lib (version 20231120) )",
+                                                .expected_digest =
+                                                    io::content_digest(
+                                                        "(kicad_symbol_lib (version 20231120))")}},
+                                failing)
+                    .has_value());
+    CHECK(db->data_version() == before);  // 失败不算数据变化
+
+    auto ok = [](storage::DbSession&) -> util::Result<void> { return {}; };
+    REQUIRE(mutations.apply({io::FileChange{.path = target,
+                                            .content = "(kicad_symbol_lib (version 20231120) )",
+                                            .expected_digest =
+                                                io::content_digest(
+                                                    "(kicad_symbol_lib (version 20231120))")}},
+                            ok)
+                .has_value());
+    CHECK(db->data_version() == before + 1);
+}
+
+
+TEST_CASE_FIXTURE(LibraryFixture, "staged import commits host-validated files and is idempotent")
+{
+    if (std::system("python -c \"\" >NUL 2>&1") != 0)
+    {
+        WARN("python not available — staged import test skipped");
+        return;
+    }
+
+    auto root = temp.path() / "userlib";
+    auto sym_dir = root / "symbols";
+    auto fp_dir = root / "footprints";
+    auto target = sym_dir / "MyLib.kicad_sym";
+    write(target, "(kicad_symbol_lib (version 20231120) (generator KiCad_Forge)\n"
+                  "  (symbol \"EXISTING\" (property \"Reference\" \"U\"))\n)\n");
+
+    std::string library_id;
+    {
+        auto session = db->session();
+        storage::ComponentLibraryRepository::ComponentLibrary group;
+        group.name = "User";
+        group.symbol_path = sym_dir.string();
+        group.footprint_path = fp_dir.string();
+        auto inserted_group = storage::ComponentLibraryRepository(session).insert(group);
+        REQUIRE(inserted_group.has_value());
+
+        core::LibraryMeta meta;
+        meta.name = "MyLib";
+        meta.file_path = target;
+        meta.component_library_id = inserted_group->id;
+        auto inserted = storage::LibraryRepository(session).insert(meta);
+        REQUIRE(inserted.has_value());
+        library_id = inserted->id;
+    }
+
+    auto scan = temp.path() / "plugins";
+    write(scan / "stub" / "manifest.json", STUB_PLUGIN_MANIFEST);
+    write(scan / "stub" / "plugin.py", STUB_PLUGIN_PY);
+    plugin::PluginManager manager({scan});
+    manager.discover();
+
+    api::StagedImporter importer(*db, manager, &matching_store);
+    api::StagedImporter::Request request;
+    request.plugin_id = "stub.lcsc";
+    request.external_id = "C123";
+    request.target_library_id = library_id;
+    request.footprint_mode = "new";
+    request.operation_id = "op-1";
+
+    auto result = importer.run(request);
+    if (!result)
+        MESSAGE("staged import failed: ", result.error().format_message());
+    REQUIRE(result.has_value());
+    CHECK(result->value("ok", false));
+    CHECK(result->value("footprint_reference", "") == "MyLib:STUBFP");
+
+    // 目标库保留原有符号，新符号原样并入，Footprint 引用由宿主决定
+    auto merged = read(target);
+    CHECK(merged.find("EXISTING") != std::string::npos);
+    CHECK(merged.find("STUB_C123") != std::string::npos);
+    CHECK(merged.find("\"MyLib:STUBFP\"") != std::string::npos);
+    CHECK(merged.find("old:fp") == std::string::npos);
+
+    // 同源更新（内容变了、操作 ID 不同）：符号节点必须被替换而不是追加
+    api::StagedImporter::Request update = request;
+    update.operation_id = "op-update";
+    auto updated_run = importer.run(update);
+    REQUIRE(updated_run.has_value());
+    auto after_update = read(target);
+    CHECK(count_occurrences(after_update, "(symbol \"STUB_C123\"") == 1);
+    CHECK(after_update.find("EXISTING") != std::string::npos);
+
+    // 封装落在宿主决定的路径上
+    CHECK(fs::exists(fp_dir / "MyLib.pretty" / "STUBFP.kicad_mod"));
+
+    // 数据库：符号行 + 关联 + 来源映射
+    {
+        auto session = db->session();
+        auto found = storage::SymbolRepository(session).find_by_name("STUB_C123");
+        REQUIRE(found.has_value());
+        CHECK(found->footprint() == "MyLib:STUBFP");
+        storage::RelationshipRepository links(session);
+        auto linked = links.find_footprint_for_symbol(found->id());
+        REQUIRE(linked.has_value());
+        CHECK(linked->has_value());
+    }
+
+    // 同一操作 ID + 同一请求 → 回放原结果，不重复写入
+    auto replay = importer.run(request);
+    REQUIRE(replay.has_value());
+    CHECK(replay->value("replayed", false));
+    CHECK(replay->value("symbol_id", std::string("")) == result->value("symbol_id", std::string("")));
+
+    // 同一操作 ID 换了内容 → 拒绝
+    request.external_id = "C999";
+    CHECK_FALSE(importer.run(request).has_value());
+
+    // 同名符号来自另一个来源（C123X 转换出的名字与 C123 相同）→ 冲突，不悄悄改写
+    request.external_id = "C123X";
+    request.operation_id = "op-2";
+    auto conflict = importer.run(request);
+    CHECK_FALSE(conflict.has_value());
+    if (!conflict)
+        CHECK(conflict.error().message().find("different source") != std::string::npos);
+
+    // 来源映射记在库里：同一 (目标库, 来源, 编号) 只认一个符号
+    {
+        auto session = db->session();
+        int mappings = -1;
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(session.handle(), "SELECT COUNT(*) FROM import_sources", -1, &stmt,
+                               nullptr) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW)
+        {
+            mappings = sqlite3_column_int(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+        CHECK(mappings == 1);
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "staged import rejects plugin output that escapes the staging dir")
+{
+    if (std::system("python -c \"\" >NUL 2>&1") != 0)
+    {
+        WARN("python not available — staged import test skipped");
+        return;
+    }
+    auto root = temp.path() / "userlib2";
+    auto sym_dir = root / "symbols";
+    auto fp_dir = root / "footprints";
+    auto target = sym_dir / "Evil.kicad_sym";
+    write(target, "(kicad_symbol_lib (version 20231120) (symbol \"KEEP\"))\n");
+    std::string library_id;
+    {
+        auto session = db->session();
+        storage::ComponentLibraryRepository::ComponentLibrary group;
+        group.name = "User2";
+        group.symbol_path = sym_dir.string();
+        group.footprint_path = fp_dir.string();
+        auto inserted_group = storage::ComponentLibraryRepository(session).insert(group);
+        REQUIRE(inserted_group.has_value());
+        core::LibraryMeta meta;
+        meta.name = "Evil";
+        meta.file_path = target;
+        meta.component_library_id = inserted_group->id;
+        auto inserted = storage::LibraryRepository(session).insert(meta);
+        REQUIRE(inserted.has_value());
+        library_id = inserted->id;
+    }
+
+    auto scan = temp.path() / "plugins2";
+    write(scan / "evil" / "manifest.json",
+          R"({"id":"evil","name":"Evil","version":"1.0.0","actions":[{"id":"import","name":"I","protocol":"staged-import-v1"}]})");
+    write(scan / "evil" / "plugin.py", R"PY(
+import json, os, sys
+args = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+staging = args.get("staging_dir", "")
+os.makedirs(staging, exist_ok=True)
+manifest = {"protocol": "staged-import-v1",
+            "symbols": [{"name": "ESCAPE", "file": "../../escaped.kicad_sym"}]}
+with open(os.path.join(staging, "manifest.json"), "w", encoding="utf-8") as f:
+    json.dump(manifest, f)
+print(json.dumps({"ok": True}))
+)PY");
+    plugin::PluginManager manager({scan});
+    manager.discover();
+
+    api::StagedImporter importer(*db, manager, &matching_store);
+    api::StagedImporter::Request request;
+    request.plugin_id = "evil";
+    request.external_id = "C1";
+    request.target_library_id = library_id;
+    request.footprint_mode = "new";
+
+    auto result = importer.run(request);
+    CHECK_FALSE(result.has_value());
+    CHECK(read(target) == "(kicad_symbol_lib (version 20231120) (symbol \"KEEP\"))\n");
+    CHECK(count_rows(*db, "file_mutations") == 0);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "KF ID patch is idempotent and does not replace an existing ID")
+{
+    CHECK(sexpr::patch_kf_id_to_file(file, {{"R", "KF123"}}) == 1);
+    auto first = read(file);
+    CHECK(sexpr::patch_kf_id_to_file(file, {{"R", "OTHER"}}) == 0);
+    CHECK(read(file) == first);
+    auto parsed = parser::SymbolLibParser::parse(file);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->items.size() == 1);
+    CHECK(parsed->items.front().Kicad_Forge_ID() == "KF123");
+}
+
+// ============================================================
+// LOCAL_AUDIT —— 本地行为边界审查（只追加，不改动既有用例）
+//
+// 约束：
+//   * 所有读写路径都在 fixture 的 TempDirectory 内，不使用绝对路径，
+//     不触碰用户库、安装目录或其它工作区；不访问公网。
+//   * 断言的是「应有的正确行为」。当前实现满足不了时用例失败 ——
+//     失败本身就是审查产出，不为了变绿去改断言或改产品代码。
+// ============================================================
+// 本段追加需要复核宿主落盘的 .kicad_mod，用仓库既有的 FootprintParser（头文件自带 include guard）
+#include "core/io/parser/footprint_parser.h"
+
+
+// ------------------------------------------------------------
+// 1. 暂存目录必须被限制在专用暂存根内
+// 操作 ID 是外部输入，直接拼进文件系统路径再 remove_all，
+// 就能借「..」把专用暂存根之外的兄弟目录整棵删掉。
+// 受害者目录建在 fixture 自己的临时根里，只验证边界，不碰任何真实路径。
+// ------------------------------------------------------------
+TEST_CASE_FIXTURE(LibraryFixture, "LOCAL_AUDIT staged import keeps the operation id inside its staging root")
+{
+    auto root = temp.path() / "userlib_audit1";
+    auto sym_dir = root / "symbols";
+    auto fp_dir = root / "footprints";
+    auto target = sym_dir / "Audit.kicad_sym";
+    write(target, "(kicad_symbol_lib (version 20231120) (generator KiCad_Forge)\n"
+                  "  (symbol \"KEEP\" (property \"Reference\" \"U\"))\n)\n");
+    auto library_id = audit_register_user_library(*db, target, sym_dir, fp_dir);
+
+    auto scan = temp.path() / "plugins_audit1";
+    write(scan / "stub" / "manifest.json", STUB_PLUGIN_MANIFEST);
+    write(scan / "stub" / "plugin.py", STUB_PLUGIN_PY);
+    plugin::PluginManager manager({scan});
+    manager.discover();
+
+    // 位于临时根内、但与 staging 平级的目录：正确的实现绝不会碰它
+    auto victim = temp.path() / "victim";
+    auto sentinel = victim / "sentinel.txt";
+    write(sentinel, "keep me");
+    write(victim / "nested" / "also.txt", "keep me too");
+
+    api::StagedImporter importer(*db, manager, &matching_store);
+    api::StagedImporter::Request request;
+    request.plugin_id = "stub.lcsc";
+    request.external_id = "C700";
+    request.target_library_id = library_id;
+    request.footprint_mode = "new";
+    request.operation_id = "../victim";  // 借此逃出 <db目录>/staging
+
+    auto result = importer.run(request);
+    if (result)
+        MESSAGE("operation id was accepted and executed: ", result->dump());
+    CHECK_FALSE(result.has_value());  // 带父路径分量的操作 ID 必须被拒绝
+    CHECK(fs::exists(victim));        // 暂存根之外的目录不能被 remove_all 掉
+    CHECK(read(sentinel) == "keep me");
+    CHECK(fs::exists(victim / "nested" / "also.txt"));
+}
+
+// ------------------------------------------------------------
+// 2. 暂存导入保留解析出来的元数据
+// 产物里写明了 Value/Description/MPN、2 个 pin 和 2 个 pad；
+// 主机必须按产物落库，而不是建一个只有名字的空壳。
+// ------------------------------------------------------------
+TEST_CASE_FIXTURE(LibraryFixture, "LOCAL_AUDIT staged import keeps parsed symbol and footprint metadata")
+{
+    if (!audit_python_available())
+    {
+        WARN("python not available — staged import test skipped");
+        return;
+    }
+
+    auto root = temp.path() / "userlib_audit2";
+    auto sym_dir = root / "symbols";
+    auto fp_dir = root / "footprints";
+    auto target = sym_dir / "Audit.kicad_sym";
+    write(target, "(kicad_symbol_lib (version 20231120) (generator KiCad_Forge)\n"
+                  "  (symbol \"EXISTING\" (property \"Reference\" \"U\"))\n)\n");
+    auto library_id = audit_register_user_library(*db, target, sym_dir, fp_dir);
+
+    auto scan = temp.path() / "plugins_audit2";
+    write(scan / "meta" / "manifest.json", AUDIT_META_MANIFEST);
+    write(scan / "meta" / "plugin.py", AUDIT_META_PLUGIN_PY);
+    plugin::PluginManager manager({scan});
+    manager.discover();
+
+    api::StagedImporter importer(*db, manager, &matching_store);
+    api::StagedImporter::Request request;
+    request.plugin_id = "audit.meta";
+    request.external_id = "C701";
+    request.target_library_id = library_id;
+    request.footprint_mode = "new";
+    request.operation_id = "audit-meta-1";
+
+    auto result = importer.run(request);
+    if (!result)
+        MESSAGE("staged import failed: ", result.error().format_message());
+    REQUIRE(result.has_value());
+    CHECK(result->value("ok", false));
+
+    {
+        auto session = db->session();
+        auto sym = storage::SymbolRepository(session).find_by_name("U_LM358");
+        REQUIRE(sym.has_value());
+        INFO("pin_count=", sym->pin_count(), " value=", sym->default_value(),
+             " description=", sym->description(), " mpn=", sym->mpn(),
+             " footprint=", sym->footprint());
+        CHECK(sym->pin_count() == 2);                       // 产物里 2 个 pin
+        CHECK(sym->default_value() == "LM358-DR");           // property Value
+        CHECK(sym->description() == "Dual op-amp, SOIC-8");  // property Description
+        CHECK(sym->mpn() == "LM358DR");                      // property MPN
+        CHECK(sym->reference_prefix() == "U");               // property Reference
+        CHECK(sym->footprint() == "Audit:AUDITFP2");         // 宿主改写的封装引用
+    }
+    // row_to_footprint 不还原 pads，直接查列：产物里 2 个 pad
+    CHECK(audit_scalar_int(*db, "SELECT pad_count FROM footprints WHERE name = 'AUDITFP2'") == 2);
+    // 符号文件与封装文件都真的落盘了
+    CHECK(fs::exists(fp_dir / "Audit.pretty" / "AUDITFP2.kicad_mod"));
+    CHECK(read(target).find("U_LM358") != std::string::npos);
+
+    // 再读宿主已落盘的文件复核：产物必须是 parser 认得的真实 KiCad 格式。
+    // 上面「入库丢字段」的失败因此只能归因于主机，不能拿夹具格式当借口。
+    {
+        auto written = parser::SymbolLibParser::parse(target);
+        if (!written)
+            MESSAGE("reparse of written library failed: ", written.error().format_message());
+        REQUIRE(written.has_value());
+        const core::Symbol* node = nullptr;
+        for (const auto& item : written->items)
+            if (item.name() == "U_LM358")
+                node = &item;
+        REQUIRE(node != nullptr);
+        INFO("written file: value=", node->default_value(), " mpn=", node->mpn(),
+             " description=", node->description(), " pins=", node->pin_count());
+        CHECK(node->default_value() == "LM358-DR");           // property Value
+        CHECK(node->mpn() == "LM358DR");                      // property MPN
+        CHECK(node->description() == "Dual op-amp, SOIC-8");  // property Description
+        CHECK(node->pin_count() == 2);
+    }
+    {
+        auto written_fp =
+            parser::FootprintParser::parse(fp_dir / "Audit.pretty" / "AUDITFP2.kicad_mod");
+        if (!written_fp)
+            MESSAGE("reparse of written footprint failed: ",
+                    written_fp.error().format_message());
+        REQUIRE(written_fp.has_value());
+        CHECK(written_fp->pad_count() == 2);
+    }
+}
+
+// ------------------------------------------------------------
+// 3. 同一零件重新选择复用封装必须生效
+// 两次调用只有 footprint_id 不同、插件产物逐字节相同：
+// 第二次是新的用户意图，不能被「同源同内容」当成 no-op 丢掉。
+// ------------------------------------------------------------
+TEST_CASE_FIXTURE(LibraryFixture, "LOCAL_AUDIT reusing a different footprint is not a silent no-op")
+{
+    if (!audit_python_available())
+    {
+        WARN("python not available — staged import test skipped");
+        return;
+    }
+
+    auto root = temp.path() / "userlib_audit3";
+    auto sym_dir = root / "symbols";
+    auto fp_dir = root / "footprints";
+    auto target = sym_dir / "Reuse.kicad_sym";
+    write(target, "(kicad_symbol_lib (version 20231120) (generator KiCad_Forge)\n"
+                  "  (symbol \"EXISTING\" (property \"Reference\" \"U\"))\n)\n");
+    auto library_id = audit_register_user_library(*db, target, sym_dir, fp_dir);
+
+    // 临时根里登记两个可复用封装：Pkg:A 与 Pkg:B
+    auto fp_a = footprint("A");
+    auto fp_b = footprint("B");
+    REQUIRE(fp_a.id() != fp_b.id());
+
+    auto scan = temp.path() / "plugins_audit3";
+    write(scan / "reuse" / "manifest.json", AUDIT_REUSE_MANIFEST);
+    write(scan / "reuse" / "plugin.py", AUDIT_REUSE_PLUGIN_PY);
+    plugin::PluginManager manager({scan});
+    manager.discover();
+
+    api::StagedImporter importer(*db, manager, &matching_store);
+    api::StagedImporter::Request first;
+    first.plugin_id = "audit.reuse";
+    first.external_id = "C702";
+    first.target_library_id = library_id;
+    first.footprint_mode = "reuse";
+    first.footprint_id = fp_a.id();
+    first.operation_id = "audit-reuse-1";
+
+    auto run1 = importer.run(first);
+    if (!run1)
+        MESSAGE("first reuse import failed: ", run1.error().format_message());
+    REQUIRE(run1.has_value());
+    CHECK(run1->value("footprint_reference", std::string("")) == "Pkg:A");
+    std::string symbol_id = run1->value("symbol_id", std::string(""));
+    REQUIRE_FALSE(symbol_id.empty());
+
+    auto second = first;
+    second.footprint_id = fp_b.id();
+    second.operation_id = "audit-reuse-2";  // 新操作 ID：不是幂等回放
+    auto run2 = importer.run(second);
+    if (!run2)
+        MESSAGE("second reuse import failed: ", run2.error().format_message());
+    REQUIRE(run2.has_value());
+    if (run2->value("noop", false))
+        MESSAGE("second run was treated as a no-op: ", run2->dump());
+    CHECK_FALSE(run2->value("noop", false));  // 换了复用封装就不是重复导入
+
+    {
+        auto session = db->session();
+        auto row = storage::SymbolRepository(session).find_by_id(symbol_id);
+        REQUIRE(row.has_value());
+        CHECK(row->footprint() == "Pkg:B");
+        auto linked = storage::RelationshipRepository(session).find_footprint_for_symbol(symbol_id);
+        REQUIRE(linked.has_value());
+        REQUIRE(linked->has_value());
+        CHECK(**linked == fp_b.id());
+    }
+    CHECK(read(target).find("\"Pkg:B\"") != std::string::npos);
+}
+
+// ------------------------------------------------------------
+// 4. 自动分类保留已确定的有效类型
+// LM358、Reference=U、8 脚，库里已经是 OpAmp；
+// 名字首字母 L 只是猜类型的兜底，不能覆盖已确定的分类结果。
+// ------------------------------------------------------------
+TEST_CASE_FIXTURE(LibraryFixture, "LOCAL_AUDIT classification keeps an already determined component type")
+{
+    // symbols.library_id 有外键约束：先按正常路径登记一个真实库，再挂符号上去
+    auto root = temp.path() / "userlib_audit4";
+    auto sym_dir = root / "symbols";
+    auto target = sym_dir / "AuditClassify.kicad_sym";
+    write(target, "(kicad_symbol_lib (version 20231120) (generator KiCad_Forge)\n)\n");
+    auto library_id = audit_register_user_library(*db, target, sym_dir, root / "footprints");
+
+    std::string symbol_id;
+    {
+        auto session = db->session();
+        core::Symbol part;
+        part.set_name("LM358");
+        part.set_reference_prefix("U");
+        part.set_library_id(library_id);
+        part.component_type_id = "OpAmp";
+        for (int i = 1; i <= 8; ++i)
+        {
+            core::PinDefinition pin;
+            pin.number = std::to_string(i);
+            pin.name = "P" + std::to_string(i);
+            part.add_pin(std::move(pin));
+        }
+        auto inserted = storage::SymbolRepository(session).insert(part);
+        if (!inserted)
+            MESSAGE("symbol insert failed: ", inserted.error().format_message());
+        REQUIRE(inserted.has_value());
+        symbol_id = inserted->id();
+    }
+
+    // 前提核验：落库读回的 Reference / 已定类型 / 引脚数就是用例描述的那一只
+    {
+        auto session = db->session();
+        auto stored = storage::SymbolRepository(session).find_by_id(symbol_id);
+        REQUIRE(stored.has_value());
+        INFO("stored: reference_prefix=", stored->reference_prefix(),
+             " component_type_id=", stored->component_type_id,
+             " pin_count=", stored->pin_count());
+        CHECK(stored->reference_prefix() == "U");
+        CHECK(stored->component_type_id == "OpAmp");
+        CHECK(stored->pin_count() == 8);
+    }
+
+    services::ClassificationService service(db.get(), &matching_store);
+    auto summary = service.classify_all();
+    REQUIRE(summary.has_value());
+    MESSAGE("classification: total=", summary->total, " matched=", summary->matched,
+            " type_updated=", summary->type_updated);
+
+    {
+        auto session = db->session();
+        auto after = storage::SymbolRepository(session).find_by_id(symbol_id);
+        REQUIRE(after.has_value());
+        INFO("component_type_id=", after->component_type_id);
+        CHECK(after->component_type_id != "Inductor");  // 不能只因首字母 L 就改判
+        CHECK(after->component_type_id == "OpAmp");     // 已确定的有效类型原样保留
+    }
+}
+
+// ------------------------------------------------------------
+// 5. 单条写入失败后不能把源文件记成「已导入」
+// Good 与 Blocked 同在一个库文件里，Blocked 的 INSERT 被触发器拒绝；
+// 第一次导入没写全，就不能留下 mtime 快照挡住重试。
+// ------------------------------------------------------------
+TEST_CASE_FIXTURE(LibraryFixture, "LOCAL_AUDIT partial insert failure does not consume the file snapshot")
+{
+    auto dir = temp.path() / "sym_audit5";
+    auto target = dir / "Retry.kicad_sym";
+    write(target, "(kicad_symbol_lib (version 20231120)\n"
+                  "  (symbol \"AuditGood\" (property \"Reference\" \"R\") "
+                  "(property \"Footprint\" \"Pkg:Old\"))\n"
+                  "  (symbol \"AuditBlocked\" (property \"Reference\" \"R\") "
+                  "(property \"Footprint\" \"Pkg:Old\"))\n)\n");
+
+    // 只拒绝 AuditBlocked 落库：模拟单条写入失败（触发器只建在临时数据库上）
+    REQUIRE(db->execute("CREATE TRIGGER local_audit_reject_blocked BEFORE INSERT ON symbols "
+                        "WHEN NEW.name = 'AuditBlocked' "
+                        "BEGIN SELECT RAISE(ABORT, 'local audit: rejected'); END")
+                .has_value());
+
+    auto run = [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::symbols_from{dir.string(), ""} | services::execute;
+    };
+    auto first = run();
+    MESSAGE("first run: symbols=", first.symbols, " skipped=", first.skipped);
+
+    int good = audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name = 'AuditGood'");
+    int blocked = audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name = 'AuditBlocked'");
+    MESSAGE("rows after first run: AuditGood=", good, " AuditBlocked=", blocked);
+    // good 只作诊断：整库失败就不该留下半截 Good（未来做对事务回滚时 Good 理应为 0），
+    // 把 good==1 写成期望等于固化「允许部分提交」
+    CHECK(blocked == 0);  // 前提：这条确实没写进去（触发器对两次导入都拒绝它）
+
+    {
+        auto session = db->session();
+        auto snapshot = storage::ImportedFilesRepository(session).find_mtime(target.string());
+        REQUIRE(snapshot.has_value());
+        CHECK_FALSE(snapshot->has_value());  // 没写全的文件不能被记成已导入
+    }
+
+    // 撤销触发器后原样重导（源文件一个字节都不改）
+    REQUIRE(db->execute("DROP TRIGGER local_audit_reject_blocked").has_value());
+    auto second = run();
+    MESSAGE("second run: symbols=", second.symbols, " skipped=", second.skipped);
+    // 源文件一个字节没改，这次必须把两条都补齐 —— 半途而废不能把文件挡在门外
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name = 'AuditBlocked'") == 1);
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name = 'AuditGood'") == 1);
+}
+
+// ------------------------------------------------------------
+// 6. 外部改过 Footprint 引用后重导，属性与实际关联必须一致
+// 文件从 Pkg:A 改成 Pkg:B，mtime 前进两秒再导入；
+// 初始关联是导入自动生成的（link_type='imported'），必须跟着引用走。
+// ------------------------------------------------------------
+TEST_CASE_FIXTURE(LibraryFixture, "LOCAL_AUDIT reimport follows an externally changed footprint reference")
+{
+    auto sym_dir = temp.path() / "sym_audit6";
+    auto sym_file = sym_dir / "Relink.kicad_sym";
+    write(sym_file, "(kicad_symbol_lib (version 20231120)\n"
+                    "  (symbol \"AuditRelink\" (property \"Reference\" \"R\") "
+                    "(property \"Footprint\" \"Pkg:A\"))\n)\n");
+    auto pretty = temp.path() / "Pkg.pretty";
+    write(pretty / "A.kicad_mod", "(footprint \"A\" (layer \"F.Cu\"))");
+    write(pretty / "B.kicad_mod", "(footprint \"B\" (layer \"F.Cu\"))");
+
+    auto run = [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        pipe | services::symbols_from{sym_dir.string(), ""} |
+            services::footprints_from{pretty.string()};
+        return pipe | services::execute;
+    };
+    run();
+
+    std::string symbol_id;
+    std::string fp_a;
+    std::string fp_b;
+    {
+        auto session = db->session();
+        auto sym = storage::SymbolRepository(session).find_by_name("AuditRelink");
+        REQUIRE(sym.has_value());
+        CHECK(sym->footprint() == "Pkg:A");
+        symbol_id = sym->id();
+        auto a = storage::FootprintRepository(session).find_by_name("A");
+        REQUIRE(a.has_value());
+        fp_a = a->id();
+        auto b = storage::FootprintRepository(session).find_by_name("B");
+        REQUIRE(b.has_value());
+        fp_b = b->id();
+    }
+    REQUIRE(fp_a != fp_b);
+
+    auto before = audit_symbol_links(*db, symbol_id);
+    REQUIRE(before.size() == 1);
+    CHECK(before[0].footprint_id == fp_a);
+    CHECK(before[0].link_type == "imported");  // 前提：自动关联，而不是人工绑定
+
+    // 外部把引用改成 Pkg:B，并让文件看起来变过
+    auto old_time = fs::last_write_time(sym_file);
+    write(sym_file, "(kicad_symbol_lib (version 20231120)\n"
+                    "  (symbol \"AuditRelink\" (property \"Reference\" \"R\") "
+                    "(property \"Footprint\" \"Pkg:B\"))\n)\n");
+    fs::last_write_time(sym_file, old_time + std::chrono::seconds(2));
+
+    auto second = run();
+    MESSAGE("reimport: symbols=", second.symbols, " footprints=", second.footprints);
+
+    {
+        auto session = db->session();
+        auto sym = storage::SymbolRepository(session).find_by_id(symbol_id);
+        REQUIRE(sym.has_value());
+        INFO("footprint_ref=", sym->footprint());
+        CHECK(sym->footprint() == "Pkg:B");  // 属性跟着文件走
+    }
+    auto after = audit_symbol_links(*db, symbol_id);
+    for (const auto& link : after)
+        MESSAGE("link after reimport: ", link.footprint_id, " (", link.link_type, ")");
+    REQUIRE(after.size() == 1);              // 旧关联必须被替换，不能新旧并存
+    CHECK(after[0].footprint_id == fp_b);    // 实际关联也必须是 B
+}
+
+// ------------------------------------------------------------
+// 7. prepared 状态的删除恢复不能覆盖外部重建的内容
+// 日志格式沿用既有的 file_mutations 恢复用例；目标文件已被外部重建，
+// 恢复时必须报冲突并保留外部内容、备份与未决日志，而不是拿旧备份盖回去。
+// ------------------------------------------------------------
+TEST_CASE_FIXTURE(LibraryFixture, "LOCAL_AUDIT prepared delete recovery keeps externally rebuilt content")
+{
+    io::SourceMutationService mutations(*db);
+    auto target = temp.path() / "symbols" / "rebuilt.kicad_sym";
+    auto backup = fs::path(target.string() + ".bak");
+
+    // remove=true 的计划项没有 temp/new_digest —— 与 apply() 落盘的格式一致
+    auto plan = [](const std::string& path)
+    {
+        nlohmann::json file;
+        file["path"] = path;
+        file["temp"] = path + ".tmp";
+        file["backup"] = path + ".bak";
+        file["existed"] = true;
+        file["remove"] = true;
+        file["old_digest"] = io::content_digest("original");
+        file["new_digest"] = "";
+        nlohmann::json root;
+        root["operation"] = "test";
+        root["files"] = nlohmann::json::array({file});
+        return root.dump();
+    };
+
+    SUBCASE("file was rebuilt externally while the delete was pending")
+    {
+        write(target, "external rebuild");
+        write(backup, "original");
+        insert_mutation_log(*db, "m-audit-delete", "prepared", plan(target.string()));
+
+        auto report = mutations.recover();
+        for (const auto& message : report.messages)
+            MESSAGE("recover: ", message);
+        MESSAGE("recover: restored=", report.restored, " finalized=", report.finalized,
+                " conflicts=", report.conflicts);
+        CHECK(report.conflicts == 1);                    // 摘要对不上 → 报冲突
+        CHECK(read(target) == "external rebuild");       // 外部重建的内容不被备份覆盖
+        CHECK(fs::exists(backup));                       // 备份作为证据保留
+        CHECK(read(backup) == "original");
+        CHECK(count_rows(*db, "file_mutations") == 1);   // 未决变更的日志不能被悄悄清掉
+    }
+
+    SUBCASE("file is still missing — restore it from the backup")
+    {
+        write(backup, "original");
+        insert_mutation_log(*db, "m-audit-delete", "prepared", plan(target.string()));
+        REQUIRE_FALSE(fs::exists(target));
+
+        auto report = mutations.recover();
+        MESSAGE("recover: restored=", report.restored, " conflicts=", report.conflicts);
+        CHECK(report.conflicts == 0);
+        CHECK(report.restored == 1);                     // 该还原的仍然要还原
+        CHECK(read(target) == "original");
+        CHECK_FALSE(fs::exists(backup));
+        CHECK(count_rows(*db, "file_mutations") == 0);
+    }
+}
+
+// ------------------------------------------------------------
+// 8. 标准 KiCad 引脚与 Reference 的解析
+// 夹具是 KiCad 8 编辑器实际写出的结构：顶层 symbol + 单元 symbol，引脚形如
+//   (pin input line (at ...) (length ...)
+//     (name "IN+" (effects (font (size ...)))) (number "1" (effects (font (size ...)))))
+// 正确行为：编号取自 (number ...)，名字取自 (name ...)，电气类型取自 pin 的
+// 第二个位置，reference_prefix 来自 property Reference "U"。
+// 当前实现把电气类型当成编号、(number ...) 整个丢掉，又用型号首字母覆盖 Reference，
+// 所以这些断言现在会失败 —— 失败即审查产出，不改成迁就现状的期望。
+// 只用夹具临时根里的文件，不碰插件缓存与用户元件库。
+// ------------------------------------------------------------
+TEST_CASE_FIXTURE(LibraryFixture, "LOCAL_AUDIT parses a standard KiCad pin and Reference")
+{
+    auto dir = temp.path() / "sym_audit8";
+    auto path = dir / "LM358.kicad_sym";
+    write(path, R"KICAD((kicad_symbol_lib
+  (version 20231120)
+  (generator "kicad_symbol_editor")
+  (generator_version "8.0")
+  (symbol "LM358"
+    (pin_names (offset 0.127))
+    (exclude_from_sim no)
+    (in_bom yes)
+    (on_board yes)
+    (property "Reference" "U"
+      (at -5.08 5.08 0)
+      (effects (font (size 1.27 1.27)))
+    )
+    (property "Value" "LM358"
+      (at 5.08 5.08 0)
+      (effects (font (size 1.27 1.27)))
+    )
+    (property "Footprint" ""
+      (at 0 0 0)
+      (effects (font (size 1.27 1.27)) (hide yes))
+    )
+    (property "Datasheet" "https://www.ti.com/lit/ds/symlink/lm358.pdf"
+      (at 0 0 0)
+      (effects (font (size 1.27 1.27)) (hide yes))
+    )
+    (symbol "LM358_1_1"
+      (pin input line
+        (at -7.62 2.54 0)
+        (length 2.54)
+        (name "IN+" (effects (font (size 1.27 1.27))))
+        (number "1" (effects (font (size 1.27 1.27))))
+      )
+      (pin output line
+        (at 7.62 0 180)
+        (length 2.54)
+        (name "OUT" (effects (font (size 1.27 1.27))))
+        (number "2" (effects (font (size 1.27 1.27))))
+      )
+    )
+  )
+)
+)KICAD");
+
+    auto parsed = parser::SymbolLibParser::parse(path);
+    if (!parsed)
+        MESSAGE("standard symbol parse failed: ", parsed.error().format_message());
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->items.size() == 1);
+
+    const core::Symbol& sym = parsed->items.front();
+    INFO("name=", sym.name(), " reference_prefix=", sym.reference_prefix(),
+         " pins=", sym.pin_count());
+    CHECK(sym.name() == "LM358");
+    CHECK(sym.reference_prefix() == "U");  // 由 property Reference 决定，不是型号首字母 "LM"
+    CHECK(sym.pin_count() == 2);
+    REQUIRE(sym.pins().size() == 2);
+    CHECK(sym.pins()[0].number == "1");                // (number "1" ...)
+    CHECK(sym.pins()[1].number == "2");
+    CHECK(sym.pins()[0].name == "IN+");                // (name "IN+" ...)
+    CHECK(sym.pins()[1].name == "OUT");
+    CHECK(sym.pins()[0].electrical_type == "input");   // (pin input line ...)
+    CHECK(sym.pins()[1].electrical_type == "output");
+}
+

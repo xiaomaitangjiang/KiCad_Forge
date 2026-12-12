@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { describeTaskOutcome, summarizeDefaultModeError } from '../../../plugins/git_version/frontend/src/task-outcome.ts'
+import { detectLanguage, translate } from '../../../plugins/git_version/frontend/src/i18n-text.ts'
 
 const uncertainTask = {
   id: 'task-1',
@@ -184,4 +185,30 @@ test('summarizeDefaultModeError never alters uncertain writes or succeeded tasks
   assert.equal(summarizeDefaultModeError(uncertainTask, 'en'), null)
   assert.equal(summarizeDefaultModeError({ state: 'succeeded', result: { output: 'ok' } }, 'zh'), null)
   assert.equal(summarizeDefaultModeError(null, 'zh'), null)
+})
+
+function withDocumentLanguage(lang, run) {
+  const previousDocument = globalThis.document
+  const previousWindow = globalThis.window
+  globalThis.document = { documentElement: { getAttribute: () => lang } }
+  globalThis.window = previousWindow
+  try { return run() } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+}
+
+test('Git plugin translations follow the document language and keep missing placeholders intact', () => {
+  withDocumentLanguage('zh-CN', () => {
+    assert.equal(detectLanguage(), 'zh')
+    assert.equal(translate('提交', 'Commit'), '提交')
+    assert.equal(translate('{n} 项更改', '{n} changed', { n: 2 }), '2 项更改')
+  })
+  withDocumentLanguage('en', () => {
+    assert.equal(detectLanguage(), 'en')
+    assert.equal(translate('提交', 'Commit'), 'Commit')
+    assert.equal(translate('{n} 项更改', '{n} changed', { n: 2 }), '2 changed')
+    assert.equal(translate('{oid}', '{oid}'), '{oid}')
+    assert.equal(translate('x {n}', 'x {n}', {}), 'x {n}')
+  })
 })

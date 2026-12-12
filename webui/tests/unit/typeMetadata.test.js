@@ -1,116 +1,14 @@
-// U03 测试基础设施：runner 的显式模式选择（--types / --legacy / 默认）与 types 页面入口，
-// 以及共享类型元数据纯函数（索引/取值/校验/补丁）。
+// 共享类型元数据纯函数（索引/取值/校验/补丁）。
 // 界面行为由真实浏览器页 type-management-browser.jsx 验证 —— 这里不镜像组件逻辑。
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
-import { resolveMode, Cdp } from '../browser/run-lcsc-browser.mjs'
 import {
   TYPE_ICON_PLACEHOLDER, TYPE_ICON_MAX_BYTES, UNCLASSIFIED_TYPE_ID, buildTypeMap, typeMetaOf, typeIconOf, typeColorOf,
   typeLabelOf, isUnclassifiedTypeId, typeDisplayLabel, mergeUnclassifiedTypeCounts,
   iconByteLength, validateIconInput, normalizeColor, validateColorInput,
   buildTypePatch, patchHasChanges, buildAddPayload,
 } from '../../src/lib/typeMetadata.ts'
-
-const here = path.dirname(fileURLToPath(import.meta.url))
-
-test('resolveMode：默认跑专用流程', () => {
-  assert.equal(resolveMode([], {}), 'new')
-})
-
-test('resolveMode：旧 --legacy 已删除，环境里的 legacy 残留不能改变默认流程', () => {
-  assert.throws(() => resolveMode(['--legacy'], {}), /removed/)
-  assert.equal(resolveMode([], { KFORGE_LCSC_MODE: 'legacy' }), 'new')
-})
-
-test('resolveMode：--types 选元件类型页，环境变量不能抢走显式参数', () => {
-  assert.equal(resolveMode(['--types'], {}), 'types')
-  assert.equal(resolveMode(['--types'], { KFORGE_LCSC_MODE: 'legacy' }), 'types')
-})
-
-test('resolveMode：导入进度定向模式使用类型夹具并拒绝混合模式', () => {
-  assert.equal(resolveMode(['--import-progress'], { KFORGE_LCSC_MODE: 'legacy' }), 'types')
-  for (const mode of ['--types', '--type-matching']) {
-    assert.throws(() => resolveMode(['--import-progress', mode], {}), /不能同时使用/)
-  }
-})
-
-test('resolveMode：已删除的 --legacy 不参与模式选择', () => {
-  assert.throws(() => resolveMode(['--types', '--legacy'], {}), /removed/)
-  assert.throws(() => resolveMode(['--legacy', '--types'], {}), /removed/)
-})
-
-test('types 模式的页面与入口（runner --types 的目标）都在', () => {
-  assert.ok(existsSync(path.join(here, '..', 'browser', 'type-management-browser.html')), '缺少 type-management-browser.html')
-  assert.ok(existsSync(path.join(here, '..', 'browser', 'type-management-browser.jsx')), '缺少 type-management-browser.jsx')
-})
-
-// ---------------- runner：CDP 单次调用的超时覆盖 ----------------
-// types 页整批场景要跑几十秒，只能放宽那一次 harness.run 求值；其余命令（含同一
-// 模式里的导航）必须保持默认 20s。这里用假 socket 测真实 Cdp 实现，只区分
-// 「默认上限 / 显式覆盖 / 覆盖到期」三种可观察行为，不断言常量本身。
-
-class FakeSocket {
-  constructor() { this.handlers = new Map(); this.sent = [] }
-  addEventListener(type, fn) {
-    if (!this.handlers.has(type)) this.handlers.set(type, [])
-    this.handlers.get(type).push(fn)
-  }
-  send(raw) { this.sent.push(JSON.parse(raw)) }
-  emit(type, payload) { for (const fn of this.handlers.get(type) || []) fn(payload) }
-  reply(message) { this.emit('message', { data: JSON.stringify(message) }) }
-  lastSent() { return this.sent.at(-1) }
-}
-
-/// 延迟 ms 后回包；在回调里取「此刻最后一条已发出的命令」，避免时序耦合
-function replyAfter(socket, delayMs, build) {
-  return new Promise((resolve) => setTimeout(() => {
-    socket.reply(build(socket.lastSent()))
-    resolve()
-  }, delayMs))
-}
-
-test('runner Cdp：没有覆盖时 send 与 eval 都按实例上限拒绝（不清零超时）', async () => {
-  const socket = new FakeSocket()
-  const cdp = new Cdp(socket, { timeoutMs: 60 })
-  await assert.rejects(cdp.send('Page.enable'), /timed out after 60ms/)
-  await assert.rejects(cdp.eval('1'), /Runtime\.evaluate timed out after 60ms/)
-})
-
-test('runner Cdp：显式较长的单次覆盖不会被较短的默认上限抢先拒绝', async () => {
-  const socket = new FakeSocket()
-  const cdp = new Cdp(socket, { timeoutMs: 60 })
-  const replied = replyAfter(socket, 150, (msg) => ({ id: msg.id, result: {} }))
-  // 覆盖被忽略的话，60ms 就会拒绝；150ms 才回包的结果只能靠覆盖活下来
-  await cdp.send('Page.enable', {}, { timeoutMs: 800 })
-  await replied
-  assert.equal(socket.lastSent().method, 'Page.enable')
-})
-
-test('runner Cdp：单次覆盖到期仍然拒绝（覆盖不是把超时取消）', async () => {
-  const socket = new FakeSocket()
-  const cdp = new Cdp(socket, { timeoutMs: 5000 })
-  await assert.rejects(cdp.send('Page.enable', {}, { timeoutMs: 60 }), /timed out after 60ms/)
-  await assert.rejects(cdp.eval('window.__ready', { timeoutMs: 60 }), /timed out after 60ms/)
-})
-
-test('runner Cdp：eval 把单次覆盖透传给 Runtime.evaluate，回包照常解出', async () => {
-  const socket = new FakeSocket()
-  const cdp = new Cdp(socket, { timeoutMs: 5000 })
-  await assert.rejects(cdp.eval('window.__ready', { timeoutMs: 60 }), /timed out after 60ms/)
-  assert.equal(socket.lastSent().method, 'Runtime.evaluate')
-  assert.deepEqual(socket.lastSent().params,
-    { expression: 'window.__ready', awaitPromise: true, returnByValue: true })
-
-  const okSocket = new FakeSocket()
-  const okCdp = new Cdp(okSocket, { timeoutMs: 60 })
-  const replied = replyAfter(okSocket, 150, (msg) => ({ id: msg.id, result: { result: { value: 42 } } }))
-  assert.equal(await okCdp.eval('1 + 41', { timeoutMs: 800 }), 42)
-  await replied
-})
 
 // ---------------- 共享类型元数据（纯函数） ----------------
 

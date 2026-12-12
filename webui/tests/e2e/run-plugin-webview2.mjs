@@ -413,6 +413,11 @@ runAppFixture('plugin-webview2', async (fixture) => {
   const library = path.join(fixture.root, 'WebViewFixture.kicad_sym')
   writeFileSync(library, '(kicad_symbol_lib (version 20231120))\n')
   const session = await fixture.launch()
+  const stateUrl = (origin) => `${origin}/api/plugins/com.kicad_forge.lcsc_import/state`
+  const setEnabled = (origin, enabled) => fixture.json(stateUrl(origin), {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  })
   try {
     const added = await fixture.json(`${session.origin}/api/libraries`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -420,7 +425,22 @@ runAppFixture('plugin-webview2', async (fixture) => {
     })
     check(added.ok === true, `synthetic library registration failed: ${JSON.stringify(added)}`)
     await runScenarios(session.cdp, session.errors, fixture)
+    // Restart-persistence check (merged from run-plugin-state-e2e.mjs)
+    const beforeDisable = await fixture.json(stateUrl(session.origin))
+    check(beforeDisable.ok === true && beforeDisable.enabled === true, `clean fixture plugin unavailable: ${JSON.stringify(beforeDisable)}`)
+    const disabled = await setEnabled(session.origin, false)
+    check(disabled.ok === true && disabled.enabled === false, `disable failed: ${JSON.stringify(disabled)}`)
+    check(Number.isInteger(disabled.revision) && disabled.revision > beforeDisable.revision, `disable revision did not advance: ${JSON.stringify(disabled)}`)
   } finally { await fixture.stop(session) }
+
+  const restarted = await fixture.launch({ connect: false })
+  try {
+    const persisted = await fixture.json(stateUrl(restarted.origin))
+    check(persisted.ok === true && persisted.enabled === false, `enabled state did not persist: ${JSON.stringify(persisted)}`)
+    check(persisted.revision === 0, `process-local revision did not reset: ${JSON.stringify(persisted)}`)
+    const reenabled = await setEnabled(restarted.origin, true)
+    check(reenabled.ok === true && reenabled.enabled === true, `re-enable failed: ${JSON.stringify(reenabled)}`)
+  } finally { await fixture.stop(restarted) }
 }).catch((error) => {
   console.error(error.stack || error.message)
   process.exitCode = 1

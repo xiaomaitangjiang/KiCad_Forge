@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { createSymbolPageModel } from '../../src/models/symbol-pages.ts'
+import { parsePage, parseRow, parseVerification } from '../../src/models/symbol-response.ts'
 
 function deferred() {
   let resolve
@@ -150,4 +151,39 @@ test('sidebar counts stay visible across row filters and are isolated by library
   reply(2, 'Other')
   await Promise.all([type, other])
   assert.deepEqual(model.getSnapshot().sidebarTypeCounts, [{ type_id: 'Capacitor', count: 1 }])
+})
+
+test('symbol reads preserve UUIDs, real zeroes, power/exempt booleans and optional display fields', () => {
+  const request = { offset: 0, limit: 1, include_facets: true }
+  const samplePage = {
+    items: [{ id: 'a', name: 'Part', locked: false, is_power: true, footprint_exempt: true }],
+    offset: 0, limit: 1, total: 1,
+    located_index: 0, instance_id: 'host', data_revision: 0,
+    facets: { workspace_total: 1, type_counts: [] },
+  }
+  assert.deepEqual(parsePage(samplePage, request), samplePage)
+  assert.equal(parseRow(samplePage.items[0]), samplePage.items[0])
+  const verification = { ...samplePage, matched_ids: [], locked_ids: [], anchor_index: null }
+  assert.equal(parseVerification(verification), verification)
+})
+
+test('malformed rows, counts, IDs, booleans and revisions fail at the read boundary', () => {
+  const request = { offset: 0, limit: 1, include_facets: true }
+  const samplePage = {
+    items: [{ id: 'a', name: 'Part', locked: false }],
+    offset: 0, limit: 1, total: 1,
+    located_index: 0, instance_id: 'host', data_revision: 0,
+    facets: { workspace_total: 1, type_counts: [] },
+  }
+  for (const row of [
+    null, {}, { id: 9 }, { id: 'a', locked: 1 }, { id: 'a', name: {} },
+    { id: 'pwr-2', is_power: 'yes' }, { id: 'pwr-3', footprint_exempt: 1 },
+  ]) {
+    assert.throws(() => parseRow(row))
+    assert.throws(() => parsePage({ ...samplePage, items: [row] }, request))
+  }
+  assert.throws(() => parsePage({ ...samplePage, facets: { workspace_total: -1 } }, request))
+  assert.throws(() => parsePage({ ...samplePage, ids: [null] }, { ...request, fields: 'ids' }))
+  assert.throws(() => parsePage({ ...samplePage, data_revision: '1' }, request))
+  assert.throws(() => parseVerification({ ...samplePage, matched_ids: [42], anchor_index: null }))
 })

@@ -22,12 +22,12 @@ xmake 安装步骤固定使用 3.1.1，关闭 setup-xmake 内置的包缓存。�
 
 每个环境均构建 React/Vite 前端、C++ 应用，检查全部 Python 插件语法，并显式运行以下回归：
 
-- C++：跨平台运行 12 个目标，包括 `test_logger`、`test_plugin_manager`、`test_launcher`、`test_symbol_hash`、`test_platform`、`test_launcher_standalone`、`test_stacktrace`、`test_task_service`、`test_graphics_core`、`test_app_window`、`test_service_startup` 和 `test_data_integrity`。`test_graphics_service.cpp` 随 `test_data_integrity` 运行。
+- C++：跨平台运行合并后的核心回归目标，包括 `test_unit`、`test_runtime`、`test_launcher_standalone`、`test_data_integrity`（含 `test_service_startup.cpp`、`workflows_{binding,mutation,lcsc,classifier,import}.cpp`、`test_graphics_service.cpp` 等）及 `test_stacktrace` / `test_cli_diagnostics`。
 - Linux/Windows 另运行 `test_matching_regex_raii`，用 GNU `--wrap` 注入 PCRE2 编译上下文分配失败。Apple ld 不支持该选项，macOS 不注册这一项，不能据此声称 macOS 跑过同一故障注入测试。
-- Python：`tests.python.test_plugins`、`tests.python.test_lcsc_staging`、`tests.python.test_lcsc_workflow`、`tests.python.test_installer`、`tests.python.test_runtime_assets`、`tests.python.test_repository_layout`、`tests.python.test_build_cleanup`。其中两份 LCSC 测试有 22 项离线 staged 协议用例，安装包输入及参数转发有 17 项；资源刷新测试检查缺少源文件、复制失败与路径重定向时保留原输出和源码。布局检查器自身用临时目录验证禁止路径、大小写碰撞和本地链接判断；清理测试验证显式类别、未知包保留、清单指纹和联接边界，并覆盖 POSIX `S_ISLNK` 与 Windows reparse 判断。总数以 unittest 输出为准。Windows 无文件符号链接权限时会跳过对应的一项。旧的 `fetch_and_merge`/插件直接写目标库协议已移除。
+- Python：统一执行 `python -B -m unittest discover -s tests/python -p "test_*.py" -v`（覆盖 10 个回归模块：`test_lcsc_plugin`、`test_distribution`、`test_windows_installer`、`test_macos_packaging`、`test_dmg`、`test_deb`、`test_release_tag`、`test_runtime_assets`、`test_packaging_dependencies`、`test_build_cleanup`）。总数以 unittest 输出为准。Windows 无文件符号链接权限时会跳过对应的一项。旧的 `fetch_and_merge`/插件直接写目标库协议已移除。
 - 目录与本地链接：`python -B scripts/check_repository_layout.py` 检查已跟踪的 `__pycache__`、`.pyc`、编译数据库、构建输出回流，以及旧迁移路径、大小写碰撞和 Markdown/HTML/CSS 本地引用。脚本只用标准库和 `git ls-files`；`docs/AgentDocs` 是被忽略的本地资料，不纳入公开 CI 链接检查。
 - Node：独立的 Ubuntu `frontend` 作业运行 `node --test webui/tests/unit/*.test.js webui/tests/unit/*.test.mjs`；四个平台的 Debug 作业也运行同一组测试，以覆盖平台差异。先生成 SDK 和插件产物，再运行读取产物的测试，不能依赖开发目录残留的 `dist`。
-- Windows Debug：现有 Edge + CDP 浏览器脚本（`webui/tests/browser/`）默认流程、`--types` 及 `--type-matching`，实际运行 LCSC、设置导入、元件类型和匹配规则组件交互，并运行插件原型夹具。不额外下载浏览器或引入测试框架。
+- Windows Debug：现有 Edge + CDP 浏览器脚本（`webui/tests/browser/`）默认流程、`--types`、`--type-matching` 与 `run-virtual-list-browser.mjs`，实际运行 LCSC、设置导入、元件类型、匹配规则与大列表虚拟滚动交互。不额外下载浏览器或引入测试框架。
 随后执行全部单元测试，把应用打包并复制到带空格的临时路径，以 `--headless --no-auto-import` 启动，跳过本机 KiCad 库的自动扫描，检查：
 
 - `/api/status`、`/api/libraries`、`/api/plugins`。
@@ -174,7 +174,7 @@ python scripts/clean_build.py --fingerprint build/ci-dist/old-package
 ## English
 
 CI tests Debug builds and the release workflow tests Release builds on Linux x64, Windows x64, macOS ARM64 and macOS x64.
-It runs twelve C++ regression executables on all platforms, plus the GNU-linker-only PCRE2 RAII fault injection executable on Linux/Windows, the offline Python regressions (including installer input/argument checks, runtime asset staging, and build-cleanup manifest/boundary checks; file-symlink tests are skipped on Windows without the required privilege), all Node test files including matching-rule regressions, Windows Edge interaction suites, and a relocated-bundle HTTP/SQLite smoke test. The smoke test disables automatic library imports and verifies matching configuration recovery only in its temporary bundle copy.
+It runs the consolidated C++ regression executables (`test_unit`, `test_runtime`, `test_launcher_standalone`, `test_data_integrity`, `test_stacktrace`, `test_cli_diagnostics`) on all platforms, plus the GNU-linker-only PCRE2 RAII fault injection executable on Linux/Windows, the offline Python regressions via `unittest discover` (including installer input/argument checks, runtime asset staging, and build-cleanup manifest/boundary checks; file-symlink tests are skipped on Windows without the required privilege), all Node test files including matching-rule regressions, Windows Edge interaction suites, and a relocated-bundle HTTP/SQLite smoke test. The smoke test disables automatic library imports and verifies matching configuration recovery only in its temporary bundle copy.
 PCRE2 10.47 archives and source checksums are committed; native static SDKs use upstream CMake. Other dependency recipes are vendored from a fixed official xmake-repo commit with source SHA256 values. Configuration explicitly prepares dependencies before the build. Linux/macOS CI has not been executed from this Windows workspace; the matrix is the verification path, not evidence that those jobs have already passed.
 Desktop rendering and native dialogs are not covered by the headless test.
 
@@ -202,9 +202,6 @@ node webui/tests/e2e/run-plugin-webview2.mjs
 node webui/tests/e2e/run-dev-plugin.mjs
 node webui/tests/e2e/run-editing-e2e.mjs
 node webui/tests/e2e/run-workbench-e2e.mjs
-node webui/tests/e2e/run-home-tab-e2e.mjs
-node webui/tests/e2e/run-delivery-review-e2e.mjs
-node webui/tests/e2e/run-plugin-state-e2e.mjs
 node webui/tests/e2e/run-git-write-e2e.mjs
 node webui/tests/e2e/run-git-graphic-e2e.mjs
 node webui/tests/e2e/run-import-contract-e2e.mjs

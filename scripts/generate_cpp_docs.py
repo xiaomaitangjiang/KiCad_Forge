@@ -63,7 +63,7 @@ PATH_FLAGS_INLINE_PREFIXES = ("-I", "-isystem", "-iquote", "-idirafter", "/I")
 
 DIAGNOSTIC_RE = re.compile(r"(?m)^(?:\s*|\S.*?:\d+:\d+:\s*)(error|warning):\s")
 DIAGNOSTIC_ITEM_RE = re.compile(r"(?m)^\s*\d+\)\s+\S[^\n]*?:\s")
-TEST_MARKERS = ("KFORGE_TEST_TRACE_FAILURE", "test_cli_diagnostics", "test_launcher_lifecycle")
+TEST_MARKERS = ("KFORGE_TEST_TRACE_FAILURE", "test_cli_diagnostics")
 
 
 class DocsError(RuntimeError):
