@@ -591,10 +591,13 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
   await waitFor(() => cdp.eval(`[...document.querySelectorAll('.topbar-item')].some((node) => node.textContent.trim() === '关于 KiCad Forge')`), 3000, 'about menu opens')
   await cdp.eval(`[...document.querySelectorAll('.topbar-item')].find((node) => node.textContent.trim() === '关于 KiCad Forge')?.click()`)
   await waitFor(() => cdp.eval('Boolean(document.querySelector(".about-modal[role=dialog]"))'), 4000, 'about dialog opens')
+  await waitFor(() => cdp.eval('Boolean(document.activeElement?.closest(".about-modal"))'), 3000, 'about takes focus')
   await openEditMenu()
   editState = await editMenuState()
   check(editState.copy === true && editState.cut === true,
     'dialog surface must block the page input as edit target: ' + JSON.stringify(editState))
+  // The modal focus trap can reclaim focus before the menu receives Escape.
+  await cdp.eval('document.querySelector(".about-modal .modal-close").focus()')
   await key(cdp, { key: 'Escape', code: 'Escape', vk: 27 })
   await waitFor(() => cdp.eval('!document.querySelector(".topbar-dropdown")'), 3000, 'top layer Escape closes only menu')
   check(await cdp.eval('Boolean(document.querySelector(".about-modal"))'), 'about must stay open after closing the menu')
