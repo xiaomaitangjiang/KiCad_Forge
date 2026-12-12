@@ -120,18 +120,17 @@ export default function SymbolTable({
 
   // 键盘索引导航到未加载行时，先滚动和补页，渲染后再落焦。
   useEffect(() => {
-    const index = pendingFocusIndexRef.current
-    const targetId = index === null ? null : rowAt(index)?.id
-    if (!targetId || !contentRef.current) return
-    const node = contentRef.current.querySelector<HTMLElement>(`[data-symbol-id="${escapeAttrValue(targetId)}"]`)
-    if (node) {
-      pendingFocusIndexRef.current = null
-      node.focus({ preventScroll: true })
+    const pending = pendingFocusIndexRef.current
+    const focusId = pending === null ? null : rowAt(pending)?.id
+    if (focusId && contentRef.current) {
+      const node = contentRef.current.querySelector<HTMLElement>(`[data-symbol-id="${escapeAttrValue(focusId)}"]`)
+      if (node) {
+        pendingFocusIndexRef.current = null
+        node.focus({ preventScroll: true })
+      }
     }
-  }, [startIndex, endIndex, filtered, rowAt])
 
-  // 外部定位请求（如提交后刷新定位到新建/移动符号）：按 UUID 找索引并滚动到可视区。
-  useEffect(() => {
+    // 外部定位请求（如提交后刷新定位到新建/移动符号）：按 UUID 找索引并滚动到可视区。
     const targetId = scrollRequest?.id
     if (!targetId || lastScrollRequest.current === scrollRequest) return
     const index = scrollRequest.index ?? filtered.findIndex(item => item.id === targetId)
@@ -139,7 +138,7 @@ export default function SymbolTable({
       lastScrollRequest.current = scrollRequest
       scrollToIndex(index, { align: 'center' })
     }
-  }, [scrollRequest, filtered, scrollToIndex])
+  }, [startIndex, endIndex, rowAt, scrollRequest, filtered, scrollToIndex])
 
   function selectFromEvent(event: React.MouseEvent | React.KeyboardEvent, symbol: SymbolRow, index: number) {
     const mode = event.shiftKey ? 'range' : ((event.ctrlKey || event.metaKey) ? 'toggle' : 'single')

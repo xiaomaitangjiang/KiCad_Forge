@@ -9,6 +9,7 @@ export const queryKeys = {
   footprintMatching: ['footprintMatching'] as const,
   autoMatch: (scopeKey: string) => ['autoMatch', scopeKey] as const,
   symbolBinding: (symbolId: string) => ['symbolBinding', symbolId] as const,
+  footprintLibraries: (workspace: string) => ['footprintLibraries', workspace] as const,
   footprintSearch: (params: Record<string, unknown>) => ['footprintSearch', params] as const,
   modelSearch: (params: Record<string, unknown>) => ['modelSearch', params] as const,
   graphicPreview: (url: string) => ['graphicPreview', url] as const,

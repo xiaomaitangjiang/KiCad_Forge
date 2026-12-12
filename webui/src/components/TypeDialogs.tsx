@@ -25,7 +25,7 @@ interface TypesProps {
   onClassify?(): void
   inline?: boolean
 }
-import { useState, useRef, useCallback, useMemo } from 'react'
+import { useState, useRef } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useTranslation } from 'react-i18next'
@@ -43,7 +43,7 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
   const submitLock = useRef(false)
   const savingRef = useRef(false)
 
-  const schema = useMemo(() => createTypeEditorSchema({ editing, entry, t }), [editing, entry, t])
+  const schema = createTypeEditorSchema({ editing, entry, t })
   const {
     register,
     handleSubmit,
@@ -195,27 +195,27 @@ export function TypeModal({
     ? (loadError ? t('types.savedRefreshFailed', { error: loadError }) : t('types.savedPendingRefresh'))
     : t('types.notWritable')
 
-  const closeEditor = useCallback(() => {
+  const closeEditor = () => {
     editorBusyRef.current = false
     setEditorBusy(false)
     setEditor(null)
-  }, [])
-  const handleEditorBusy = useCallback((busy: boolean) => {
+  }
+  const handleEditorBusy = (busy: boolean) => {
     editorBusyRef.current = busy
     setEditorBusy(busy)
-  }, [])
+  }
   // X / 遮罩：写入在飞时整体冻结（子编辑器也是这张弹窗的一部分），
   // 否则连编辑器一起关掉。Escape 只关最内层，交给下面对 onEscape 的处理。
-  const requestParentClose = useCallback(() => {
+  const requestParentClose = () => {
     if (editorBusyRef.current) return
     closeEditor()
     onClose()
-  }, [closeEditor, onClose])
-  const requestParentEscape = useCallback(() => {
+  }
+  const requestParentEscape = () => {
     if (editorBusyRef.current) return
     if (editor) { closeEditor(); return }
     onClose()
-  }, [editor, closeEditor, onClose])
+  }
 
   async function handleRemove(item: ComponentType) {
     if (writeBlocked || removeLock.current) return   // 删除期间冻结重复操作

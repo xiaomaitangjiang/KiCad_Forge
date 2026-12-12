@@ -1,4 +1,3 @@
-import { useWorkbenchStore } from '../stores/workbenchStore.ts'
 import type { WorkbenchController } from '../stores/workbenchStore.ts'
 type SidebarProps = React.ComponentProps<typeof Sidebar>
 type BottomProps = React.ComponentProps<typeof BottomPanel>
@@ -14,7 +13,7 @@ interface Props {
   onOpenSettings(): void
   host?: SidebarProps['host']
 }
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
 import Sidebar from '../components/Sidebar.tsx'
@@ -51,7 +50,6 @@ export default function Workbench({
   host,
 }: Props) {
   const { t } = useTranslation()
-  const rootRef = useRef<HTMLDivElement>(null)
   const primaryRef = usePanelRef()
   const auxiliaryRef = usePanelRef()
   const bottomRef = usePanelRef()
@@ -66,8 +64,7 @@ export default function Workbench({
   ))
   const [drawerOpen, setDrawerOpen] = useState(false)
 
-  useEffect(() => {
-    const node = rootRef.current
+  const observeViewport = useCallback((node: HTMLDivElement | null) => {
     if (!node) return undefined
     let frame = 0
     const measure = () => {
@@ -92,53 +89,14 @@ export default function Workbench({
     }
   }, [])
 
-  const resolved = useMemo(
-    () => resolveWorkbenchLayout(controller.layout, viewportWidth, viewportHeight),
-    [controller.layout, viewportWidth, viewportHeight],
-  )
+  const resolved = resolveWorkbenchLayout(controller.layout, viewportWidth, viewportHeight)
 
-  const activityIds = useMemo(
-    () => new Set([WORKBENCH_WORKSPACE_VIEW, ...activities.map(entry => entry.options?.id || entry.id)]),
-    [activities],
-  )
-  const pluginsReady = useWorkbenchStore(s => s.pluginsReady)
+  const activityIds = new Set([WORKBENCH_WORKSPACE_VIEW, ...activities.map(entry => entry.options?.id || entry.id)])
   const savedViewId = controller.layout.primarySidebar.activeViewId
   const activeView = activityIds.has(savedViewId) ? savedViewId : WORKBENCH_WORKSPACE_VIEW
   const activeEntry = activities.find(entry => (entry.options?.id || entry.id) === activeView) || null
 
-  useEffect(() => {
-    if (pluginsReady && controller.hydrated && savedViewId !== activeView) controller.setPrimaryActiveView(activeView)
-  }, [pluginsReady, savedViewId, activeView, controller])
-
-  useEffect(() => {
-    if (resolved.primaryVisible) setDrawerOpen(false)
-  }, [resolved.primaryVisible])
-
-  // 布局快捷键只在非输入控件里生效，且不拦截 Shift 组合。
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.shiftKey) return
-      const target = event.target
-      if (target instanceof Element
-        && target.closest('input, textarea, select, [contenteditable="true"]')) return
-      const key = event.key.toLowerCase()
-      if (event.altKey) {
-        if (key !== 'b') return
-        event.preventDefault()
-        controller.toggleAuxiliarySidebar()
-        return
-      }
-      if (key === 'b') {
-        event.preventDefault()
-        controller.togglePrimarySidebar()
-      } else if (key === 'j') {
-        event.preventDefault()
-        controller.toggleBottomPanel()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [controller])
+  if (resolved.primaryVisible && drawerOpen) setDrawerOpen(false)
 
   // defaultSize 只在挂载时生效：配置异步水合或窗口收敛后，统一把实际像素尺寸校准一次。
   useEffect(() => {
@@ -160,11 +118,11 @@ export default function Workbench({
   }, [primaryRef, auxiliaryRef, bottomRef, resolved.primaryVisible, resolved.primaryWidth,
     resolved.auxiliaryVisible, resolved.auxiliaryWidth, resolved.bottomVisible, resolved.bottomHeight])
 
-  const selectActivity = useCallback((viewId: string) => {
+  const selectActivity = (viewId: string) => {
     if (!controller.layout.primarySidebar.visible) controller.togglePrimarySidebar()
     if (!resolved.primaryVisible) setDrawerOpen(true)
     controller.setPrimaryActiveView(viewId)
-  }, [controller, resolved.primaryVisible])
+  }
 
   // 尺寸只在一次拖动/键盘调整结束时读 DOM 提交，拖动过程中不触发业务树重渲染。
   const persistHorizontal = useCallback(() => {
@@ -242,7 +200,7 @@ export default function Workbench({
   )
 
   return (
-    <div className="workbench" ref={rootRef}>
+    <div className="workbench" ref={observeViewport}>
       <div className="workbench-body">
         <ActivityBar
           activities={activities}

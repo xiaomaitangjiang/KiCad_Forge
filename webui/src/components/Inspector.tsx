@@ -74,8 +74,7 @@ export default function Inspector({
     refresh: () => callbacks.current.onRefresh?.(),
   }))
   const snapshot = useSyncExternalStore(model.subscribe, model.getSnapshot, model.getSnapshot)
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('footprint')
+  const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null)
   const bindingRead = snapshot.selected === selected ? snapshot.binding : null
   const binding = bindingRead?.data ?? null
   const bindingError = bindingRead?.error
@@ -84,7 +83,7 @@ export default function Inspector({
 
   useLayoutEffect(() => {
     model.select(selected)
-    setSettingsOpen(false)
+    setSettingsSection(null)
     // Clear resources, rather than terminally dispose the model: React's
     // StrictMode repeats setup after cleanup on this same component instance.
     return () => { model.select(null) }
@@ -130,7 +129,6 @@ export default function Inspector({
 
   function openSettingsFor(section: SettingsSection) {
     setSettingsSection(section)
-    setSettingsOpen(true)
   }
   async function onSettingsChanged() { showOutcome(await model.refresh()) }
   async function findMatches() { showOutcome(await model.findMatches()) }
@@ -327,10 +325,10 @@ export default function Inspector({
 
       {/* 加载中/请求失败（含真实原因）必须一起传进去：
           设置弹窗不能拿列表里的旧 available 快照当结论，也不能丢掉失败原因 */}
-      <SymbolSettings open={settingsOpen} symbol={selected} binding={binding}
+      <SymbolSettings open={settingsSection !== null} symbol={selected} binding={binding}
         bindingLoading={bindingLoading} bindingError={bindingError}
-        initialSection={settingsSection} workspaceId={workspaceId}
-        onClose={() => setSettingsOpen(false)} onChanged={onSettingsChanged} toastMsg={notify} />
+        initialSection={settingsSection ?? 'footprint'} workspaceId={workspaceId}
+        onClose={() => setSettingsSection(null)} onChanged={onSettingsChanged} toastMsg={notify} />
 
       {symMatches !== null && (
         <SymbolMatchModal symbol={selected} currentFootprint={fpValue} matches={symMatches}

@@ -40,9 +40,10 @@ export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibr
   const { t } = useTranslation()
 
   useEffect(() => {
+    loadCompLibraries()
     mountedRef.current = true
     return () => { mountedRef.current = false }
-  }, [])
+  }, [loadCompLibraries])
 
   const requireSuccess = (result: ActionReceipt) => {
     if (result && typeof result === 'object' && !Array.isArray(result) && result.ok === true) return
@@ -152,7 +153,6 @@ export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibr
   }
 
   // 打开设置时加载元件库列表
-  useEffect(() => { loadCompLibraries() }, []) // eslint-disable-line
 
   function startNew() {
     if (operationRef.current) return

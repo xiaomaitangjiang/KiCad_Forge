@@ -20,7 +20,7 @@
 import { QueryClientProvider } from '@tanstack/react-query'
 import { queryClient } from '../../src/lib/queryClient.ts'
 import { useSymbolBrowserStore } from '../../src/stores/symbolBrowserStore.ts'
-import { act, useEffect, useState } from 'react'
+import { act, StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -29,6 +29,7 @@ import '../../src/App.css'
 import App from '../../src/App'
 import { appPluginRuntime } from '../../src/plugin-host/app-host'
 import { createDefaultWorkbenchLayout, WORKBENCH_LAYOUT_KEY } from '../../src/workbench/layout.ts'
+import FootprintMatchingRulesModal from '../../src/components/FootprintMatchingRulesModal.tsx'
 import { notify, clearToast } from '../../src/lib/notifications.ts'
 import { useWorkbenchStore } from '../../src/stores/workbenchStore.ts'
 import { viewPageKey } from '../../src/workbench/center-tree.ts'
@@ -572,6 +573,61 @@ async function delayedPluginStartup() {
     dispose?.()
     appPluginRuntime.start = originalStart
     appPluginRuntime.loader.getSnapshot = originalSnapshot
+  }
+}
+
+async function footprintRuleDraftRecovery() {
+  const path = '/api/footprint-matching'
+  const config = { schema_version: 1, revision: 7, rules: [], exceptions: [], package_aliases: [],
+    settings: { min_score: 0.5, top_k_per_symbol: 4, allow_ep_pad_delta: 0, use_ki_fp_filters: true,
+      weights: { ki_fp_filter: 1, rule_match: 1, package_token: 1, pin_count_exact: 1, name_similarity: 1, same_component_library: 1 } } }
+  const initial = { config, ok: true, healthy: true, revision: 7, load_error: '' }
+  let saved = 0
+  stubPath(path, call => ({ payload: call.method === 'GET' ? initial :
+    (++saved === 1 ? { ok: false, error: 'CAS-REJECT' } : { ok: true, revision: 8 }) }))
+  mount(<QueryClientProvider client={queryClient}><FootprintMatchingRulesModal inline onClose={() => {}} toastMsg={() => {}} /></QueryClientProvider>)
+  const save = () => $('[data-testid="fp-rules-save"]')
+  await waitUntil(() => $('[data-testid="fp-rules-add-rule"]'), 3000, 'rule editor ready')
+  click($('[data-testid="fp-rules-add-rule"]'))
+  const id = $('.fp-rule-check span').textContent
+  setInput($('.fp-rule-card input[type="number"]'), '42')
+  await act(async () => { queryClient.setQueryData(['footprintMatching'], { ...initial, revision: 9 }) })
+  click(save())
+  await waitUntil(() => $('.fp-rules-error')?.textContent.includes('CAS-REJECT'), 2000, 'conflict visible')
+  assertEq(lastPost(path).body.expected_revision, 7, 'background read cannot advance draft revision')
+  assertEq(lastPost(path).body.config.rules[0].id, id, 'preserve rule ID')
+  assertEq(lastPost(path).body.config.rules[0].priority, 42, 'edited priority submitted')
+  assertEq($('.fp-rule-check span').textContent, id, 'conflict preserves draft')
+  click(save())
+  await waitUntil(() => saved === 2 && save().disabled && !$('.fp-rules-error'), 2000, 'saved draft becomes clean')
+  await settle(3)
+  assert(save().disabled, 'no duplicate submission of clean form')
+}
+
+async function strictStartup() {
+  const original = appPluginRuntime.start
+  const discoveries = []
+  const layout = createDefaultWorkbenchLayout()
+  const missing = viewPageKey('fixture.missing')
+  layout.center.groups[0].pages.push(missing)
+  layout.center.groups[0].active = missing
+  stubPath('/api/config', call => ({ payload: call.method === 'GET' ? { [WORKBENCH_LAYOUT_KEY]: JSON.stringify(layout) } : { ok: true } }))
+  appPluginRuntime.start = async manifests => { discoveries.push(await manifests) }
+  try {
+    mount(<StrictMode><App /></StrictMode>)
+    await waitUntil(() => useWorkbenchStore.getState().pluginsReady, 4000, 'plugin discovery finished')
+    await waitUntil(() => useWorkbenchStore.getState().hydrated, 3000, 'saved layout hydrated')
+    assert(!useWorkbenchStore.getState().center.groups[0].pages.includes(missing), 'empty discovery removes stale tabs')
+    assertEq(discoveries.length, 1, 'only the live app should start discovery')
+    assert(Array.isArray(discoveries[0]), 'discovery receives the active manifest list')
+    act(() => useWorkbenchStore.getState().splitGroup('row'))
+    const tab = $('.center-group[data-center-group="g1"] .center-tab-label')
+    assert(tab && useWorkbenchStore.getState().center.activeGroupId !== 'g1', 'split creates a new active group')
+    click(tab)
+    assertEq(useWorkbenchStore.getState().center.activeGroupId, 'g1', 'reselecting the same tab activates its group')
+  } finally {
+    unmount()
+    appPluginRuntime.start = original
   }
 }
 
@@ -2755,6 +2811,8 @@ const harness = {
     await scenario('导入进度：SSE连接停用轮询、推送更新并支持断线回退轮询', importingUsesSseAndFallsBack)
     if (onlyImportProgress) return { mode: 'types', results }
     await scenario('插件：schema 设置持久化、实时订阅与停用开关', pluginSettingsAndSwitch)
+    await scenario('footprint rule draft recovery', footprintRuleDraftRecovery)
+    await scenario('strict startup and group activation', strictStartup)
     await scenario('toast lifecycle', toastLifecycle)
     await scenario('延迟插件启动保留已保存页签并在面板打开时恢复任务', delayedPluginStartup)
     await scenario('绿控制：真实 App 挂载并显示 K_TEST 卡片与 Inspector', controlAppMounts)

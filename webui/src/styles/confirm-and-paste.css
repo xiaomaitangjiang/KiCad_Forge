@@ -63,5 +63,5 @@
 .paste-target-error { margin: 0; color: var(--red); font-size: 12px; }
 
 
-.topbar-item:disabled { opacity: 0.45; cursor: default; }
-.topbar-item:disabled:hover { background: transparent; }
+.topbar-item:is(:disabled, [aria-disabled="true"]) { opacity: 0.45; cursor: default; }
+.topbar-item:is(:disabled, [aria-disabled="true"]):hover { background: transparent; }

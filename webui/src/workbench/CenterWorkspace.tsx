@@ -40,7 +40,8 @@ export default function CenterWorkspace({
                 event.dataTransfer.setData('text/plain', tab.id)
                 event.dataTransfer.effectAllowed = 'move'
               }}>
-              <Tabs.Tab value={tab.id} className="center-tab-label" title={tab.label}>
+              <Tabs.Tab value={tab.id} className="center-tab-label" title={tab.label}
+                onClick={() => { if (tab.id === activeId) onSelect?.(tab.id) }}>
                 {tab.icon}{tab.label}
               </Tabs.Tab>
               {tab.closable && (

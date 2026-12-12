@@ -5,26 +5,25 @@ import { useTranslation } from 'react-i18next'
 import { getOverlayPortalContainer } from './portal.ts'
 
 interface ModalProps {
+  finalFocus?: Dialog.Popup.Props['finalFocus']
   title: string
   onClose?: () => void
   onEscape?: () => void
   className?: string
 }
 
-export function Modal({ title, children, onClose, onEscape, className = '' }: React.PropsWithChildren<ModalProps>) {
+export function Modal({ title, children, finalFocus, onClose, onEscape, className = '' }: React.PropsWithChildren<ModalProps>) {
   const { t } = useTranslation()
   const popupRef = useRef<HTMLDivElement>(null)
-  const latest = useRef({ onClose, onEscape })
-  latest.current = { onClose, onEscape }
 
-  const handleOpenChange = useCallback((open: boolean, details: Dialog.Root.ChangeEventDetails) => {
+  const handleOpenChange = (open: boolean, details: Dialog.Root.ChangeEventDetails) => {
     if (open) return
     if (details.reason === 'escape-key') {
-      ;(latest.current.onEscape || latest.current.onClose)?.()
+      ;(onEscape || onClose)?.()
     } else {
-      latest.current.onClose?.()
+      onClose?.()
     }
-  }, [])
+  }
 
   const resolveInitialFocus = useCallback(() => {
     const target = popupRef.current?.querySelector<HTMLElement>('[data-autofocus]')
@@ -40,6 +39,7 @@ export function Modal({ title, children, onClose, onEscape, className = '' }: Re
             className={`modal ${className}`.trim()}
             aria-label={title}
             initialFocus={resolveInitialFocus}
+            finalFocus={finalFocus}
           >
             <div className="modal-header">
               <Dialog.Title render={<h3 />}>{title}</Dialog.Title>
@@ -83,12 +83,10 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const { t } = useTranslation()
   const popupRef = useRef<HTMLDivElement>(null)
-  const latest = useRef({ onCancel })
-  latest.current = { onCancel }
 
-  const handleOpenChange = useCallback((open: boolean) => {
-    if (!open) latest.current.onCancel()
-  }, [])
+  const handleOpenChange = (open: boolean) => {
+    if (!open) onCancel()
+  }
 
   const resolveInitialFocus = useCallback(() => {
     const target = popupRef.current?.querySelector<HTMLElement>('[data-autofocus]')

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { isUnclassifiedTypeId, typeColorOf, typeDisplayLabel, typeIconOf, UNCLASSIFIED_TYPE_ID } from '../../lib/typeMetadata.ts'
 import { formatNumber } from '../../lib/format.ts'
@@ -33,7 +33,6 @@ export default function SidebarTypeFilter({ items, scopeKey, metadata, selectedI
     typeDisplayLabel(metadata, id, unknownLabel, name).toLowerCase().includes(filter) ||
     id.toLowerCase().includes(filter)),
   [items, metadata, unknownLabel, filter])
-  const listRef = useRef<HTMLDivElement>(null)
   const scroll = useRef<{ scopeKey: string; filter: string; top: number; id?: string; offset: number } | null>(null)
 
   const rememberPosition = useCallback((list: HTMLElement) => {
@@ -42,8 +41,7 @@ export default function SidebarTypeFilter({ items, scopeKey, metadata, selectedI
     scroll.current = { scopeKey, filter, top, id: anchor?.dataset.typeId, offset: top - (anchor?.offsetTop ?? 0) }
   }, [scopeKey, filter])
 
-  useLayoutEffect(() => {
-    const list = listRef.current
+  const restorePosition = (list: HTMLDivElement | null) => {
     if (!list) return
     const saved = scroll.current
     if (saved && saved.scopeKey === scopeKey && saved.filter === filter) {
@@ -53,7 +51,7 @@ export default function SidebarTypeFilter({ items, scopeKey, metadata, selectedI
       list.scrollTop = 0
     }
     rememberPosition(list)
-  }, [expanded, filter, rememberPosition, scopeKey, visible])
+  }
 
   const handleUnclassifiedClick = () => {
     if (onSelectUnclassified) onSelectUnclassified()
@@ -122,7 +120,7 @@ export default function SidebarTypeFilter({ items, scopeKey, metadata, selectedI
             }
           }} />
       </div>}
-      {expanded && <div className="sidebar-type-list" ref={listRef}
+      {expanded && <div className="sidebar-type-list" ref={restorePosition}
         onScroll={event => rememberPosition(event.currentTarget)}>
         {!visible.length && filter && <p className="sidebar-empty">{t('types.noSearchResults')}</p>}
         {visible.map(([id, name, n]) => {

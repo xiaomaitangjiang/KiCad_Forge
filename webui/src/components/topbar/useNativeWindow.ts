@@ -9,15 +9,13 @@ export function useNativeWindow() {
     let attempts = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     const check = () => {
-      if (typeof window.kforge_window === 'function') setNativeWindow(true)
+      if (typeof window.kforge_window === 'function') {
+        setNativeWindow(true)
+        sync()
+        window.addEventListener('resize', sync)
+      }
       else if (attempts++ < 20) timer = setTimeout(check, 100)
     }
-    check()
-    return () => { if (timer) clearTimeout(timer) }
-  }, [])
-
-  useEffect(() => {
-    if (!nativeWindow) return undefined
     let alive = true
     const sync = () => {
       try {
@@ -28,13 +26,13 @@ export function useNativeWindow() {
           .catch(() => {})
       } catch { /* binding unavailable */ }
     }
-    sync()
-    window.addEventListener('resize', sync)
+    check()
     return () => {
+      if (timer) clearTimeout(timer)
       alive = false
       window.removeEventListener('resize', sync)
     }
-  }, [nativeWindow])
+  }, [])
 
   async function windowAction(action: string) {
     if (!nativeWindow) return

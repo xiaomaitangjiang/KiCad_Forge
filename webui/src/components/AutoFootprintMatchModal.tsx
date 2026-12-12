@@ -1,6 +1,6 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { queryKeys } from '../queries/queryKeys.ts'
-import { useEffect, useMemo, useState } from 'react'
+import { useReducer, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, asApiError } from '../api.ts'
 import { useSymbolScope } from '../hooks/useSymbolScope.ts'
@@ -65,9 +65,6 @@ export default function AutoFootprintMatchModal({
   const [minScorePct, setMinScorePct] = useState(0)
   const [search, setSearch] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
-  const [previewRowKey, setPreviewRowKey] = useState<string | null>(null)
-  const [showConfirm, setShowConfirm] = useState(false)
-  const [showRules, setShowRules] = useState(false)
 
   const scopeKey = scopeModel.scope?.key ?? ''
   const query = useQuery({
@@ -79,11 +76,16 @@ export default function AutoFootprintMatchModal({
   const loading = query.isFetching
   const error = query.error ? asApiError(query.error).message : ''
   const runMatch = query.refetch
-  useEffect(() => {
+  const initial = { scopeKey, updated: query.dataUpdatedAt, previewRowKey: null as string | null,
+    showConfirm: false, showRules: false }
+  const [view, patch] = useReducer(
+    (state: typeof initial, change: Partial<typeof initial>) => ({ ...state, ...change }), initial,
+  )
+  if (scopeKey !== view.scopeKey || query.dataUpdatedAt !== view.updated) {
+    patch({ ...initial, showRules: view.showRules })
     setSelectedIds(new Set())
-    setPreviewRowKey(null)
-    setShowConfirm(false)
-  }, [scopeKey, query.dataUpdatedAt])
+  }
+  const { previewRowKey, showConfirm, showRules } = view
 
   const visibleMatches = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -95,18 +97,12 @@ export default function AutoFootprintMatchModal({
     })
   }, [matches, minScorePct, search])
 
-  const selectableMatches = useMemo(
-    () => visibleMatches.filter(m => Boolean(m.symbol_id && m.footprint_id) && !m.locked && m.footprint_status === 'available'),
-    [visibleMatches],
-  )
+  const selectableMatches = visibleMatches.filter(m => Boolean(m.symbol_id && m.footprint_id) && !m.locked && m.footprint_status === 'available')
 
   const allSelected = selectableMatches.length > 0 &&
     selectableMatches.every(m => m.symbol_id && selectedIds.has(m.symbol_id))
 
-  const selectedItems = useMemo(
-    () => matches.filter(m => m.symbol_id && m.footprint_id && !m.locked && selectedIds.has(m.symbol_id)),
-    [matches, selectedIds],
-  )
+  const selectedItems = matches.filter(m => m.symbol_id && m.footprint_id && !m.locked && selectedIds.has(m.symbol_id))
 
   function toggleOne(symbolId: string) {
     setSelectedIds(prev => {
@@ -150,7 +146,7 @@ export default function AutoFootprintMatchModal({
       return { succeeded, skipped, failed }
     },
     onSuccess({ succeeded, skipped, failed }) {
-      setShowConfirm(false)
+      patch({ showConfirm: false })
       toastMsg(t('footprintMatch.applySummary', { succeeded, skipped, failed }))
       if (succeeded) {
         onApplied()
@@ -190,7 +186,7 @@ export default function AutoFootprintMatchModal({
             {loading ? t('footprintMatch.matching') : t('footprintMatch.rematch')}
           </button>
           <button type="button" className="btn btn-sm" data-testid="fp-match-open-rules"
-            onClick={() => { if (onOpenRules) onOpenRules(); else setShowRules(true) }} disabled={applying}>
+            onClick={() => { if (onOpenRules) onOpenRules(); else patch({ showRules: true }) }} disabled={applying}>
             <Icon name="gear" size={13} />
             <span>{t('footprintMatch.rulesBtn')}</span>
           </button>
@@ -252,7 +248,7 @@ export default function AutoFootprintMatchModal({
                         <button type="button" className="btn-ghost btn-sm"
                           aria-label={t('inspector.footprintPreview')}
                           title={t('inspector.footprintPreview')}
-                          onClick={() => setPreviewRowKey(previewOpen ? null : rowKey)}>
+                          onClick={() => patch({ previewRowKey: previewOpen ? null : rowKey })}>
                           <Icon name="footprint" size={13} />
                         </button>
                       )}
@@ -277,7 +273,7 @@ export default function AutoFootprintMatchModal({
             </button>
             <button type="button" className="btn-primary" data-testid="fp-match-apply"
               disabled={selectedItems.length === 0 || applying}
-              onClick={() => setShowConfirm(true)}>
+              onClick={() => patch({ showConfirm: true })}>
               {t('footprintMatch.applySelected')}
             </button>
           </div>
@@ -286,7 +282,7 @@ export default function AutoFootprintMatchModal({
 
       {showConfirm && (
         <Modal title={t('footprintMatch.confirmTitle')} className="fp-match-confirm-modal"
-          onClose={() => !applying && setShowConfirm(false)}>
+          onClose={() => !applying && patch({ showConfirm: false })}>
           <div className="fp-confirm-list" data-testid="fp-match-confirm-list">
             {selectedItems.map(item => (
               <div key={item.symbol_id} className="fp-confirm-row">
@@ -298,7 +294,7 @@ export default function AutoFootprintMatchModal({
           </div>
           <div className="btn-row confirm-actions">
             <button type="button" className="btn-ghost" disabled={applying}
-              onClick={() => setShowConfirm(false)}>
+              onClick={() => patch({ showConfirm: false })}>
               {t('footprintMatch.back')}
             </button>
             <button type="button" className="btn-primary" data-testid="fp-match-confirm-apply"
@@ -311,7 +307,7 @@ export default function AutoFootprintMatchModal({
 
       {showRules && (
         <FootprintMatchingRulesModal
-          onClose={() => setShowRules(false)}
+          onClose={() => patch({ showRules: false })}
           onSaved={() => void runMatch()}
           toastMsg={toastMsg}
         />

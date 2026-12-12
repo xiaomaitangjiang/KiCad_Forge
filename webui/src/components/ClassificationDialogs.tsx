@@ -3,7 +3,7 @@ import type { Match } from '../models/binding-response.ts'
 import type { ClassificationResult, ClassificationRow, RefreshResult } from '../models/workspace.ts'
 import type { useSymbolScope } from '../hooks/useSymbolScope.ts'
 import type { TypeMap } from '../lib/typeMetadata.ts'
-import { useState } from 'react'
+import { useReducer, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import SymbolScopeSelect from './SymbolScopeSelect.tsx'
 import { translateMatchingMessage } from '../lib/typeMatching.ts'
@@ -59,11 +59,10 @@ export function ClassifyResultModal({
   onClose(): void
 }) {
   const { t } = useTranslation()
-  const [name, setName] = useState('')
-  const [decision, setDecision] = useState('')
-  const [writeStatus, setWriteStatus] = useState('')
-  const [locatingId, setLocatingId] = useState<string | null>(null)
-  const [locateError, setLocateError] = useState('')
+  const initial = { name: '', decision: '', writeStatus: '', locatingId: null as string | null, locateError: '' }
+  const [{ name, decision, writeStatus, locatingId, locateError }, patch] = useReducer(
+    (state: typeof initial, next: Partial<typeof initial>) => ({ ...state, ...next }), initial,
+  )
   const summary = result?.summary || result
   const rows = result?.details || result?.results || []
   const decisionOf = (row: ClassificationRow) => row.is_protected ? 'protected' : row.status
@@ -109,14 +108,13 @@ export function ClassifyResultModal({
 
   async function handleLocate(row: ClassificationRow) {
     if (!onLocateSymbol || !row.symbol_id || busy || locatingId !== null) return
-    setLocateError('')
-    setLocatingId(row.symbol_id)
+    patch({ locateError: '', locatingId: row.symbol_id })
     try {
       await onLocateSymbol(row)
     } catch (cause) {
-      setLocateError(cause instanceof Error ? cause.message : t('duplicates.locateFailed'))
+      patch({ locateError: cause instanceof Error ? cause.message : t('duplicates.locateFailed') })
     } finally {
-      setLocatingId(null)
+      patch({ locatingId: null })
     }
   }
 
@@ -159,14 +157,14 @@ export function ClassifyResultModal({
       </div>}
       {rows.length > 0 && <div className="classification-filters">
         <input type="search" className="kf-input" aria-label={t('classifying.searchName')}
-          placeholder={t('classifying.searchName')} value={name} onChange={event => setName(event.target.value)} />
+          placeholder={t('classifying.searchName')} value={name} onChange={event => patch({ name: event.target.value })} />
         <select className="kf-select" aria-label={t('classifying.decision')} value={decision}
-          onChange={event => setDecision(event.target.value)}>
+          onChange={event => patch({ decision: event.target.value })}>
           <option value="">{t('classifying.allDecisions')}</option>
           {decisions.map(value => <option key={value} value={value}>{decisionLabel(value)}</option>)}
         </select>
         <select className="kf-select" aria-label={t('classifying.writeState')} value={writeStatus}
-          onChange={event => setWriteStatus(event.target.value)}>
+          onChange={event => patch({ writeStatus: event.target.value })}>
           <option value="">{t('classifying.allWriteStates')}</option>
           {writeStatuses.map(value => <option key={value} value={value}>{writeLabel(value)}</option>)}
         </select>

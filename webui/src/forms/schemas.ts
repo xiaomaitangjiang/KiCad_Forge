@@ -102,3 +102,29 @@ export function createTypeEditorSchema({ editing, entry, t }: TypeSchemaOptions)
       }
     })
 }
+
+const entry = { id: z.string().min(1), enabled: z.boolean() }
+const strings = z.array(z.string())
+export const footprintMatchingConfigSchema = z.object({
+  schema_version: z.number().int(), revision: z.number().int().nonnegative(),
+  settings: z.object({
+    min_score: z.number(), top_k_per_symbol: z.number().int().min(1).max(50),
+    allow_ep_pad_delta: z.number().int(), use_ki_fp_filters: z.boolean(),
+    weights: z.object({
+      ki_fp_filter: z.number(), rule_match: z.number(), package_token: z.number(),
+      pin_count_exact: z.number(), name_similarity: z.number(), same_component_library: z.number(),
+    }),
+  }),
+  rules: z.array(z.object({
+    ...entry, priority: z.number().int(), score_boost: z.number(),
+    prefer_footprint_libs: strings, footprint_pattern: z.string(), exclude_pattern: z.string(),
+    when: z.object({ component_types: strings, pin_count_min: z.number().int(),
+      pin_count_max: z.number().int(), field: z.string(), pattern: z.string(), case_sensitive: z.boolean() }),
+  })),
+  package_aliases: z.array(z.object({
+    ...entry, canonical: z.string(), patterns: strings, prefer_footprint_libs: strings, footprint_prefix: z.string(),
+  })),
+  exceptions: z.array(z.object({
+    ...entry, field: z.string(), key: z.string(), pin_count: z.number().int(), target_footprint: z.string(),
+  })),
+})

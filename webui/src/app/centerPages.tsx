@@ -1,6 +1,6 @@
 import { useSettingsQuery, useCompLibrariesQuery, useLibrariesQuery, usePluginsQuery, useComponentTypesQuery, useTypeMap } from '../queries/useWorkspaceQueries.ts'
 import { useShallow } from 'zustand/react/shallow'
-import { useCallback, useMemo } from 'react'
+import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { asApiError } from '../api.ts'
 import { mergeUnclassifiedTypeCounts } from '../lib/typeMetadata.ts'
@@ -192,22 +192,16 @@ function HomeCenterPage() {
   const symbolsLoading = symbolPage.loading || (symbolPage.total === null && !symbolsError)
   const resultTotal = symbolPage.total ?? 0
   const sidebarTypeScope = symbolTypeScope(query)
-  const typeList = useMemo(
-    () => mergeUnclassifiedTypeCounts(symbolPage.sidebarTypeScope === sidebarTypeScope ? symbolPage.sidebarTypeCounts : null),
-    [sidebarTypeScope, symbolPage.sidebarTypeScope, symbolPage.sidebarTypeCounts],
-  )
+  const typeList = mergeUnclassifiedTypeCounts(symbolPage.sidebarTypeScope === sidebarTypeScope ? symbolPage.sidebarTypeCounts : null)
   const libraryNames = useMemo(() => {
     const map: Record<string, string> = {}
     libraries.forEach((lib) => { map[lib.id] = lib.name })
     return map
   }, [libraries])
-  const activeFilters = useMemo(
-    () => deriveActiveFilters({
+  const activeFilters = deriveActiveFilters({
       filter, issueType, targetLib, typeList, typeMap, libraryNames, t,
       clearTypeFilter, clearIssueFilter, clearLibraryFilter,
-    }),
-    [filter, issueType, targetLib, typeList, typeMap, libraryNames, t, clearTypeFilter, clearIssueFilter, clearLibraryFilter],
-  )
+    })
   return (
     <SymbolsPage
       toolbar={{
@@ -245,14 +239,14 @@ export default function AppCenterGroups() {
   const center = useWorkbenchStore(useShallow(buildCenterView))
   const viewEntries = usePluginEntries('app.view')
 
-  const centerPageLabels = useMemo<Record<string, string>>(() => ({
+  const centerPageLabels = ({
     [CENTER_SETTINGS]: t('settings.title'),
     [CENTER_TYPES]: t('types.componentTypes'),
     [CENTER_MATCHING]: t('matching.title'),
     [CENTER_FOOTPRINT_MATCHING]: t('settings.footprintMatching'),
-  }), [t])
+  }) as Record<string, string>
 
-  const tabFor = useCallback((key: string) => {
+  const tabFor = (key: string) => {
     if (key === CENTER_HOME) return { id: key, label: t('sidebar.allSymbols'), closable: true }
     if (key.startsWith('view:')) {
       const viewId = key.slice(5)
@@ -260,9 +254,9 @@ export default function AppCenterGroups() {
       return { id: key, label: entry?.options?.label || viewId, closable: true }
     }
     return { id: key, label: centerPageLabels[key] || key, closable: true }
-  }, [centerPageLabels, t, viewEntries])
+  }
 
-  const breadcrumbFor = useCallback((active: string | null) => {
+  const breadcrumbFor = (active: string | null) => {
     const workspace = { label: t('sidebar.workspaceTitle'), page: CENTER_HOME }
     const settingsCrumb = { label: t('settings.title'), page: CENTER_SETTINGS }
     const typesCrumb = { label: t('types.componentTypes'), page: CENTER_TYPES }
@@ -275,7 +269,7 @@ export default function AppCenterGroups() {
     if (active === CENTER_FOOTPRINT_MATCHING) return [workspace, settingsCrumb, fpMatchingCrumb]
     const tab = tabFor(active)
     return tab?.label ? [workspace, { label: tab.label, page: active }] : [workspace]
-  }, [t, tabFor])
+  }
 
   const breadcrumbTrailingFor = (active: string | null) => active === CENTER_HOME ? <LibraryCounts /> : null
   const renderCenterPage = (key: string) => {

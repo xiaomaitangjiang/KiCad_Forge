@@ -1,5 +1,5 @@
 import { useIssuesQuery } from '../queries/useWorkspaceQueries.ts'
-import { useMemo, useSyncExternalStore } from 'react'
+import { useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { asApiError } from '../api.ts'
 import Icon from '../ui/Icon.tsx'
@@ -29,10 +29,7 @@ export default function AppStatusBar() {
   const selectionCount = browserSnap.selection.ids.length
   const errorMessage = (symbolsError || (librariesError ? asApiError(librariesError) : null))?.message
 
-  const { totalProblemsCount } = useMemo(
-    () => deriveBottomProblems({ symbolsError, librariesError, compTypesError, issues, tasks: taskSnapshot.tasks }),
-    [symbolsError, librariesError, compTypesError, issues, taskSnapshot.tasks],
-  )
+  const { totalProblemsCount } = deriveBottomProblems({ symbolsError, librariesError, compTypesError, issues, tasks: taskSnapshot.tasks })
 
   return (
     <div className="statusbar">

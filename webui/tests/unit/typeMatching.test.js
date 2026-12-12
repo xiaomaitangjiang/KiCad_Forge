@@ -1,3 +1,4 @@
+import { createTypeMatchingModel } from '../../src/models/type-matching.ts'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -215,3 +216,32 @@ test('匹配翻译：中英完整键一致，首次坏加载与刷新兜底消�
   assert.equal(outcome.details[0].error, '读取未能发布', '旧字符串契约保留')
   assert.equal(outcome.details[0].errorMessage.key, 'matching.errors.unpublished')
 })
+
+for (const barrier of ['unknown', 'rejected']) {
+  test('matching session preserves ' + barrier + ' across close until explicit recovery', async () => {
+    const options = { open: true, typeMap: new Map([['custom:relay', {}]]),
+      onRefreshCommitted: async () => ({ status: 'published' }) }
+    let writes = 0
+    const model = createTypeMatchingModel(options, {
+      typeMatching: read, reloadTypeMatching: read,
+      saveTypeMatching({ expected_revision }) {
+        writes++
+        assert.equal(expected_revision, 2)
+        if (barrier === 'unknown') throw new Error('offline')
+        return { ok: false, error: 'CAS' }
+      },
+    })
+    await model.configure(options)
+    model.edit('rules', rows => rows.map(row => ({ ...row, enabled: false })))
+    await model.save()
+    assert.equal(model.getSnapshot().barrier, barrier)
+    model.configure({ ...options, open: false })
+    await model.configure(options)
+    await model.save()
+    assert.equal(writes, 1)
+    assert.equal(model.getSnapshot().barrier, barrier)
+    await model.reload()
+    assert.notEqual(model.getSnapshot().barrier, barrier)
+    model.dispose()
+  })
+}

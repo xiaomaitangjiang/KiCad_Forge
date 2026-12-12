@@ -1,6 +1,6 @@
 import { useTypeMap, useCompLibrariesQuery, useLibrariesQuery, useIssuesQuery } from '../queries/useWorkspaceQueries.ts'
 import { useShallow } from 'zustand/react/shallow'
-import { useCallback, useMemo, useSyncExternalStore } from 'react'
+import { useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { asApiError } from '../api.ts'
 import { isUnclassifiedTypeId, mergeUnclassifiedTypeCounts } from '../lib/typeMetadata.ts'
@@ -77,28 +77,19 @@ export default function AppWorkbench() {
 
   const { formattedSymbolTotal, libraryStatsNotice } = deriveLibraryStats(status, i18n.language, t)
   const sidebarTypeScope = symbolTypeScope(query)
-  const typeList = useMemo(
-    () => mergeUnclassifiedTypeCounts(symbolPage.sidebarTypeScope === sidebarTypeScope ? symbolPage.sidebarTypeCounts : null),
-    [sidebarTypeScope, symbolPage.sidebarTypeScope, symbolPage.sidebarTypeCounts],
-  )
-  const unclassifiedCount = useMemo(
-    () => typeList.reduce((total, [id, , count]) => total + (isUnclassifiedTypeId(id) ? count : 0), 0),
-    [typeList],
-  )
-  const { bottomProblems, totalProblemsCount } = useMemo(
-    () => deriveBottomProblems({ symbolsError, librariesError, compTypesError, issues, tasks: taskSnapshot.tasks }),
-    [symbolsError, librariesError, compTypesError, issues, taskSnapshot.tasks],
-  )
+  const typeList = mergeUnclassifiedTypeCounts(symbolPage.sidebarTypeScope === sidebarTypeScope ? symbolPage.sidebarTypeCounts : null)
+  const unclassifiedCount = typeList.reduce((total, [id, , count]) => total + (isUnclassifiedTypeId(id) ? count : 0), 0)
+  const { bottomProblems, totalProblemsCount } = deriveBottomProblems({ symbolsError, librariesError, compTypesError, issues, tasks: taskSnapshot.tasks })
 
-  const openPluginView = useCallback((localId: string) => {
+  const openPluginView = (localId: string) => {
     const entry = viewEntries.find((item) => item.contribution?.localId === localId)
     if (entry) wb.selectView(entry.options.id)
-  }, [viewEntries, wb])
+  }
 
-  const openTypesPage = useCallback(() => {
+  const openTypesPage = () => {
     void reloadCompTypes()
     wb.selectPage(CENTER_TYPES)
-  }, [reloadCompTypes, wb])
+  }
 
   return (
     <Workbench
