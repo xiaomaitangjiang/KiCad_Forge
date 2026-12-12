@@ -115,7 +115,7 @@ export function startAppRuntime(): () => void {
   let prevWorkspace = sb.activeWorkspaceId
   let prevRoute = `${wb.center.activeGroupId}:${wb.center.active}`
   let prevScopeKey = ''
-  let prevPruneKey = ''
+  let prevPruneKey: string | null = null
   let ensureScheduled = false
 
   const scheduleEnsureSymbols = () => {
@@ -173,7 +173,7 @@ export function startAppRuntime(): () => void {
     // Prune stale plugin views once hydrated and plugins ready
     if (curWb.hydrated && curWb.pluginsReady) {
       const viewIds = appPluginRuntime.host.entries('app.view').map((entry) => entry.options.id)
-      const pruneKey = viewIds.join('|')
+      const pruneKey = JSON.stringify(viewIds)
       if (pruneKey !== prevPruneKey) {
         prevPruneKey = pruneKey
         curWb.pruneViews(viewIds)

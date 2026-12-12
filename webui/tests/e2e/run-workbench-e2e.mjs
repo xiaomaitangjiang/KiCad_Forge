@@ -518,14 +518,15 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     await cdp.eval(`[...document.querySelectorAll('.topbar-trigger')].find((node) => node.textContent.trim() === '编辑')?.click()`)
     await waitFor(() => cdp.eval('Boolean(document.querySelector(".topbar-dropdown"))'), 3000, 'edit menu opens')
   }
+  // Base UI keeps disabled menu items focusable, with aria-disabled for keyboard navigation.
   const editMenuState = () => cdp.eval(`(() => {
     const items = [...document.querySelectorAll('.topbar-item')]
     const pick = (label) => items.find((node) => node.textContent.trim().startsWith(label))
     return {
-      copy: pick('复制')?.disabled,
-      cut: pick('剪切')?.disabled,
-      selectAll: pick('全选')?.disabled,
-      paste: pick('粘贴')?.disabled,
+      copy: pick('复制')?.matches(':disabled, [aria-disabled=true]'),
+      cut: pick('剪切')?.matches(':disabled, [aria-disabled=true]'),
+      selectAll: pick('全选')?.matches(':disabled, [aria-disabled=true]'),
+      paste: pick('粘贴')?.matches(':disabled, [aria-disabled=true]'),
     }
   })()`)
 
@@ -563,7 +564,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
   })()`)
   await clickAt(cdp, resetPoint.x, resetPoint.y)
-  await waitFor(() => cdp.eval('Boolean(document.querySelector(".confirm-modal[role=dialog]"))'), 4000, 'confirm dialog in overlay stack')
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".confirm-modal[role=alertdialog]"))'), 4000, 'confirm dialog in overlay stack')
   const confirmState = await cdp.eval(`(() => {
     const modal = document.querySelector('.confirm-modal')
     return {
@@ -590,10 +591,13 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
   await waitFor(() => cdp.eval(`[...document.querySelectorAll('.topbar-item')].some((node) => node.textContent.trim() === '关于 KiCad Forge')`), 3000, 'about menu opens')
   await cdp.eval(`[...document.querySelectorAll('.topbar-item')].find((node) => node.textContent.trim() === '关于 KiCad Forge')?.click()`)
   await waitFor(() => cdp.eval('Boolean(document.querySelector(".about-modal[role=dialog]"))'), 4000, 'about dialog opens')
+  await waitFor(() => cdp.eval('Boolean(document.activeElement?.closest(".about-modal"))'), 3000, 'about takes focus')
   await openEditMenu()
   editState = await editMenuState()
   check(editState.copy === true && editState.cut === true,
     'dialog surface must block the page input as edit target: ' + JSON.stringify(editState))
+  // The modal focus trap can reclaim focus before the menu receives Escape.
+  await cdp.eval('document.querySelector(".about-modal .modal-close").focus()')
   await key(cdp, { key: 'Escape', code: 'Escape', vk: 27 })
   await waitFor(() => cdp.eval('!document.querySelector(".topbar-dropdown")'), 3000, 'top layer Escape closes only menu')
   check(await cdp.eval('Boolean(document.querySelector(".about-modal"))'), 'about must stay open after closing the menu')
@@ -643,7 +647,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     nodes: document.querySelectorAll('*').length,
     styles: document.querySelectorAll('style').length,
     pluginViews: document.querySelectorAll('.plugin-view').length,
-    overlays: document.querySelectorAll('[role=dialog]').length,
+    overlays: document.querySelectorAll('[role=dialog], [role=alertdialog]').length,
     activeFetches: window.__kfActiveFetches,
   })`)
   const steadyStarted = Date.now()
@@ -664,7 +668,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     nodes: document.querySelectorAll('*').length,
     styles: document.querySelectorAll('style').length,
     pluginViews: document.querySelectorAll('.plugin-view').length,
-    overlays: document.querySelectorAll('[role=dialog]').length,
+    overlays: document.querySelectorAll('[role=dialog], [role=alertdialog]').length,
     activeFetches: window.__kfActiveFetches,
     lastTrackedFetch: window.__kfLastTrackedFetch || '',
     bottomOpen: Boolean(document.querySelector('.bottom-panel')),
@@ -726,7 +730,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
   const homeCommands = await cdp.eval(`(() => {
     const items = [...document.querySelectorAll('.topbar-item')]
     const pick = (label) => items.find(node => node.textContent.trim().startsWith(label))
-    return { copy: pick('复制')?.disabled, cut: pick('剪切')?.disabled, paste: pick('粘贴')?.disabled, undo: pick('撤销')?.disabled, redo: pick('重做')?.disabled }
+    return { copy: pick('复制')?.matches(':disabled, [aria-disabled=true]'), cut: pick('剪切')?.matches(':disabled, [aria-disabled=true]'), paste: pick('粘贴')?.matches(':disabled, [aria-disabled=true]'), undo: pick('撤销')?.matches(':disabled, [aria-disabled=true]'), redo: pick('重做')?.matches(':disabled, [aria-disabled=true]') }
   })()`)
   check(homeCommands.copy === true && homeCommands.cut === true && homeCommands.paste === true
     && homeCommands.undo === true && homeCommands.redo === true,
