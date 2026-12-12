@@ -1,4 +1,10 @@
 name: Release
+run-name: >-
+  Release · ${{
+    github.event_name == 'workflow_dispatch'
+    && format('manual {0} ({1})', inputs.dry_run && 'dry-run' || 'publish', github.ref_name)
+    || format('{0} {1}', github.event_name, github.ref_name)
+  }}
 
 on:
   push:
@@ -19,6 +25,7 @@ concurrency:
 
 jobs:
   validate:
+    name: Validate release ref and version
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -53,6 +60,9 @@ jobs:
 
       - name: Test release tag preflight
         run: python3 -B -m unittest tests.python.test_release_tag -v
+
+      - name: Check workflow and test-charter governance
+        run: python3 -B scripts/check_spec_governance.py
 
       - uses: actions/setup-node@v7
         with:
