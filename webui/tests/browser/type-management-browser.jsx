@@ -208,6 +208,7 @@ function payloadFor(method, path, call) {
     '/api/check': [],
     '/api/automatch': [],
     '/api/footprints/search': [],
+    '/api/footprints/libraries': [],
     '/api/models/search': [],
     '/api/component-types': backend.types,
     '/api/import-status': { importing: false, symbols: 1, footprints: 0 },
@@ -620,21 +621,22 @@ async function inspectorShowsComponentGraphics() {
   assertEq(images().length, 0, '新符号失败后清除旧符号和封装图')
 }
 
-// 搜索浮层走统一浮层栈：Escape 只关它，并把焦点还给打开它的字段。
+// 器件设置弹窗走统一浮层栈：Escape 关闭弹窗，并把焦点还给打开它的字段。
 async function inspectorPopoverClosesOnEscape() {
   await mountApp()
   click(symbolCard('K_TEST'))
   await waitUntil(() => $('.inspector h4')?.textContent === 'K_TEST', 4000, 'Inspector 显示选中的 K_TEST')
   await waitUntil(() => countCalls(`/api/symbols/${SYMBOL.id}/binding`) > 0, 4000, 'Inspector 拉取符号绑定')
   const field = $('[data-testid="fp-state-unassigned"]')
-  assert(field, '夹具无效：未分配封装应渲染 p-state 字段')
+  assert(field, '夹具无效：未分配封装应渲染 fp-state 字段')
+  field.focus()
   click(field)
-  await waitUntil(() => $('.search-popover'), 4000, '点封装字段打开搜索浮层')
-  assert(document.activeElement?.classList.contains('search-popover-input'),
-    `搜索浮层打开后焦点在输入框（实际：${document.activeElement?.tagName}.${document.activeElement?.className}）`)
+  await waitUntil(() => $('.symbol-settings-modal'), 4000, '点封装字段打开器件设置弹窗')
+  await waitUntil(() => document.activeElement?.classList.contains('modal-search'),
+    4000, `器件设置打开后焦点在搜索框（实际：${document.activeElement?.tagName}.${document.activeElement?.className}）`)
   pressEscape()
-  await waitUntil(() => !$('.search-popover'), 4000, 'Escape 关闭搜索浮层')
-  assertEq(document.activeElement, field, '关闭后焦点回到打开浮层的字段')
+  await waitUntil(() => !$('.symbol-settings-modal'), 4000, 'Escape 关闭器件设置弹窗')
+  assertEq(document.activeElement, field, '关闭后焦点回到打开弹窗的字段')
 }
 
 // 红：Sidebar 类型行应显示类型配置里的 icon（当前走内置 TYPE_ICONS[id] || '○'）
@@ -2634,7 +2636,7 @@ const harness = {
     await scenario('绿控制：真实 App 挂载并显示 K_TEST 卡片与 Inspector', controlAppMounts)
     await scenario('Inspector：单击元件就显示分页已检查的状态，并自动更新绑定结果', inspectorShowsCheckedPageStatus)
     await scenario('Inspector：显示符号与封装图，并隔离选中元件的预览', inspectorShowsComponentGraphics)
-    await scenario('Inspector：搜索浮层 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
+    await scenario('Inspector：器件设置弹窗 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
     await scenario('红：Sidebar 类型行应使用类型配置图标', sidebarUsesConfiguredIcon)
     await scenario('红：Inspector 图标应使用类型配置图标', inspectorUsesConfiguredIcon)
     await scenario('红：App 启动应加载元件类型表', appLoadsComponentTypesOnStart)
