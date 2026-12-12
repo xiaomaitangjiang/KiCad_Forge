@@ -5,7 +5,7 @@ import type { WorkbenchController } from '../stores/workbenchStore.ts'
 import { notify } from '../stores/dialogStore.ts'
 import type { AppInfo } from '../models/workspace.ts'
 import { asApiError } from '../api.ts'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api.ts'
 import { Menu } from '../ui/Menu.tsx'
@@ -34,19 +34,16 @@ const EMPTY_STATES = {
 /// 顶栏：KIFORGE 字标 + 编辑/帮助/关于菜单。
 /// 编辑命令统一交给 editingRuntime：菜单打开前冻结目标与选区，
 /// 快捷键、菜单、对象列表右键共用同一份可用状态（ED-001/002/003）。
-export default function TopBar({ toastMsg = notify, controller = null, editScopeKey = '' }: {toastMsg?(message: string): void; controller?: WorkbenchController | null; editScopeKey?: string}) {
+export default function TopBar({ toastMsg = notify, controller = null, editScopeKey = '' }: {toastMsg?(message: string): void; controller?: Pick<WorkbenchController, 'layout' | 'saveState' | 'togglePrimarySidebar' | 'toggleAuxiliarySidebar' | 'toggleBottomPanel' | 'toggleCompactRows' | 'resetLayout' | 'retrySave'> | null; editScopeKey?: string}) {
   const { t } = useTranslation()
-  const [openMenu, setOpenMenu] = useState<string | null>(null)
-  const [frozenEdit, setFrozenEdit] = useState<ReturnType<typeof editingRuntime.freeze> | null>(null)
-  const [showAbout, setShowAbout] = useState(false)
+  const [menu, setMenu] = useState<{ id: string; scope: string; opener: HTMLElement | null; target: ReturnType<typeof editingRuntime.freeze> } | null>(null)
+  if (menu && menu.scope !== editScopeKey) setMenu(null)
+  const openMenu = menu?.id ?? null
+  const frozenEdit = menu?.target ?? null
+  const [about, setAbout] = useState<{ opener: HTMLElement | null } | null>(null)
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null)
   const { nativeWindow, maximized, windowAction, onTopbarPointerDown } = useNativeWindow()
 
-  // 工作空间或中心页变化时 runtime 会进入新 epoch，旧快照自然失效。
-  useEffect(() => {
-    editingRuntime.setScopeKey(editScopeKey)
-    setFrozenEdit(null)
-  }, [editScopeKey])
 
   async function loadAppInfo() {
     if (appInfo) return appInfo
@@ -119,11 +116,10 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
 
   function handleMenuOpenChange(menuId: string, nextOpen: boolean) {
     if (nextOpen) {
-      setFrozenEdit(freezeForMenu())
-      setOpenMenu(menuId)
+      const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setMenu({ id: menuId, scope: editScopeKey, opener, target: freezeForMenu() })
     } else if (openMenu === menuId) {
-      setOpenMenu(null)
-      setFrozenEdit(null)
+      setMenu(null)
     }
   }
 
@@ -148,8 +144,7 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
 
   function runCommand(commandId: string) {
     const frozen = frozenEdit
-    setOpenMenu(null)
-    setFrozenEdit(null)
+    setMenu(null)
     editingRuntime.execute(commandId, frozen).catch((error) => {
       toastMsg(error?.message || t('topbar.failedUnknown'))
     })
@@ -198,7 +193,7 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
         { id: 'openLogs', label: t('topbar.openLogs'), run: openLogs },
         { id: 'help-separator', separator: true },
         { id: 'aboutApp', label: t('topbar.aboutApp'), run: () => {
-          setShowAbout(true)
+          setAbout({ opener: menu?.opener ?? null })
           loadAppInfo().catch(() => {})
         } },
         { id: 'homepage', label: t('topbar.homepage'), run: openHomepage },
@@ -208,8 +203,7 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
   ]
 
   function activate(item: MenuItem) {
-    setOpenMenu(null)
-    setFrozenEdit(null)
+    setMenu(null)
     Promise.resolve(item.run?.()).catch((error) => toastMsg(error.message))
   }
 
@@ -282,8 +276,8 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
         ) : null}
       </header>
 
-      {showAbout ? (
-        <AboutModal appInfo={appInfo} onClose={() => setShowAbout(false)} openHomepage={openHomepage} />
+      {about ? (
+        <AboutModal opener={about.opener} appInfo={appInfo} onClose={() => setAbout(null)} openHomepage={openHomepage} />
       ) : null}
     </>
   )
