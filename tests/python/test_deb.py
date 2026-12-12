@@ -21,7 +21,8 @@ class DebianInstallerTests(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         self.source = self.root / "bundle with spaces"
         for name in ("webui/index.html", "config/component_types.json",
-                     "config/component_type_matching.json", "config/package_types.json",
+                     "config/component_type_matching.json", "config/footprint_matching.json",
+                     "config/package_types.json",
                      "plugins/git_version/manifest.json",
                      "plugins/git_version/plugin.py", "plugins/lcsc_import/manifest.json",
                      "plugins/lcsc_import/plugin.py", *(f"licenses/{name}" for name in REQUIRED_LICENSES),
