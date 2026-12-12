@@ -9,8 +9,9 @@ import { fileURLToPath } from 'node:url'
 
 import { resolveMode, Cdp } from '../browser/run-lcsc-browser.mjs'
 import {
-  TYPE_ICON_PLACEHOLDER, TYPE_ICON_MAX_BYTES, buildTypeMap, typeMetaOf, typeIconOf, typeColorOf,
-  typeLabelOf, iconByteLength, validateIconInput, normalizeColor, validateColorInput,
+  TYPE_ICON_PLACEHOLDER, TYPE_ICON_MAX_BYTES, UNCLASSIFIED_TYPE_ID, buildTypeMap, typeMetaOf, typeIconOf, typeColorOf,
+  typeLabelOf, isUnclassifiedTypeId, typeDisplayLabel, mergeUnclassifiedTypeCounts,
+  iconByteLength, validateIconInput, normalizeColor, validateColorInput,
   buildTypePatch, patchHasChanges, buildAddPayload,
 } from '../../src/lib/typeMetadata.ts'
 
@@ -251,4 +252,46 @@ test('历史图标：只改名不动图标，空串与字段缺失都不是「�
   assert.equal(patchHasChanges(buildTypePatch(bare, { name: '裸', icon: '', color: '' })), false)
   // 缺图标的条目在界面上就是共享占位，不是「某个内置类型的图标」
   assert.equal(typeIconOf(buildTypeMap([bare]), 'custom:bare'), TYPE_ICON_PLACEHOLDER)
+})
+
+test('未分类识别与统一展示名：空串与 Unknown 同源本地化，尊重自定义名，保留历史 ID', () => {
+  assert.equal(UNCLASSIFIED_TYPE_ID, 'Unknown')
+  assert.equal(isUnclassifiedTypeId(''), true)
+  assert.equal(isUnclassifiedTypeId(null), true)
+  assert.equal(isUnclassifiedTypeId(undefined), true)
+  assert.equal(isUnclassifiedTypeId('Unknown'), true)
+  assert.equal(isUnclassifiedTypeId('Resistor'), false)
+  assert.equal(isUnclassifiedTypeId('legacy:gone'), false)
+
+  const defaultMap = buildTypeMap([
+    { id: 'Unknown', name: 'Unknown', icon: '?' },
+    RELAY,
+  ])
+  assert.equal(typeDisplayLabel(defaultMap, '', '未分类', ''), '未分类')
+  assert.equal(typeDisplayLabel(defaultMap, 'Unknown', 'Unclassified', 'Unknown'), 'Unclassified')
+  assert.equal(typeDisplayLabel(defaultMap, 'custom:relay', '未分类', '旧名'), '继电器')
+  assert.equal(typeDisplayLabel(defaultMap, 'legacy:gone', '未分类', 'legacy:gone'), 'legacy:gone')
+
+  const customUnknownMap = buildTypeMap([{ id: 'Unknown', name: '待分类', icon: '?' }])
+  assert.equal(typeDisplayLabel(customUnknownMap, '', '未分类', ''), '待分类')
+  assert.equal(typeDisplayLabel(customUnknownMap, 'Unknown', 'Unclassified', 'Unknown'), '待分类')
+})
+
+test('mergeUnclassifiedTypeCounts：合并空串与 Unknown 为单一 Unknown 并按数量降序排列', () => {
+  assert.deepEqual(mergeUnclassifiedTypeCounts(null), [])
+  assert.deepEqual(mergeUnclassifiedTypeCounts([]), [])
+  assert.deepEqual(
+    mergeUnclassifiedTypeCounts([
+      { type_id: '', count: 2 },
+      { type_id: 'Resistor', count: 2 },
+      { type_id: 'Unknown', count: 1 },
+      { type_id: 'legacy:old', count: 1 },
+      { type_id: 'ZeroType', count: 0 },
+    ]),
+    [
+      ['Unknown', 'Unknown', 3],
+      ['Resistor', 'Resistor', 2],
+      ['legacy:old', 'legacy:old', 1],
+    ],
+  )
 })

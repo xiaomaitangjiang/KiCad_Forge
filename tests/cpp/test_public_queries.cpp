@@ -1,9 +1,11 @@
 #include <doctest/doctest.h>
+#include <httplib.h>
 #include <algorithm>
 #include <array>
 #include <fstream>
 #include <future>
 #include <nlohmann/json.hpp>
+#include <thread>
 
 #include "classifier/type_matching.h"
 #include "core/db/database.h"
@@ -11,6 +13,7 @@
 #include "core/repo/repositories.h"
 #include "correspondence/footprint_matching.h"
 #include "interface/api/footprint_matching.h"
+#include "interface/api/routes.h"
 #include "interface/api/symbol_page.h"
 #include "interface/api/status_counts.h"
 #include "interface/service/correspondence/service.h"
@@ -1284,4 +1287,151 @@ TEST_CASE("SymbolBindingManager filters footprints by library, pad count, worksp
     REQUIRE(wrl_only.has_value());
     REQUIRE(wrl_only->size() == 1);
     CHECK((*wrl_only)[0].id == "m-wrl");
+}
+
+TEST_CASE("HTTP /api/symbols?format=page rejects invalid issue_type with 400 and accepts valid filters")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "symbol-page-http.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    httplib::Server server;
+    api::register_symbol_routes(server, db);
+    const int port = server.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::thread worker([&] { server.listen_after_bind(); });
+    server.wait_until_ready();
+    struct Stop
+    {
+        httplib::Server& s;
+        std::thread& t;
+        ~Stop()
+        {
+            s.stop();
+            if (t.joinable()) t.join();
+        }
+    } stop{server, worker};
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(5);
+    client.set_read_timeout(10);
+
+    for (const char* invalid : {"invalid_xyz", "orphan_footprint", "orphan_model"})
+    {
+        const auto res = client.Get(std::string("/api/symbols?format=page&issue_type=") + invalid);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.contains("error"));
+    }
+
+    for (const char* valid : {"", "ok", "any", "footprint_any", "model_any", "footprint_check_failed", "model_check_failed"})
+    {
+        const auto res = client.Get(std::string("/api/symbols?format=page&issue_type=") + valid);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.contains("items"));
+    }
+}
+
+TEST_CASE("SDKQUERY type_id=Unknown matches NULL, empty, and Unknown across sublibraries while keeping other types exact")
+{
+    using nlohmann::json;
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "unclassified-query.db");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository::ComponentLibrary pkg;
+        pkg.id = "pkg-unclassified";
+        pkg.name = "Unclassified Pkg";
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(pkg).has_value());
+
+        storage::LibraryRepository libraries(session);
+        core::LibraryMeta lib_a, lib_b;
+        lib_a.id = "lib-u-a";
+        lib_a.name = "SubA";
+        lib_a.component_library_id = pkg.id;
+        lib_b.id = "lib-u-b";
+        lib_b.name = "SubB";
+        lib_b.component_library_id = pkg.id;
+        REQUIRE(libraries.insert(lib_a).has_value());
+        REQUIRE(libraries.insert(lib_b).has_value());
+    }
+
+    // Insert 3 unclassified rows (NULL, "", "Unknown") across two sublibraries with same-named symbols,
+    // plus one normal built-in type ("Resistor") and one unregistered legacy ID ("legacy:custom").
+    REQUIRE(db.execute(
+        "INSERT INTO symbols(id, library_id, name, lib_id, component_type) VALUES "
+        "('u-null',    'lib-u-a', 'SamePart', 'lib-u-a:SamePart', NULL),"
+        "('u-empty',   'lib-u-b', 'SamePart', 'lib-u-b:SamePart', ''),"
+        "('u-unknown', 'lib-u-b', 'ZUnknown', 'lib-u-b:ZUnknown', 'Unknown'),"
+        "('k-res',     'lib-u-a', 'R1',       'lib-u-a:R1',       'Resistor'),"
+        "('k-legacy',  'lib-u-a', 'OldPart',  'lib-u-a:OldPart',  'legacy:custom')"
+    ).has_value());
+
+    api::SymbolPageReader pages(db);
+    api::SymbolPageRequest req;
+    req.filter = {.component_library_id = "pkg-unclassified", .type_id = "Unknown"};
+    req.limit = 10;
+    req.include_facets = true;
+
+    auto page = pages.read(req);
+    REQUIRE(page.has_value());
+    CHECK(page->at("total") == 3);
+    REQUIRE(page->at("items").size() == 3);
+    std::vector<std::string> item_ids;
+    for (const auto& item : page->at("items"))
+        item_ids.push_back(item.at("id").get<std::string>());
+    CHECK(item_ids == std::vector<std::string>{"u-empty", "u-null", "u-unknown"});
+
+    // Facets preserve raw grouping (merging NULL + "" into "", separate from "Unknown").
+    CHECK(page->at("facets").at("workspace_total") == 5);
+    CHECK(page->at("facets").at("workspace_type_counts") == json::array({
+        {{"type_id", ""}, {"count", 2}},
+        {{"type_id", "Resistor"}, {"count", 1}},
+        {{"type_id", "Unknown"}, {"count", 1}},
+        {{"type_id", "legacy:custom"}, {"count", 1}},
+    }));
+
+    // fields=ids & locate_id with type_id=Unknown
+    api::SymbolPageRequest id_req = req;
+    id_req.ids_only = true;
+    id_req.limit = 2;
+    id_req.locate_id = "u-unknown";
+    auto located = pages.read(id_req);
+    REQUIRE(located.has_value());
+    CHECK(located->at("total") == 3);
+    CHECK(located->at("located_index") == 2);
+    CHECK(located->at("offset") == 2);
+    CHECK(located->at("ids") == json::array({"u-unknown"}));
+
+    // verify-selection with type_id=Unknown matches all 3 unclassified rows only
+    auto verified = pages.verify({
+        .filter = req.filter,
+        .ids = {"u-null", "u-empty", "u-unknown", "k-res", "k-legacy"},
+        .anchor_id = "u-null",
+    });
+    REQUIRE(verified.has_value());
+    CHECK(verified->at("matched_ids") == json::array({"u-empty", "u-null", "u-unknown"}));
+    CHECK(verified->at("anchor_index") == 1);
+
+    // Other types remain exact match
+    api::SymbolPageRequest legacy_req;
+    legacy_req.filter = {.component_library_id = "pkg-unclassified", .type_id = "legacy:custom"};
+    auto legacy_page = pages.read(legacy_req);
+    REQUIRE(legacy_page.has_value());
+    CHECK(legacy_page->at("total") == 1);
+    CHECK(legacy_page->at("items")[0].at("id") == "k-legacy");
+
+    api::SymbolPageRequest res_req;
+    res_req.filter = {.component_library_id = "pkg-unclassified", .type_id = "Resistor"};
+    auto res_page = pages.read(res_req);
+    REQUIRE(res_page.has_value());
+    CHECK(res_page->at("total") == 1);
+    CHECK(res_page->at("items")[0].at("id") == "k-res");
 }

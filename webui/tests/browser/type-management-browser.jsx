@@ -29,7 +29,7 @@ import { createDefaultWorkbenchLayout, WORKBENCH_LAYOUT_KEY } from '../../src/wo
 import { viewPageKey } from '../../src/workbench/useCenterNavigation.ts'
 import { ImportingModal, SettingsModal, TypeModal } from '../../src/components/Modals'
 import { setLoadingCallback } from '../../src/api'
-import { symbolPageResponse } from './symbol-page-fixture.js'
+import { symbolPageResponse, verifySelectionResponse } from './symbol-page-fixture.js'
 import { useComponentTypes } from '../../src/hooks/useComponentTypes'
 import Sidebar from '../../src/components/Sidebar'
 import ActivityBar from '../../src/workbench/ActivityBar'
@@ -192,10 +192,7 @@ function payloadFor(method, path, call) {
   if (path.endsWith('/binding')) return { status: 200, payload: BINDING }
   if (method === 'POST' && path === '/api/symbols/verify-selection') {
     const rows = net.overrides.get('/api/symbols')?.(call)?.payload ?? [SYMBOL, LEGACY_SYMBOL]
-    return { status: 200, payload: { matched_ids: rows.filter(row => call.body.ids.includes(row.id)).map(row => row.id),
-      anchor_index: rows.some(row => row.id === call.body.anchor_id)
-        ? rows.findIndex(row => row.id === call.body.anchor_id) : null, locked_ids: [],
-      instance_id: 'fixture', data_revision: call.symbolRevision } }
+    return { status: 200, payload: verifySelectionResponse(rows, call.body, call.symbolRevision) }
   }
   const table = {
     '/api/status': { symbols: 2, footprints: 0, models_3d: 0 },
@@ -1485,7 +1482,7 @@ function makeRecorder() {
 // 组与组之间不串数据。形状与 App 调用处一致。
 const wsGroup = (o = {}) => ({ items: [], selectedId: '', onSelect: () => {}, ...o })
 const navGroup = (o = {}) => ({ activeAll: false, activeIssues: false, allCount: 0, issuesCount: 0,
-  matchesCount: 0, onSelectAll: null, onSelectIssues: () => {}, onAutoMatch: () => {}, ...o })
+  onSelectAll: null, onSelectIssues: () => {}, onAutoMatch: () => {}, ...o })
 const typesGroup = (o = {}) => ({ items: [], scopeKey: '', metadata: buildTypeMap([]), selectedId: '',
   unclassifiedCount: 0, onSelect: () => {}, onClassify: () => {}, onOpenTypes: () => {}, ...o })
 const libsGroup = (o = {}) => ({ items: [], workspaceId: '', selectedId: '',
@@ -1756,7 +1753,7 @@ async function sidebarNavigationIntents() {
   const c = makeRecorder()
   mountSidebar({
     navigation: navGroup({
-      activeAll: true, allCount: 7, issuesCount: 3, matchesCount: 2,
+      activeAll: true, allCount: 7, issuesCount: 3,
       onSelectAll: c.rec('onSelectAll'), onSelectIssues: c.rec('onSelectIssues'),
       onAutoMatch: c.rec('onAutoMatch'),
     }),
@@ -1850,6 +1847,9 @@ async function settingsLanguageAndTheme() {
     assertEq(i18n.language, 'en', '语言选择器真的切到 en')
     assert($$('.modal label').some((node) => node.textContent.includes('Dark Mode')),
       '设置界面文案跟着语言走')
+    assert($('[data-testid="settings-tool-compTypes"]'), '工具页应包含元件类型入口')
+    assert($('[data-testid="settings-tool-footprintMatching"]'), '工具页应包含封装匹配入口')
+    assertEq($('[data-testid="settings-tool-plugins"]'), null, '工具页不应重复展示插件管理入口')
     click($('.modal .settings-util-tools button'))
     assertEq(c.names().slice(-2).join('|'), 'close|tool', '独立设置弹窗先关闭，再打开工具')
   } finally {
@@ -1974,40 +1974,118 @@ async function appSettingsEntryLoadsConfigThenOpens() {
 async function sidebarUnclassifiedClassification() {
   const c = makeRecorder()
   mountSidebar({ types: typesGroup({ unclassifiedCount: 3,
+    onSelectUnclassified: c.rec('onSelectUnclassified'),
     onClassify: c.rec('onClassify'), onOpenTypes: c.rec('onOpenTypes') }) })
   await settle(1)
-  assertEq(byTestId('unclassified-count')?.textContent, '3', '标题显示未分类数量')
+  const pill = byTestId('unclassified-count')
+  assert(pill && pill.tagName === 'BUTTON', '未分类徽标是独立按钮')
+  assertEq(pill.textContent.replace(/\s+/g, ' ').trim(), '未分类 3', '标题胶囊显示未分类文字与数量')
+  assert(!$('.sidebar-types .section-count'), '有未分类时不并排显示裸类型总数')
+  click(pill)
+  assertEq(c.names().join('|'), 'onSelectUnclassified', '点未分类胶囊进入查看未分类，不触发自动分类')
   click(sidebarTypeTitle())
   await settle(1)
   assert(byTestId('unclassified-hint'), '展开显示未分类引导')
-  assertEq(c.names().join('|'), '', '展开绝不触发分类或写库')
+  assertEq(c.names().join('|'), 'onSelectUnclassified', '展开绝不触发分类或写库')
   click(byTestId('classify-now'))
-  assertEq(c.names().join('|'), 'onClassify', '立即分类只调用范围确认回调')
+  assertEq(c.names().join('|'), 'onSelectUnclassified|onClassify', '立即分类只调用范围确认回调')
   click(byTestId('dismiss-unclassified-hint'))
   assert(!byTestId('unclassified-hint'), '当前会话可关闭引导')
   click(byTestId('sidebar-open-types'))
-  assertEq(c.names().join('|'), 'onClassify|onOpenTypes', '齿轮打开类型管理')
+  assertEq(c.names().join('|'), 'onSelectUnclassified|onClassify|onOpenTypes', '齿轮打开类型管理')
   rerenderSidebar({ types: typesGroup({ unclassifiedCount: 0 }) })
   await settle(1)
   assert(!byTestId('unclassified-hint'), '零未分类不显示引导')
-  assert(!byTestId('unclassified-count'), '零未分类不显示角标')
+  assert(!byTestId('unclassified-count'), '零未分类不显示胶囊')
+  assert($('.sidebar-types .section-count'), '零未分类恢复显示类型总数')
 }
 
 async function appUnclassifiedCountMergesEmptyAndUnknown() {
-  stubPath('/api/symbols', () => ({ payload: [
-    { ...clone(SYMBOL), id: 'empty-type', type_id: '', type: '' },
-    { ...clone(SYMBOL), id: 'unknown-type', type_id: 'Unknown', type: 'Unknown' },
-    clone(SYMBOL),
+  const uNull = { ...clone(SYMBOL), id: 'u-null', library_id: 'lib-a', name: 'SamePart', type_id: '', type: '', footprint_status: 'available', model_status: 'available' }
+  const uEmpty = { ...clone(SYMBOL), id: 'u-empty', library_id: 'lib-b', name: 'SamePart', type_id: '', type: '', footprint_status: 'unassigned', model_status: 'unassigned' }
+  const uUnknown = { ...clone(SYMBOL), id: 'u-unknown', library_id: 'lib-b', name: 'ZUnknown', type_id: 'Unknown', type: 'Unknown', footprint_status: 'available', model_status: 'available' }
+  const knownRes = { ...clone(SYMBOL), id: 'k-res', library_id: 'lib-a', name: 'R1', type_id: 'Resistor', type: 'Resistor', footprint_status: 'unassigned', model_status: 'unassigned' }
+  const legacyRow = { ...clone(LEGACY_SYMBOL), id: 'k-legacy', library_id: 'lib-a', footprint_status: 'available', model_status: 'available' }
+  stubPath('/api/libraries', () => ({ payload: [
+    { id: 'lib-a', name: 'SubA', component_library_id: '' },
+    { id: 'lib-b', name: 'SubB', component_library_id: '' },
   ] }))
+  stubPath('/api/symbols', () => ({ payload: [uNull, uEmpty, uUnknown, knownRes, legacyRow] }))
   await mountApp()
-  assertEq(byTestId('unclassified-count')?.textContent, '2', '未分类计数合并空 type_id 与 Unknown')
+
+  const pill = byTestId('unclassified-count')
+  assertEq(pill?.textContent.replace(/\s+/g, ' ').trim(), '未分类 3', '未分类胶囊合并 NULL/空串/Unknown 共 3 项')
+  assert(!$('.sidebar-types .section-count'), '有未分类时不并排显示裸类型总数')
+
+  // Verify narrow sidebar (216px) wraps cleanly in both zh and en without clipping
+  const sidebarEl = $('.sidebar')
+  const prevWidth = sidebarEl.style.width
+  sidebarEl.style.width = '216px'
+  await settle(2)
+  assert(sidebarEl.scrollWidth <= sidebarEl.clientWidth + 1, '216px 窄栏中文未分类胶囊不横向溢出')
+  await act(async () => { await i18n.changeLanguage('en') })
+  await settle(2)
+  assertEq(byTestId('unclassified-count')?.textContent.replace(/\s+/g, ' ').trim(), 'Unclassified 3', '英文胶囊本地化为 Unclassified 3')
+  assert(sidebarEl.scrollWidth <= sidebarEl.clientWidth + 1, '216px 窄栏英文未分类胶囊自动折行无溢出')
+  await act(async () => { await i18n.changeLanguage('zh') })
+  sidebarEl.style.width = prevWidth
+  await settle(2)
+
+  // Toolbar dropdown merges empty + Unknown into a single localized option
+  const toolbarTypeSelect = byTestId('toolbar-type-filter')
+  const unknownOpts = [...toolbarTypeSelect.options].filter(opt => opt.value === 'Unknown' || opt.textContent.includes('未分类'))
+  assertEq(unknownOpts.length, 1, '工具栏下拉框合并为单一未分类项')
+  assertEq(unknownOpts[0].textContent, '未分类', '工具栏未分类项已本地化')
+
+  // Enable status filter (footprint_unassigned), then click unclassified pill -> clears issue_type and lists all 3 UUIDs
+  const issueSelect = byTestId('toolbar-issue-filter')
+  setSelect(issueSelect, 'footprint_unassigned')
+  await waitUntil(() => $$('.symbol-card').length === 2, 4000, '开启封装未分配筛选后仅显示 2 项')
+  click(byTestId('unclassified-count'))
+  await waitUntil(() => $$('.symbol-card').length === 3, 4000, '点未分类胶囊清除问题筛选并列出全部 3 个未分类元件')
+  assertEq(byTestId('toolbar-issue-filter').value, '', '工具栏状态下拉框同步清空')
+  assertEq(byTestId('toolbar-type-filter').value, 'Unknown', '工具栏类型下拉框同步为 Unknown')
+  assertEq($$('.symbol-card').map(node => node.dataset.symbolId).join(','), 'u-null,u-empty,u-unknown', '列表逐项 UUID 与 3 条未分类数据集一致')
+  assert(byTestId('toolbar-filters')?.textContent.includes('未分类'), '筛选 chip 显示本地化未分类标签')
+  assert(!byTestId('toolbar-filters')?.querySelector('[data-filter-kind="issues"]'), '状态筛选 chip 已清除')
+
+  // Enable 'ok' status filter, then expand sidebar and click merged Unknown row -> also clears 'ok'
+  setSelect(issueSelect, 'ok')
+  await waitUntil(() => $$('.symbol-card').length === 2, 4000, '未分类 + 正常状态仅余 2 项')
+  click(sidebarTypeTitle())
+  await settle(1)
+  const unknownRows = $$('.sidebar-type-list [data-type-id="Unknown"]')
+  assertEq(unknownRows.length, 1, '侧栏类型列表合并为单条 Unknown 行')
+  assertEq(unknownRows[0].querySelector('.nav-item-label')?.textContent, '未分类', '侧栏未分类行本地化显示')
+  click(unknownRows[0])
+  await waitUntil(() => $$('.symbol-card').length === 3, 4000, '点击侧栏未分类行清除正常状态筛选并列出 3 条')
+  assertEq(byTestId('toolbar-issue-filter').value, '', '正常状态筛选已清除')
+
+  // Selecting a normal type (Resistor) preserves active status filter
+  setSelect(issueSelect, 'ok')
+  await waitUntil(() => byTestId('toolbar-issue-filter').value === 'ok', 4000, '状态切回正常')
+  const resRow = $('.sidebar-type-list [data-type-id="Resistor"]')
+  click(resRow)
+  await waitUntil(() => byTestId('toolbar-type-filter').value === 'Resistor', 4000, '切到普通类型 Resistor')
+  assertEq(byTestId('toolbar-issue-filter').value, 'ok', '选择普通类型保留状态筛选组合')
+  assertEq($$('.symbol-card').length, 0, 'Resistor 且状态为 ok 时准确返回 0 条')
 }
 
 async function pluginSettingsAndSwitch() {
   backend.plugins = [{ id: 'fixture.config', name: 'Fixture Config', version: '1.0.0', enabled: true, revision: 0,
     engines: { sdk: '^1.0.0' },
-    config: { type: 'object', properties: { enabled: { type: 'boolean', title: 'Enabled option', default: false },
-      mode: { type: 'string', enum: ['safe', 'fast'], default: 'safe' } } },
+    config: { type: 'object', properties: {
+      enabled: { type: 'boolean', title: 'Enabled option', title_zh: '启用选项', title_en: 'Enabled option', default: false },
+      mode: {
+        type: 'string',
+        title: 'Mode',
+        title_zh: '运行模式',
+        title_en: 'Run mode',
+        enum: ['safe', 'fast'],
+        enumLabels: { safe: { zh: '安全模式', en: 'Safe' }, fast: { zh: '快速模式', en: 'Fast' } },
+        default: 'safe',
+      },
+    } },
     frontend: { entry_url: '/tests/fixtures/plugin-settings.js', version: '1.0.0' } }]
   const host = createSlotHost({ additionalSlots: [{ name: 'settings.section', kind: 'list' }] })
   host.registerShell()
@@ -2023,6 +2101,10 @@ async function pluginSettingsAndSwitch() {
   assert(openSettings, `插件有设置入口；卡片=${byTestId('plugin-card-fixture.config')?.outerHTML}；快照=${JSON.stringify(appPluginRuntime.loader.getSnapshot())}；请求=${JSON.stringify(net.calls.filter(call => call.path.includes('plugin')).map(call => call.path))}`)
   click(openSettings)
   await waitUntil(() => byTestId('plugin-config-enabled'), 4000, 'schema 设置表单已展开')
+  const settingsBody = byTestId('plugin-settings-fixture.config')
+  assert((settingsBody?.textContent || '').includes('启用选项'), 'schema 布尔字段在中文下显示 title_zh')
+  assert((settingsBody?.textContent || '').includes('安全模式'), 'schema 枚举选项在中文下显示 enumLabels.zh')
+  assert((settingsBody?.textContent || '').includes('custom plugin settings'), 'schema 与自定义 settings.section 必须共存渲染')
   await act(async () => { byTestId('plugin-config-enabled').click(); await new Promise(resolve => setTimeout(resolve, 0)) })
   await settle(2)
   assertEq(lastPost('/api/plugin-config/fixture.config').body.enabled, true, '设置通过配置 API 持久化')
@@ -2100,10 +2182,10 @@ async function selectedRefreshFailurePreservesSelection() {
 async function selectedRefreshIgnoresOlderResult() {
   await selectedRefreshSetup()
   const old = holdNext('/api/symbols', 'GET')
-  setInput($('.toolbar input'), 'old')
+  setInput($('.toolbar input'), 'K_')
   await waitUntil(() => old.call, 4000, '旧 GET 已挂起')
   respondOnce('/api/symbols', () => ({ status: 200, payload: [retyped(SYMBOL), clone(LEGACY_SYMBOL)] }), 'GET')
-  setInput($('.toolbar input'), 'new')
+  setInput($('.toolbar input'), 'K_TEST')
   await waitUntil(() => symbolCard(SYMBOL.name)?.querySelector('.type-tag')?.textContent === RESISTOR.name, 4000, '新 GET 已发布')
   old.resolve([clone(SYMBOL), clone(LEGACY_SYMBOL)])
   await settle(3)

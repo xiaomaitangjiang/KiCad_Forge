@@ -24,6 +24,7 @@
 #include "interface/service/library/footprint_resolver.h"
 #include "interface/service/library/service.h"
 #include "interface/service/library/source_policy.h"
+#include "interface/service/library/symbol_issues.h"
 #include "platform/folder_dialog.h"
 #include "platform/open_external.h"
 #include "plugin/plugin_manager.h"
@@ -909,6 +910,7 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                         !parse_page_integer(req, "offset", page.offset) ||
                         !parse_page_bool(req, "issue_only", page.issue_only) ||
                         !parse_page_bool(req, "include_facets", page.include_facets) ||
+                        !services::is_valid_symbol_issue_filter(issue_type) ||
                         !is_valid_symbol_sort_by(sort_by) ||
                         (!sort_dir.empty() && sort_dir != "asc" && sort_dir != "desc"))
                     {

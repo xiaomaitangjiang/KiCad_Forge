@@ -2,7 +2,8 @@ import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, asApiError } from '../api.ts'
 import { symbolQuery, symbolTypeScope } from '../models/symbol-pages.ts'
-import { typeLabelOf } from '../lib/typeMetadata.ts'
+import type { LibraryScope } from '../models/api-requests.ts'
+import { isUnclassifiedTypeId, mergeUnclassifiedTypeCounts, typeDisplayLabel, UNCLASSIFIED_TYPE_ID } from '../lib/typeMetadata.ts'
 import type { DuplicateMember } from '../models/workspace.ts'
 import type { BottomProblem } from '../workbench/BottomPanel.tsx'
 import { CENTER_SETTINGS } from '../workbench/useCenterNavigation.ts'
@@ -129,6 +130,32 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   function selectIssues() { center.ensureHomeOpen(); toggleIssues(); clearSymbolSelection() }
   function runAutoMatch() { setShowAutoMatch(true); clearSymbolSelection() }
   function selectType(id: string) { center.ensureHomeOpen(); setFilter(id); clearSymbolSelection() }
+  function selectUnclassified() {
+    center.ensureHomeOpen()
+    browser.setQuery({ type_id: UNCLASSIFIED_TYPE_ID, issue_type: '', issue_only: false })
+    clearSymbolSelection()
+  }
+  function viewUnclassifiedInScope(scopeParams: LibraryScope) {
+    const nextLibId = scopeParams.library_id || ''
+    const ownerPkgId = nextLibId
+      ? (libraries.find(lib => lib.id === nextLibId)?.component_library_id ?? scopeParams.component_library_id ?? '')
+      : (scopeParams.component_library_id || '')
+    center.ensureHomeOpen()
+    const workspaceChanged = ownerPkgId !== activeLib
+    setSettings(prev => ({ ...prev, active_component_library: ownerPkgId }))
+    if (workspaceChanged) {
+      void api.saveConfig({ active_component_library: ownerPkgId }).catch(() => {})
+    }
+    browser.setQuery({
+      q: '',
+      component_library_id: ownerPkgId,
+      library: nextLibId,
+      type_id: UNCLASSIFIED_TYPE_ID,
+      issue_type: '',
+      issue_only: false,
+    })
+    clearSymbolSelection()
+  }
   function selectIssueType(code: string) { center.ensureHomeOpen(); setIssueType(code); clearSymbolSelection() }
   const clearTypeFilter = useCallback(() => { setFilter(''); clearSymbolSelection() }, [setFilter, clearSymbolSelection])
   const clearIssueFilter = useCallback(() => { setIssueType(''); clearSymbolSelection() }, [setIssueType, clearSymbolSelection])
@@ -144,13 +171,12 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   function openSettings() { loadSettings(); center.select(CENTER_SETTINGS) }
 
   const sidebarTypeScope = symbolTypeScope(currentSymbolQuery())
-  const typeList = useMemo(() => (
-    symbolPage.sidebarTypeScope === sidebarTypeScope ? symbolPage.sidebarTypeCounts || [] : []
-  ).map<[string, string, number]>(({ type_id, count }) => [type_id, type_id, count]),
-  [sidebarTypeScope, symbolPage.sidebarTypeScope, symbolPage.sidebarTypeCounts])
+  const typeList = useMemo(() => mergeUnclassifiedTypeCounts(
+    symbolPage.sidebarTypeScope === sidebarTypeScope ? symbolPage.sidebarTypeCounts : null,
+  ), [sidebarTypeScope, symbolPage.sidebarTypeScope, symbolPage.sidebarTypeCounts])
 
   const unclassifiedCount = useMemo(() => typeList.reduce((total, [id, , count]) =>
-    total + (!id || id === 'Unknown' ? count : 0), 0), [typeList])
+    total + (isUnclassifiedTypeId(id) ? count : 0), 0), [typeList])
 
   // 列表用 UUID 区分同名符号；来源名从当前库快照取，不把展示名写进对象。
   const libraryNames = useMemo(() => {
@@ -197,7 +223,7 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
     const chips = []
     if (filter) {
       const fallbackName = (typeList.find(([id]) => id === filter) || [])[1] || filter
-      const label = typeLabelOf(typeMap, filter, fallbackName) || t('app.typeUnknown')
+      const label = typeDisplayLabel(typeMap, filter, t('app.typeUnknown'), fallbackName)
       chips.push({ kind: 'type', kindLabel: t('toolbar.filterType'), label, onClear: clearTypeFilter })
     }
     if (issueType) {
@@ -231,7 +257,8 @@ export function useWorkspaceNavigation(data: AppData, toastMsg: (message: string
   return { openPluginView, pasteTargets, switchWorkspace, selectLibrary, showDuplicateScan,
     setShowDuplicateScan, locateSymbol, locateDuplicate, showAutoMatch, setShowAutoMatch, checkCorrespondence,
     selectProblem, filterProblemsInList,
-    selectAllSymbols, selectIssues, runAutoMatch, selectType, selectIssueType, clearSearch,
+    selectAllSymbols, selectIssues, runAutoMatch, selectType, selectUnclassified, viewUnclassifiedInScope,
+    selectIssueType, clearSearch,
     openSettings, sidebarTypeScope, typeList, unclassifiedCount, libraryNames, bottomProblems, totalProblemsCount,
     activeFilters }
 }

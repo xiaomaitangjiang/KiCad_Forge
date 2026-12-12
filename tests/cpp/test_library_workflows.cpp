@@ -19866,6 +19866,55 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-B2 API apply and legacy classify retain a
     u04b1_raw_exec(*db, "DROP TRIGGER api_partial_block");
 }
 
+TEST_CASE_FIXTURE(LibraryFixture, "Classification details include library_id and component_library_id across preview, apply, classify, and single-symbol read")
+{
+    u04b1_store_config(matching_store, matching_config,
+        nlohmann::json::array({u04a_rule("scope-meta-rule", "name", "^META_MATCH_", "Resistor")}));
+    U04B1Library lib(*db, matching_store, temp.path(), "MetaLib");
+    const std::string matched_id = lib.insert(u04b1_part("META_MATCH_1", "R", std::string("R?"), "10k", "MPN-1"));
+    const std::string unmatched_id = lib.insert(u04b1_part("META_OTHER_1", "U", std::string("U?"), "X", "MPN-2"));
+    const std::string protected_id = lib.insert(u04b1_part("META_KNOWN_1", "C", std::string("C?"), "1uF", "MPN-3", "Capacitor"));
+
+    std::string expected_pkg_id;
+    {
+        auto session = db->session();
+        auto libs = storage::LibraryRepository(session).find_all();
+        REQUIRE(libs.has_value());
+        auto it = std::find_if(libs->begin(), libs->end(),
+            [&](const auto& item) { return item.id == lib.library_id; });
+        REQUIRE(it != libs->end());
+        expected_pkg_id = it->component_library_id;
+    }
+
+    services::ClassificationService service(db.get(), &matching_store);
+    auto single = service.classify_symbol(unmatched_id);
+    REQUIRE(single.has_value());
+    REQUIRE(single->size() == 1);
+    CHECK((*single)[0].library_id == lib.library_id);
+    CHECK((*single)[0].component_library_id == expected_pkg_id);
+
+    api::TypeMatchingContext context(*db, matching_store, matching_config.string());
+    const auto preview = api::type_matching_preview(context, {{"library_id", lib.library_id}});
+    REQUIRE(preview.value("ok", false));
+    for (const auto& id : {matched_id, unmatched_id, protected_id})
+    {
+        const auto* detail = u04b2_api_detail(preview, id);
+        REQUIRE(detail != nullptr);
+        CHECK(detail->at("library_id") == lib.library_id);
+        CHECK(detail->at("component_library_id") == expected_pkg_id);
+    }
+
+    const auto report = api::type_matching_classify(context, {{"library_id", lib.library_id}});
+    REQUIRE(report.value("ok", false));
+    for (const auto& id : {matched_id, unmatched_id, protected_id})
+    {
+        const auto* detail = u04b2_api_detail(report, id);
+        REQUIRE(detail != nullptr);
+        CHECK(detail->at("library_id") == lib.library_id);
+        CHECK(detail->at("component_library_id") == expected_pkg_id);
+    }
+}
+
 TEST_CASE_FIXTURE(LibraryFixture, "U08PIPE UTF8 single symbol file preserves source identity ownership and incremental snapshots")
 {
     const auto directory = temp.path() / fs::path(std::u8string(u8"中文符号目录"));

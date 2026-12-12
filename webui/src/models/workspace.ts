@@ -1,3 +1,5 @@
+import type { LibraryScope } from './api-requests.ts'
+
 export interface SymbolLibrary {
   id: string
   name: string
@@ -131,6 +133,8 @@ export interface AppInfo { version: string; log_dir?: string }
 
 export interface ClassificationRow {
   symbol_id?: string
+  library_id?: string
+  component_library_id?: string
   name: string
   status: string
   write_status?: string
@@ -162,7 +166,9 @@ export interface ClassificationResult extends Partial<ClassificationCounts> {
   summary?: ClassificationCounts
   details?: ClassificationRow[]
   results?: ClassificationRow[]
+  scopeKey?: string
   scopeLabel?: string
+  scopeParams?: LibraryScope
   error?: string
 }
 export interface RefreshResult {

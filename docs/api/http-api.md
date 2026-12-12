@@ -149,7 +149,7 @@ UUID 是否非空或来源键是否非空。
 | 参数 | 默认值 | 行为 |
 | --- | --- | --- |
 | `q` / `library` | 空 | 沿用数组接口的搜索及符号子库筛选 |
-| `component_library_id` / `type_id` | 空 | 按元件库包 UUID 和已登记类型 ID 与其他条件取交集 |
+| `component_library_id` / `type_id` | 空 | 按元件库包 UUID 和类型 ID 与其他条件取交集；`type_id=Unknown` 统一匹配 SQL NULL、空串与字面 `Unknown`（全部未分类行），其余非空 `type_id` 按字面精确匹配 |
 | `issue_only` | `0` | 为真时只保留封装或 3D 模型不可用的符号，按请求检查磁盘 |
 | `limit` / `offset` | `100` / `0` | `limit` 为 1–500，`offset` 为非负整数。超出结果集时页为空，`total` 仍为真实结果数 |
 | `include_facets` | `0` | 为真时返回统计。工作区分母按 `q + library + component_library_id`，`type_counts` 按 `q + library`，`workspace_type_counts` 按 `q + library + component_library_id` |
@@ -974,7 +974,7 @@ evaluation_limited + evaluation_errors`。`matched`、`would_update`、`type_upd
 | details 字段 | 含义 |
 |---|---|
 | `name/library/type_id/type/confidence` | 旧界面展示字段；`type_id` 优先展示候选或原身份，不能据此认定已写入 |
-| `symbol_id/raw_type_id/sample` | 同一次仓储读快照的 UUID、原类型与四个真实来源；sample 不补缺失键 |
+| `symbol_id/library_id/component_library_id/raw_type_id/sample` | 同一次仓储读快照的 UUID、所属符号子库与元件库包 UUID、原类型与真实来源字段；sample 不补缺失键 |
 | `status/reason/evidence` | 决策状态、人读原因、依据摘要 |
 | `candidate_type_id/structured_evidence` | 真实候选与结构化依据；protected 行不伪造候选 |
 | `is_protected/would_update` | 类型身份保护轴 / 本次读取事实形成的更新计划 |
