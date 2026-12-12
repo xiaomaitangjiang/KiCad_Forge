@@ -1264,26 +1264,26 @@ TEST_CASE("SymbolBindingManager filters footprints by library, pad count, worksp
     REQUIRE(pkg_a_libs.has_value());
     CHECK(*pkg_a_libs == std::vector<std::string>{"Package_SO", "Resistor_SMD"});
 
-    auto by_lib = mgr.search_footprints({.library = "Package_SO", .limit = 10});
+    auto by_lib = mgr.search_footprints({.limit = 10, .library = "Package_SO"});
     REQUIRE(by_lib.has_value());
     REQUIRE(by_lib->size() == 1);
     CHECK((*by_lib)[0].id == "fp-so");
 
-    auto by_pads = mgr.search_footprints({.pad_count = 16, .pad_tolerance = 1, .limit = 10});
+    auto by_pads = mgr.search_footprints({.limit = 10, .pad_count = 16, .pad_tolerance = 1});
     REQUIRE(by_pads.has_value());
     REQUIRE(by_pads->size() == 1);
     CHECK((*by_pads)[0].id == "fp-qfn");
 
-    auto by_pkg = mgr.search_footprints({.component_library_id = "pkg-a", .limit = 10});
+    auto by_pkg = mgr.search_footprints({.limit = 10, .component_library_id = "pkg-a"});
     REQUIRE(by_pkg.has_value());
     CHECK(by_pkg->size() == 2);
 
-    auto step_only = mgr.search_models({.format = "step", .component_library_id = "pkg-a", .limit = 10});
+    auto step_only = mgr.search_models({.limit = 10, .format = "step", .component_library_id = "pkg-a"});
     REQUIRE(step_only.has_value());
     REQUIRE(step_only->size() == 1);
     CHECK((*step_only)[0].id == "m-step");
 
-    auto wrl_only = mgr.search_models({.format = "wrl", .limit = 10});
+    auto wrl_only = mgr.search_models({.limit = 10, .format = "wrl"});
     REQUIRE(wrl_only.has_value());
     REQUIRE(wrl_only->size() == 1);
     CHECK((*wrl_only)[0].id == "m-wrl");

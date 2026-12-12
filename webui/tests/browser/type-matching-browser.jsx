@@ -859,13 +859,20 @@ async function legacyPartialRefresh(httpStatus) {
   assert(classifyModal().textContent.includes('界面同步完成'), '待同步来源发布后完成')
   assert($('.inspector').textContent.includes(TYPES[1].name), '旧分类部分提交也同步当前Inspector')
 }
+async function waitForPendingReport() {
+  const deadline = performance.now() + 4000
+  while (!classifyModal()?.textContent.includes('待刷新') && performance.now() < deadline) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  }
+}
+
 async function heartbeatRecoversOnlyStatus() {
   await appClassifyReady()
   backend.status = { ok: true, busy: true }
   once('/api/classify', () => report({ instance_id: 'fixture', data_revision: 22 }))
   once('/api/libraries', () => { throw new Error('library unavailable') }, 'GET')
   startClassification()
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 420)) })
+  await waitForPendingReport()
   const pending = classifyModal()
   assert(pending?.textContent.includes('待刷新'), '统计 busy 与库读取失败保留报告')
   backend.status = { ok: true, instance_id: 'fixture', data_revision: 21, symbols: 1, footprints: 0 }
@@ -885,7 +892,7 @@ async function hostRestartReconcilesReceipt() {
   backend.status = { ok: true, busy: true }
   once('/api/classify', () => report({ instance_id: 'fixture', data_revision: 22 }))
   startClassification()
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 420)) })
+  await waitForPendingReport()
   assert(classifyModal()?.textContent.includes('待刷新'), '旧宿主统计忙时保留回执')
   const librariesBefore = calls('/api/libraries').length
   backend.status = { ok: true, instance_id: 'new-host', data_revision: 1, symbols: 1, footprints: 0 }
