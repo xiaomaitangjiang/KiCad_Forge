@@ -315,7 +315,12 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
   const hasSettingsPage = '[...document.querySelectorAll("[data-center-tab-close]")].some((node) => node.dataset.centerTabClose === "kf:settings")'
   await cdp.eval(`document.querySelector('.activitybar button[aria-label="设置"]')?.click()`)
   await waitFor(() => cdp.eval(hasSettingsPage), 4000, 'settings center page opens')
-  await cdp.eval('document.querySelector(\'.center-group[data-center-group="g1"] [data-center-split="row"]\')?.click()')
+  const clickGroupMenuAction = async (groupId, selector) => {
+    await cdp.eval(`document.querySelector('.center-group[data-center-group="${groupId}"] .center-group-menu-trigger')?.click()`)
+    await waitFor(() => cdp.eval(`Boolean(document.querySelector('${selector}'))`), 3000, `group menu action ${selector}`)
+    await cdp.eval(`document.querySelector('${selector}')?.click()`)
+  }
+  await clickGroupMenuAction('g1', '[data-center-split="row"]')
   await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 2'), 4000, 'group split creates second group')
   let groupState = await groupSnapshot()
   check(groupState.groups.length === 2, 'split should keep two groups: ' + JSON.stringify(groupState))
@@ -326,7 +331,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     close?.closest('.center-tab')?.querySelector('.center-tab-label')?.click()
   })()`)
   await waitFor(() => cdp.eval('document.querySelector(\'.center-group[data-center-group="g1"]\')?.dataset.centerGroupActive === "true"'), 3000, 'first group activates')
-  await cdp.eval('document.querySelector(\'.center-group[data-center-group="g1"] [data-center-move-next]\')?.click()')
+  await clickGroupMenuAction('g1', '[data-center-move-next]')
   await waitFor(() => cdp.eval('[...document.querySelectorAll(\'.center-group[data-center-group="g2"] [data-center-tab-close]\')].some((node) => node.dataset.centerTabClose === "kf:settings")'), 4000, 'page moves to next group')
   groupState = await groupSnapshot()
   check(groupState.groups[1].closable.includes('kf:settings'), 'settings should move into g2: ' + JSON.stringify(groupState))
@@ -363,7 +368,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     'settings must stay in g2 after resize reload: ' + JSON.stringify(groupState))
   await cdp.eval('document.querySelector(\'.center-group[data-center-group="g2"] [data-center-tab-close="kf:settings"]\')?.click()')
   await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 1'), 4000, 'closing the only g2 page collapses the group')
-  await cdp.eval('document.querySelector(\'.center-group[data-center-group="g1"] [data-center-split="row"]\')?.click()')
+  await clickGroupMenuAction('g1', '[data-center-split="row"]')
   await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 2'), 4000, 'split again for persistence')
   await cdp.eval(`document.querySelector('.activitybar button[aria-label="设置"]')?.click()`)
   const reopenedGroup = await cdp.eval(`document.querySelector('[data-center-group][data-center-group-active="true"]')?.dataset.centerGroup`)
@@ -513,14 +518,15 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     await cdp.eval(`[...document.querySelectorAll('.topbar-trigger')].find((node) => node.textContent.trim() === '编辑')?.click()`)
     await waitFor(() => cdp.eval('Boolean(document.querySelector(".topbar-dropdown"))'), 3000, 'edit menu opens')
   }
+  // Base UI keeps disabled menu items focusable, with aria-disabled for keyboard navigation.
   const editMenuState = () => cdp.eval(`(() => {
     const items = [...document.querySelectorAll('.topbar-item')]
     const pick = (label) => items.find((node) => node.textContent.trim().startsWith(label))
     return {
-      copy: pick('复制')?.disabled,
-      cut: pick('剪切')?.disabled,
-      selectAll: pick('全选')?.disabled,
-      paste: pick('粘贴')?.disabled,
+      copy: pick('复制')?.matches(':disabled, [aria-disabled=true]'),
+      cut: pick('剪切')?.matches(':disabled, [aria-disabled=true]'),
+      selectAll: pick('全选')?.matches(':disabled, [aria-disabled=true]'),
+      paste: pick('粘贴')?.matches(':disabled, [aria-disabled=true]'),
     }
   })()`)
 
@@ -558,7 +564,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
   })()`)
   await clickAt(cdp, resetPoint.x, resetPoint.y)
-  await waitFor(() => cdp.eval('Boolean(document.querySelector(".confirm-modal[role=dialog]"))'), 4000, 'confirm dialog in overlay stack')
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".confirm-modal[role=alertdialog]"))'), 4000, 'confirm dialog in overlay stack')
   const confirmState = await cdp.eval(`(() => {
     const modal = document.querySelector('.confirm-modal')
     return {
@@ -638,7 +644,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     nodes: document.querySelectorAll('*').length,
     styles: document.querySelectorAll('style').length,
     pluginViews: document.querySelectorAll('.plugin-view').length,
-    overlays: document.querySelectorAll('[role=dialog]').length,
+    overlays: document.querySelectorAll('[role=dialog], [role=alertdialog]').length,
     activeFetches: window.__kfActiveFetches,
   })`)
   const steadyStarted = Date.now()
@@ -659,7 +665,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     nodes: document.querySelectorAll('*').length,
     styles: document.querySelectorAll('style').length,
     pluginViews: document.querySelectorAll('.plugin-view').length,
-    overlays: document.querySelectorAll('[role=dialog]').length,
+    overlays: document.querySelectorAll('[role=dialog], [role=alertdialog]').length,
     activeFetches: window.__kfActiveFetches,
     lastTrackedFetch: window.__kfLastTrackedFetch || '',
     bottomOpen: Boolean(document.querySelector('.bottom-panel')),
@@ -721,7 +727,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
   const homeCommands = await cdp.eval(`(() => {
     const items = [...document.querySelectorAll('.topbar-item')]
     const pick = (label) => items.find(node => node.textContent.trim().startsWith(label))
-    return { copy: pick('复制')?.disabled, cut: pick('剪切')?.disabled, paste: pick('粘贴')?.disabled, undo: pick('撤销')?.disabled, redo: pick('重做')?.disabled }
+    return { copy: pick('复制')?.matches(':disabled, [aria-disabled=true]'), cut: pick('剪切')?.matches(':disabled, [aria-disabled=true]'), paste: pick('粘贴')?.matches(':disabled, [aria-disabled=true]'), undo: pick('撤销')?.matches(':disabled, [aria-disabled=true]'), redo: pick('重做')?.matches(':disabled, [aria-disabled=true]') }
   })()`)
   check(homeCommands.copy === true && homeCommands.cut === true && homeCommands.paste === true
     && homeCommands.undo === true && homeCommands.redo === true,
@@ -746,7 +752,7 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
   await cdp.eval('document.querySelector(\'[data-center-tab-close="kf:settings"]\')?.click()')
   await waitFor(() => cdp.eval('!document.querySelector(\'[data-center-tab-close="kf:settings"]\')'), 3000, 'settings closed before split')
 
-  await cdp.eval('document.querySelector(\'[data-center-group="g1"] [data-center-split="row"]\')?.click()')
+  await clickGroupMenuAction('g1', '[data-center-split="row"]')
   await waitFor(() => cdp.eval('document.querySelectorAll("[data-center-group]").length === 2'), 4000, 'split creates a second group')
   await cdp.eval(`document.querySelector('.activitybar button[aria-label="设置"]')?.click()`)
   await waitFor(() => cdp.eval('Boolean(document.querySelector(\'[data-center-group="g2"] [data-center-tab-close="kf:settings"]\'))'), 5000, 'settings opens in the active empty group')

@@ -5,10 +5,11 @@ import type { WorkbenchController } from '../stores/workbenchStore.ts'
 import { notify } from '../stores/dialogStore.ts'
 import type { AppInfo } from '../models/workspace.ts'
 import { asApiError } from '../api.ts'
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api.ts'
-import { useOverlayLayer } from '../workbench/useOverlay.ts'
+import { Menu } from '../ui/Menu.tsx'
+import { getOverlayPortalContainer } from '../ui/portal.ts'
 import { compareVersions, normalizeVersion } from '../lib/version.ts'
 import { editingRuntime } from '../editing/runtime.ts'
 import { shortcutLabel } from '../editing/command-service.ts'
@@ -33,39 +34,16 @@ const EMPTY_STATES = {
 /// 顶栏：KIFORGE 字标 + 编辑/帮助/关于菜单。
 /// 编辑命令统一交给 editingRuntime：菜单打开前冻结目标与选区，
 /// 快捷键、菜单、对象列表右键共用同一份可用状态（ED-001/002/003）。
-export default function TopBar({ toastMsg = notify, controller = null, editScopeKey = '' }: {toastMsg?(message: string): void; controller?: WorkbenchController | null; editScopeKey?: string}) {
+export default function TopBar({ toastMsg = notify, controller = null, editScopeKey = '' }: {toastMsg?(message: string): void; controller?: Pick<WorkbenchController, 'layout' | 'saveState' | 'togglePrimarySidebar' | 'toggleAuxiliarySidebar' | 'toggleBottomPanel' | 'toggleCompactRows' | 'resetLayout' | 'retrySave'> | null; editScopeKey?: string}) {
   const { t } = useTranslation()
-  const [openMenu, setOpenMenu] = useState<string | null>(null)
-  const [frozenEdit, setFrozenEdit] = useState<ReturnType<typeof editingRuntime.freeze> | null>(null)
-  const [showAbout, setShowAbout] = useState(false)
+  const [menu, setMenu] = useState<{ id: string; scope: string; opener: HTMLElement | null; target: ReturnType<typeof editingRuntime.freeze> } | null>(null)
+  if (menu && menu.scope !== editScopeKey) setMenu(null)
+  const openMenu = menu?.id ?? null
+  const frozenEdit = menu?.target ?? null
+  const [about, setAbout] = useState<{ opener: HTMLElement | null } | null>(null)
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null)
-  const topRef = useRef<HTMLElement>(null)
   const { nativeWindow, maximized, windowAction, onTopbarPointerDown } = useNativeWindow()
-  // 菜单也是浮层：Escape 只由栈顶处理，确认框/弹窗打开时不会连带关掉菜单。
-  const menuInStack = useOverlayLayer(() => setOpenMenu(null), Boolean(openMenu))
 
-  // 工作空间或中心页变化时 runtime 会进入新 epoch，旧快照自然失效。
-  useEffect(() => {
-    editingRuntime.setScopeKey(editScopeKey)
-    setFrozenEdit(null)
-  }, [editScopeKey])
-
-  useEffect(() => {
-    if (!openMenu) return undefined
-    const onPointerDown = (event: PointerEvent) => {
-      if ((!(event.target instanceof Node) || !topRef.current?.contains(event.target))) setOpenMenu(null)
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    return () => document.removeEventListener('pointerdown', onPointerDown)
-  }, [openMenu])
-
-  // 没有 OverlayProvider 的单独挂载场景（测试/旧入口）保留 document 回退。
-  useEffect(() => {
-    if (!openMenu || menuInStack) return undefined
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpenMenu(null) }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [openMenu, menuInStack])
 
   async function loadAppInfo() {
     if (appInfo) return appInfo
@@ -136,14 +114,13 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
     return editingRuntime.freeze()
   }
 
-  function toggleMenu(menuId: string) {
-    if (openMenu === menuId) {
-      setOpenMenu(null)
-      setFrozenEdit(null)
-      return
+  function handleMenuOpenChange(menuId: string, nextOpen: boolean) {
+    if (nextOpen) {
+      const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setMenu({ id: menuId, scope: editScopeKey, opener, target: freezeForMenu() })
+    } else if (openMenu === menuId) {
+      setMenu(null)
     }
-    setFrozenEdit(freezeForMenu())
-    setOpenMenu(menuId)
   }
 
   const editStates = openMenu === 'edit' && frozenEdit
@@ -167,8 +144,7 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
 
   function runCommand(commandId: string) {
     const frozen = frozenEdit
-    setOpenMenu(null)
-    setFrozenEdit(null)
+    setMenu(null)
     editingRuntime.execute(commandId, frozen).catch((error) => {
       toastMsg(error?.message || t('topbar.failedUnknown'))
     })
@@ -217,7 +193,7 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
         { id: 'openLogs', label: t('topbar.openLogs'), run: openLogs },
         { id: 'help-separator', separator: true },
         { id: 'aboutApp', label: t('topbar.aboutApp'), run: () => {
-          setShowAbout(true)
+          setAbout({ opener: menu?.opener ?? null })
           loadAppInfo().catch(() => {})
         } },
         { id: 'homepage', label: t('topbar.homepage'), run: openHomepage },
@@ -227,47 +203,58 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
   ]
 
   function activate(item: MenuItem) {
-    setOpenMenu(null)
-    setFrozenEdit(null)
+    setMenu(null)
     Promise.resolve(item.run?.()).catch((error) => toastMsg(error.message))
   }
 
   return (
     <>
-      <header className="topbar" ref={topRef} onPointerDown={onTopbarPointerDown}>
+      <header className="topbar" onPointerDown={onTopbarPointerDown}>
         <img className="topbar-logo" src="/kiforge-wordmark.png" alt="KiCad Forge" />
         <nav className="topbar-nav">
           {menus.map((menu) => (
             <div className="topbar-menu" key={menu.id}>
-              <button type="button" className="topbar-trigger"
-                aria-haspopup="menu" aria-expanded={openMenu === menu.id}
-                onFocus={menu.id === 'edit' ? () => editingRuntime.rememberTextTarget(document.activeElement) : undefined}
-                onPointerDown={menu.id === 'edit' ? () => editingRuntime.rememberTextTarget(document.activeElement) : undefined}
-                onClick={() => toggleMenu(menu.id)}>
-                {menu.label}
-              </button>
-              {openMenu === menu.id ? (
-                <div className="topbar-dropdown" role="menu">
-                  {menu.items.map((item) => (
-                    item.separator ? (
-                      <div className="topbar-separator" role="separator" key={item.id} />
-                    ) : (
-                      <button type="button" role="menuitem" className="topbar-item" key={item.id}
-                        disabled={Boolean(item.disabled)}
-                        title={item.reason}
-                        aria-disabled={item.disabled ? true : undefined}
-                        aria-checked={item.checked === undefined ? undefined : Boolean(item.checked)}
-                        onClick={() => activate(item)}>
-                        {item.checked === undefined ? null : (
-                          <span className="topbar-check" aria-hidden="true">{item.checked ? '✓' : ''}</span>
-                        )}
-                        <span>{item.label}</span>
-                        {item.shortcut ? <span className="topbar-shortcut">{item.shortcut}</span> : null}
-                      </button>
-                    )
-                  ))}
-                </div>
-              ) : null}
+              <Menu.Root
+                open={openMenu === menu.id}
+                modal={false}
+                onOpenChange={(nextOpen) => handleMenuOpenChange(menu.id, nextOpen)}
+              >
+                <Menu.Trigger
+                  className="topbar-trigger"
+                  onFocus={menu.id === 'edit' ? () => editingRuntime.rememberTextTarget(document.activeElement) : undefined}
+                  onPointerDown={menu.id === 'edit' ? () => editingRuntime.rememberTextTarget(document.activeElement) : undefined}
+                >
+                  {menu.label}
+                </Menu.Trigger>
+                <Menu.Portal container={getOverlayPortalContainer()}>
+                  <Menu.Positioner align="start" sideOffset={4} style={{ zIndex: 300 }}>
+                    <Menu.Popup className="topbar-dropdown">
+                      {menu.items.map((item) => (
+                        item.separator ? (
+                          <Menu.Separator className="topbar-separator" key={item.id} />
+                        ) : (
+                          <Menu.Item
+                            key={item.id}
+                            nativeButton
+                            render={<button type="button" />}
+                            className="topbar-item"
+                            disabled={Boolean(item.disabled)}
+                            title={item.reason}
+                            aria-checked={item.checked === undefined ? undefined : Boolean(item.checked)}
+                            onClick={() => activate(item)}
+                          >
+                            {item.checked === undefined ? null : (
+                              <span className="topbar-check" aria-hidden="true">{item.checked ? '✓' : ''}</span>
+                            )}
+                            <span>{item.label}</span>
+                            {item.shortcut ? <span className="topbar-shortcut">{item.shortcut}</span> : null}
+                          </Menu.Item>
+                        )
+                      ))}
+                    </Menu.Popup>
+                  </Menu.Positioner>
+                </Menu.Portal>
+              </Menu.Root>
             </div>
           ))}
         </nav>
@@ -289,8 +276,8 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
         ) : null}
       </header>
 
-      {showAbout ? (
-        <AboutModal appInfo={appInfo} onClose={() => setShowAbout(false)} openHomepage={openHomepage} />
+      {about ? (
+        <AboutModal opener={about.opener} appInfo={appInfo} onClose={() => setAbout(null)} openHomepage={openHomepage} />
       ) : null}
     </>
   )

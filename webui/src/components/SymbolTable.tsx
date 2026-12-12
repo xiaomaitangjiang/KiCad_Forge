@@ -6,15 +6,18 @@ import SymbolSelectionBar from './symbols/SymbolSelectionBar.tsx'
 import SymbolTableEmptyState from './symbols/SymbolTableEmptyState.tsx'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { editingRuntime } from '../editing/runtime.ts'
 import { isSelected } from '../editing/selection-model.ts'
 import { usePluginEntries } from '../hooks/usePluginEntries.ts'
-import { useOverlayLayer } from '../workbench/useOverlay.ts'
-import {
-ROW_HEIGHT_COMPACT,ROW_HEIGHT_DEFAULT,VIRTUAL_OVERSCAN,VIRTUAL_ROW_THRESHOLD,useVirtualRows,
-} from './useVirtualRows.ts'
 
 import type { SymbolRow, SymbolSortBy } from '../models/symbol-response.ts'
+
+const VIRTUAL_ROW_THRESHOLD = 200
+const ROW_HEIGHT_DEFAULT = 40
+const ROW_HEIGHT_COMPACT = 32
+const VIRTUAL_OVERSCAN = 10
+const STICKY_HEADER_HEIGHT = 32
 
 function escapeAttrValue(value: string) {
   const str = String(value)
@@ -36,7 +39,6 @@ export default function SymbolTable({
 }: TableProps) {
   const { t } = useTranslation()
   const [menu, setMenu] = useState<Menu | null>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const pendingFocusIndexRef = useRef<number | null>(null)
   const lastScrollRequest = useRef<ScrollRequest | null>(null)
@@ -54,33 +56,57 @@ export default function SymbolTable({
   const snapshotEpoch = pagination?.snapshotEpoch
   const queryKey = pagination?.key
   const rowHeight = compact ? ROW_HEIGHT_COMPACT : ROW_HEIGHT_DEFAULT
+  const virtualized = total > VIRTUAL_ROW_THRESHOLD
 
-  const {
-    virtualized, startIndex, endIndex, topSpacer, totalHeight, scrollToIndex,
-  } = useVirtualRows({
-    containerRef: contentRef,
-    totalCount: total,
-    rowHeight,
+  const rowVirtualizer = useVirtualizer({
+    count: virtualized ? total : 0,
+    getScrollElement: () => contentRef.current,
+    estimateSize: () => rowHeight,
     overscan: VIRTUAL_OVERSCAN,
-    threshold: VIRTUAL_ROW_THRESHOLD,
-    stickyHeaderHeight: 32,
+    scrollPaddingStart: STICKY_HEADER_HEIGHT,
+    initialRect: { width: 800, height: 600 },
   })
 
-  useOverlayLayer(() => setMenu(null), Boolean(menu))
+  useEffect(() => {
+    rowVirtualizer.measure()
+  }, [rowVirtualizer, rowHeight])
+
+  const virtualItems = virtualized ? rowVirtualizer.getVirtualItems() : []
+  const startIndex = virtualized
+    ? (virtualItems.length > 0 ? virtualItems[0].index : 0)
+    : 0
+  const endIndex = virtualized
+    ? (virtualItems.length > 0 ? virtualItems[virtualItems.length - 1].index + 1 : Math.min(total, 40))
+    : total
+  const topSpacer = virtualized && virtualItems.length > 0 ? virtualItems[0].start : 0
+  const totalHeight = virtualized ? rowVirtualizer.getTotalSize() : total * rowHeight
+
+  const scrollToIndex = useCallback((index: number, { align = 'auto' }: { align?: 'auto' | 'center' } = {}) => {
+    if (total === 0) return
+    const clamped = Math.max(0, Math.min(total - 1, Math.floor(index)))
+    if (virtualized) {
+      rowVirtualizer.scrollToIndex(clamped, { align })
+      return
+    }
+    const el = contentRef.current
+    if (!el) return
+    const itemTop = clamped * rowHeight
+    const itemBottom = itemTop + rowHeight
+    const usable = Math.max(rowHeight, el.clientHeight - STICKY_HEADER_HEIGHT)
+    if (align === 'center') {
+      el.scrollTop = Math.max(0, Math.round(itemTop - (usable - rowHeight) / 2))
+    } else if (itemTop < el.scrollTop) {
+      el.scrollTop = itemTop
+    } else if (itemBottom > el.scrollTop + usable) {
+      el.scrollTop = Math.max(0, itemBottom - usable)
+    }
+  }, [total, virtualized, rowVirtualizer, rowHeight])
 
   useEffect(() => {
     if (!menu) return undefined
-    const closeOnOutside = (event: PointerEvent) => {
-      if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) return
-      setMenu(null)
-    }
     const closeOnScroll = () => setMenu(null)
-    document.addEventListener('pointerdown', closeOnOutside, true)
     window.addEventListener('scroll', closeOnScroll, true)
-    return () => {
-      document.removeEventListener('pointerdown', closeOnOutside, true)
-      window.removeEventListener('scroll', closeOnScroll, true)
-    }
+    return () => window.removeEventListener('scroll', closeOnScroll, true)
   }, [menu])
 
   useEffect(() => {
@@ -281,7 +307,7 @@ export default function SymbolTable({
         <SymbolContextMenu
           close={() => setMenu(null)} hasEntries={menuEntries.length > 0} selection={selection}
           onClearSelection={onClearSelection} workspaceId={workspaceId}
-          onCommandResult={onCommandResult} menu={menu} menuRef={menuRef} />
+          onCommandResult={onCommandResult} menu={menu} />
       )}
     </div>
   )

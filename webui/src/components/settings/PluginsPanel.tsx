@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import Icon from '../../ui/Icon.tsx'
+import { ToggleSwitch } from '../../ui/Switch.tsx'
 import { PluginEntry } from '../../plugin-host/slot-host.ts'
 import { appPluginRuntime } from '../../plugin-host/app-host.ts'
 import type { Schema } from '../../plugin-host/plugin-types.ts'
@@ -37,11 +38,13 @@ function localizedEnumLabel(field: Schema, option: unknown, lang: string | undef
   return (isZhLanguage(lang) ? (entry.zh || entry.en) : (entry.en || entry.zh)) || key
 }
 
+const EMPTY_CONFIG: Record<string, unknown> = {}
+
 function ConfigForm({ pluginId, schema, loader }: { pluginId: string; schema: Schema; loader: typeof appPluginRuntime.loader }) {
   const { t, i18n } = useTranslation()
   const configApi = loader.getConfigApi(pluginId)
   const subscribe = configApi ? (listener: () => void) => configApi.subscribe(listener) : () => () => {}
-  const getSnapshot = () => configApi?.getSnapshot() ?? {}
+  const getSnapshot = () => configApi?.getSnapshot() ?? EMPTY_CONFIG
   const config = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -65,12 +68,15 @@ function ConfigForm({ pluginId, schema, loader }: { pluginId: string; schema: Sc
       return <label className="plugin-config-field" key={key} htmlFor={id}>
         <span>{label}</span>
         {field.type === 'boolean' ? (
-          <button id={id} type="button" role="switch" aria-checked={value === true} aria-label={label}
-            className="plugin-toggle" data-testid={`plugin-config-${key}`} disabled={saving}
-            onClick={() => void update(key, value !== true)}>
-            <span className="plugin-toggle-track"><span className="plugin-toggle-thumb" /></span>
-            <span>{value === true ? t('plugin.enabledShort') : t('plugin.disabledShort')}</span>
-          </button>
+          <ToggleSwitch
+            id={id}
+            checked={value === true}
+            disabled={saving}
+            ariaLabel={label}
+            testId={`plugin-config-${key}`}
+            label={value === true ? t('plugin.enabledShort') : t('plugin.disabledShort')}
+            onCheckedChange={(checked) => void update(key, checked)}
+          />
         ) : field.enum ? (
           <select id={id} className="kf-select" value={String(value ?? '')} disabled={saving}
             onChange={event => void update(key, event.target.value)}>
@@ -130,12 +136,14 @@ export function PluginsPanel({ plugins, onTogglePlugin, loadPlugins, settings, w
           </span>
         </div>
         <div className="plugin-operations">
-          {onTogglePlugin && <button type="button" role="switch" aria-checked={enabled}
-            aria-label={`${enabled ? t('plugin.disable') : t('plugin.enable')} ${plugin.name}`}
-            className="plugin-toggle" data-testid={`plugin-toggle-${plugin.id}`}
-            onClick={() => toggle(plugin)}>
-            <span className="plugin-toggle-track"><span className="plugin-toggle-thumb" /></span>
-          </button>}
+          {onTogglePlugin && (
+            <ToggleSwitch
+              checked={enabled}
+              ariaLabel={`${enabled ? t('plugin.disable') : t('plugin.enable')} ${plugin.name}`}
+              testId={`plugin-toggle-${plugin.id}`}
+              onCheckedChange={() => toggle(plugin)}
+            />
+          )}
           {hasSettings && <button type="button" className="btn btn-sm" data-testid={`plugin-open-settings-${plugin.id}`}
             aria-expanded={open} onClick={() => setOpenId(open ? null : plugin.id)}>{t('plugin.settings')}</button>}
         </div>

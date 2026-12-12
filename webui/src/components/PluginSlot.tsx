@@ -2,6 +2,7 @@ import { usePluginEntries } from '../hooks/usePluginEntries.ts'
 import React, { useEffect, useState } from 'react'
 import { appPluginRuntime } from '../plugin-host/app-host.ts'
 import { PluginEntry, SlotOutlet } from '../plugin-host/slot-host.ts'
+import { Tabs } from '../ui/Tabs.tsx'
 
 type SlotProps = {slot: string; ownerProps?: object; host?: typeof appPluginRuntime.host}
 
@@ -55,30 +56,30 @@ export function PluginTabs({ slot, ownerProps = {}, defaultLabel = '详情', chi
   const activeEntry = entries.find((entry) => entry.options.key === active)
   return (
     <>
-      <div className="plugin-tabs" role="tablist">
-        <button
-          role="tab"
-          aria-selected={active === '__default__'}
+      <Tabs.Root
+        value={active}
+        onValueChange={(value) => { if (typeof value === 'string') setActive(value) }}
+        render={<Tabs.List className="plugin-tabs" />}
+      >
+        <Tabs.Tab
+          value="__default__"
           className={active === '__default__' ? 'active' : ''}
-          onClick={() => setActive('__default__')}
         >
           {defaultLabel}
-        </button>
+        </Tabs.Tab>
         {entries.map((entry) => {
           const key = entry.options.key ?? entry.options.id
           return (
-            <button
+            <Tabs.Tab
               key={key}
-              role="tab"
-              aria-selected={active === key}
+              value={key}
               className={active === key ? 'active' : ''}
-              onClick={() => setActive(key)}
             >
               {entry.options.label ?? key}
-            </button>
+            </Tabs.Tab>
           )
         })}
-      </div>
+      </Tabs.Root>
       {activeEntry ? (
         <PluginEntry
           key={activeEntry.options.key ?? activeEntry.options.id}

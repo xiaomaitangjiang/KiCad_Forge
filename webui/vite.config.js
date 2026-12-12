@@ -8,6 +8,12 @@ const here = (path) => fileURLToPath(new URL(path, import.meta.url))
 // Rollup graph so React/SlotCore are emitted once into shared chunks.
 export default defineConfig({
   plugins: [react()],
+  optimizeDeps: {
+    include: [
+      'use-sync-external-store/shim',
+      'use-sync-external-store/shim/with-selector',
+    ],
+  },
   resolve: {
     alias: {
       '@kiforge/plugin-sdk': here('./packages/plugin-sdk/src/index.ts'),
@@ -36,6 +42,7 @@ export default defineConfig({
         manualChunks(id) {
           if (id.includes('packages/plugin-sdk')) return 'plugin-sdk'
           if (id.includes('dsh-client-ui-slots')) return 'slot-core'
+          if (id.includes('node_modules/@base-ui') || id.includes('node_modules/@tanstack')) return 'ui-vendor'
           if (id.includes('node_modules/i18next') || id.includes('node_modules/react-i18next')) return 'i18n'
           if (id.includes('node_modules/react-dom')) return 'react-dom'
           if (id.includes('node_modules/react')) return 'react'

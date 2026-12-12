@@ -27,6 +27,7 @@ import { useTranslation } from 'react-i18next'
 import { formatTaskDiagnosticTime, formatTaskDiagnostics } from '../lib/task-diagnostics.ts'
 import { formatNumber } from '../lib/format.ts'
 import Icon from '../ui/Icon.tsx'
+import { Tabs } from '../ui/Tabs.tsx'
 
 const VIEWS = [
   { id: 'tasks', labelKey: 'workbench.tasks' },
@@ -115,24 +116,25 @@ export default function BottomPanel({
   return (
     <section className="bottom-panel" aria-label={t('workbench.bottomPanel')}>
       <div className="bottom-panel-header">
-        <div className="bottom-panel-tabs" role="tablist">
-          {VIEWS.map(view => (
-            <button
+        <Tabs.Root
+          value={viewId}
+          onValueChange={(value) => { if (typeof value === 'string') onChange?.(value) }}
+          render={<Tabs.List className="bottom-panel-tabs" />}
+        >
+          {VIEWS.map((view) => (
+            <Tabs.Tab
               key={view.id}
-              type="button"
-              role="tab"
+              value={view.id}
               data-view={view.id}
-              aria-selected={viewId === view.id}
               className={`bottom-panel-tab${viewId === view.id ? ' selected' : ''}`}
-              onClick={() => onChange?.(view.id)}
             >
               {t(view.labelKey)}
               {counts[view.id] > 0 && (
                 <span className="bottom-panel-count">{formatNumber(counts[view.id], i18n.language)}</span>
               )}
-            </button>
+            </Tabs.Tab>
           ))}
-        </div>
+        </Tabs.Root>
         <button type="button" className="bottom-panel-close" aria-label={t('workbench.closePanel')} title={t('workbench.closePanel')} onClick={onClose}>
           <Icon name="close" size={13} />
         </button>

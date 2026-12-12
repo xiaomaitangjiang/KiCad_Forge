@@ -25,6 +25,8 @@ const PACKAGES = [
   { name: 'react-resizable-panels', file: 'react-resizable-panels', licenseFile: 'LICENSE.md' },
   { name: 'zustand', file: 'zustand' },
   { name: '@tanstack/react-query', file: 'tanstack-react-query' },
+  { name: '@base-ui/react', file: 'base-ui-react' },
+  { name: '@tanstack/react-virtual', file: 'tanstack-react-virtual' },
 ]
 
 const mode = process.argv.includes('--generate') ? 'generate' : 'verify'
@@ -115,7 +117,9 @@ if (mode === 'generate') {
       entry.name === '@deepseek-ai/dsh-client-ui-slots' ||
       entry.name === 'react-resizable-panels' ||
       entry.name === 'zustand' ||
-      entry.name === '@tanstack/react-query',
+      entry.name === '@tanstack/react-query' ||
+      entry.name === '@base-ui/react' ||
+      entry.name === '@tanstack/react-virtual',
   )) {
     const declared = pkg.dependencies?.[item.name]
     if (declared !== lock.packages[item.name].version) {
