@@ -277,7 +277,13 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
       </header>
 
       {about ? (
-        <AboutModal opener={about.opener} appInfo={appInfo} onClose={() => setAbout(null)} openHomepage={openHomepage} />
+        <AboutModal
+          opener={about.opener}
+          appInfo={appInfo}
+          onClose={() => setAbout(null)}
+          onEscape={() => openMenu ? setMenu(null) : setAbout(null)}
+          openHomepage={openHomepage}
+        />
       ) : null}
     </>
   )

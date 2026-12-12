@@ -1,5 +1,6 @@
 import type { LibraryMutation } from '../../models/api-requests.ts'
 import type { ComponentLibrary, WorkspaceSettings, ActionReceipt, InstalledPlugin } from '../../models/workspace.ts'
+import type { LibraryEditValues } from '../../forms/schemas.ts'
 import { asApiError } from '../../api.ts'
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -27,13 +28,11 @@ export interface SettingsProps {
   loadPlugins?(): void
 }
 
+const EMPTY_DRAFT: LibraryEditValues = { name: '', symbol_path: '', footprint_path: '', model_3d_path: '' }
+
 export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibraries, loadStatus, toastMsg = notify, showConfirm, onRequestDelete, settings, setSettings, onClose }: SettingsProps) {
   const [editingId, setEditingId] = useState<string | null>(null)  // which library is being edited
-  const [draftName, setDraftName] = useState('')
-  const [draftSym, setDraftSym] = useState('')
-  const [draftFp, setDraftFp] = useState('')
-  const [draftM3d, setDraftM3d] = useState('')
-  const [nameError, setNameError] = useState('')
+  const [editInitialValues, setEditInitialValues] = useState<LibraryEditValues>(EMPTY_DRAFT)
   const [busy, setBusy] = useState('')
   const [actionError, setActionError] = useState('')
   const operationRef = useRef('')
@@ -77,14 +76,15 @@ export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibr
     if (operationRef.current) return
     if (lib.locked) { toastMsg(t('toast.locked')); return }
     setActionError('')
-    setNameError('')
     setEditingId(lib.id)
-    setDraftName(lib.name)
-    setDraftSym(lib.symbol_path || '')
-    setDraftFp(lib.footprint_path || '')
-    setDraftM3d(lib.model_3d_path || '')
+    setEditInitialValues({
+      name: lib.name,
+      symbol_path: lib.symbol_path || '',
+      footprint_path: lib.footprint_path || '',
+      model_3d_path: lib.model_3d_path || '',
+    })
   }
-  const cancelEdit = () => { setEditingId(null); setNameError('') }
+  const cancelEdit = () => { setEditingId(null); setEditInitialValues(EMPTY_DRAFT) }
 
   const browseFolder = async (setter: (value: string) => void) => {
     try {
@@ -96,24 +96,18 @@ export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibr
     }
   }
 
-  const saveLib = () => {
+  const saveLib = (values: LibraryEditValues) => {
     if (operationRef.current) return
-    if (!draftName.trim()) {
-      const msg = t('toast.required', { label: t('settings.libName') })
-      setNameError(msg)
-      setActionError(msg)
-      return
-    }
-    setNameError('')
     if (editingId === null) return
+    const trimmedName = values.name.trim()
     const body: LibraryMutation = editingId === 'new'
-      ? { action: 'add', name: draftName.trim(), symbol_path: draftSym, footprint_path: draftFp, model_3d_path: draftM3d }
-      : { action: 'update', id: editingId, name: draftName.trim(), symbol_path: draftSym, footprint_path: draftFp, model_3d_path: draftM3d }
+      ? { action: 'add', name: trimmedName, symbol_path: values.symbol_path, footprint_path: values.footprint_path, model_3d_path: values.model_3d_path }
+      : { action: 'update', id: editingId, name: trimmedName, symbol_path: values.symbol_path, footprint_path: values.footprint_path, model_3d_path: values.model_3d_path }
     return runOperation('saving', async () => {
       const r = await api.saveCompLibrary(body)
       if (!mountedRef.current) return
       requireSuccess(r)
-      cancelEdit(); loadCompLibraries(); toastMsg(t(editingId === 'new' ? 'toast.added' : 'toast.saved', { name: draftName }))
+      cancelEdit(); loadCompLibraries(); toastMsg(t(editingId === 'new' ? 'toast.added' : 'toast.saved', { name: values.name }))
     })
   }
 
@@ -163,12 +157,8 @@ export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibr
   function startNew() {
     if (operationRef.current) return
     setActionError('')
-    setNameError('')
     setEditingId('new')
-    setDraftName('')
-    setDraftSym('')
-    setDraftFp('')
-    setDraftM3d('')
+    setEditInitialValues(EMPTY_DRAFT)
   }
   function saveWriteId(v: boolean) {
     runOperation('saving', async () => {
@@ -179,9 +169,8 @@ export function useSettingsActions({ loadCompLibraries, refreshSymbols, loadLibr
     })
   }
   return {
-    editingId, busy, draftName, draftSym, draftFp, draftM3d, nameError, setDraftName, setDraftSym,
-    setDraftFp, setDraftM3d, setNameError, saveLib, cancelEdit, browseFolder, startEdit,
-    toggleLock, removeLib, startNew, importAll, resetDatabase, saveWriteId, actionError
+    editingId, editInitialValues, busy, saveLib, cancelEdit, browseFolder, startEdit,
+    toggleLock, removeLib, startNew, importAll, resetDatabase, saveWriteId, actionError, setActionError,
   }
 }
 

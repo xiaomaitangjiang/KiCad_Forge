@@ -135,68 +135,77 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): v
   )
 }
 
+import { useMemo } from 'react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { createSymbolLibrarySchema, type CreateSymbolLibraryValues } from '../forms/schemas.ts'
 import { notify } from '../stores/dialogStore.ts'
 
 // ---- Create Library Modal ----
 export function CreateLibraryModal({ onClose, loadLibraries, toastMsg = notify }: {onClose(): void; loadLibraries(): void; toastMsg?(message: string): void}) {
-  const [name, setName] = useState('')
-  const [symPath, setSymPath] = useState('')
-  const [fpPath, setFpPath] = useState('')
   const { t } = useTranslation()
+  const requiredMsg = t('toast.required', { label: t('settings.libName') })
+  const schema = useMemo(() => createSymbolLibrarySchema(requiredMsg), [requiredMsg])
+  const { register, handleSubmit, setValue } = useForm<CreateSymbolLibraryValues>({
+    defaultValues: { name: '', symbol_path: '', footprint_path: '' },
+    resolver: zodResolver(schema),
+  })
 
-  async function browse(setter: (value: string) => void) {
+  async function browse(field: 'symbol_path' | 'footprint_path') {
     try {
       const r = await api.pickFolder()
-      if (r?.path) setter(r.path)
+      if (r?.path) setValue(field, r.path, { shouldDirty: true })
     } catch (error) {
       toastMsg(t('settings.browseFailed', { error: error instanceof Error ? error.message : t('toast.failedUnknown') }))
     }
   }
 
-  async function create() {
-    if (!name.trim()) { toastMsg(t('toast.required', { label: t('settings.libName') })); return }
-    const r = await api.createLibrary(name.trim())
+  async function onValid(values: CreateSymbolLibraryValues) {
+    const trimmed = values.name.trim()
+    const r = await api.createLibrary(trimmed)
     if (r?.ok) {
-      toastMsg(t('toast.added', { name: name.trim() })); loadLibraries(); onClose()
+      toastMsg(t('toast.added', { name: trimmed })); loadLibraries(); onClose()
     } else toastMsg(r?.error || t('toast.failedUnknown'))
+  }
+
+  function onInvalid(errors: { name?: { message?: string } }) {
+    toastMsg(errors.name?.message || requiredMsg)
   }
 
   return (
     <Modal title={t('sidebar.newLibrary')} onClose={onClose}>
-      <div className="form-group">
-        <label>{t('settings.libName')} *</label>
-        <input value={name} onChange={e => setName(e.target.value)} autoFocus
-          placeholder={t('settings.namePlaceholder')}
-          onKeyDown={e => { if (e.key === 'Enter') create() }} />
-      </div>
-      <div className="form-group">
-        <label>{t('settings.symbolPath')}</label>
-        <div className="settings-path-field">
-          <input value={symPath} onChange={e => setSymPath(e.target.value)} className="is-mono"
-            placeholder="D:\KiCad\Symbols" />
-          <button type="button" className="btn btn-sm settings-browse-btn"
-            onClick={() => browse(setSymPath)}>
-            <Icon name="folder" size={13} />
-            <span>{t('settings.browse')}</span>
-          </button>
+      <form onSubmit={handleSubmit(onValid, onInvalid)} noValidate>
+        <div className="form-group">
+          <label>{t('settings.libName')} *</label>
+          <input autoFocus placeholder={t('settings.namePlaceholder')} {...register('name')} />
         </div>
-      </div>
-      <div className="form-group">
-        <label>{t('settings.footprintPath')}</label>
-        <div className="settings-path-field">
-          <input value={fpPath} onChange={e => setFpPath(e.target.value)} className="is-mono"
-            placeholder="D:\KiCad\Footprints" />
-          <button type="button" className="btn btn-sm settings-browse-btn"
-            onClick={() => browse(setFpPath)}>
-            <Icon name="folder" size={13} />
-            <span>{t('settings.browse')}</span>
-          </button>
+        <div className="form-group">
+          <label>{t('settings.symbolPath')}</label>
+          <div className="settings-path-field">
+            <input className="is-mono" placeholder="D:\KiCad\Symbols" {...register('symbol_path')} />
+            <button type="button" className="btn btn-sm settings-browse-btn"
+              onClick={() => browse('symbol_path')}>
+              <Icon name="folder" size={13} />
+              <span>{t('settings.browse')}</span>
+            </button>
+          </div>
         </div>
-      </div>
-      <div className="btn-row">
-        <button type="button" className="btn-ghost" onClick={onClose}>{t('plugin.cancel')}</button>
-        <button type="button" className="btn-primary" onClick={create}>{t('types.add')}</button>
-      </div>
+        <div className="form-group">
+          <label>{t('settings.footprintPath')}</label>
+          <div className="settings-path-field">
+            <input className="is-mono" placeholder="D:\KiCad\Footprints" {...register('footprint_path')} />
+            <button type="button" className="btn btn-sm settings-browse-btn"
+              onClick={() => browse('footprint_path')}>
+              <Icon name="folder" size={13} />
+              <span>{t('settings.browse')}</span>
+            </button>
+          </div>
+        </div>
+        <div className="btn-row">
+          <button type="button" className="btn-ghost" onClick={onClose}>{t('plugin.cancel')}</button>
+          <button type="submit" className="btn-primary">{t('types.add')}</button>
+        </div>
+      </form>
     </Modal>
   )
 }
