@@ -1,3 +1,5 @@
+import { QueryClientProvider } from '@tanstack/react-query'
+import { createAppQueryClient } from '../../src/lib/queryClient.ts'
 /* eslint-disable react/only-export-components -- 测试页：组件只在本文件内挂载，无需导出 */
 // LCSC 导入流程的真实组件测试页：由 run-lcsc-browser.mjs 通过 Vite + Edge(CDP)
 // 打开，页面内用真实 DOM 事件（输入/点击/radio/Escape/遮罩/关闭按钮）驱动真实
@@ -165,10 +167,12 @@ function unmount() {
   const host = $('#root')
   if (host) host.innerHTML = ''
 }
-function mountElement(element) {
+function mountElement(element, { strict = false } = {}) {
   unmount()
   root = createRoot($('#root'))
-  act(() => { root.render(element) })
+  const client = createAppQueryClient()
+  const tree = <QueryClientProvider client={client}>{element}</QueryClientProvider>
+  act(() => { root.render(strict ? <StrictMode>{tree}</StrictMode> : tree) })
 }
 
 const uuids = {
@@ -2537,8 +2541,8 @@ async function newScenarios() {
     net.overrides[`/api/symbols/${id}/binding`] = () => staleBinding('main:OLD')
     const searches = gatedWrites('/api/footprints/search')
     try {
-      mountElement(<StrictMode><Inspector selected={selected} classify={() => {}}
-        onDeleteSymbol={() => {}} onRefresh={() => {}} toastMsg={() => {}} /></StrictMode>)
+      mountElement(<Inspector selected={selected} classify={() => {}}
+        onDeleteSymbol={() => {}} onRefresh={() => {}} toastMsg={() => {}} />, { strict: true })
       await settle(4)
       assertEq(countCalls(`/api/symbols/${id}/binding`), 2, 'StrictMode 两次 setup 各发一次读取')
       click(tid('inspector-replace-footprint'))

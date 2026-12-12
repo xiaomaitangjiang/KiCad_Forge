@@ -1,5 +1,5 @@
 import { usePluginEntries } from '../hooks/usePluginEntries.ts'
-import React, { useEffect, useState } from 'react'
+import React, { useState } from 'react'
 import { appPluginRuntime } from '../plugin-host/app-host.ts'
 import { PluginEntry, SlotOutlet } from '../plugin-host/slot-host.ts'
 import { Tabs } from '../ui/Tabs.tsx'
@@ -45,11 +45,7 @@ export function PluginTabs({ slot, ownerProps = {}, defaultLabel = '详情', chi
   const entries = usePluginEntries(slot, host)
   const [active, setActive] = useState('__default__')
 
-  useEffect(() => {
-    if (active !== '__default__' && !entries.some((entry) => entry.options.key === active)) {
-      setActive('__default__')
-    }
-  }, [active, entries])
+  if (active !== '__default__' && !entries.some(entry => entry.options.key === active)) setActive('__default__')
 
   if (!entries.length) return children
 

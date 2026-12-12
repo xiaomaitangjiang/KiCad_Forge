@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useReducer, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api.ts'
 import { desktopEvents } from '../lib/desktopEvents.ts'
@@ -29,9 +29,11 @@ function validImportStatus(value: unknown): value is ImportStatus {
 
 export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(observedImport: boolean): void; events?: typeof desktopEvents}) {
   const { t } = useTranslation()
-  const [progress, setProgress] = useState<Progress | null>(null)
-  const [error, setError] = useState<ImportProblem | null>(null)
-  const [hidden, setHidden] = useState(false)
+  interface View { progress: Progress | null; error: ImportProblem | null; hidden: boolean }
+  const [{ progress, error, hidden }, update] = useReducer(
+    (state: View, patch: Partial<View>) => ({ ...state, ...patch }),
+    { progress: null, error: null, hidden: false },
+  )
   const latestOnDone = useRef(onDone)
   latestOnDone.current = onDone
 
@@ -44,11 +46,10 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(obse
     let generation = 0
     const controller = new AbortController()
     function adopt(status: ImportStatus) {
-      if (status.progress) setProgress(status.progress)
-      setError(null)
+      update(status.progress ? { progress: status.progress, error: null } : { error: null })
       if (status.importing) { observedImport = true; return }
       stop()
-      setHidden(true)
+      update({ hidden: true })
       latestOnDone.current?.(observedImport || Boolean(status.progress))
     }
     async function read() {
@@ -74,7 +75,7 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(obse
       }
       reading = false
       if (active && current === generation) {
-        if (problem) setError(problem)
+        if (problem) update({ error: problem })
         else if (validImportStatus(status)) adopt(status)
       }
       if (!active) return
@@ -108,7 +109,7 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(obse
   if (hidden) return null
 
   return (
-    <Modal title={t('app.importingTitle')} onClose={() => setHidden(true)}>
+    <Modal title={t('app.importingTitle')} onClose={() => update({ hidden: true })}>
       <div className="import-progress" style={{textAlign:'center',padding:20}}>
         <p style={{fontSize:14,color:'var(--text2)',marginBottom:16}}>
           {t('app.importingHint')}

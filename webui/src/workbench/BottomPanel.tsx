@@ -80,11 +80,11 @@ export default function BottomPanel({
   const activeProblemFilter = problemFilter && issueTypeCounts.some(([code]) => code === problemFilter)
     ? problemFilter
     : ''
-  const visibleProblems = useMemo(() => (
+  const visibleProblems = (
     activeProblemFilter
       ? problems.filter(p => p.issueType === activeProblemFilter)
       : problems
-  ), [problems, activeProblemFilter])
+  )
 
   useEffect(() => () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current)

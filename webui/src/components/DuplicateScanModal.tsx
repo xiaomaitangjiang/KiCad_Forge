@@ -8,7 +8,7 @@ interface Props {
   activePackageId: string
   status?: {version?: {instance_id: string; data_revision: number} | null}
 }
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useReducer, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api.ts'
 import { Modal } from './Modals.ts'
@@ -32,9 +32,10 @@ export default function DuplicateScanModal({ onClose, onLocate, packages, librar
   const selector = useSymbolScope(packages, libraries, activePackageId, t)
   const { scope } = selector
   const [report, setReport] = useState<(DuplicateReport & {scopeKey: string; scopeLabel: string}) | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [expired, setExpired] = useState(false)
+  const initial = { busy: false, error: '', expired: false }
+  const [{ busy, error, expired }, patch] = useReducer(
+    (state: typeof initial, next: Partial<typeof initial>) => ({ ...state, ...next }), initial,
+  )
   const request = useRef<AbortController | null>(null)
   const currentScope = useRef(scope?.key)
   currentScope.current = scope?.key
@@ -47,7 +48,7 @@ export default function DuplicateScanModal({ onClose, onLocate, packages, librar
   function cancel() {
     request.current?.abort()
     request.current = null
-    setBusy(false)
+    patch({ busy: false })
   }
 
   async function read<T>(run: (signal: AbortSignal) => Promise<T>, publish: (value: T, signal: AbortSignal) => void | Promise<void>) {
@@ -55,8 +56,7 @@ export default function DuplicateScanModal({ onClose, onLocate, packages, librar
     const controller = new AbortController()
     const key = currentScope.current
     request.current = controller
-    setError('')
-    setBusy(true)
+    patch({ error: '', busy: true })
     const active = () => !controller.signal.aborted && currentScope.current === key
     try {
       const response = await run(controller.signal)
@@ -64,12 +64,12 @@ export default function DuplicateScanModal({ onClose, onLocate, packages, librar
     } catch (failure) {
       const cause = asApiError(failure)
       if (!active()) return
-      if (cause.status === 409) setExpired(true)
-      setError(cause.message)
+      if (cause.status === 409) patch({ expired: true })
+      patch({ error: cause.message })
     } finally {
       if (request.current === controller) {
         request.current = null
-        setBusy(false)
+        patch({ busy: false })
       }
     }
   }
@@ -77,7 +77,7 @@ export default function DuplicateScanModal({ onClose, onLocate, packages, librar
   function scan() {
     if (!scope || request.current) return
     setReport(null)
-    setExpired(false)
+    patch({ expired: false })
     void read(signal => api.scanDuplicates(scope.params, signal), response => {
       setReport({ ...response, scopeKey: scope.key, scopeLabel: scope.label })
     })
@@ -115,8 +115,7 @@ export default function DuplicateScanModal({ onClose, onLocate, packages, librar
       cancel()
       selector.setSelection(value)
       setReport(null)
-      setError('')
-      setExpired(false)
+      patch({ error: '', expired: false })
     }} />
     <div className="matching-actions">
       <button className="btn-primary" disabled={!scope || busy} onClick={scan}>

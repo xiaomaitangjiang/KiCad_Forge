@@ -1,4 +1,3 @@
-import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import SidebarWorkspaceSelector from './sidebar/SidebarWorkspaceSelector.tsx'
 import SidebarNavigation from './sidebar/SidebarNavigation.tsx'
@@ -36,11 +35,11 @@ export default function Sidebar({
 }: Props) {
   const { t } = useTranslation()
   const entry = activeEntry || activities.find(item => (item.options?.id || item.id) === activeView) || null
-  const ownerProps = useMemo(() => ({
+  const ownerProps = ({
     workspaceId: workspace.selectedId || null,
     counts: { symbols: navigation.allCount, issues: navigation.issuesCount },
     openView: views?.onOpenPlugin,
-  }), [workspace.selectedId, navigation.allCount, navigation.issuesCount, views?.onOpenPlugin])
+  })
   // 第三方插件仍可用 app.view 中心页（WP-009）；内置 LCSC/Git 已改为只注册
   // sidebar.panel，因此不会出现在这里，也不会产生重复入口。
   const pluginViews = views?.items || []

@@ -1,3 +1,5 @@
+import { queryClient } from '../../lib/queryClient.ts'
+import { useQuery } from '@tanstack/react-query'
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import Icon from '../../ui/Icon.tsx'
@@ -47,10 +49,13 @@ function ConfigForm({ pluginId, schema, loader }: { pluginId: string; schema: Sc
   const getSnapshot = () => configApi?.getSnapshot() ?? EMPTY_CONFIG
   const config = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
-  useEffect(() => {
-    void configApi?.load().catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
-  }, [configApi])
+  const [saveError, setError] = useState('')
+  const configRead = useQuery({
+    queryKey: ['plugin-config', pluginId],
+    queryFn: async () => { await configApi?.load(); return true },
+    enabled: Boolean(configApi), gcTime: 0,
+  }, queryClient)
+  const error = saveError || configRead.error?.message
   if (!configApi) return null
   const update = async (key: string, value: unknown) => {
     setSaving(true)

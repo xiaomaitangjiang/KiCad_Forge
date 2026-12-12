@@ -1,3 +1,4 @@
+import { WORKBENCH_WORKSPACE_VIEW } from '../workbench/layout.ts'
 import i18next from 'i18next'
 import { asApiError, setLoadingCallback } from '../api.ts'
 import { isUncertainWriteError } from '../editing/command-service.ts'
@@ -99,7 +100,11 @@ export function startAppRuntime(): () => void {
     componentLibraries: () => useSymbolBrowserStore.getState().loadCompLibraries(),
   })
 
-  void appPluginRuntime.start(sb.loadPlugins()).then(() => {
+  // StrictMode may retire this runtime before the loader caches its first promise.
+  void Promise.resolve().then(() => {
+    if (epoch !== runEpoch) return
+    return appPluginRuntime.start(sb.loadPlugins())
+  }).then(() => {
     if (epoch !== runEpoch) return
     useWorkbenchStore.getState().setPluginsReady(true)
   }).catch((error: unknown) => {
@@ -172,6 +177,10 @@ export function startAppRuntime(): () => void {
 
     // Prune stale plugin views once hydrated and plugins ready
     if (curWb.hydrated && curWb.pluginsReady) {
+      const sidebar = curWb.layout.primarySidebar.activeViewId
+      if (sidebar !== WORKBENCH_WORKSPACE_VIEW && !appPluginRuntime.host.entries('sidebar.panel').some(entry => (entry.options?.id || entry.id) === sidebar)) {
+        curWb.setPrimaryActiveView(WORKBENCH_WORKSPACE_VIEW)
+      }
       const viewIds = appPluginRuntime.host.entries('app.view').map((entry) => entry.options.id)
       const pruneKey = JSON.stringify(viewIds)
       if (pruneKey !== prevPruneKey) {
@@ -191,7 +200,31 @@ export function startAppRuntime(): () => void {
 
   const unsubWb = useWorkbenchStore.subscribe(syncViewAndQuery)
   const unsubSb = useSymbolBrowserStore.subscribe(syncViewAndQuery)
+  const unsubSidebar = appPluginRuntime.host.subscribe('sidebar.panel', syncViewAndQuery)
   const unsubHost = appPluginRuntime.host.subscribe('app.view', syncViewAndQuery)
+
+  // 布局快捷键只在非输入控件里生效，且不拦截 Shift 组合。
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (!(event.ctrlKey || event.metaKey) || event.shiftKey) return
+    const target = event.target
+    if (target instanceof Element
+      && target.closest('input, textarea, select, [contenteditable="true"]')) return
+    const key = event.key.toLowerCase()
+    if (event.altKey) {
+      if (key !== 'b') return
+      event.preventDefault()
+      wb.toggleAuxiliarySidebar()
+      return
+    }
+    if (key === 'b') {
+      event.preventDefault()
+      wb.togglePrimarySidebar()
+    } else if (key === 'j') {
+      event.preventDefault()
+      wb.toggleBottomPanel()
+    }
+  }
+  window.addEventListener('keydown', onKeyDown)
 
   // 4. Start SSE events, data watcher, and SSE-aware desktop heartbeat session.
   const stopEvents = desktopEvents.start()
@@ -242,6 +275,8 @@ export function startAppRuntime(): () => void {
     unsubWb()
     unsubSb()
     unsubHost()
+    unsubSidebar()
+    window.removeEventListener('keydown', onKeyDown)
     detachWatch()
     stopWatch()
     session.stop()

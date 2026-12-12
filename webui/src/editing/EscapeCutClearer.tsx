@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 
 function hasVisibleOverlay(): boolean {
   if (typeof document === 'undefined') return false
@@ -11,18 +11,14 @@ function hasVisibleOverlay(): boolean {
 
 // 浮层（菜单/弹窗）存在时 Escape 归栈顶；没有浮层才清除待剪切标记（ED-005/044）。
 export default function EscapeCutClearer({ active, onClear }: {active: boolean; onClear(): void}) {
-  const activeRef = useRef(active)
-  const onClearRef = useRef(onClear)
-  activeRef.current = active
-  onClearRef.current = onClear
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
-      if (!activeRef.current || hasVisibleOverlay()) return
-      onClearRef.current?.()
+      if (!active || hasVisibleOverlay()) return
+      onClear()
     }
     document.addEventListener('keydown', handler)
     return () => document.removeEventListener('keydown', handler)
-  }, [])
+  }, [active, onClear])
   return null
 }

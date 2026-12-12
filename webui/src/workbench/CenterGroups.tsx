@@ -14,22 +14,20 @@ interface RenderContext extends Props {
   dropTarget: string | null
   onDropTarget(key: string | null): void
 }
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
 import CenterWorkspace from './CenterWorkspace.tsx'
 
 const COLLAPSE_BELOW_PX = 600
 
 function CenterPanel({ panelId, size, groupId, panelRefs, children }: React.PropsWithChildren<{panelId: string; size?: number; groupId?: string; panelRefs: Panels}>) {
-  const ref = usePanelRef()
-  useEffect(() => {
-    if (!groupId) return undefined
-    const registry = panelRefs.current
-    registry.set(groupId, ref)
-    return () => { registry.delete(groupId) }
-  }, [groupId, panelRefs, ref])
+  const register = (panel: ReturnType<typeof usePanelRef>['current']) => {
+    if (!groupId) return
+    if (panel) panelRefs.current.set(groupId, { current: panel })
+    else panelRefs.current.delete(groupId)
+  }
   return (
-    <Panel panelRef={ref} id={`center-panel-${panelId}`} defaultSize={String(size ?? 100)}
+    <Panel panelRef={register} id={`center-panel-${panelId}`} defaultSize={String(size ?? 100)}
       minSize="15" maxSize="100" className="center-group-panel">
       {children}
     </Panel>
@@ -138,13 +136,11 @@ function renderTreeNode(node: CenterTree, key: string, context: RenderContext, i
  * 用 ResizeObserver 只量中心宽度；窄窗临时只显示活动组，不改持久化尺寸。
  */
 export default function CenterGroups({ center, tabFor, breadcrumbFor, breadcrumbTrailingFor, renderPage }: Props) {
-  const rootRef = useRef<HTMLDivElement>(null)
   const panelRefs = useRef(new Map<string, ReturnType<typeof usePanelRef>>())
   const [width, setWidth] = useState(0)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
 
-  useEffect(() => {
-    const node = rootRef.current
+  const observeWidth = useCallback((node: HTMLDivElement | null) => {
     if (!node || typeof ResizeObserver === 'undefined') return undefined
     const observer = new ResizeObserver((entries) => {
       const next = Math.round(entries[0]?.contentRect?.width || 0)
@@ -170,7 +166,7 @@ export default function CenterGroups({ center, tabFor, breadcrumbFor, breadcrumb
 
   if (!tree || !activeGroup) return null
   return (
-    <div ref={rootRef} className="center-groups-root" data-center-collapsed={collapsed ? 'true' : 'false'}>
+    <div ref={observeWidth} className="center-groups-root" data-center-collapsed={collapsed ? 'true' : 'false'}>
       <div className="center-groups" onPointerUp={flushSizes}>
         {renderTreeNode(tree, 'root', {
           center, tabFor, breadcrumbFor, breadcrumbTrailingFor, renderPage, panelRefs, dropTarget,
