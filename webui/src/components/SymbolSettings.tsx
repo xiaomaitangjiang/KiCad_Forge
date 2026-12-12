@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { inspectorService as api } from '../services/inspector.ts'
-import { loadGraphicPreview } from '../services/graphicPreview.ts'
+import { useGraphicPreviewQuery } from '../queries/useGraphicPreviewQuery.ts'
 import type { SymbolRow } from '../models/symbol-response.ts'
 import type { Binding, Candidate } from '../models/binding-response.ts'
 import { Modal } from './Modals.ts'
@@ -25,29 +25,11 @@ interface Props {
 
 function FootprintInlinePreview({ footprintId, title }: { footprintId: string; title: string }) {
   const { t } = useTranslation()
-  const [src, setSrc] = useState('')
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    if (!footprintId) return undefined
-    const controller = new AbortController()
-    let objectUrl = ''
-    setSrc('')
-    setFailed(false)
-    loadGraphicPreview(`/api/footprints/${encodeURIComponent(footprintId)}/graphics?format=svg`, controller.signal)
-      .then(blob => {
-        if (controller.signal.aborted) return
-        objectUrl = URL.createObjectURL(blob)
-        setSrc(objectUrl)
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed(true)
-      })
-    return () => {
-      controller.abort()
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-    }
-  }, [footprintId])
+  const previewUrl = footprintId
+    ? `/api/footprints/${encodeURIComponent(footprintId)}/graphics?format=svg`
+    : null
+  const { url: src, error } = useGraphicPreviewQuery(previewUrl)
+  const failed = error !== null
 
   if (!footprintId) {
     return (

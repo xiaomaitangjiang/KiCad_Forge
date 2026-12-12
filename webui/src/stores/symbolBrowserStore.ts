@@ -13,9 +13,19 @@ import { createStatusModel } from '../lib/desktopSession.ts'
 import { buildTypeMap, parseTypeList, UNCLASSIFIED_TYPE_ID, type ComponentType } from '../lib/typeMetadata.ts'
 import { createClassificationModel } from '../models/classification.ts'
 import { createMatchingRefresh } from '../models/matching-refresh.ts'
-import { createRequestModel } from '../models/request.ts'
 import { createSymbolBrowser } from '../models/symbol-browser.ts'
 import { symbolQuery } from '../models/symbol-pages.ts'
+import { queryClient } from '../lib/queryClient.ts'
+import { queryKeys } from '../queries/queryKeys.ts'
+import {
+  fetchWorkspaceCompLibraries,
+  fetchWorkspaceConfig,
+  fetchWorkspaceIssues,
+  fetchWorkspaceLibraries,
+  fetchWorkspacePlugins,
+  resetTrackedQueries,
+  type TrackedQueryOutcome,
+} from '../queries/useWorkspaceQueries.ts'
 import { appPluginRuntime } from '../plugin-host/app-host.ts'
 import { CENTER_SETTINGS } from '../workbench/center-tree.ts'
 import type { BottomProblem } from '../workbench/BottomPanel.tsx'
@@ -65,11 +75,6 @@ function buildEngines() {
     onIntent: editCoordinator.mark,
     onError: () => notify(i18next.t('topbar.selectionReadFailed')),
   })
-  const librariesReq = createRequestModel<SymbolLibrary[], []>()
-  const pluginsReq = createRequestModel<InstalledPlugin[], []>()
-  const configReq = createRequestModel<WorkspaceSettings, []>()
-  const compLibrariesReq = createRequestModel<ComponentLibrary[], []>()
-  const issuesReq = createRequestModel<{ scope: string; items: Issue[] } | null, [{ component_library_id?: string; library_id?: string; include_orphans?: boolean }?]>()
 
   const editWrites = createEditWriteCoordinator(editingRuntime, {
     history: () => useSymbolBrowserStore.getState().refreshEditHistory(),
@@ -113,11 +118,6 @@ function buildEngines() {
     statusModel,
     matchingRefresh,
     classificationModel,
-    librariesReq,
-    pluginsReq,
-    configReq,
-    compLibrariesReq,
-    issuesReq,
   }
 }
 
@@ -169,7 +169,7 @@ type BrowserInstance = ReturnType<typeof createSymbolBrowser>
 type StatusInstance = ReturnType<typeof createStatusModel>
 type EditCoordInstance = ReturnType<typeof createEditRefreshCoordinator>
 type ClassificationInstance = ReturnType<typeof createClassificationModel>
-type LibrariesTrackedOutcome = Awaited<ReturnType<typeof engines.librariesReq.loadTracked>>
+type LibrariesTrackedOutcome = TrackedQueryOutcome<SymbolLibrary[]>
 
 export interface SymbolBrowserStoreState {
   browserSnap: ReturnType<BrowserInstance['getSnapshot']>
@@ -300,10 +300,17 @@ export const useSymbolBrowserStore = create<SymbolBrowserStoreState>((set, get) 
 
   async function readCompTypes(gen: number) {
     try {
-      const data = await api.compTypes()
+      const data = await queryClient.fetchQuery({
+        queryKey: [...queryKeys.componentTypes, gen],
+        queryFn: () => api.compTypes(),
+        staleTime: 0,
+        gcTime: 0,
+        retry: false,
+      })
       if (!compTypesAlive || gen !== compTypesGen) return { status: 'superseded' }
       const parsed = parseTypeList(data)
       if (!parsed.ok) throw new Error(parsed.error)
+      queryClient.setQueryData(queryKeys.componentTypes, parsed.list)
       compTypesLastError = null
       set({
         compTypes: parsed.list,
@@ -359,24 +366,26 @@ export const useSymbolBrowserStore = create<SymbolBrowserStoreState>((set, get) 
 
     async loadConfig() {
       const current = engines
-      const data = await current.configReq.load(api.loadConfig)
-      if (!runtimeActive || engines !== current) return data ?? null
-      if (data !== null && data !== undefined) {
+      const outcome = await fetchWorkspaceConfig()
+      if (!runtimeActive || engines !== current) return outcome.status === 'published' ? outcome.data : null
+      if (outcome.status === 'published' && outcome.data !== null && outcome.data !== undefined) {
         const compLibraries = get().compLibraries
         set({
-          settings: data,
+          settings: outcome.data,
           configReady: true,
-          activeWorkspaceId: syncActiveWorkspace(data, compLibraries),
+          activeWorkspaceId: syncActiveWorkspace(outcome.data, compLibraries),
         })
         const wb = useWorkbenchStore.getState()
-        if (!wb.hydrated) wb.hydrate(data['workbench.layout.v1'])
+        if (!wb.hydrated) wb.hydrate(outcome.data['workbench.layout.v1'])
+        return outcome.data
       }
-      return data ?? null
+      return null
     },
 
     setSettings(next) {
       const prev = get().settings
       const resolved = typeof next === 'function' ? next(prev) : next
+      queryClient.setQueryData(queryKeys.settings, resolved)
       set({
         settings: resolved,
         activeWorkspaceId: syncActiveWorkspace(resolved, get().compLibraries),
@@ -385,73 +394,66 @@ export const useSymbolBrowserStore = create<SymbolBrowserStoreState>((set, get) 
 
     async loadCompLibraries() {
       const current = engines
-      const data = await current.compLibrariesReq.load(api.compLibraries)
-      if (!runtimeActive || engines !== current) return data ?? null
-      const snap = current.compLibrariesReq.getSnapshot()
-      const list = Array.isArray(data) ? data : (Array.isArray(snap.data) ? snap.data : get().compLibraries)
-      set({
-        compLibraries: list,
-        compLibrariesReady: snap.data !== null || Boolean(snap.error),
-        activeWorkspaceId: syncActiveWorkspace(get().settings, list),
-      })
-      return data ?? null
+      const outcome = await fetchWorkspaceCompLibraries()
+      if (!runtimeActive || engines !== current) return outcome.status === 'published' ? outcome.data : null
+      if (outcome.status === 'published') {
+        const list = Array.isArray(outcome.data) ? outcome.data : get().compLibraries
+        set({
+          compLibraries: list,
+          compLibrariesReady: true,
+          activeWorkspaceId: syncActiveWorkspace(get().settings, list),
+        })
+        return outcome.data
+      }
+      if (outcome.status === 'failed') {
+        set({ compLibrariesReady: true })
+      }
+      return null
     },
 
     async loadLibraries() {
-      const current = engines
-      const data = await current.librariesReq.load(api.libraries, undefined, Array.isArray)
-      if (!runtimeActive || engines !== current) return data ?? null
-      const snap = current.librariesReq.getSnapshot()
-      set({
-        libraries: Array.isArray(snap.data) ? snap.data : [],
-        librariesError: snap.error,
-      })
-      return data ?? null
+      const outcome = await get().loadLibrariesTracked()
+      return outcome.status === 'published' ? outcome.data : null
     },
 
     async loadLibrariesTracked() {
       const current = engines
-      const outcome = await current.librariesReq.loadTracked(api.libraries, [], Array.isArray)
+      const outcome = await fetchWorkspaceLibraries()
       if (runtimeActive && engines === current) {
-        const snap = current.librariesReq.getSnapshot()
-        set({
-          libraries: Array.isArray(snap.data) ? snap.data : [],
-          librariesError: snap.error,
-        })
+        if (outcome.status === 'published') {
+          set({ libraries: outcome.data, librariesError: null })
+        } else if (outcome.status === 'failed') {
+          set({ librariesError: outcome.error })
+        }
       }
       return outcome
     },
 
     async loadPlugins() {
       const current = engines
-      const data = await current.pluginsReq.load(api.plugins)
-      if (!runtimeActive || engines !== current) return data ?? null
-      const snap = current.pluginsReq.getSnapshot()
-      set({ plugins: Array.isArray(snap.data) ? snap.data : [] })
-      return data ?? null
+      const outcome = await fetchWorkspacePlugins()
+      if (!runtimeActive || engines !== current) return outcome.status === 'published' ? outcome.data : null
+      if (outcome.status === 'published') {
+        set({ plugins: Array.isArray(outcome.data) ? outcome.data : [] })
+        return outcome.data
+      }
+      return null
     },
 
     async loadIssues(scope) {
       const current = engines
       const wsId = get().activeWorkspaceId
-      const data = await current.issuesReq.load(
-        async (arg) => {
-          const target = arg ?? (wsId ? { component_library_id: wsId } : {})
-          const list = await api.check(target)
-          if (!Array.isArray(list)) return null
-          return { scope: wsId, items: list }
-        },
-        [scope],
-        (value) => value !== null && Array.isArray(value.items),
-      )
-      if (!runtimeActive || engines !== current) return data ? data.items : null
-      const snap = current.issuesReq.getSnapshot().data
-      const currentWs = get().activeWorkspaceId
-      set({
-        issues: snap && snap.scope === currentWs ? snap.items : [],
-        issuesScope: snap?.scope ?? '',
-      })
-      return data ? data.items : null
+      const outcome = await fetchWorkspaceIssues(wsId, scope)
+      if (!runtimeActive || engines !== current) return outcome.status === 'published' ? outcome.data : null
+      if (outcome.status === 'published') {
+        const currentWs = get().activeWorkspaceId
+        set({
+          issues: wsId === currentWs ? outcome.data : [],
+          issuesScope: wsId,
+        })
+        return outcome.data
+      }
+      return null
     },
 
     async loadStatusTracked(signal?: AbortSignal) {
@@ -910,11 +912,6 @@ export const useSymbolBrowserStore = create<SymbolBrowserStoreState>((set, get) 
       runtimeActive = true
       compTypesAlive = true
       engines.statusModel.activate()
-      engines.librariesReq.activate()
-      engines.pluginsReq.activate()
-      engines.configReq.activate()
-      engines.compLibrariesReq.activate()
-      engines.issuesReq.activate()
     },
 
     deactivateRuntime() {
@@ -925,11 +922,7 @@ export const useSymbolBrowserStore = create<SymbolBrowserStoreState>((set, get) 
       compTypesLastError = null
       pasteOrigin = null
       engines.statusModel.dispose()
-      engines.librariesReq.invalidate()
-      engines.pluginsReq.invalidate()
-      engines.configReq.invalidate()
-      engines.compLibrariesReq.invalidate()
-      engines.issuesReq.invalidate()
+      resetTrackedQueries()
       engines.browser.invalidate()
       engines.editCoordinator.dismiss()
       engines = buildEngines()

@@ -1,0 +1,15 @@
+export const queryKeys = {
+  settings: ['settings'] as const,
+  compLibraries: ['compLibraries'] as const,
+  libraries: ['libraries'] as const,
+  plugins: ['plugins'] as const,
+  issues: (activeLib: string) => ['issues', activeLib] as const,
+  componentTypes: ['componentTypes'] as const,
+  appInfo: ['appInfo'] as const,
+  footprintMatching: ['footprintMatching'] as const,
+  autoMatch: (scopeKey: string) => ['autoMatch', scopeKey] as const,
+  symbolBinding: (symbolId: string) => ['symbolBinding', symbolId] as const,
+  footprintSearch: (params: Record<string, unknown>) => ['footprintSearch', params] as const,
+  modelSearch: (params: Record<string, unknown>) => ['modelSearch', params] as const,
+  graphicPreview: (url: string) => ['graphicPreview', url] as const,
+}
