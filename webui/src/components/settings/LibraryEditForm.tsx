@@ -1,3 +1,4 @@
+import type { FieldErrors } from 'react-hook-form'
 import { useMemo } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
@@ -28,9 +29,8 @@ export function LibraryEditForm({ actions, isNew }: { actions: SettingsActions; 
     void saveLib(values)
   }
 
-  const onInvalid = () => {
-    if (errors.name?.message) setActionError(errors.name.message)
-    else setActionError(requiredMsg)
+  const onInvalid = (fieldErrors: FieldErrors<LibraryEditValues>) => {
+    setActionError(fieldErrors.name?.message || requiredMsg)
   }
 
   const nameError = errors.name?.message || ''

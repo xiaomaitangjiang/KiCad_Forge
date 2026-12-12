@@ -1,3 +1,4 @@
+import { useWorkbenchStore } from '../stores/workbenchStore.ts'
 import type { WorkbenchController } from '../stores/workbenchStore.ts'
 type SidebarProps = React.ComponentProps<typeof Sidebar>
 type BottomProps = React.ComponentProps<typeof BottomPanel>
@@ -100,13 +101,14 @@ export default function Workbench({
     () => new Set([WORKBENCH_WORKSPACE_VIEW, ...activities.map(entry => entry.options?.id || entry.id)]),
     [activities],
   )
+  const pluginsReady = useWorkbenchStore(s => s.pluginsReady)
   const savedViewId = controller.layout.primarySidebar.activeViewId
   const activeView = activityIds.has(savedViewId) ? savedViewId : WORKBENCH_WORKSPACE_VIEW
   const activeEntry = activities.find(entry => (entry.options?.id || entry.id) === activeView) || null
 
   useEffect(() => {
-    if (savedViewId !== activeView) controller.setPrimaryActiveView(activeView)
-  }, [savedViewId, activeView, controller])
+    if (pluginsReady && controller.hydrated && savedViewId !== activeView) controller.setPrimaryActiveView(activeView)
+  }, [pluginsReady, savedViewId, activeView, controller])
 
   useEffect(() => {
     if (resolved.primaryVisible) setDrawerOpen(false)

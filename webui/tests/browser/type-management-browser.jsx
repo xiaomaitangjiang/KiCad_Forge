@@ -26,7 +26,9 @@ import '../../src/App.css'
 import App from '../../src/App'
 import { appPluginRuntime } from '../../src/plugin-host/app-host'
 import { createDefaultWorkbenchLayout, WORKBENCH_LAYOUT_KEY } from '../../src/workbench/layout.ts'
-import { viewPageKey } from '../../src/workbench/useCenterNavigation.ts'
+import { notify, clearToast } from '../../src/lib/notifications.ts'
+import { useWorkbenchStore } from '../../src/stores/workbenchStore.ts'
+import { viewPageKey } from '../../src/workbench/center-tree.ts'
 import { ImportingModal, SettingsModal, TypeModal } from '../../src/components/Modals'
 import { setLoadingCallback } from '../../src/api'
 import { symbolPageResponse, verifySelectionResponse } from './symbol-page-fixture.js'
@@ -517,6 +519,7 @@ async function delayedPluginStartup() {
   const view = { id: 'kept', title: 'Delayed plugin', render: () => <span data-delayed-view /> }
   const kept = viewPageKey('view:fixture.delayed:kept')
   const gone = viewPageKey('fixture.withdrawn')
+  layout.primarySidebar.activeViewId = "fixture.delayed"
   layout.center.groups[0].pages = [kept, gone]
   layout.center.groups[0].active = kept
   stubPath('/api/config', call => ({ payload: call.method === 'GET' ? { [WORKBENCH_LAYOUT_KEY]: JSON.stringify(layout) } : { ok: true } }))
@@ -532,12 +535,14 @@ async function delayedPluginStartup() {
   try {
     await mountApp()
     await waitUntil(() => tab(kept) && tab(gone), 3000, '布局水合后，插件发现前应保留保存的第三方页签')
+    assertEq(useWorkbenchStore.getState().layout.primarySidebar.activeViewId, 'fixture.delayed', 'retain sidebar preference during discovery')
     assertEq(countCalls(tasks), 0, '启动期间不应恢复任务')
     await act(async () => {
       dispose = appPluginRuntime.host.registerRootView(view, identity)
       release()
     })
     await waitUntil(() => tab(kept) && !tab(gone) && $('[data-delayed-view]'), 3000, '就绪后只移除已撤回的视图')
+    assertEq(useWorkbenchStore.getState().layout.primarySidebar.activeViewId, "kf:workspace", "fallback after discovery")
     assertEq(countCalls(tasks), 0, '底部关闭时不应恢复任务')
     click($('[data-testid="status-tasks"]'))
     await waitUntil(() => countCalls(tasks) === 1, 3000, '首次打开面板读取插件任务')
@@ -548,6 +553,19 @@ async function delayedPluginStartup() {
     appPluginRuntime.start = originalStart
     appPluginRuntime.loader.getSnapshot = originalSnapshot
   }
+}
+
+async function toastLifecycle() {
+  await mountApp()
+  act(() => { notify('first'); notify('second') })
+  await waitUntil(() => $('#toast.show')?.textContent === 'second', 1500, 'latest notification wins')
+  assertEq($('#toast').getAttribute('role'), 'status', 'notification stays accessible')
+  act(() => clearToast())
+  await waitUntil(() => !$('#toast.show'), 1500, 'reset clears notification')
+  act(() => notify('timeout'))
+  await waitUntil(() => $('#toast.show')?.textContent === 'timeout', 1500, 'notification appears')
+  await flushToast()
+  assert(!$('#toast.show'), 'notification expires')
 }
 
 async function controlAppMounts() {
@@ -2714,6 +2732,7 @@ const harness = {
     await scenario('导入进度：SSE连接停用轮询、推送更新并支持断线回退轮询', importingUsesSseAndFallsBack)
     if (onlyImportProgress) return { mode: 'types', results }
     await scenario('插件：schema 设置持久化、实时订阅与停用开关', pluginSettingsAndSwitch)
+    await scenario('toast lifecycle', toastLifecycle)
     await scenario('延迟插件启动保留已保存页签并在面板打开时恢复任务', delayedPluginStartup)
     await scenario('绿控制：真实 App 挂载并显示 K_TEST 卡片与 Inspector', controlAppMounts)
     await scenario('Inspector：单击元件就显示分页已检查的状态，并自动更新绑定结果', inspectorShowsCheckedPageStatus)

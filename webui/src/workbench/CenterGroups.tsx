@@ -134,7 +134,7 @@ function renderTreeNode(node: CenterTree, key: string, context: RenderContext, i
 }
 
 /**
- * 中心区第二棵树：split/group 只描述布局，页面身份由 useCenterNavigation 持有。
+ * 中心区第二棵树：split/group 只描述布局，页面身份由 workbenchStore 持有。
  * 用 ResizeObserver 只量中心宽度；窄窗临时只显示活动组，不改持久化尺寸。
  */
 export default function CenterGroups({ center, tabFor, breadcrumbFor, breadcrumbTrailingFor, renderPage }: Props) {

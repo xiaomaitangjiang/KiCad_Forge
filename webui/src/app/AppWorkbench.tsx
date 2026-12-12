@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { asApiError } from '../api.ts'
@@ -18,7 +19,28 @@ import { deriveBottomProblems, deriveLibraryStats } from './selectors.ts'
 
 export default function AppWorkbench() {
   const { t, i18n } = useTranslation()
-  const wb = useWorkbenchStore()
+  const wb = useWorkbenchStore(useShallow(s => ({
+    layout: s.layout,
+    saveState: s.saveState,
+    togglePrimarySidebar: s.togglePrimarySidebar,
+    toggleAuxiliarySidebar: s.toggleAuxiliarySidebar,
+    toggleBottomPanel: s.toggleBottomPanel,
+    toggleCompactRows: s.toggleCompactRows,
+    resetLayout: s.resetLayout,
+    retrySave: s.retrySave,
+    recovered: s.recovered,
+    hydrated: s.hydrated,
+    saveError: s.saveError,
+    setPrimaryWidth: s.setPrimaryWidth,
+    setAuxiliaryWidth: s.setAuxiliaryWidth,
+    setBottomHeight: s.setBottomHeight,
+    setPrimaryActiveView: s.setPrimaryActiveView,
+    setBottomActiveView: s.setBottomActiveView,
+    openBottomPanel: s.openBottomPanel,
+    selectView: s.selectView,
+    selectPage: s.selectPage,
+    active: s.center.active,
+  })))
   const sidebarActivities = usePluginEntries('sidebar.panel')
   const viewEntries = usePluginEntries('app.view')
   const taskSnapshot = useSyncExternalStore(taskOverview.subscribe, taskOverview.getSnapshot, taskOverview.getSnapshot)
@@ -86,8 +108,8 @@ export default function AppWorkbench() {
       sidebarProps={{
         workspace: { items: compLibraries, selectedId: activeLib, onSelect: switchWorkspace },
         navigation: {
-          activeAll: wb.center.active === CENTER_HOME && !filter && !issueFilter,
-          activeIssues: wb.center.active === CENTER_HOME && issueFilter,
+          activeAll: wb.active === CENTER_HOME && !filter && !issueFilter,
+          activeIssues: wb.active === CENTER_HOME && issueFilter,
           allCount: formattedSymbolTotal,
           allCountTitle: libraryStatsNotice || undefined,
           allCountLabel: `${t('sidebar.allSymbols')}: ${formattedSymbolTotal}`,
@@ -115,7 +137,7 @@ export default function AppWorkbench() {
         },
         views: {
           items: viewEntries,
-          selectedId: wb.center.active ?? undefined,
+          selectedId: wb.active ?? undefined,
           onSelect: wb.selectView,
           onOpenPlugin: openPluginView,
         },
