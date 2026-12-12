@@ -1,3 +1,4 @@
+import { useIssuesQuery } from '../queries/useWorkspaceQueries.ts'
 import { useMemo, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { asApiError } from '../api.ts'
@@ -14,7 +15,7 @@ export default function AppStatusBar() {
   const browserSnap = useSymbolBrowserStore((s) => s.browserSnap)
   const librariesError = useSymbolBrowserStore((s) => s.librariesError)
   const compTypesError = useSymbolBrowserStore((s) => s.compTypesError)
-  const issues = useSymbolBrowserStore((s) => s.issues)
+  const issues = useIssuesQuery(useSymbolBrowserStore(s => s.activeWorkspaceId))
   const clearSymbolSelection = useSymbolBrowserStore((s) => s.clearSymbolSelection)
   const runAutoMatch = useSymbolBrowserStore((s) => s.runAutoMatch)
   const checkCorrespondence = useSymbolBrowserStore((s) => s.checkCorrespondence)

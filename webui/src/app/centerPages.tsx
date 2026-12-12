@@ -1,3 +1,4 @@
+import { useSettingsQuery, useCompLibrariesQuery, useLibrariesQuery, usePluginsQuery, useComponentTypesQuery, useTypeMap } from '../queries/useWorkspaceQueries.ts'
 import { useShallow } from 'zustand/react/shallow'
 import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -49,20 +50,20 @@ function SettingsCenterPage() {
     dark: s.dark,
     toggleDark: s.toggleDark,
   })))
+  const settings = useSettingsQuery()
+  const compLibraries = useCompLibrariesQuery()
+  const plugins = usePluginsQuery()
   const {
-    settings, setSettings, compLibraries, loadCompLibraries,
+    setSettings, loadCompLibraries,
     refreshSymbols, loadLibraries, loadStatus, activeWorkspaceId: activeLib,
-    plugins, loadPlugins, togglePluginEnabled, reloadCompTypes,
+    loadPlugins, togglePluginEnabled, reloadCompTypes,
   } = useSymbolBrowserStore(useShallow(s => ({
-    settings: s.settings,
     setSettings: s.setSettings,
-    compLibraries: s.compLibraries,
     loadCompLibraries: s.loadCompLibraries,
     refreshSymbols: s.refreshSymbols,
     loadLibraries: s.loadLibraries,
     loadStatus: s.loadStatus,
     activeWorkspaceId: s.activeWorkspaceId,
-    plugins: s.plugins,
     loadPlugins: s.loadPlugins,
     togglePluginEnabled: s.togglePluginEnabled,
     reloadCompTypes: s.reloadCompTypes,
@@ -89,12 +90,12 @@ function SettingsCenterPage() {
 function TypesCenterPage() {
   const { t } = useTranslation()
   const center = useCenterActions()
+  const compTypes = useComponentTypesQuery()
   const {
-    compTypes, compTypesLoading, compTypesError, compTypesStale,
+    compTypesLoading, compTypesError, compTypesStale,
     compTypesLoaded, reloadCompTypes, openClassify, saveComponentType,
     removeComponentType,
   } = useSymbolBrowserStore(useShallow(s => ({
-    compTypes: s.compTypes,
     compTypesLoading: s.compTypesLoading,
     compTypesError: s.compTypesError,
     compTypesStale: s.compTypesStale,
@@ -108,7 +109,7 @@ function TypesCenterPage() {
     <TypeModal inline title={t('types.componentTypes')} items={compTypes}
       onClose={() => center.close(CENTER_TYPES)}
       loading={compTypesLoading} loadError={compTypesError} stale={compTypesStale}
-      onRetryLoad={reloadCompTypes} canWrite={compTypesLoaded && !compTypesStale}
+      onRetryLoad={reloadCompTypes} canWrite={compTypesLoaded && !compTypesStale && !compTypesError}
       onOpenMatching={() => center.select(CENTER_MATCHING)}
       onClassify={openClassify}
       onSave={saveComponentType} onRemove={removeComponentType} />
@@ -117,12 +118,12 @@ function TypesCenterPage() {
 
 function MatchingCenterPage() {
   const center = useCenterActions()
-  const { compTypes, typeMap, status, compLibraries, libraries, activeWorkspaceId: activeLib } = useSymbolBrowserStore(useShallow(s => ({
-    compTypes: s.compTypes,
-    typeMap: s.typeMap,
+  const typeMap = useTypeMap()
+  const compTypes = useComponentTypesQuery()
+  const compLibraries = useCompLibrariesQuery()
+  const libraries = useLibrariesQuery()
+  const { status, activeWorkspaceId: activeLib } = useSymbolBrowserStore(useShallow(s => ({
     status: s.status,
-    compLibraries: s.compLibraries,
-    libraries: s.libraries,
     activeWorkspaceId: s.activeWorkspaceId,
   })))
   return (
@@ -138,6 +139,7 @@ function MatchingCenterPage() {
 
 function FootprintMatchingCenterPage() {
   const center = useCenterActions()
+
   const { runAutoMatch } = useSymbolBrowserStore(useShallow(s => ({
     runAutoMatch: s.runAutoMatch,
   })))
@@ -152,8 +154,10 @@ function HomeCenterPage() {
   const { t } = useTranslation()
   const pendingCut = useDialogStore(s => s.pendingCut)
   const compact = useWorkbenchStore(s => s.layout.compactRows)
+  const libraries = useLibrariesQuery()
+  const typeMap = useTypeMap()
   const {
-    browserSnap, status, libraries, typeMap,
+    browserSnap, status,
     scrollRequest, activeWorkspaceId: activeLib, setSearch, loadSymbols,
     refreshSymbols, selectSymbol, clearSymbolSelection, setSortBy,
     setSortDir, toggleSort, selectAllSymbols, selectType,
@@ -162,8 +166,6 @@ function HomeCenterPage() {
   } = useSymbolBrowserStore(useShallow(s => ({
     browserSnap: s.browserSnap,
     status: s.status,
-    libraries: s.libraries,
-    typeMap: s.typeMap,
     scrollRequest: s.scrollRequest,
     activeWorkspaceId: s.activeWorkspaceId,
     setSearch: s.setSearch,

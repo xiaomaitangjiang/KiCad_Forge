@@ -1,3 +1,4 @@
+import { useTypeMap, useCompLibrariesQuery, useLibrariesQuery, useIssuesQuery } from '../queries/useWorkspaceQueries.ts'
 import { useShallow } from 'zustand/react/shallow'
 import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -48,12 +49,12 @@ export default function AppWorkbench() {
 
   const browserSnap = useSymbolBrowserStore((s) => s.browserSnap)
   const status = useSymbolBrowserStore((s) => s.status)
-  const compLibraries = useSymbolBrowserStore((s) => s.compLibraries)
-  const libraries = useSymbolBrowserStore((s) => s.libraries)
+  const compLibraries = useCompLibrariesQuery()
+  const libraries = useLibrariesQuery()
   const librariesError = useSymbolBrowserStore((s) => s.librariesError)
   const compTypesError = useSymbolBrowserStore((s) => s.compTypesError)
-  const issues = useSymbolBrowserStore((s) => s.issues)
-  const typeMap = useSymbolBrowserStore((s) => s.typeMap)
+  const issues = useIssuesQuery(useSymbolBrowserStore(s => s.activeWorkspaceId))
+  const typeMap = useTypeMap()
   const activeLib = useSymbolBrowserStore((s) => s.activeWorkspaceId)
 
   const switchWorkspace = useSymbolBrowserStore((s) => s.switchWorkspace)
