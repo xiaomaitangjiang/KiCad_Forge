@@ -105,6 +105,7 @@ class BundleTests(unittest.TestCase):
         (self.build / "webui/index.html").write_text("built frontend", encoding="utf-8")
         (self.build / "config/component_types.json").write_text("{}", encoding="utf-8")
         (self.build / "config/component_type_matching.json").write_text("{}", encoding="utf-8")
+        (self.build / "config/footprint_matching.json").write_text("{}", encoding="utf-8")
         (self.build / "config/package_types.json").write_text("{}", encoding="utf-8")
         (self.build / "data/private.db").write_bytes(b"user data")
         cache = self.build / "plugins/example/__pycache__"
