@@ -1,3 +1,4 @@
+import { useTypeMap, useSettingsQuery, useCompLibrariesQuery, useLibrariesQuery, usePluginsQuery } from '../queries/useWorkspaceQueries.ts'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
@@ -21,9 +22,9 @@ import { useWorkbenchStore } from '../stores/workbenchStore.ts'
 
 function ClassifyScopeModalHost() {
   const { t } = useTranslation()
-  const compLibraries = useSymbolBrowserStore((s) => s.compLibraries)
-  const libraries = useSymbolBrowserStore((s) => s.libraries)
-  const settings = useSymbolBrowserStore((s) => s.settings)
+  const compLibraries = useCompLibrariesQuery()
+  const libraries = useLibrariesQuery()
+  const settings = useSettingsQuery()
   const activeLib = useSymbolBrowserStore((s) => s.activeWorkspaceId)
   const targetLib = useSymbolBrowserStore((s) => s.browserSnap.query.library)
   const closeClassifyScope = useSymbolBrowserStore((s) => s.closeClassifyScope)
@@ -60,12 +61,12 @@ export default function AppModalHost() {
   const retryEditRefresh = useSymbolBrowserStore((s) => s.retryEditRefresh)
   const dismissEditRefresh = useSymbolBrowserStore((s) => s.dismissEditRefresh)
   const classification = useSymbolBrowserStore((s) => s.classification)
-  const compLibraries = useSymbolBrowserStore((s) => s.compLibraries)
-  const libraries = useSymbolBrowserStore((s) => s.libraries)
-  const plugins = useSymbolBrowserStore((s) => s.plugins)
-  const settings = useSymbolBrowserStore((s) => s.settings)
+  const compLibraries = useCompLibrariesQuery()
+  const libraries = useLibrariesQuery()
+  const plugins = usePluginsQuery()
+  const settings = useSettingsQuery()
   const status = useSymbolBrowserStore((s) => s.status)
-  const typeMap = useSymbolBrowserStore((s) => s.typeMap)
+  const typeMap = useTypeMap()
   const activeLib = useSymbolBrowserStore((s) => s.activeWorkspaceId)
   const targetLib = useSymbolBrowserStore((s) => s.browserSnap.query.library)
   const selected = useSymbolBrowserStore((s) => s.browserSnap.selected)
@@ -101,7 +102,7 @@ export default function AppModalHost() {
         retryEditRefresh={retryEditRefresh}
         dismissEditRefresh={dismissEditRefresh}
       />
-      <ImportingModal onDone={() => { void loadLibraries(); void refreshSymbols(); void loadStatus() }} />
+      <ImportingModal onDone={observedImport => { if (!observedImport) return; void loadLibraries(); void refreshSymbols(); void loadStatus() }} />
       {duplicateScanOpen && (
         <DuplicateScanModal
           onClose={() => setDuplicateScanOpen(false)}

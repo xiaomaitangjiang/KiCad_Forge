@@ -1,3 +1,4 @@
+import { useTypeMap, useLibrariesQuery } from '../queries/useWorkspaceQueries.ts'
 import { useMemo } from 'react'
 import Inspector from '../components/Inspector.tsx'
 import { useSymbolBrowserStore } from '../stores/symbolBrowserStore.ts'
@@ -8,9 +9,9 @@ export default function AppInspector() {
   const clearSymbolSelection = useSymbolBrowserStore((s) => s.clearSymbolSelection)
   const deleteSymbol = useSymbolBrowserStore((s) => s.deleteSymbol)
   const refreshSymbols = useSymbolBrowserStore((s) => s.refreshSymbols)
-  const typeMap = useSymbolBrowserStore((s) => s.typeMap)
+  const typeMap = useTypeMap()
   const workspaceId = useSymbolBrowserStore((s) => s.activeWorkspaceId)
-  const libraries = useSymbolBrowserStore((s) => s.libraries)
+  const libraries = useLibrariesQuery()
 
   const libraryNames = useMemo(() => {
     const map: Record<string, string> = {}

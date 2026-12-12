@@ -3,7 +3,7 @@ import { formatStatusCount } from '../lib/format.ts'
 import { typeDisplayLabel, type TypeMap } from '../lib/typeMetadata.ts'
 import type { Issue } from '../models/workspace.ts'
 import type { BottomProblem } from '../workbench/BottomPanel.tsx'
-import type { SymbolBrowserStoreState } from '../stores/symbolBrowserStore.ts'
+import type { SymbolBrowserStoreState } from '../stores/browserState.ts'
 
 interface ProblemInputs {
   symbolsError: unknown

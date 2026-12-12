@@ -53,8 +53,8 @@ export const appPluginRuntime = {
   setRefresh(next: Refresh) {
     refresh = { ...refresh, ...next }
   },
-  start() {
-    if (!started) started = loader.loadAll()
+  start(manifests?: Promise<unknown>) {
+    if (!started) started = loader.loadAll({ manifests })
     return started
   },
   async dispose() {

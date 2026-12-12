@@ -378,13 +378,17 @@ export function createPluginLoader({ host, services = {}, stateApi = null, fetch
       // Diagnostics are best-effort; a missing route must not block loading.
     }
   }
-  async function loadAll({ filter }: {filter?(descriptor: Descriptor): boolean} = {}) {
+  async function fetchManifests() {
+    const response = await fetchImpl('/api/plugins', { cache: 'no-store' })
+    if (!response.ok) throw new Error('GET /api/plugins failed: HTTP ' + response.status)
+    return response.json()
+  }
+  async function loadAll({ filter, manifests: initial }: {manifests?: Promise<unknown>; filter?(descriptor: Descriptor): boolean} = {}) {
     if (disposed) return cachedSnapshot
     await loadHostDiagnostics()
     if (disposed) return cachedSnapshot
-    const response = await fetchImpl('/api/plugins', { cache: 'no-store' })
-    if (!response.ok) throw new Error(`GET /api/plugins failed: HTTP ${response.status}`)
-    const manifests = await response.json()
+    const manifests = initial ? await initial : await fetchManifests()
+    if (initial && !Array.isArray(manifests)) throw new Error('Plugin discovery failed')
     if (disposed) return cachedSnapshot
     availableProviders.clear()
     plugins.length = 0

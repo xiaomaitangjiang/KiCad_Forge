@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useMutation, useQuery } from '@tanstack/react-query'
+import { queryKeys } from '../queries/queryKeys.ts'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, asApiError } from '../api.ts'
 import { useSymbolScope } from '../hooks/useSymbolScope.ts'
@@ -53,45 +55,35 @@ function formatReasonBadge(reason: string, t: (key: string, opts?: Record<string
   return reason
 }
 
+const EMPTY_MATCHES: SuggestedMatch[] = []
+
 export default function AutoFootprintMatchModal({
   packages, libraries, activePackageId, activeLibraryId = '', onClose, onApplied, onOpenRules, toastMsg = notify,
 }: Props) {
   const { t } = useTranslation()
   const scopeModel = useSymbolScope(packages, libraries, activePackageId, t, activeLibraryId)
-  const [matches, setMatches] = useState<SuggestedMatch[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
   const [minScorePct, setMinScorePct] = useState(0)
   const [search, setSearch] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [previewRowKey, setPreviewRowKey] = useState<string | null>(null)
   const [showConfirm, setShowConfirm] = useState(false)
-  const [applying, setApplying] = useState(false)
   const [showRules, setShowRules] = useState(false)
 
   const scopeKey = scopeModel.scope?.key ?? ''
-  const scopeParams = useMemo(() => scopeModel.scope?.params || {}, [scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps
-  const runMatch = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const body = { ...scopeParams, limit: 300 }
-      const list = await api.autoMatch(body)
-      const rows = Array.isArray(list) ? list : []
-      setMatches(rows)
-      setSelectedIds(new Set())
-      setPreviewRowKey(null)
-    } catch (cause) {
-      setError(asApiError(cause).message)
-      setMatches([])
-    } finally {
-      setLoading(false)
-    }
-  }, [scopeParams])
-
+  const query = useQuery({
+    queryKey: queryKeys.autoMatch(scopeKey),
+    queryFn: ({ signal }) => api.autoMatch({ ...scopeModel.scope?.params, limit: 300 }, signal),
+    gcTime: 0,
+  })
+  const matches = query.isError ? EMPTY_MATCHES : query.data ?? EMPTY_MATCHES
+  const loading = query.isFetching
+  const error = query.error ? asApiError(query.error).message : ''
+  const runMatch = query.refetch
   useEffect(() => {
-    void runMatch()
-  }, [runMatch])
+    setSelectedIds(new Set())
+    setPreviewRowKey(null)
+    setShowConfirm(false)
+  }, [scopeKey, query.dataUpdatedAt])
 
   const visibleMatches = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -137,32 +129,37 @@ export default function AutoFootprintMatchModal({
     })
   }
 
-  async function confirmApply() {
-    if (applying || selectedItems.length === 0) return
-    setApplying(true)
-    let succeeded = 0
-    let skipped = 0
-    let failed = 0
-    for (const item of selectedItems) {
-      if (!item.symbol_id || !item.footprint_id || item.locked) {
-        skipped += 1
-        continue
+  const { mutate: applyMatches, isPending: applying } = useMutation({
+    mutationFn: async (items: SuggestedMatch[]) => {
+      let succeeded = 0
+      let skipped = 0
+      let failed = 0
+      for (const item of items) {
+        if (!item.symbol_id || !item.footprint_id || item.locked) {
+          skipped += 1
+          continue
+        }
+        try {
+          const res = await api.bindFootprint(item.symbol_id, item.footprint_id) as { ok?: boolean }
+          if (res?.ok !== false) succeeded += 1
+          else failed += 1
+        } catch {
+          failed += 1
+        }
       }
-      try {
-        const res = await api.bindFootprint(item.symbol_id, item.footprint_id) as { ok?: boolean }
-        if (res?.ok !== false) succeeded += 1
-        else failed += 1
-      } catch {
-        failed += 1
+      return { succeeded, skipped, failed }
+    },
+    onSuccess({ succeeded, skipped, failed }) {
+      setShowConfirm(false)
+      toastMsg(t('footprintMatch.applySummary', { succeeded, skipped, failed }))
+      if (succeeded) {
+        onApplied()
+        void runMatch()
       }
-    }
-    setApplying(false)
-    setShowConfirm(false)
-    toastMsg(t('footprintMatch.applySummary', { succeeded, skipped, failed }))
-    if (succeeded > 0) {
-      onApplied()
-      void runMatch()
-    }
+    },
+  })
+  function confirmApply() {
+    if (!applying && !loading && selectedItems.length) applyMatches(selectedItems)
   }
 
   return (
