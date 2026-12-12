@@ -21,7 +21,8 @@ class InstallerBuildTests(unittest.TestCase):
         self.source = self.root / "完成的 Windows bundle"
         for name in ("KiCad_Forge.exe", "kiforge-cli.exe", "runtime.dll", "webui/index.html",
                      "config/component_types.json",
-                     "config/component_type_matching.json", "plugins/git_version/manifest.json",
+                     "config/component_type_matching.json", "config/footprint_matching.json",
+                     "plugins/git_version/manifest.json",
                      "plugins/git_version/plugin.py", "plugins/lcsc_import/manifest.json",
                      "plugins/lcsc_import/plugin.py", *(f"licenses/{name}" for name in REQUIRED_LICENSES)):
             path = self.source / name
