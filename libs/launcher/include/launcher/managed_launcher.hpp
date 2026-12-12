@@ -14,31 +14,48 @@
 namespace launcher
 {
 
+/// @brief Marker requesting that `make_launcher` own a value.
+/// @tparam T The service type.
 template <typename T>
 struct OwnedArg
 {
+    /// @brief The service type stored by the marker.
     using service_type = T;
+    /// @brief The value to move into the managed launcher.
     T value;
 };
 
+/// @brief Marker requesting that `make_launcher` construct a service in place.
+/// @tparam T The service type.
+/// @tparam StoredArgs The stored constructor argument types.
 template <typename T, typename... StoredArgs>
 struct EmplaceArg
 {
+    /// @brief The service type stored by the marker.
     using service_type = T;
+    /// @brief The constructor arguments, stored for later in-place construction.
     std::tuple<StoredArgs...> args;
 };
 
+/// @brief Slot specification for a borrowed lvalue service.
+/// @tparam T The service type.
 template <typename T>
 struct BorrowedSlot
 {
+    /// @brief The service type stored by the slot.
     using service_type = T;
+    /// @brief The non-owning storage type.
     using storage_type = std::reference_wrapper<T>;
 };
 
+/// @brief Slot specification for an owned service.
+/// @tparam T The service type.
 template <typename T>
 struct OwnedSlot
 {
+    /// @brief The service type stored by the slot.
     using service_type = T;
+    /// @brief The owning storage type.
     using storage_type = std::unique_ptr<T>;
 };
 
@@ -203,6 +220,10 @@ void reset_owned_reverse(OrderedStorage<Head, Tail...>& storage) noexcept
 
 }  // namespace detail
 
+/// @brief Wraps a value so `make_launcher` owns it in a stable slot.
+/// @tparam T The service type, deduced from `value`.
+/// @param value The value to move into the managed launcher.
+/// @return An `OwnedArg` marker.
 template <typename T>
 requires(!std::is_lvalue_reference_v<T> &&
          !detail::is_arg_marker_v<std::remove_cvref_t<T>> &&
@@ -213,6 +234,11 @@ requires(!std::is_lvalue_reference_v<T> &&
     return OwnedArg<std::remove_cvref_t<T>>{std::forward<T>(value)};
 }
 
+/// @brief Selects in-place construction for `make_launcher`.
+/// @tparam T The service type to construct.
+/// @tparam Args The constructor argument types.
+/// @param args Arguments forwarded to `T`'s constructor.
+/// @return An `EmplaceArg` marker holding the forwarded arguments.
 template <typename T, typename... Args>
 requires(!std::is_reference_v<T> && !std::is_volatile_v<T> &&
          std::constructible_from<T, Args...> &&
@@ -228,12 +254,22 @@ requires(!std::is_reference_v<T> && !std::is_volatile_v<T> &&
             std::forward<Args>(args)...)};
 }
 
+/// @brief Owning launcher combining stable slot storage with `Launcher`.
+///
+/// Slots are constructed left to right. `destroy_all()` tears services down
+/// right to left, then the owned slots themselves are destroyed right to left.
+/// Borrowed lvalues are referenced, not owned.
+///
+/// @tparam SlotSpecs The slot specifications, in construction order.
 template <typename... SlotSpecs>
 class ManagedLauncher
 {
 public:
+    /// @brief The pure-lvalue launcher bound to the stored slots.
     using InnerLauncher = Launcher<typename SlotSpecs::service_type...>;
+    /// @brief The common error type deduced from the services, or `void`.
     using Error = typename InnerLauncher::Error;
+    /// @brief The `Outcome` type returned by lifecycle operations.
     using OutcomeType = typename InnerLauncher::OutcomeType;
 
 private:
@@ -246,6 +282,10 @@ private:
     }
 
 public:
+    /// @brief Constructs slots from `args` and binds the inner launcher.
+    /// @tparam Args The marker or borrowed-lvalue argument types.
+    /// @param args Borrowed lvalues, `own(...)` markers, or `emplace<T>(...)`
+    ///             markers, in construction order.
     template <typename... Args>
     requires(sizeof...(Args) == sizeof...(SlotSpecs))
     explicit ManagedLauncher(Args&&... args)
@@ -254,11 +294,18 @@ public:
     {
     }
 
+    /// @brief Deleted: a managed launcher owns its slots and cannot be copied.
     ManagedLauncher(const ManagedLauncher&) = delete;
+    /// @brief Deleted: a managed launcher owns its slots and cannot be copied.
     ManagedLauncher& operator=(const ManagedLauncher&) = delete;
 
+    /// @brief Moves the owned slots and the bound launcher.
+    /// @param other The managed launcher to move from.
     ManagedLauncher(ManagedLauncher&& other) noexcept = default;
 
+    /// @brief Tears down the current services, then moves from `other`.
+    /// @param other The managed launcher to move from.
+    /// @return `*this`.
     ManagedLauncher& operator=(ManagedLauncher&& other) noexcept
     {
         if (this != &other)
@@ -271,8 +318,14 @@ public:
         return *this;
     }
 
+    /// @brief Destroys the bound launcher, then the owned slots in reverse order.
     ~ManagedLauncher() = default;
 
+    /// @brief Returns the stored reference to `Service`.
+    /// @tparam Service The service type to look up.
+    /// @param self The managed launcher object, forwarded with its value category.
+    /// @return A reference to the service, preserving constness.
+    /// @pre `Service` is one of the managed service types.
     template <typename Service>
     requires detail::RegisteredSlot<Service, typename SlotSpecs::service_type...>
     constexpr decltype(auto) get(this auto&& self) noexcept
@@ -280,6 +333,9 @@ public:
         return std::forward_like<decltype(self)>(self.launcher_).template get<Service>();
     }
 
+    /// @brief Builds one service through the inner launcher.
+    /// @tparam Service The service type to build.
+    /// @return An `OutcomeType` describing success or the first failure.
     template <typename Service>
     requires detail::BuildableService<Service, Error, typename SlotSpecs::service_type...>
     OutcomeType launch()
@@ -287,11 +343,16 @@ public:
         return launcher_.template launch<Service>();
     }
 
+    /// @brief Builds every buildable service in slot order.
+    /// @return An `OutcomeType` describing success or the first failure.
     OutcomeType launch_all()
     {
         return launcher_.launch_all();
     }
 
+    /// @brief Destroys one service at most once.
+    /// @tparam Service The service type to destroy.
+    /// @return An `OutcomeType` describing success or the first failure.
     template <typename Service>
     requires detail::DestroyableService<Service, Error, typename SlotSpecs::service_type...>
     OutcomeType destroy()
@@ -299,13 +360,21 @@ public:
         return launcher_.template destroy<Service>();
     }
 
+    /// @brief Destroys every destroyable service in reverse slot order.
+    /// @return An `OutcomeType` describing success or the first failure.
     OutcomeType destroy_all()
     {
         return launcher_.destroy_all();
     }
 
+    /// @brief Returns the underlying pure-lvalue launcher.
+    /// @return A mutable reference to the inner launcher.
     constexpr InnerLauncher& underlying() & noexcept { return launcher_; }
+    /// @brief Returns the underlying pure-lvalue launcher.
+    /// @return A const reference to the inner launcher.
     constexpr const InnerLauncher& underlying() const& noexcept { return launcher_; }
+    /// @brief Returns the underlying pure-lvalue launcher by move.
+    /// @return An rvalue reference to the inner launcher.
     constexpr InnerLauncher&& underlying() && noexcept { return std::move(launcher_); }
 
 private:
@@ -313,6 +382,12 @@ private:
     InnerLauncher launcher_;
 };
 
+/// @brief Creates a `ManagedLauncher` from borrowed lvalues and ownership markers.
+/// @tparam Args The marker or borrowed-lvalue argument types.
+/// @param args Borrowed lvalues, `own(...)` markers, or `emplace<T>(...)`
+///             markers, in construction order.
+/// @return A managed launcher owning the marked services and referencing the
+///         borrowed lvalues.
 template <typename... Args>
 requires(sizeof...(Args) > 0 && (detail::ValidMakeLauncherArg<Args> && ...))
 [[nodiscard]] auto make_launcher(Args&&... args)

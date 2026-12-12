@@ -14,34 +14,73 @@
 #include <utility>
 #include <variant>
 
+/// @brief Zero-dependency service orchestration and lifecycle primitives.
+///
+/// The `launcher` namespace contains the pure-lvalue `Launcher` core, the RAII
+/// `ServiceHost` adapter, and the composed `ManagedLauncher` API.
 namespace launcher
 {
 
+/// @brief Compile-time tag naming the service that produced an `Outcome` failure.
+/// @tparam Service The service type that failed.
 template <typename Service>
 struct ServiceTag
 {
 };
 
+/// @brief Result of a lifecycle operation, carrying the first failure.
+///
+/// `result` holds the `std::expected` returned by the failing `build` or
+/// `destroy`, and `fail` names the service that produced it. When no service
+/// can report an error, use the `Outcome<void, Servers...>` specialization.
+/// @tparam Error The common error type deduced from the services, or `void`.
+/// @tparam Servers The service types managed by the launcher.
 template <typename Error, typename... Servers>
 struct Outcome
 {
+    /// @brief The expected result of the lifecycle call.
     std::expected<void, Error> result{};
+    /// @brief The service that produced the failure.
     std::variant<ServiceTag<std::decay_t<Servers>>...> fail{};
 
+    /// @brief Returns `true` when the lifecycle call succeeded.
+    /// @return `result.has_value()`.
     [[nodiscard]] constexpr bool ok() const noexcept { return result.has_value(); }
+    /// @brief Returns `ok()`.
+    /// @return `true` when the lifecycle call succeeded.
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return ok(); }
+    /// @brief Returns the error reported by the first failing service.
+    /// @return The stored error.
+    /// @pre `!ok()`.
     [[nodiscard]] constexpr const Error& error() const { return result.error(); }
 };
 
+/// @brief Result specialization for services that never report an error.
+///
+/// `ok()` and `operator bool` always return `true`; only `fail` can carry a
+/// service tag, which stays empty on successful operation.
+/// @tparam Servers The service types managed by the launcher.
 template <typename... Servers>
 struct Outcome<void, Servers...>
 {
+    /// @brief The service that produced the failure, if any.
     std::variant<ServiceTag<std::decay_t<Servers>>...> fail{};
 
+    /// @brief Always returns `true`; a `void` outcome cannot fail.
+    /// @return `true`.
     [[nodiscard]] constexpr bool ok() const noexcept { return true; }
+    /// @brief Always returns `true`; a `void` outcome cannot fail.
+    /// @return `true`.
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return true; }
 };
 
+/// @brief Tests whether `outcome` failed in the given service.
+/// @tparam Service The service to test for.
+/// @tparam Error The outcome error type.
+/// @tparam Servers The services managed by the launcher.
+/// @param outcome The outcome to inspect.
+/// @return `true` when `outcome` failed and its `fail` tag names `Service`;
+///         `false` otherwise, including for `void` outcomes.
 template <typename Service, typename Error, typename... Servers>
 [[nodiscard]] constexpr bool failed_by(const Outcome<Error, Servers...>& outcome) noexcept
 {
@@ -84,6 +123,19 @@ inline constexpr bool is_launcher_v = is_launcher<T>::value;
 
 }  // namespace detail
 
+/// @brief Type-safe, non-owning service launcher with deterministic lifecycle.
+///
+/// A `Launcher` stores lvalue references to services, injects them into
+/// `build` by parameter type, starts services in declaration order, and tears
+/// them down in reverse order. Rvalue services are rejected at compile time;
+/// use `ServiceHost` or `make_launcher` when the launcher must own them.
+///
+/// `build` and `destroy` may be static or non-static members and may return
+/// `void` or `std::expected<void, E>`. All services must agree on the error
+/// type; the launcher deduces `void` when no service can fail.
+///
+/// @tparam Servers The service types, in construction order.
+/// @note The referenced services must outlive the launcher.
 template <typename... Servers>
 requires(sizeof...(Servers) > 0 &&
          !(std::is_rvalue_reference_v<Servers> || ...) &&
@@ -92,7 +144,9 @@ requires(sizeof...(Servers) > 0 &&
 class Launcher
 {
 public:
+    /// @brief The common error type deduced from the services, or `void`.
     using Error = detail::deduced_error_t<Servers...>;
+    /// @brief The `Outcome` type returned by lifecycle operations.
     using OutcomeType = Outcome<Error, Servers...>;
 
 private:
@@ -253,6 +307,10 @@ private:
     }
 
 public:
+    /// @brief Binds existing service lvalues without taking ownership.
+    /// @tparam Ts The deduced lvalue reference types.
+    /// @param servers Lvalue references to the services, in construction order.
+    /// @note The services must outlive the launcher.
     template <typename... Ts>
     requires(sizeof...(Ts) == count_v &&
              !(sizeof...(Ts) == 1 && (std::same_as<std::remove_cvref_t<Ts>, Launcher> && ...)) &&
@@ -263,15 +321,22 @@ public:
     {
     }
 
+    /// @brief Deleted: a `Launcher` references services and cannot be copied.
     Launcher(const Launcher&) = delete;
+    /// @brief Deleted: a `Launcher` references services and cannot be copied.
     Launcher& operator=(const Launcher&) = delete;
 
+    /// @brief Moves the service references and cleanup bookkeeping.
+    /// @param other The launcher to move from.
     Launcher(Launcher&& other) noexcept
         : slots_(std::move(other.slots_)),
           cleanup_(std::exchange(other.cleanup_, CleanupState{}))
     {
     }
 
+    /// @brief Destroys the current services, then moves from `other`.
+    /// @param other The launcher to move from.
+    /// @return `*this`.
     Launcher& operator=(Launcher&& other) noexcept
     {
         if (this != &other)
@@ -283,11 +348,17 @@ public:
         return *this;
     }
 
+    /// @brief Destroys services in reverse order, ignoring errors.
     ~Launcher()
     {
         destroy_all_unchecked();
     }
 
+    /// @brief Returns the stored reference to `Service`.
+    /// @tparam Service The service type to look up.
+    /// @param self The launcher object, forwarded with its value category.
+    /// @return A reference to the service, preserving constness.
+    /// @pre `Service` is one of the managed service types.
     template <typename Service>
     requires detail::RegisteredSlot<Service, Servers...>
     constexpr decltype(auto) get(this auto&& self) noexcept
@@ -298,6 +369,10 @@ public:
             .get();
     }
 
+    /// @brief Builds one service, injecting its declared dependencies.
+    /// @tparam Service The service type to build.
+    /// @return An `OutcomeType` describing success or the first failure.
+    /// @pre `Service` is managed by this launcher and declares `build`.
     template <typename Service>
     requires detail::BuildableService<Service, Error, Servers...>
     OutcomeType launch()
@@ -328,11 +403,19 @@ public:
         return outcome;
     }
 
+    /// @brief Builds every buildable service in declaration order.
+    /// @return An `OutcomeType` describing success or the first failure;
+    ///         later services are skipped after a failure.
     OutcomeType launch_all()
     {
         return launch_all_impl(std::make_index_sequence<count_v>{});
     }
 
+    /// @brief Destroys one service at most once.
+    /// @tparam Service The service type to destroy.
+    /// @return An `OutcomeType` describing success or the first failure.
+    /// @note Services without `destroy`, or services that were never built and
+    ///       have no cleanup obligation, are left untouched.
     template <typename Service>
     requires detail::DestroyableService<Service, Error, Servers...>
     OutcomeType destroy()
@@ -357,6 +440,8 @@ public:
         return outcome;
     }
 
+    /// @brief Destroys every destroyable service in reverse declaration order.
+    /// @return An `OutcomeType` describing success or the first failure.
     OutcomeType destroy_all()
     {
         return destroy_all_impl(std::make_index_sequence<count_v>{});
@@ -367,6 +452,8 @@ private:
     LAUNCHER_NO_UNIQUE_ADDRESS CleanupState cleanup_ = initial_cleanup();
 };
 
+/// @brief Deduces a `Launcher` from lvalue service references.
+/// @tparam Ts The deduced lvalue reference types.
 template <typename... Ts>
 requires(sizeof...(Ts) > 0 &&
          !(sizeof...(Ts) == 1 && (detail::is_launcher_v<std::remove_cvref_t<Ts>> && ...)) &&

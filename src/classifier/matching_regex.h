@@ -1,13 +1,14 @@
 #pragma once
 
+#include "util/error.h"
+
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
 
-#include "util/error.h"
-
-namespace kforge::classifier {
+namespace kforge::classifier
+{
 
 // ============================================================
 // PCRE2 正则适配层
@@ -28,22 +29,20 @@ namespace kforge::classifier {
 //   * 每次 RegexSession 在所有规则与起点间共享 callout 计数（PCRE2_AUTO_CALLOUT），
 //     超限后回调返回负值直接中止匹配（PCRE2 优化会跳过部分 callout）。
 //   * 另设运行期 match / depth / heap 与编译期括号嵌套上限。
-//   * 只有未命中才返回 NoMatch；超限（LimitExceeded）和引擎报错（EngineError）是独立状态，
-//     调用方不要把它们吞成不匹配。
 // ============================================================
 
-/// 一次 evaluate 允许消耗的 callout 数（跨全部规则与全部起点累计）。
+/// 一次 evaluate 允许消耗的 callout 数
 inline constexpr std::uint64_t kMaxCalloutsPerEvaluation = 100000;
-/// PCRE2 解释器自身的限额：内部匹配函数调用次数。
+/// PCRE2 解释器自身的限额：内部匹配函数调用次数
 inline constexpr std::uint32_t kRegexMatchLimit = 100000;
-/// 回溯深度上限（PCRE2 10.x 的解释器用堆帧，深度不是线程栈深度）。
+/// 回溯深度上限（PCRE2 10.x 的解释器用堆帧）
 inline constexpr std::uint32_t kRegexDepthLimit = 256;
-/// 单次匹配可用的堆上限，单位 KiB。
+/// 单次匹配可用的堆上限，单位 KiB
 inline constexpr std::uint32_t kRegexHeapLimitKib = 1024;
-/// 编译期的括号嵌套上限。
+/// 编译期的括号嵌套上限
 inline constexpr std::uint32_t kRegexParensNestLimit = 256;
 
-enum class RegexOutcome :std::uint8_t
+enum class RegexOutcome : std::uint8_t
 {
     Matched,        // 命中
     NoMatch,        // 普通不匹配（只有 PCRE2_ERROR_NOMATCH 会走到这里）
@@ -74,7 +73,7 @@ public:
     RegexProgram(const RegexProgram&) = delete;
     RegexProgram& operator=(const RegexProgram&) = delete;
 
-    /// 编译一条模式。where 是给人看的定位（要带条目 id），错误消息里会带上它和出错偏移。
+    /// 编译一条模式。where是用于显示的定位（带条目 id），错误消息里会带上它和出错偏移。
     static util::Result<RegexProgram> compile(std::string_view pattern, bool case_sensitive,
                                               const std::string& where);
 

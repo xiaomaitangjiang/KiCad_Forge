@@ -59,15 +59,17 @@ inline constexpr std::int64_t kMatchingSchemaVersion = 1;
 
 // ---------------- 字段 ----------------
 
-/// 六个可匹配来源字段。model 是型号（MPN），不是 3D 模型。
+/// @brief 六个可匹配来源字段。
+///
+/// model 是型号（MPN），不是 3D 模型。
 enum class MatchField
 {
-    Name,         // Symbol::name()
-    Value,        // Symbol::default_value()
-    Model,        // Symbol::mpn()
-    Reference,    // Symbol::property("reference")；缺失 = 没有这个字段
-    Description,  // Symbol::description()
-    Keywords,     // Symbol::property("keywords")；缺失 = 没有这个字段
+    Name,         ///< Symbol::name()
+    Value,        ///< Symbol::default_value()
+    Model,        ///< Symbol::mpn()
+    Reference,    ///< Symbol::property("reference")；缺失 = 没有这个字段
+    Description,  ///< Symbol::description()
+    Keywords,     ///< Symbol::property("keywords")；缺失 = 没有这个字段
 };
 
 /// 配置里用的字段名（name/value/model/reference/description/keywords）；不认识返回 nullopt。
@@ -77,7 +79,9 @@ const char* match_field_name(MatchField field);
 
 // ---------------- 匹配样本 ----------------
 
-/// 一次匹配的输入。每个字段都是 optional：「没有这个字段」和「字段是空串」是两回事 ——
+/// @brief 一次匹配的输入。
+///
+/// 每个字段都是 optional：「没有这个字段」和「字段是空串」是两回事 ——
 /// reference 缺失时 ^$ 与 .* 都不该命中，显式空串才确实可以命中 ^$。
 struct MatchSample
 {
@@ -88,11 +92,18 @@ struct MatchSample
     std::optional<std::string> description;
     std::optional<std::string> keywords;
 
-    /// 取符号的六个真实来源字段：name / default_value / mpn / reference 属性 / description / keywords 属性。
-    /// 不读 reference_prefix，也不按名字补 Reference。
+    /// @brief 取符号的六个真实来源字段。
+    ///
+    /// 来源是 name / default_value / mpn / reference 属性 / description /
+    /// keywords 属性；不读 reference_prefix，也不按名字补 Reference。
+    /// @param symbol 要读取的符号。
+    /// @return 只包含实际存在字段的匹配样本。
     static MatchSample from_symbol(const core::Symbol& symbol);
 
-    /// 指针为空 = 没有这个字段；非空指针指向的字符串可能是空串（字段存在但为空）。
+    /// @brief 返回指定字段的指针。
+    /// @param which 要读取的字段。
+    /// @return 指针为空 = 没有这个字段；非空指针指向的字符串可能是空串
+    ///         （字段存在但为空）。
     const std::string* field(MatchField which) const;
 };
 
@@ -131,37 +142,42 @@ struct MatchingConfig
 
 // ---------------- 决策 ----------------
 
+/// @brief 一次匹配评估的最终状态。
 enum class MatchStatus
 {
-    Matched,          // 命中且结论唯一，type_id 非空
-    Unmatched,        // 没有命中；调用方按未分类/Unknown 处理，不得据此改写已有类型
-    Conflict,         // 命中多个不同类型；type_id 留空，不替调用方选一个
-    InputTooLong,     // 某个源字段超过 kMaxSourceFieldBytes，没有做任何匹配
-    EvaluationLimit,  // 匹配工作量超限（callout 预算或引擎限额）：整次结论作废
-    EvaluationError,  // 引擎报错（不是不匹配）：整次结论作废
+    Matched,          ///< 命中且结论唯一，type_id 非空
+    Unmatched,        ///< 没有命中；调用方按未分类/Unknown 处理，不得据此改写已有类型
+    Conflict,         ///< 命中多个不同类型；type_id 留空，不替调用方选一个
+    InputTooLong,     ///< 某个源字段超过 kMaxSourceFieldBytes，没有做任何匹配
+    EvaluationLimit,  ///< 匹配工作量超限（callout 预算或引擎限额）：整次结论作废
+    EvaluationError,  ///< 引擎报错（不是不匹配）：整次结论作废
 };
 
 /// 稳定的状态名（matched/unmatched/conflict/input_too_long/evaluation_limit/evaluation_error），
 /// 给日志与 API 用。
 const char* match_status_name(MatchStatus status);
 
+/// @brief 命中依据来自正则规则还是精确特例。
 enum class MatchEvidenceSource
 {
-    Rule,
-    Exception,
+    Rule,       ///< 正则规则。
+    Exception,  ///< 精确特例。
 };
 
-/// 一条匹配依据：命中的条目 id + 字段 + 字段原文（规则另带 priority）。
+/// @brief 一条匹配依据：命中的条目 id + 字段 + 字段原文。
+///
+/// 规则依据另带 priority；特例依据的 priority 恒为 0。
 struct MatchEvidence
 {
     MatchEvidenceSource source = MatchEvidenceSource::Rule;
     std::string id;
     MatchField field = MatchField::Reference;
-    std::string text;     // 命中的源字段原文（不截断）
-    std::int32_t priority = 0;  // 只有规则有意义
-    std::string type_id;        // 该条目建议的类型
+    std::string text;           ///< 命中的源字段原文（不截断）
+    std::int32_t priority = 0;  ///< 只有规则有意义
+    std::string type_id;        ///< 该条目建议的类型
 };
 
+/// @brief 一次样本评估的完整结论。
 struct Decision
 {
     MatchStatus status = MatchStatus::Unmatched;
@@ -173,6 +189,8 @@ struct Decision
     /// 人读细节（冲突类型、超长字段、触发超限的规则 id），不参与判断。
     std::string reason;
 
+    /// @brief 返回是否命中且结论唯一。
+    /// @return `status == MatchStatus::Matched`。
     bool matched() const { return status == MatchStatus::Matched; }
 };
 
@@ -188,22 +206,41 @@ struct CompiledRule
 };
 }  // namespace detail
 
+/// @brief 不可变的编译后匹配快照。
+///
+/// 快照发布后不再修改：所有访问器都是 const，数据私有。匹配循环只读快照，
+/// 不重新编译正则，也不持有仓储锁。
 class MatchingSnapshot
 {
 public:
-    /// 只应由 compile_matching_config 调用（入参是已完成全部校验的候选）。
-    /// 快照发布后不再修改：所有访问器都是 const，数据私有。
+    /// @brief 由 compile_matching_config 组装的内部构造函数。
+    /// @param config 已完成全部校验的配置。
+    /// @param compiled 与规则一一对应的已编译模式。
+    /// @note 只应由 compile_matching_config 调用；快照发布后不再修改。
     MatchingSnapshot(MatchingConfig config, std::vector<detail::CompiledRule> compiled);
 
+    /// @brief 返回快照对应的配置 revision。
+    /// @return CAS 使用的 revision。
     std::uint64_t revision() const { return config_.revision; }
+    /// @brief 返回快照拥有的配置 DTO。
+    /// @return 只读配置引用。
     const MatchingConfig& config() const { return config_; }
 
-    /// 匹配一次。顺序固定：先精确特例（区分大小写，任一命中就不再评估正则），
-    /// 再看 enabled 正则（regex_search，取最高数值 priority）。
+    /// @brief 匹配一次样本。
+    ///
+    /// 顺序固定：先精确特例（区分大小写，任一命中就不再评估正则），再看
+    /// enabled 正则（regex_search，取最高数值 priority）。
+    /// @param sample 待匹配的源字段。
+    /// @return 匹配结论；超限/引擎报错时整次结论作废。
     Decision evaluate(const MatchSample& sample) const;
+    /// @brief 使用调用方提供的正则会话匹配一次样本。
+    /// @param sample 待匹配的源字段。
+    /// @param session 复用的 PCRE2 会话，避免重复分配。
+    /// @return 匹配结论。
     Decision evaluate(const MatchSample& sample, RegexSession& session) const;
 
-    /// 配置里引用到的全部 type_id（含 disabled 条目），升序去重 —— 类型删除前查询用。
+    /// @brief 配置里引用到的全部 type_id（含 disabled 条目）。
+    /// @return 升序去重的 type_id，供类型删除前查询。
     const std::vector<std::string>& referenced_type_ids() const { return referenced_type_ids_; }
 
 private:
@@ -241,20 +278,23 @@ util::Result<std::shared_ptr<const MatchingSnapshot>> compile_matching_config(
 
 // ---------------- 文件读取适配 ----------------
 
-/// 生产文件读取的结果：只有「路径确实不存在」才是 Missing；
-/// 目录、权限、读取中断都是 Failed —— 缺文件初始化和读失败是两回事。
+/// @brief 生产文件读取的结果状态。
+///
+/// 只有「路径确实不存在」才是 Missing；目录、权限、读取中断都是 Failed ——
+/// 缺文件初始化和读失败是两回事。
 enum class ConfigFileReadStatus
 {
-    Ok,       // 读到完整内容（bytes 是文件的全部字节，空文件也是 Ok）
-    Missing,  // 路径不存在：允许走缺文件初始化
-    Failed,   // 目录 / 权限 / 读取中断等：不能当成缺文件，也不能当成空数组
+    Ok,       ///< 读到完整内容（bytes 是文件的全部字节，空文件也是 Ok）
+    Missing,  ///< 路径不存在：允许走缺文件初始化
+    Failed,   ///< 目录 / 权限 / 读取中断等：不能当成缺文件，也不能当成空数组
 };
 
+/// @brief 一次配置读取的完整结果。
 struct ConfigFileReadResult
 {
     ConfigFileReadStatus status = ConfigFileReadStatus::Failed;
-    std::string bytes;   // 只有 Ok 时有意义
-    std::string detail;  // 只有 Failed 时有意义
+    std::string bytes;   ///< 只有 Ok 时有意义
+    std::string detail;  ///< 只有 Failed 时有意义
 };
 
 /// 显式 path → 结果 的读取器。测试可以注入「先调用生产读取器、再人为暂停」的适配器，
@@ -266,22 +306,24 @@ ConfigFileReadResult read_matching_config_file(const std::string& path);
 
 // ---------------- 配置仓储 ----------------
 
-/// 显式路径的加载/保存 + 不可变快照发布 + 快照引用保护。
+/// @brief 显式路径的匹配配置仓储。
 ///
-/// 锁与生命周期：
-///   * 发布（load/save）与快照领取（current）共用同一把配置 mutex；快照拷贝/登记与
+/// 负责加载/保存、不可变快照发布与快照引用保护。锁与生命周期：
+///   - 发布（load/save）与快照领取（current）共用同一把配置 mutex；快照拷贝/登记与
 ///     读取同锁原子发生，不存在「guard 之后另开窗口登记」。
-///   * 固定锁序：匹配配置 mutex → TypeRegistry mutex。类型注册表内部不会反向调用本模块。
-///   * 匹配在快照上做，不持有本仓储的锁；save/load 持锁期间不调用任何业务写库动作。
-///   * 锁外文件读取配一个内部发布代次（受同一把 mutex 保护）：读取前捕获、回锁后核验，
+///   - 固定锁序：匹配配置 mutex → TypeRegistry mutex。类型注册表内部不会反向调用本模块。
+///   - 匹配在快照上做，不持有本仓储的锁；save/load 持锁期间不调用任何业务写库动作。
+///   - 锁外文件读取配一个内部发布代次（受同一把 mutex 保护）：读取前捕获、回锁后核验，
 ///     「先完成发布的一方」让在途的旧读取过期。代次不持久化、不透出 API。
-///   * 快照按值拥有 DTO 与已编译正则；外部拿到的只有 shared_ptr<const ...>，
+///   - 快照按值拥有 DTO 与已编译正则；外部拿到的只有 shared_ptr<const ...>，
 ///     析构不会回调本仓储（登记表里是 weak_ptr，过期即自然解除）。
 class TypeMatchingStore
 {
 public:
-    /// 类型引用保护 guard：持配置锁期间可查「当前 + 仍被调用方持有的旧快照」引用的
-    /// 全部 type_id（含 disabled）。调用方的删除动作必须在同一 guard 生命期内完成 ——
+    /// @brief 类型引用保护 guard。
+    ///
+    /// 持配置锁期间可查「当前 + 仍被调用方持有的旧快照」引用的全部 type_id
+    /// （含 disabled）。调用方的删除动作必须在同一 guard 生命期内完成 ——
     /// 先查完就放锁、再去删类型，等于没保护。
     class ReferenceGuard
     {
@@ -291,8 +333,12 @@ public:
         ReferenceGuard(const ReferenceGuard&) = delete;
         ReferenceGuard& operator=(const ReferenceGuard&) = delete;
 
-        /// 升序去重的 type_id（当前快照 + 仍被持有的旧快照）。
+        /// @brief 升序去重的 type_id（当前快照 + 仍被持有的旧快照）。
+        /// @return 受保护的类型 ID 列表。
         const std::vector<std::string>& type_ids() const { return type_ids_; }
+        /// @brief 判断某个类型是否仍被引用。
+        /// @param type_id 要查询的类型 ID。
+        /// @return 仍被当前或旧快照引用时返回 true。
         bool references(std::string_view type_id) const;
 
     private:
@@ -312,22 +358,25 @@ public:
     /// 进程级单例：只提供对象，不自动读取任何路径（正式装配由后续阶段做）。
     static TypeMatchingStore& instance();
 
-    /// 显式路径加载。
-    ///   * 用户文件缺失时读取显式分发种子，并把用户路径绑为保存目标。
+    /// @brief 显式路径加载。
+    ///
+    ///   - 用户文件缺失时读取显式分发种子，并把用户路径绑为保存目标。
     ///     种子缺失或读取失败会发布加载错误。
     ///     种子引用了当前 TypeRegistry 里不存在的类型时不算成功：不静默过滤种子规则，
     ///     也不绑定保存目标，只记录 load_error。
-    ///   * 内容坏 / 读取失败：当前有效快照与保存绑定一律不动，记录 load_error 并返回错误。
+    ///   - 内容坏 / 读取失败：当前有效快照与保存绑定一律不动，记录 load_error 并返回错误。
     ///     坏路径不会被绑成「下次自动覆盖」的目标。
-    ///   * 读取在配置 mutex 之外完成（不把 I/O 关进锁里）：进锁捕获当前发布代次 → 锁外
+    ///   - 读取在配置 mutex 之外完成（不把 I/O 关进锁里）：进锁捕获当前发布代次 → 锁外
     ///     真实读取（读取器抛出的 std::exception 算这次读取失败）→ 回锁先核代次。
     ///     代次已变（读取期间有 load/save 完成了新的状态发布）就返回带 "stale" 前缀的
     ///     ServiceError：不编译、不记录旧错误、不重绑路径、不发布快照，
     ///     current/path/load_error 一个都不动。重新 load 可以恢复。
-    ///   * 代次到 uint64 上限时本次 load 明确失败并保持当前状态，不回绕。
+    ///   - 代次到 uint64 上限时本次 load 明确失败并保持当前状态，不回绕。
     util::Result<void> load(const std::string& path, const std::string& seed_path = {});
 
-    /// CAS 保存：候选过了全部校验（含 type 引用与正则编译）、candidate.revision 与
+    /// @brief CAS 保存。
+    ///
+    /// 候选过了全部校验（含 type 引用与正则编译）、candidate.revision 与
     /// expected_revision 一致、且写盘成功之后，才发布 revision+1 的新快照。
     /// 任何失败（含写盘失败、target 冲突）磁盘原文与内存快照都不动，也不推进发布代次。
     /// 成功发布同时推进发布代次：在途的旧读取（见 load 的代次核验）就此过期。
@@ -336,17 +385,21 @@ public:
     util::Result<std::uint64_t> save(std::string_view json, std::uint64_t expected_revision);
     util::Result<std::uint64_t> save(const MatchingConfig& config, std::uint64_t expected_revision);
 
-    /// 当前快照；没有有效配置时返回 nullptr。领取与租约登记同锁完成。
-    /// 这是「最后有效内容」的只读展示口：坏配置期间它仍返回旧快照，供界面展示；
-    /// 业务健康判定不能靠它 —— 那要用下面的 acquire_business_snapshot()。
+    /// @brief 当前快照；没有有效配置时返回 nullptr。
+    ///
+    /// 领取与租约登记同锁完成。这是「最后有效内容」的只读展示口：坏配置期间它仍
+    /// 返回旧快照，供界面展示；业务健康判定不能靠它 —— 那要用下面的
+    /// acquire_business_snapshot()。
     std::shared_ptr<const MatchingSnapshot> current() const;
 
-    /// 业务操作领取快照：健康判定与租约登记在同一把配置锁内原子完成。
-    ///   * load_error 非空（未知/坏配置）或还没有有效配置时明确失败：业务不能拿
+    /// @brief 业务操作领取快照。
+    ///
+    /// 健康判定与租约登记在同一把配置锁内原子完成。
+    ///   - load_error 非空（未知/坏配置）或还没有有效配置时明确失败：业务不能拿
     ///     「最后有效内容」继续匹配，也不能把坏配置当成「0 引用」放行。
-    ///   * 成功才拷贝 current 并登记 lease；调用方在整段业务写入（含 commit/rollback）
+    ///   - 成功才拷贝 current 并登记 lease；调用方在整段业务写入（含 commit/rollback）
     ///     期间持有这一份 lease，期间它的 type_id 引用继续受保护。
-    ///   * 不自动 load/seed 任何路径，也不取 DB 锁；has_snapshot()/current()/load_error()
+    ///   - 不自动 load/seed 任何路径，也不取 DB 锁；has_snapshot()/current()/load_error()
     ///     的多次调用拼不出这里的原子语义。
     util::Result<std::shared_ptr<const MatchingSnapshot>> acquire_business_snapshot() const;
 
@@ -356,8 +409,10 @@ public:
     /// 当前绑定的保存目标（未绑定 = 空串）。
     std::string path() const;
 
-    /// 取引用保护 guard。load_error 状态或还没有有效配置时返回错误 ——
-    /// 未知/坏配置不能当成「0 引用」放行删除。
+    /// @brief 取引用保护 guard。
+    ///
+    /// load_error 状态或还没有有效配置时返回错误 —— 未知/坏配置不能当成
+    /// 「0 引用」放行删除。
     util::Result<ReferenceGuard> acquire_reference_guard() const;
 
 private:

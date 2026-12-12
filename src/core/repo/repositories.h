@@ -21,6 +21,7 @@ struct sqlite3_stmt;
 
 namespace kforge::storage {
 
+/// @brief Keyword and foreign-key filters accepted by repository queries.
 struct SymbolQueryFilter {
     std::string keyword;
     std::string library_id;
@@ -28,24 +29,35 @@ struct SymbolQueryFilter {
     std::string type_id;
 };
 
+/// @brief Restricts a query to one component library and/or symbol library.
 struct SymbolScope {
     std::string component_library_id;
     std::string library_id;
 
+    /// @brief Validates that the referenced libraries exist and are accessible.
+    /// @param session Database session used for the checks.
+    /// @return Success or the first validation error.
     util::Result<void> validate(const DbSession& session) const;
+    /// @brief Tests whether a (package, library) pair belongs to this scope.
+    /// @param package Component library id.
+    /// @param library Symbol library id.
+    /// @return `true` when the pair matches the configured scope.
     bool contains(const std::string& package, const std::string& library) const;
 };
 
+/// @brief Aggregate classification counters.
 struct ClassificationCounts {
     int total{};
     int protected_count{};
 };
 
+/// @brief One symbol row returned by classification queries.
 struct ClassificationRow {
     core::Symbol symbol;
     std::string component_library_id;
 };
 
+/// @brief One duplicate-scan row with its precomputed display fields.
 struct DuplicateSymbolRow {
     std::string id, name, library_id, library_name, component_library_id, component_library_name;
     std::filesystem::path file_path;
@@ -53,11 +65,13 @@ struct DuplicateSymbolRow {
     int pin_count{};
 };
 
+/// @brief Lightweight symbol row used by list pages.
 struct SymbolSummaryRow {
     core::Symbol symbol;
     bool locked{};
 };
 
+/// @brief Membership result used by bulk selection queries.
 struct SymbolMembership {
     core::Uuid id;
     bool locked{};
@@ -66,6 +80,8 @@ struct SymbolMembership {
 // ============================================================
 // LibraryRepository — CRUD for libraries
 // ============================================================
+
+/// @brief CRUD repository for library metadata.
 class LibraryRepository {
 public:
     // 借用 session 的连接；仓储不得比 session 活得久
@@ -87,16 +103,22 @@ private:
 // ============================================================
 // SymbolRepository — CRUD for symbols
 // ============================================================
+/// @brief CRUD repository for symbols.
 class SymbolRepository {
 public:
     explicit SymbolRepository(const DbSession& session) : db_(session.handle()) {}
 
     util::Result<core::Symbol> insert(const core::Symbol& sym);
     util::Result<void> update(const core::Symbol& sym);
-    /// 只改 component_type 一列的比较并写（CAS）：当前值（NULL 视同空串）
-    /// 必须仍等于 expected_type_id，且与新值不同才写。
+    /// @brief CAS-updates only the component_type column.
+    ///
+    /// 当前值（NULL 视同空串）必须仍等于 expected_type_id，且与新值不同才写。
     /// 返回 false = 0 行受影响：行已删除，或类型已被并发改写 ——
     /// 调用方应当跳过，而不是拿旧快照整行 update 覆盖其它列。
+    /// @param id Symbol id.
+    /// @param expected_type_id Current type id expected in the row.
+    /// @param new_type_id Type id to write.
+    /// @return `true` when the row was updated.
     util::Result<bool> update_component_type_if_current(const core::Uuid& id,
                                                        const std::string& expected_type_id,
                                                        const std::string& new_type_id);
@@ -118,8 +140,10 @@ public:
     util::Result<std::unordered_map<std::string, ImportIdentity>> import_identities_by_name(
         const core::Uuid& library_id);
     util::Result<std::vector<core::Symbol>> find_all();
-    /// 列表页只读显示字段：跳过 properties_json（80MB 级）与描述/KF ID，
-    /// 其余字段与 find_all/search 完全一致（pin_count 由列回填）。
+    /// @brief 列表页只读显示字段。
+    ///
+    /// 跳过 properties_json（80MB 级）与描述/KF ID，其余字段与
+    /// find_all/search 完全一致（pin_count 由列回填）。
     util::Result<std::vector<core::Symbol>> find_summaries(const std::string& keyword,
                                                            const core::Uuid& library_id = "");
     util::Result<int64_t> count_summaries(const SymbolQueryFilter& filter) const;
@@ -164,6 +188,7 @@ private:
 // ============================================================
 // FootprintRepository — CRUD for footprints
 // ============================================================
+/// @brief CRUD repository for footprints.
 class FootprintRepository {
 public:
     explicit FootprintRepository(const DbSession& session) : db_(session.handle()) {}
@@ -175,9 +200,11 @@ public:
     util::Result<core::Footprint> find_by_name(const std::string& name);
     /// 按来源规范路径定位（同名不同 .pretty 目录的封装靠它区分）
     util::Result<core::Footprint> find_by_source_key(const std::string& source_key);
-    /// 旧协议回退：只给了 (库名, 封装名) 时唯一定位。
-    /// 名字是显示字段、不是身份 —— 0 项 NotFound，多项 ambiguous（ValidationError），
-    /// 绝不静默取第一个。library 为空时按名字全局匹配，同样要求唯一。
+    /// @brief 旧协议回退：只给了 (库名, 封装名) 时唯一定位。
+    ///
+    /// 名字是显示字段、不是身份 —— 0 项 NotFound，多项 ambiguous
+    /// （ValidationError），绝不静默取第一个。library 为空时按名字全局匹配，
+    /// 同样要求唯一。
     util::Result<core::Footprint> resolve_legacy_reference(const std::string& library,
                                                            const std::string& name);
     util::Result<std::vector<core::Footprint>> find_all();
@@ -199,6 +226,7 @@ private:
 // ============================================================
 // Model3DRepository — CRUD for 3D models
 // ============================================================
+/// @brief CRUD repository for 3D models.
 class Model3DRepository {
 public:
     explicit Model3DRepository(const DbSession& session) : db_(session.handle()) {}
@@ -222,6 +250,7 @@ private:
 // ============================================================
 // RelationshipRepository — symbol↔footprint↔3D links
 // ============================================================
+/// @brief Repository for symbol ↔ footprint ↔ 3D-model links.
 class RelationshipRepository {
 public:
     explicit RelationshipRepository(const DbSession& session) : db_(session.handle()) {}
@@ -284,6 +313,7 @@ private:
 // ============================================================
 // 元件库仓库 — 符号+封装+3D 路径的组合
 // ============================================================
+/// @brief Repository for component libraries (symbol + footprint + 3D roots).
 class ComponentLibraryRepository {
 public:
     explicit ComponentLibraryRepository(const DbSession& session) : db_(session.handle()) {}
@@ -296,8 +326,8 @@ public:
         std::string model_3d_path;
         bool enabled{true};
         int sort_order{0};
-        bool locked{false};        // user-set lock — prevents delete/modify
-        bool is_protected{false};  // official KiCad lib — cannot be unlocked
+        bool locked{false};        ///< User-set lock — prevents delete/modify.
+        bool is_protected{false};  ///< Official KiCad lib — cannot be unlocked.
     };
 
     util::Result<ComponentLibrary> insert(const ComponentLibrary& lib);
@@ -315,6 +345,7 @@ private:
 // ============================================================
 // ImportedFilesRepository — per-file mtime for incremental import
 // ============================================================
+/// @brief Repository for per-file mtimes used by incremental import.
 class ImportedFilesRepository {
 public:
     explicit ImportedFilesRepository(const DbSession& session) : db_(session.handle()) {}
