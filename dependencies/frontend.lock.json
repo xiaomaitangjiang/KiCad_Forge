@@ -40,7 +40,15 @@
       "license": "MIT",
       "license_file": "resources/licenses/react-resizable-panels-LICENSE",
       "license_sha256": "a8f1e0280bf14adcf5d017547db85eb5c3bac0feb1690ca98650874002eaa8ea"
+    },
+    "zustand": {
+      "version": "5.1.0",
+      "resolved": "https://registry.npmjs.org/zustand/-/zustand-5.1.0.tgz",
+      "integrity": "sha512-ciJZlP48M1PTQbVQq81CGVFxHTLpZNrFjKqwjtCU34AWuXTZT/jrF3p9+fI84Cf1eSCMLapxqBy/SNTfwOBuqA==",
+      "license": "MIT",
+      "license_file": "resources/licenses/zustand-LICENSE",
+      "license_sha256": "c1e6e266563517467b1bf874817d23e426f3149252bd7d42758cd697514b8417"
     }
   },
-  "generated_at": "2026-10-19T07:26:08.541Z"
+  "generated_at": "2026-12-11T06:07:01.308Z"
 }

@@ -20,7 +20,7 @@ interface Props {
   workspaceId?: string
   onClose(): void
   onChanged?(): void
-  toastMsg(message: string): void
+  toastMsg?(message: string): void
 }
 
 function FootprintInlinePreview({ footprintId, title }: { footprintId: string; title: string }) {
@@ -71,9 +71,11 @@ function FootprintInlinePreview({ footprintId, title }: { footprintId: string; t
   )
 }
 
+import { notify } from '../stores/dialogStore.ts'
+
 export default function SymbolSettings({
   open, symbol, binding, bindingLoading = false, bindingError = false,
-  initialSection = 'footprint', workspaceId = '', onClose, onChanged, toastMsg,
+  initialSection = 'footprint', workspaceId = '', onClose, onChanged, toastMsg = notify,
 }: Props) {
   const { t } = useTranslation()
   const bindingFailed = !!bindingError

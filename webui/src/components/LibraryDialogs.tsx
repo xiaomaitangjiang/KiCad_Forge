@@ -135,8 +135,10 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): v
   )
 }
 
+import { notify } from '../stores/dialogStore.ts'
+
 // ---- Create Library Modal ----
-export function CreateLibraryModal({ onClose, loadLibraries, toastMsg }: {onClose(): void; loadLibraries(): void; toastMsg(message: string): void}) {
+export function CreateLibraryModal({ onClose, loadLibraries, toastMsg = notify }: {onClose(): void; loadLibraries(): void; toastMsg?(message: string): void}) {
   const [name, setName] = useState('')
   const [symPath, setSymPath] = useState('')
   const [fpPath, setFpPath] = useState('')

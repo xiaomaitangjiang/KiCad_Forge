@@ -8,6 +8,7 @@ import { Modal } from './Dialog.tsx'
 import SymbolScopeSelect from './SymbolScopeSelect.tsx'
 import FootprintMatchingRulesModal from './FootprintMatchingRulesModal.tsx'
 import Icon from '../ui/Icon.tsx'
+import { notify } from '../stores/dialogStore.ts'
 
 interface Props {
   packages: ComponentLibrary[]
@@ -17,7 +18,7 @@ interface Props {
   onClose(): void
   onApplied(): void
   onOpenRules?(): void
-  toastMsg(message: string): void
+  toastMsg?(message: string): void
 }
 
 function FootprintMiniPreview({ footprintId, title }: { footprintId: string; title: string }) {
@@ -71,7 +72,7 @@ function formatReasonBadge(reason: string, t: (key: string, opts?: Record<string
 }
 
 export default function AutoFootprintMatchModal({
-  packages, libraries, activePackageId, activeLibraryId = '', onClose, onApplied, onOpenRules, toastMsg,
+  packages, libraries, activePackageId, activeLibraryId = '', onClose, onApplied, onOpenRules, toastMsg = notify,
 }: Props) {
   const { t } = useTranslation()
   const scopeModel = useSymbolScope(packages, libraries, activePackageId, t, activeLibraryId)

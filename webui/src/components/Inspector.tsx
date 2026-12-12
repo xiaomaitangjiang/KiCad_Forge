@@ -17,6 +17,7 @@ import Icon from '../ui/Icon.tsx'
 
 import RelationCard from './inspector/RelationCard.tsx'
 import InspectorEmptyGuide from './inspector/InspectorEmptyGuide.tsx'
+import { notify as defaultNotify } from '../stores/dialogStore.ts'
 
 type DisplayState = { labelKey: string; reasonKey: string; loading?: boolean; failed?: boolean }
 interface InspectorProps {
@@ -80,7 +81,7 @@ function GraphicPreview({ src, title, error }: { src: string; title: string; err
 
 export default function Inspector({
   selected, selectionCount = 0, onClearSelection,
-  onDeleteSymbol, onRefresh, toastMsg, typeMap, workspaceId, libraryNames,
+  onDeleteSymbol, onRefresh, toastMsg = defaultNotify, typeMap, workspaceId, libraryNames,
 }: InspectorProps) {
   const { t } = useTranslation()
   const callbacks = useRef({ onRefresh })

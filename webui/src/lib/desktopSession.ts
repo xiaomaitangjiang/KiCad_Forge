@@ -111,7 +111,26 @@ export function createStatusModel() {
   }
   let snapshot = createSnapshot()
 
+  function sameVersion(a: DataVersion | null, b: DataVersion | null) {
+    if (a === b) return true
+    if (!a || !b) return false
+    return a.instance_id === b.instance_id && a.data_revision === b.data_revision
+  }
+
+  function snapshotUnchanged() {
+    return snapshot.alive === alive
+      && snapshot.known === known
+      && snapshot.symbols === (counts ? counts.symbols : null)
+      && snapshot.footprints === (counts ? counts.footprints : null)
+      && snapshot.stale === stale
+      && snapshot.updating === updating
+      && snapshot.error === lastError
+      && snapshot.reason === reason
+      && sameVersion(snapshot.version, version)
+  }
+
   function emit() {
+    if (snapshotUnchanged()) return
     revision += 1
     snapshot = createSnapshot()
     if (!active) return
