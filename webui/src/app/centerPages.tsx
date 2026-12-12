@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { asApiError } from '../api.ts'
@@ -23,36 +24,171 @@ import { domainEngines, useSymbolBrowserStore } from '../stores/symbolBrowserSto
 import { buildCenterView, useWorkbenchStore } from '../stores/workbenchStore.ts'
 import { deriveActiveFilters, deriveLibraryStats } from './selectors.ts'
 
-export default function AppCenterGroups() {
+
+function useCenterActions() {
+  return useWorkbenchStore(useShallow(s => ({ close: s.closePage, select: s.selectPage })))
+}
+
+function LibraryCounts() {
   const { t, i18n } = useTranslation()
-  const wb = useWorkbenchStore()
-  const center = useMemo(() => buildCenterView(wb), [wb])
-  const viewEntries = usePluginEntries('app.view')
-  const pendingCut = useDialogStore((s) => s.pendingCut)
-  const setPendingDeleteLib = useDialogStore((s) => s.setPendingDeleteLib)
+  const status = useSymbolBrowserStore(s => s.status)
+  const { libraryStatsText, libraryStatsNotice } = deriveLibraryStats(status, i18n.language, t)
+  return (
+      <span className="center-heading-meta" data-testid="center-library-counts"
+        title={libraryStatsNotice || undefined}
+        aria-label={`${t('sidebar.allSymbols')}: ${libraryStatsText}`}>
+        {libraryStatsText}
+      </span>
+    )
+}
 
-  const sb = useSymbolBrowserStore()
+function SettingsCenterPage() {
+  const center = useCenterActions()
+  const setPendingDeleteLib = useDialogStore(s => s.setPendingDeleteLib)
+  const wb = useWorkbenchStore(useShallow(s => ({
+    dark: s.dark,
+    toggleDark: s.toggleDark,
+  })))
   const {
-    browserSnap, status, settings, setSettings, compLibraries, loadCompLibraries,
-    libraries, loadLibraries, loadStatus, plugins, loadPlugins,
-    compTypes, typeMap, compTypesLoading, compTypesError, compTypesStale, compTypesLoaded,
-    reloadCompTypes, scrollRequest, activeWorkspaceId: activeLib,
-    setSearch, loadSymbols, refreshSymbols, selectSymbol, clearSymbolSelection,
-    setSortBy, setSortDir, toggleSort, selectAllSymbols, selectType, selectIssueType,
-    openSettings, clearTypeFilter, clearIssueFilter, clearLibraryFilter, clearSearch,
-    runAutoMatch, openClassify, saveComponentType, removeComponentType, togglePluginEnabled,
-  } = sb
+    settings, setSettings, compLibraries, loadCompLibraries,
+    refreshSymbols, loadLibraries, loadStatus, activeWorkspaceId: activeLib,
+    plugins, loadPlugins, togglePluginEnabled, reloadCompTypes,
+  } = useSymbolBrowserStore(useShallow(s => ({
+    settings: s.settings,
+    setSettings: s.setSettings,
+    compLibraries: s.compLibraries,
+    loadCompLibraries: s.loadCompLibraries,
+    refreshSymbols: s.refreshSymbols,
+    loadLibraries: s.loadLibraries,
+    loadStatus: s.loadStatus,
+    activeWorkspaceId: s.activeWorkspaceId,
+    plugins: s.plugins,
+    loadPlugins: s.loadPlugins,
+    togglePluginEnabled: s.togglePluginEnabled,
+    reloadCompTypes: s.reloadCompTypes,
+  })))
+  return (
+    <SettingsModal inline
+      settings={settings} setSettings={setSettings}
+      compLibraries={compLibraries} loadCompLibraries={loadCompLibraries}
+      onClose={() => center.close(CENTER_SETTINGS)}
+      refreshSymbols={refreshSymbols} loadLibraries={loadLibraries} loadStatus={loadStatus}
+      showConfirm={openConfirm} onRequestDelete={setPendingDeleteLib}
+      workspaceId={activeLib} dark={wb.dark} onToggleTheme={wb.toggleDark}
+      plugins={plugins} loadPlugins={loadPlugins} onTogglePlugin={togglePluginEnabled}
+      onOpenTool={(tool) => {
+        const tools: Record<string, () => void> = {
+          compTypes: () => { void reloadCompTypes(); center.select(CENTER_TYPES) },
+          footprintMatching: () => { center.select(CENTER_FOOTPRINT_MATCHING) },
+        }
+        tools[tool]?.()
+      }} />
+  )
+}
 
+function TypesCenterPage() {
+  const { t } = useTranslation()
+  const center = useCenterActions()
+  const {
+    compTypes, compTypesLoading, compTypesError, compTypesStale,
+    compTypesLoaded, reloadCompTypes, openClassify, saveComponentType,
+    removeComponentType,
+  } = useSymbolBrowserStore(useShallow(s => ({
+    compTypes: s.compTypes,
+    compTypesLoading: s.compTypesLoading,
+    compTypesError: s.compTypesError,
+    compTypesStale: s.compTypesStale,
+    compTypesLoaded: s.compTypesLoaded,
+    reloadCompTypes: s.reloadCompTypes,
+    openClassify: s.openClassify,
+    saveComponentType: s.saveComponentType,
+    removeComponentType: s.removeComponentType,
+  })))
+  return (
+    <TypeModal inline title={t('types.componentTypes')} items={compTypes}
+      onClose={() => center.close(CENTER_TYPES)}
+      loading={compTypesLoading} loadError={compTypesError} stale={compTypesStale}
+      onRetryLoad={reloadCompTypes} canWrite={compTypesLoaded && !compTypesStale}
+      onOpenMatching={() => center.select(CENTER_MATCHING)}
+      onClassify={openClassify}
+      onSave={saveComponentType} onRemove={removeComponentType} />
+  )
+}
+
+function MatchingCenterPage() {
+  const center = useCenterActions()
+  const { compTypes, typeMap, status, compLibraries, libraries, activeWorkspaceId: activeLib } = useSymbolBrowserStore(useShallow(s => ({
+    compTypes: s.compTypes,
+    typeMap: s.typeMap,
+    status: s.status,
+    compLibraries: s.compLibraries,
+    libraries: s.libraries,
+    activeWorkspaceId: s.activeWorkspaceId,
+  })))
+  return (
+    <TypeMatchingModal inline open types={compTypes} typeMap={typeMap}
+      onClose={() => center.close(CENTER_MATCHING)}
+      onRefreshCommitted={(r, p, rs) => domainEngines.matchingRefresh.refreshMatchingViews(r, p, rs)}
+      status={status}
+      beginWrite={() => domainEngines.matchingRefresh.beginMatchingWrite()}
+      endWrite={() => domainEngines.matchingRefresh.endMatchingWrite()}
+      packages={compLibraries} libraries={libraries} activePackageId={activeLib} />
+  )
+}
+
+function FootprintMatchingCenterPage() {
+  const center = useCenterActions()
+  const { runAutoMatch } = useSymbolBrowserStore(useShallow(s => ({
+    runAutoMatch: s.runAutoMatch,
+  })))
+  return (
+    <FootprintMatchingRulesModal inline
+      onClose={() => center.close(CENTER_FOOTPRINT_MATCHING)}
+      onOpenAutoMatch={runAutoMatch} />
+  )
+}
+
+function HomeCenterPage() {
+  const { t } = useTranslation()
+  const pendingCut = useDialogStore(s => s.pendingCut)
+  const compact = useWorkbenchStore(s => s.layout.compactRows)
+  const {
+    browserSnap, status, libraries, typeMap,
+    scrollRequest, activeWorkspaceId: activeLib, setSearch, loadSymbols,
+    refreshSymbols, selectSymbol, clearSymbolSelection, setSortBy,
+    setSortDir, toggleSort, selectAllSymbols, selectType,
+    selectIssueType, openSettings, clearTypeFilter, clearIssueFilter,
+    clearLibraryFilter, clearSearch,
+  } = useSymbolBrowserStore(useShallow(s => ({
+    browserSnap: s.browserSnap,
+    status: s.status,
+    libraries: s.libraries,
+    typeMap: s.typeMap,
+    scrollRequest: s.scrollRequest,
+    activeWorkspaceId: s.activeWorkspaceId,
+    setSearch: s.setSearch,
+    loadSymbols: s.loadSymbols,
+    refreshSymbols: s.refreshSymbols,
+    selectSymbol: s.selectSymbol,
+    clearSymbolSelection: s.clearSymbolSelection,
+    setSortBy: s.setSortBy,
+    setSortDir: s.setSortDir,
+    toggleSort: s.toggleSort,
+    selectAllSymbols: s.selectAllSymbols,
+    selectType: s.selectType,
+    selectIssueType: s.selectIssueType,
+    openSettings: s.openSettings,
+    clearTypeFilter: s.clearTypeFilter,
+    clearIssueFilter: s.clearIssueFilter,
+    clearLibraryFilter: s.clearLibraryFilter,
+    clearSearch: s.clearSearch,
+  })))
   const { page: symbolPage, query, selection, rows: symbols, shown } = browserSnap
   const { q: search, library: targetLib, type_id: filter, issue_type: issueType, sort_by: sortBy, sort_dir: sortDir } = query
   const issueFilter = Boolean(issueType && issueType !== 'ok')
   const symbolsError = symbolPage.error ? asApiError(symbolPage.error) : null
   const symbolsLoading = symbolPage.loading || (symbolPage.total === null && !symbolsError)
   const resultTotal = symbolPage.total ?? 0
-  const compTypesWritable = compTypesLoaded && !compTypesStale
-
-  const { libraryStatsText, libraryStatsNotice } = deriveLibraryStats(status, i18n.language, t)
-
   const sidebarTypeScope = symbolTypeScope(query)
   const typeList = useMemo(
     () => mergeUnclassifiedTypeCounts(symbolPage.sidebarTypeScope === sidebarTypeScope ? symbolPage.sidebarTypeCounts : null),
@@ -70,6 +206,42 @@ export default function AppCenterGroups() {
     }),
     [filter, issueType, targetLib, typeList, typeMap, libraryNames, t, clearTypeFilter, clearIssueFilter, clearLibraryFilter],
   )
+  return (
+    <SymbolsPage
+      toolbar={{
+        workspaceId: activeLib, status, search, setSearch, loadSymbols,
+        onSearch: (q) => loadSymbols(q, domainEngines.browser.getSnapshot().query.library),
+        typeId: filter, typeList, typeMap, onSelectType: selectType,
+        issueType, onSelectIssueType: selectIssueType,
+        sortBy, sortDir, onSortByChange: setSortBy, onSortDirChange: setSortDir,
+        activeFilters, onClearAllFilters: selectAllSymbols,
+      }}
+      table={{
+        symbols: shown ? symbols : [], selection, onSelect: selectSymbol, onClearSelection: clearSymbolSelection,
+        pagination: {
+          ...symbolPage, total: shown ? resultTotal : 0,
+          rowAt: domainEngines.browser.pages.rowAt,
+          loadWindow: shown ? domainEngines.browser.pages.loadWindow : undefined,
+        },
+        filter, issueFilter: Boolean(issueFilter || issueType), hasLibraryFilter: Boolean(targetLib), search,
+        sortBy, sortDir, onToggleSort: toggleSort,
+        compact: compact,
+        typeMap, workspaceId: activeLib, libraryNames,
+        pendingCutIds: pendingCut ? new Set(pendingCut.ids) : undefined,
+        loading: symbolsLoading || !shown, error: shown ? symbolsError : null, onRetry: refreshSymbols,
+        onOpenSettings: openSettings,
+        onClearFilters: selectAllSymbols,
+        onClearSearch: clearSearch,
+        scrollRequest,
+      }}
+    />
+  )
+}
+
+export default function AppCenterGroups() {
+  const { t } = useTranslation()
+  const center = useWorkbenchStore(useShallow(buildCenterView))
+  const viewEntries = usePluginEntries('app.view')
 
   const centerPageLabels = useMemo<Record<string, string>>(() => ({
     [CENTER_SETTINGS]: t('settings.title'),
@@ -103,17 +275,7 @@ export default function AppCenterGroups() {
     return tab?.label ? [workspace, { label: tab.label, page: active }] : [workspace]
   }, [t, tabFor])
 
-  const breadcrumbTrailingFor = useCallback((active: string | null) => {
-    if (active !== CENTER_HOME) return null
-    return (
-      <span className="center-heading-meta" data-testid="center-library-counts"
-        title={libraryStatsNotice || undefined}
-        aria-label={`${t('sidebar.allSymbols')}: ${libraryStatsText}`}>
-        {libraryStatsText}
-      </span>
-    )
-  }, [libraryStatsNotice, libraryStatsText, t])
-
+  const breadcrumbTrailingFor = (active: string | null) => active === CENTER_HOME ? <LibraryCounts /> : null
   const renderCenterPage = (key: string) => {
     if (key.startsWith('view:')) {
       const viewId = key.slice(5)
@@ -125,76 +287,11 @@ export default function AppCenterGroups() {
         </div>
       )
     }
-    if (key === CENTER_SETTINGS) return (
-      <SettingsModal inline
-        settings={settings} setSettings={setSettings}
-        compLibraries={compLibraries} loadCompLibraries={loadCompLibraries}
-        onClose={() => center.close(CENTER_SETTINGS)}
-        refreshSymbols={refreshSymbols} loadLibraries={loadLibraries} loadStatus={loadStatus}
-        showConfirm={openConfirm} onRequestDelete={setPendingDeleteLib}
-        workspaceId={activeLib} dark={wb.dark} onToggleTheme={wb.toggleDark}
-        plugins={plugins} loadPlugins={loadPlugins} onTogglePlugin={togglePluginEnabled}
-        onOpenTool={(tool) => {
-          const tools: Record<string, () => void> = {
-            compTypes: () => { void reloadCompTypes(); center.select(CENTER_TYPES) },
-            footprintMatching: () => { center.select(CENTER_FOOTPRINT_MATCHING) },
-          }
-          tools[tool]?.()
-        }} />
-    )
-    if (key === CENTER_TYPES) return (
-      <TypeModal inline title={t('types.componentTypes')} items={compTypes}
-        onClose={() => center.close(CENTER_TYPES)}
-        loading={compTypesLoading} loadError={compTypesError} stale={compTypesStale}
-        onRetryLoad={reloadCompTypes} canWrite={compTypesWritable}
-        onOpenMatching={() => center.select(CENTER_MATCHING)}
-        onClassify={openClassify}
-        onSave={saveComponentType} onRemove={removeComponentType} />
-    )
-    if (key === CENTER_MATCHING) return (
-      <TypeMatchingModal inline open types={compTypes} typeMap={typeMap}
-        onClose={() => center.close(CENTER_MATCHING)}
-        onRefreshCommitted={(r, p, rs) => domainEngines.matchingRefresh.refreshMatchingViews(r, p, rs)}
-        status={status}
-        beginWrite={() => domainEngines.matchingRefresh.beginMatchingWrite()}
-        endWrite={() => domainEngines.matchingRefresh.endMatchingWrite()}
-        packages={compLibraries} libraries={libraries} activePackageId={activeLib} />
-    )
-    if (key === CENTER_FOOTPRINT_MATCHING) return (
-      <FootprintMatchingRulesModal inline
-        onClose={() => center.close(CENTER_FOOTPRINT_MATCHING)}
-        onOpenAutoMatch={runAutoMatch} />
-    )
-    return (
-      <SymbolsPage
-        toolbar={{
-          workspaceId: activeLib, status, search, setSearch, loadSymbols,
-          onSearch: (q) => loadSymbols(q, domainEngines.browser.getSnapshot().query.library),
-          typeId: filter, typeList, typeMap, onSelectType: selectType,
-          issueType, onSelectIssueType: selectIssueType,
-          sortBy, sortDir, onSortByChange: setSortBy, onSortDirChange: setSortDir,
-          activeFilters, onClearAllFilters: selectAllSymbols,
-        }}
-        table={{
-          symbols: shown ? symbols : [], selection, onSelect: selectSymbol, onClearSelection: clearSymbolSelection,
-          pagination: {
-            ...symbolPage, total: shown ? resultTotal : 0,
-            rowAt: domainEngines.browser.pages.rowAt,
-            loadWindow: shown ? domainEngines.browser.pages.loadWindow : undefined,
-          },
-          filter, issueFilter: Boolean(issueFilter || issueType), hasLibraryFilter: Boolean(targetLib), search,
-          sortBy, sortDir, onToggleSort: toggleSort,
-          compact: Boolean(wb.layout.compactRows),
-          typeMap, workspaceId: activeLib, libraryNames,
-          pendingCutIds: pendingCut ? new Set(pendingCut.ids) : undefined,
-          loading: symbolsLoading || !shown, error: shown ? symbolsError : null, onRetry: refreshSymbols,
-          onOpenSettings: openSettings,
-          onClearFilters: selectAllSymbols,
-          onClearSearch: clearSearch,
-          scrollRequest,
-        }}
-      />
-    )
+    if (key === CENTER_SETTINGS) return <SettingsCenterPage />
+    if (key === CENTER_TYPES) return <TypesCenterPage />
+    if (key === CENTER_MATCHING) return <MatchingCenterPage />
+    if (key === CENTER_FOOTPRINT_MATCHING) return <FootprintMatchingCenterPage />
+    return <HomeCenterPage />
   }
 
   return (

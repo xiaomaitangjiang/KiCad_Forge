@@ -1,26 +1,22 @@
-import { useEffect } from 'react'
 import { Toast } from '@base-ui/react/toast'
-import { useDialogStore } from '../stores/dialogStore.ts'
-
-const toastManager = Toast.createToastManager()
+import { toastManager } from '../lib/notifications.ts'
 
 function ToastBridge() {
-  const toast = useDialogStore((s) => s.toast)
-
-  useEffect(() => {
-    if (!toast) return
-    const id = toastManager.add({ title: toast, timeout: 2800 })
-    return () => { toastManager.close(id) }
-  }, [toast])
+  const { toasts } = Toast.useToastManager()
+  const active = toasts.find(item => !item.limited && item.transitionStatus !== 'ending')
 
   return (
     <Toast.Viewport
       id="toast"
-      className={toast ? 'show' : ''}
+      className={active ? 'show' : ''}
       role="status"
       aria-live="polite"
     >
-      {toast}
+      {toasts.map(item => (
+        <Toast.Root key={item.id} toast={item} hidden={item !== active}>
+          {item === active && <Toast.Title>{item.title}</Toast.Title>}
+        </Toast.Root>
+      ))}
     </Toast.Viewport>
   )
 }

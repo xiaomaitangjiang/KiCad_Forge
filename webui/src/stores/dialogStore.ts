@@ -1,3 +1,4 @@
+import { notify, clearToast } from '../lib/notifications.ts'
 import { create } from 'zustand'
 import type { CutIntent, PasteIntent } from '../editing/object-commands.ts'
 
@@ -28,11 +29,9 @@ const EMPTY_CONFIRM: ConfirmState = {
   danger: true,
 }
 
-let toastTimer: ReturnType<typeof setTimeout> | undefined
 let confirmResolver: ((answer: boolean) => void) | null = null
 
 export interface DialogStoreState {
-  toast: string
   duplicateScanOpen: boolean
   autoMatchOpen: boolean
   pluginsOpen: boolean
@@ -55,7 +54,6 @@ export interface DialogStoreState {
 }
 
 export const useDialogStore = create<DialogStoreState>((set) => ({
-  toast: '',
   duplicateScanOpen: false,
   autoMatchOpen: false,
   pluginsOpen: false,
@@ -64,20 +62,8 @@ export const useDialogStore = create<DialogStoreState>((set) => ({
   pasteIntent: null,
   pendingCut: null,
 
-  notify(message: string) {
-    set({ toast: message })
-    clearTimeout(toastTimer)
-    toastTimer = setTimeout(() => {
-      toastTimer = undefined
-      set({ toast: '' })
-    }, 2800)
-  },
-
-  clearToast() {
-    clearTimeout(toastTimer)
-    toastTimer = undefined
-    set({ toast: '' })
-  },
+  notify,
+  clearToast,
 
   setDuplicateScanOpen(open: boolean) {
     set({ duplicateScanOpen: open })
@@ -130,14 +116,12 @@ export const useDialogStore = create<DialogStoreState>((set) => ({
   },
 
   resetDialogs() {
-    clearTimeout(toastTimer)
-    toastTimer = undefined
+    clearToast()
     if (confirmResolver) {
       confirmResolver(false)
       confirmResolver = null
     }
     set({
-      toast: '',
       duplicateScanOpen: false,
       autoMatchOpen: false,
       pluginsOpen: false,
@@ -149,6 +133,6 @@ export const useDialogStore = create<DialogStoreState>((set) => ({
   },
 }))
 
-export const notify = (message: string) => useDialogStore.getState().notify(message)
+export { notify }
 export const openConfirm = (message: string, options?: ConfirmOptions) =>
   useDialogStore.getState().openConfirm(message, options)
