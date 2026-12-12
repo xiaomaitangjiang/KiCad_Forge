@@ -99,7 +99,7 @@ export function startAppRuntime(): () => void {
     componentLibraries: () => useSymbolBrowserStore.getState().loadCompLibraries(),
   })
 
-  void appPluginRuntime.start().then(() => {
+  void appPluginRuntime.start(sb.loadPlugins()).then(() => {
     if (epoch !== runEpoch) return
     useWorkbenchStore.getState().setPluginsReady(true)
   }).catch((error: unknown) => {
@@ -230,7 +230,6 @@ export function startAppRuntime(): () => void {
   void sb.loadConfig()
   void sb.loadCompLibraries()
   void sb.loadLibraries()
-  void sb.loadPlugins()
   void sb.loadIssues()
   void sb.loadStatusTracked()
   void sb.reloadCompTypes()

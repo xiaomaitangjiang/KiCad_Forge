@@ -1,23 +1,23 @@
 // Native WebView2 exercises the real Git tasks and C++ graphics API in a disposable library.
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { request as httpRequest } from 'node:http'
+import { Agent, request as httpRequest } from 'node:http'
 import path from 'node:path'
 import { check, requireOptIn, runAppFixture, seedFixtureLanguage } from '../support/plugin-e2e-harness.mjs'
 
-async function verifyClosedGraphicsResponse(origin, status, size) {
+async function verifyClosedGraphicsResponse(origin, status, size, agent) {
   await new Promise((resolve, reject) => {
     let received = false
     let closed = false
     const done = () => { if (received && closed) resolve() }
     const req = httpRequest(origin + '/api/graphics/symbol', {
-      method: 'POST', timeout: 5000, headers: {
+      agent, method: 'POST', timeout: 5000, headers: {
         'Content-Type': 'application/json', 'Content-Length': size,
         Expect: '100-continue', Connection: 'keep-alive',
       },
     }, res => {
       if (res.statusCode !== status || res.headers.connection !== 'close') {
-        reject(new Error('expected ' + status + ' and Connection: close for refused graphic input'))
+        reject(new Error('expected ' + status + ' and Connection: close, got ' + res.statusCode + ' and ' + res.headers.connection))
       }
       res.resume()
       res.once('end', () => { received = true; done() })
@@ -29,31 +29,73 @@ async function verifyClosedGraphicsResponse(origin, status, size) {
   })
 }
 
-async function verifyGraphicsAdmission(origin, json) {
+function checkStatus(origin, agent, timeout = 5000) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(origin + '/api/status', { agent, timeout }, response => {
+      let body = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => { body += chunk })
+      response.once('error', reject)
+      response.once('end', () => {
+        try {
+          check(response.statusCode === 200, 'status unavailable: ' + response.statusCode)
+          resolve(JSON.parse(body))
+        } catch (error) { reject(error) }
+      })
+    })
+    req.once('error', reject)
+    req.once('timeout', () => req.destroy(new Error('status request timed out')))
+    req.end()
+  })
+}
+
+async function verifyGraphicsAdmission(origin) {
+  // WebView2 startup can occupy the HTTP workers with idle keep-alive sockets.
+  // Establish three connections before starting either partial upload's deadline.
+  const agent = new Agent({ keepAlive: true, maxSockets: 3 })
+  try {
+    await Promise.all(Array.from({ length: 3 }, () => checkStatus(origin, agent, 15000)))
+    await verifyConcurrentUploads(origin, agent)
+  } finally {
+    agent.destroy()
+  }
+}
+
+async function verifyConcurrentUploads(origin, agent) {
   const body = JSON.stringify({ source: { mode: 'content', content: '(footprint "Fixture")' } })
   const uploads = Array.from({ length: 2 }, () => {
     let request
+    let finished
+    let sending = false
+    const complete = new Promise(resolve => { finished = resolve })
     const started = new Promise((resolve, reject) => {
       request = httpRequest(origin + '/api/graphics/footprint', {
-        method: 'POST', timeout: 5000, headers: {
+        agent, method: 'POST', timeout: 5000, headers: {
           'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body),
           Expect: '100-continue',
         },
-      }, response => response.resume())
-      request.once('error', reject)
-      request.once('continue', () => { request.write(body[0]); resolve() })
+      }, response => {
+        if (!sending) reject(new Error('upload rejected before 100 Continue: ' + response.statusCode))
+        response.once('error', finished)
+        response.once('end', () => finished())
+        response.resume()
+      })
+      request.once('error', error => { finished(error); reject(error) })
+      request.once('continue', () => { sending = true; request.write(body[0]); resolve() })
       request.once('timeout', () => request.destroy(new Error('graphic upload timed out')))
       request.flushHeaders()
     })
-    return { started, finish: () => request.end(body.slice(1)) }
+    return { started, finish: () => { request.end(body.slice(1)); return complete } }
   })
+  let errors
   try {
     await Promise.all(uploads.map(upload => upload.started))
-    await json(origin + '/api/status')
-    await verifyClosedGraphicsResponse(origin, 429, Buffer.byteLength(body))
+    await checkStatus(origin, agent)
+    await verifyClosedGraphicsResponse(origin, 429, Buffer.byteLength(body), agent)
   } finally {
-    for (const upload of uploads) upload.finish()
+    errors = await Promise.all(uploads.map(upload => upload.finish()))
   }
+  for (const error of errors) if (error) throw error
 }
 
 async function main() {
@@ -101,7 +143,7 @@ async function main() {
 
     const { cdp, origin } = await launch({ env })
     await verifyClosedGraphicsResponse(origin, 413, 17 * 1024 * 1024)
-    await verifyGraphicsAdmission(origin, json)
+    await verifyGraphicsAdmission(origin)
     const added = await json(origin + '/api/component-libraries', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ action: 'add', name: 'Graphic fixture', symbol_path: library, footprint_path: '' }),

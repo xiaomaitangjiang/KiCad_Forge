@@ -17,7 +17,10 @@
 //   S02 接口收敛 —— Sidebar 只接六组职责对象；区块薄夹具证明「发什么意图」，
 //             实际 App 场景证明 App 的 handler 落地后的状态后果
 
-import { act, useState } from 'react'
+import { QueryClientProvider } from '@tanstack/react-query'
+import { queryClient } from '../../src/lib/queryClient.ts'
+import { useSymbolBrowserStore } from '../../src/stores/symbolBrowserStore.ts'
+import { act, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -394,11 +397,28 @@ async function mountApp() {
 // 写保护全是被测实现自己的事，外壳不复制任何规则，也不人工造状态。
 let probeState = null
 function HookProbe() {
-  probeState = useComponentTypes()
+  const types = useComponentTypes()
+  const state = {
+    compTypesLoading: useSymbolBrowserStore(s => s.compTypesLoading),
+    compTypesLoaded: useSymbolBrowserStore(s => s.compTypesLoaded),
+    compTypesError: useSymbolBrowserStore(s => s.compTypesError),
+    compTypesStale: useSymbolBrowserStore(s => s.compTypesStale),
+    mutateCompType: useSymbolBrowserStore(s => s.mutateCompType),
+    reloadCompTypes: useSymbolBrowserStore(s => s.reloadCompTypes),
+  }
+  useEffect(() => {
+    const store = useSymbolBrowserStore.getState()
+    store.activateRuntime()
+    void store.reloadCompTypes()
+    return store.deactivateRuntime
+  }, [])
+  probeState = { types, loading: state.compTypesLoading, loaded: state.compTypesLoaded,
+    stale: state.compTypesStale, error: state.compTypesError, canWrite: state.compTypesLoaded && !state.compTypesStale,
+    mutate: state.mutateCompType, reload: state.reloadCompTypes }
   return <div data-testid="hook-probe" />
 }
 async function mountProbe({ settleTimes = 2 } = {}) {
-  mount(<HookProbe />)
+  mount(<QueryClientProvider client={queryClient}><HookProbe /></QueryClientProvider>)
   await waitUntil(() => probeState && countCalls('/api/component-types') > 0, 4000,
     '真实类型 hook 发出首次读取')
   await settle(settleTimes)
@@ -570,6 +590,9 @@ async function toastLifecycle() {
 
 async function controlAppMounts() {
   await mountApp()
+  for (const path of ['/api/config', '/api/component-libraries', '/api/libraries', '/api/plugins', '/api/component-types']) {
+    assertEq(net.calls.filter(call => call.method === 'GET' && call.path === path).length, 1, 'single bootstrap read: ' + path)
+  }
   const card = symbolCard('K_TEST')
   assert(card, '夹具无效：symbols 回包后没有 K_TEST 的 .symbol-card')
   click(card)

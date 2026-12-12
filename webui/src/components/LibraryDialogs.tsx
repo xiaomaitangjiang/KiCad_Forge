@@ -27,7 +27,7 @@ function validImportStatus(value: unknown): value is ImportStatus {
   return true
 }
 
-export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): void; events?: typeof desktopEvents}) {
+export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(observedImport: boolean): void; events?: typeof desktopEvents}) {
   const { t } = useTranslation()
   const [progress, setProgress] = useState<Progress | null>(null)
   const [error, setError] = useState<ImportProblem | null>(null)
@@ -38,6 +38,7 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): v
   useEffect(() => {
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
+    let observedImport = false
     let reading = false
     let reread = false
     let generation = 0
@@ -45,10 +46,10 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): v
     function adopt(status: ImportStatus) {
       if (status.progress) setProgress(status.progress)
       setError(null)
-      if (status.importing) return
+      if (status.importing) { observedImport = true; return }
       stop()
       setHidden(true)
-      latestOnDone.current?.()
+      latestOnDone.current?.(observedImport || Boolean(status.progress))
     }
     async function read() {
       if (!active) return
@@ -90,6 +91,7 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): v
         if (!validImportStatus(status)) return
         generation += 1
         if (reading) reread = true
+        observedImport = true
         adopt(status)
       }
     })
