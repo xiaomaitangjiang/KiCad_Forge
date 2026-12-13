@@ -564,7 +564,9 @@ await runAppFixture('workbench-e2e', async ({ root, launch, stop, json, waitFor,
     return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
   })()`)
   await clickAt(cdp, resetPoint.x, resetPoint.y)
-  await waitFor(() => cdp.eval('Boolean(document.querySelector(".confirm-modal[role=alertdialog]"))'), 4000, 'confirm dialog in overlay stack')
+  // Base UI moves focus after mounting. Wait for entry, then independently check which button received it.
+  await waitFor(() => cdp.eval('Boolean(document.querySelector(".confirm-modal[role=alertdialog]:focus-within"))'),
+    4000, 'focus enters the confirm dialog')
   const confirmState = await cdp.eval(`(() => {
     const modal = document.querySelector('.confirm-modal')
     return {
