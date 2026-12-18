@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>快速上手 · Winnow</title>
+<meta name="description" content="用 Winnow 在 Windows、macOS 和 Linux 上管理 KiCad 符号、封装和 3D 模型，按立创编号导入元件，跟踪库文件变更。">
+<link rel="icon" href="app.ico">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><nav>
+<a class="brand" href="index.html"><img src="app.ico" width="36" height="36" alt="">KiCad_Forge</a>
+<a href="index.html#download">下载安装</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/issues">反馈问题</a>
+<a class="repo" href="https://github.com/xiaomaitangjiang/KiCad_Forge">GitHub</a>
+</nav></header>
+
+<main class="guide">
+<h1>快速上手</h1>
+<p>先接入本地 KiCad 元件库，再用立创编号 C403697 练习导入一颗运放。只想查找已有元件？完成前两步即可。</p>
+<div class="contents"><a href="#library">添加库</a><a href="#find">查找元件</a><a href="#lcsc">立创导入</a><a href="#verify">检查结果</a></div>
+<section id="library">
+<h2>1. 添加本地元件库</h2>
+<p>从<a href="index.html#download">下载页</a>选择对应系统和处理器的安装包。首次启动时，Winnow 会尝试检测本机的 KiCad 官方库。如果左侧已出现 KiCad Libraries，可以直接<a href="#find">查找元件</a>。</p>
+<p>要管理自己的库，打开「设置 → 库路径」，填写库名和路径。示例中的自建库叫 <code>EXT_Lib</code>，你可以使用自己的名称。</p>
+<ul>
+<li><strong>符号库路径</strong>　选择保存 <code>.kicad_sym</code> 文件的目录，或直接选择单个符号库文件。</li>
+<li><strong>封装库路径</strong>　选择 <code>.pretty</code> 目录或它的父目录。要从立创导入，请同时配置符号和封装路径。</li>
+<li><strong>3D 模型路径</strong>　有模型时选择模型目录，没有可以留空。</li>
+</ul>
+<p>点击「添加」，等待扫描完成。在左侧库列表中确认新库已出现。</p>
+<figure><a href="settings.png"><img src="settings.png" width="2560" height="1440" alt="设置中的库路径表单，依次填写库名、符号、封装和 3D 模型路径"></a><figcaption>库路径设置。带锁的官方库受保护，请使用自建库练习写入。点击截图可查看原图。</figcaption></figure>
+</section>
+<section id="find">
+<h2>2. 查找已有元件</h2>
+<p>打开「全部元件」，在上方搜索框输入名称的一部分，例如 <code>LM358</code>。如果有多个同名结果，先在左侧选择目标库，再点选元件查看右侧属性。</p>
+<figure><a href="workbench.png"><img src="workbench.png" width="2560" height="1440" alt="全部元件工作台，左侧是库列表，中间是搜索框和元件表格，右侧是属性区域"></a><figcaption>如果列表为空，先清除搜索词和库筛选，再检查库路径与扫描任务。</figcaption></figure>
+</section>
+<section id="lcsc">
+<h2>3. 从立创导入一颗运放</h2>
+<p>联网后打开左侧「从 LCSC 导入」。操作会写入库文件，整次导入无法撤销。首次练习建议使用测试库或先备份自建库。</p>
+<div class="step"><div><h3>查找器件</h3>
+<p>输入 <code>C403697</code>，点击「查找」。示例返回的型号是 <code>ADA4522-2ARZ-R7</code>。核对型号和封装信息再继续。</p>
+<p>如果只知道数字部分，输入 <code>403697</code> 也可以，程序会自动补上 C。</p></div>
+<img src="search.png" width="300" height="230" alt="查找步骤，在立创编号框中输入 C403697 并点击查找"></div>
+<div class="step"><div><h3>选择目标元件库</h3>
+<p>选择刚才添加的自建库，示例为 <code>EXT_Lib</code>。核对符号和封装路径，点击「下一步」。</p>
+<p>如果目标库是灰色的，检查它是否已启用、是否被锁定，以及是否同时配好了两种路径。修改后返回面板刷新列表。</p></div>
+<img src="target.png" width="300" height="360" alt="查询返回运放型号，目标元件库选中 EXT_Lib"></div>
+<div class="step"><div><h3>选择符号子库</h3>
+<p>上一步选的是一组目录，这一步要指定符号写入哪个文件。示例选中 <code>EXT_AMP_ADI.kicad_sym</code>，然后点击「下一步」。</p>
+<p>如果没有合适的文件，可以新建子库。只填名称，例如 <code>My_OpAmps</code>，无需输入完整路径。确认导入后才会创建文件。</p></div>
+<img src="sublibrary.png" width="300" height="600" alt="符号子库列表中选中 EXT_AMP_ADI，底部是下一步按钮"></div>
+<div class="step"><div><h3>核对封装并导入</h3>
+<p>对照器件数据手册核对引脚数、间距和外形尺寸。示例选用了已有的 SOIC-8 封装，间距为 1.27 mm。匹配百分比只用于筛选候选。</p>
+<p>找不到合适的候选时，可以按名称搜索其他封装，或选择新建封装。核对目标库、子库和封装后，点击「导入」。</p></div>
+<img src="footprint.png" width="300" height="605" alt="封装候选列表，已选择 8 引脚、间距 1.27 mm 的 SOIC 封装"></div>
+</section>
+<section id="verify">
+<h2>4. 检查导入结果</h2>
+<p>等任务完成后，回到「全部元件」，选中刚才写入的库，搜索 <code>ADA4522</code>。选中结果，确认型号和封装与上一步一致。</p>
+<p>如果提示导入成功但列表刷新失败，先重试刷新，避免重复导入。如果使用 Git 管理库文件，还可以在左侧 Git 面板核对文件差异后再提交。</p>
+<a href="https://github.com/xiaomaitangjiang/KiCad_Forge/blob/main/docs/user/usage-notes.zh-CN.md">使用注意事项</a>
+</section>
+</main>
+<footer><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/blob/main/LICENSE">KiCad_Forge · MIT License</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/issues">反馈问题</a></footer>
+</body></html>

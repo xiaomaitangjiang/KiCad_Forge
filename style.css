@@ -22,11 +22,6 @@ article a:hover { text-decoration-color:currentColor }
 .actions { justify-content:center; margin-top:22px; gap:16px; color:#596677; font-size:14px }
 .screen,.screen img { display:block; cursor:zoom-in }
 .screen img { width:100%; height:auto; border:1px solid #d7dde4; border-radius:10px; box-shadow:0 10px 35px #162a4210 }
-#start { width:min(90%,810px); margin:auto; padding:58px 0 }
-#start h2 { font-size:30px }
-dl { display:grid; grid-template-columns:160px 1fr; gap:22px; margin:24px 0 }
-dt { font-weight:600 }
-dd { color:#465363 }
 footer { padding:22px 0; border-top:1px solid #e6e8ec; justify-content:space-between; font-size:14px }
 @media(max-width:760px) {
   nav { gap:15px; font-size:14px; min-height:62px }
@@ -42,10 +37,30 @@ footer { padding:22px 0; border-top:1px solid #e6e8ec; justify-content:space-bet
   article a { margin:0 }
   article a:last-child { text-align:right }
   .actions { justify-content:flex-start; margin-top:12px }
-  #start { padding:32px 0 }
-  dl { display:block }
-  dd { margin:4px 0 20px }
 }
 @media(max-width:450px) {
   nav a[href$="/issues"] { display:none }
+}
+.screen { margin-bottom:48px }
+.guide { width:min(90%,920px); margin:44px auto; overflow-wrap:anywhere }
+.guide h1 { font-size:36px }
+.guide h2 { font-size:25px }
+.guide h3 { margin:0; font-size:20px }
+.guide p,.guide li { font-size:16px; line-height:1.9; color:#364252; margin:12px 0 }
+.guide ul { padding-left:22px }
+.guide code { background:#f1f4f7; padding:2px 4px; font-size:.94em }
+.guide a { text-decoration:underline }
+.contents { display:flex; gap:8px 24px; flex-wrap:wrap; margin:18px 0 28px }
+.guide section { padding:28px 0; border-top:1px solid #dfe3ea }
+.guide figure { margin:24px 0 0 }
+.guide img { display:block; max-width:100%; height:auto; border:1px solid #e1e5eb; border-radius:6px }
+.guide figure img { cursor:zoom-in }
+.guide figcaption { font-size:14px; color:#526071; margin-top:8px }
+.step { display:grid; grid-template-columns:1fr 300px; gap:7%; padding:28px 0; border-top:1px solid #edf0f4 }
+.step:first-of-type { margin-top:22px }
+.step:last-child { padding-bottom:0 }
+@media(max-width:720px) {
+  .step { grid-template-columns:1fr; gap:8px }
+  .step img { margin:auto }
+  .guide { margin:28px auto }
 }
