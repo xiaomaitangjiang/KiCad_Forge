@@ -88,7 +88,7 @@ def guide(out):
     source = ROOT / "docs/user/quick-start.zh-CN.md"
     tokens = md.parse(source.read_text(encoding="utf8"))
     sections = {"library": "添加库", "find": "查找元件", "lcsc": "立创导入", "verify": "检查结果",
-                "git": "Git 版本管理"}
+                "git": "Git 版本管理", "remote": "远程同步与冲突"}
     toc = "".join(f'<a href="#{key}">{text}</a>' for key, text in sections.items())
     anchors = iter(sections)
     blocks = []

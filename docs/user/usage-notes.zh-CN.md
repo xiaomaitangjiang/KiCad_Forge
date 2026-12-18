@@ -1,4 +1,4 @@
-# 注意事项
+# 免责声明
 
 简体中文 ~ [English](usage-notes.en.md)
 

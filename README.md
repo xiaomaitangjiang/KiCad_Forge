@@ -16,7 +16,7 @@ Kicad_Forge 是一个现代化的元件库图形管理工具，旨在为 KiCad �
 
 ![screenshot](docs/assets/screenshots/main.png)
 
-[功能](#功能) **·** [快速开始](#快速开始) **·** [下载](#下载) **·** [贡献](CONTRIBUTING.md) **·** [注意事项](docs/user/usage-notes.zh-CN.md)
+[功能](#功能) **·** [快速开始](#快速开始) **·** [下载](#下载) **·** [贡献](CONTRIBUTING.md) **·** [免责声明](docs/user/usage-notes.zh-CN.md)
 </div>
 
 ---
@@ -320,4 +320,4 @@ KiCad_Forge
 
 ## 贡献
 
-欢迎提交 Issue 与 PR，流程与代码规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。提交 BUG 时请附上详细描述与软件 Log 文件；谢绝"许愿式 Issue"，详见[注意事项](docs/user/usage-notes.zh-CN.md)。
+欢迎提交 Issue 与 PR，流程与代码规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。提交 BUG 时请附上详细描述与软件 Log 文件；谢绝"许愿式 Issue"，详见[免责声明](docs/user/usage-notes.zh-CN.md)。

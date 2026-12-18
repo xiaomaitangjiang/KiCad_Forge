@@ -4,7 +4,7 @@
 | --- | --- |
 | [快速上手](user/quick-start.zh-CN.md) | 连接本地库、查找元件、从立创导入和使用 Git 管理版本 |
 | [官网部署](development/pages.md) | 构建、校验与回退 |
-| [用户说明](user/usage-notes.zh-CN.md) · [English](user/usage-notes.en.md) | 安装、数据与插件安全注意事项 |
+| [免责声明](user/usage-notes.zh-CN.md) · [English](user/usage-notes.en.md) | 插件权限、项目声明与问题反馈 |
 | [开发说明](development/ci.md) | 本地构建、测试矩阵、CI 与发布步骤 |
 | [C++ API 文档](development/cpp-api-docs.md) | MrDocs 工具安装、生成脚本与注释约定 |
 | [HTTP API](api/http-api.md) | 内置 REST API 的端点、请求与返回 |
