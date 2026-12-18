@@ -2,6 +2,8 @@
 
 | 入口 | 内容 |
 | --- | --- |
+| [快速上手](user/quick-start.zh-CN.md) | 连接本地库、查找元件和从立创导入 |
+| [官网部署](development/pages.md) | 构建、校验与回退 |
 | [用户说明](user/usage-notes.zh-CN.md) · [English](user/usage-notes.en.md) | 安装、数据与插件安全注意事项 |
 | [开发说明](development/ci.md) | 本地构建、测试矩阵、CI 与发布步骤 |
 | [C++ API 文档](development/cpp-api-docs.md) | MrDocs 工具安装、生成脚本与注释约定 |

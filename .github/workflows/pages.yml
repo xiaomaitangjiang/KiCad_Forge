@@ -1,0 +1,132 @@
+name: Pages
+run-name: Pages · ${{ github.event_name }} ${{ github.event.workflow_run.name || github.ref_name }}
+on:
+  pull_request:
+    branches: [main]
+    paths: &sources
+      - 'site/**'
+      - 'scripts/*pages*'
+      - 'scripts/app_version.py'
+      - 'tests/pages/**'
+      - 'docs/user/quick-start.zh-CN.md'
+      - 'docs/assets/screenshots/**'
+      - 'resources/icons/app.ico'
+      - '.github/workflows/pages*.yml'
+  push:
+    branches: [main]
+    paths: *sources
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Release, Pages release signal]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.event.pull_request.number || 'production' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build and test the public site
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.name == 'Pages release signal' || github.event.workflow_run.head_branch == 'release'))))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      publish: ${{ steps.package.outputs.publish }}
+      key: ${{ steps.snapshot.outputs.key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.sha || 'main' }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.5'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.14.1'
+          package-manager-cache: false
+      - name: Prepare locked Markdown dependencies
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r site/requirements.txt
+      - name: Test offline release and rendering contracts
+        run: python -B -m unittest discover -s tests/pages -v
+      - name: Prepare a synthetic release for previews
+        if: github.event_name == 'pull_request'
+        run: PYTHONPATH=. python -B tests/pages/test_site.py
+      - name: Load public releases and verify the publishing job
+        id: snapshot
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/pages_release.py --gate
+      - name: Render pages and check navigation in Chrome
+        if: github.event_name == 'pull_request' || steps.snapshot.outputs.key
+        run: |
+          python -B scripts/build_pages.py
+          if jq -e '.latest == null' build/releases.json; then export NO_RELEASE=1; fi
+          node scripts/test-pages.mjs
+      - name: Upload the preview for review
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pages-preview
+          path: build/pages
+          retention-days: 7
+      - name: Package changed pages for deployment
+        id: package
+        if: steps.snapshot.outputs.key && vars.WINNOW_PAGES == 'enabled'
+        env:
+          KEY: ${{ steps.snapshot.outputs.key }}
+        run: |
+          current=$(curl -fsSL --max-time 12 "https://xiaomaitangjiang.github.io/KiCad_Forge/snapshot.txt?run=$GITHUB_RUN_ID" || true)
+          if [[ "$current" == "$KEY" && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then exit 0; fi
+          echo "$KEY" > build/pages/snapshot.txt
+          tar --format=ustar -cf build/artifact.tar -C build/pages .
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - name: Upload the Pages archive
+        if: steps.package.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: github-pages
+          path: build/artifact.tar
+          retention-days: 7
+      - name: Report build failures
+        if: failure()
+        run: echo "Build failed. Check the failing step for missing assets or invalid links, correct the input and run Pages again." >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy verified pages
+    needs: build
+    if: github.event_name != 'pull_request' && needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Reject stale source and release snapshots
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ needs.build.outputs.key }}
+        run: python3 -B scripts/pages_release.py --check "$KEY"
+      - name: Publish the verified archive
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

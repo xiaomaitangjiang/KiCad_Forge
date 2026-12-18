@@ -1,0 +1,71 @@
+* { box-sizing:border-box }
+body { margin:0; color:#1c222b; font:16px/1.7 system-ui,"Microsoft YaHei",sans-serif }
+header { border-bottom:1px solid #e6e8ec }
+nav,footer,.screen { width:min(92%,1140px); margin:auto }
+nav,footer,.brand,.actions { display:flex; align-items:center }
+nav { gap:30px; min-height:72px; font-size:15px }
+a { color:#155abd; text-underline-offset:4px; text-decoration:none }
+a:hover { text-decoration:underline }
+nav a,footer a { color:#414b58 }
+.brand { margin-right:auto; gap:11px; font-weight:700; color:#1b2028; font-size:20px }
+#download { text-align:center; padding:52px 5% 32px }
+h1,h2,p,dd { margin:0 }
+h1 { font-size:clamp(32px,4vw,56px); line-height:1.25; letter-spacing:-.04em }
+h1 span { font-weight:600; margin-left:.12em }
+p { color:#526071; font-size:18px; margin:16px auto 30px }
+.systems { display:flex; max-width:810px; margin:auto }
+article { flex:1 }
+article+article { border-left:1px solid #dfe3ea }
+article h2 { font-size:19px; margin-bottom:6px }
+article a { display:inline-block; margin:0 8px; font-weight:500; text-decoration:underline; text-decoration-color:#b6cfef }
+article a:hover { text-decoration-color:currentColor }
+.actions { justify-content:center; margin-top:22px; gap:16px; color:#596677; font-size:14px }
+.screen,.screen img { display:block; cursor:zoom-in }
+.screen img { width:100%; height:auto; border:1px solid #d7dde4; border-radius:10px; box-shadow:0 10px 35px #162a4210 }
+footer { padding:22px 0; border-top:1px solid #e6e8ec; justify-content:space-between; font-size:14px }
+@media(max-width:760px) {
+  nav { gap:15px; font-size:14px; min-height:62px }
+  .brand { font-size:16px; gap:7px }
+  .brand img { width:30px; height:30px }
+  #download { padding:34px 5% 22px; text-align:left }
+  h1 span { display:block; margin:4px 0 0; font-size:26px }
+  p { font-size:16px; margin:14px 0 20px }
+  .systems { display:block }
+  article { display:grid; grid-template-columns:32% 40% 28%; align-items:center; padding:12px 0; font-size:14px }
+  article+article { border:0; border-top:1px solid #e6e8ec }
+  article h2 { font-size:15px; margin:0 }
+  article a { margin:0 }
+  article a:last-child { text-align:right }
+  .actions { justify-content:flex-start; margin-top:12px }
+}
+@media(max-width:450px) {
+  nav a[href$="/issues"] { display:none }
+}
+.screen { margin-bottom:48px }
+.guide { width:min(90%,920px); margin:44px auto; overflow-wrap:anywhere }
+.guide h1 { font-size:36px }
+.guide h2 { font-size:25px }
+.guide h3 { margin:0; font-size:20px }
+.guide p,.guide li { font-size:16px; line-height:1.9; color:#364252; margin:12px 0 }
+.guide ul { padding-left:22px }
+.guide code { background:#f1f4f7; padding:2px 4px; font-size:.94em }
+.guide a { text-decoration:underline }
+.contents { display:flex; gap:8px 24px; flex-wrap:wrap; margin:18px 0 28px }
+.guide section { padding:28px 0; border-top:1px solid #dfe3ea }
+.guide figure { margin:24px 0 0 }
+.guide img { display:block; max-width:100%; height:auto; border:1px solid #e1e5eb; border-radius:6px }
+.guide figure img { cursor:zoom-in }
+.guide figcaption { font-size:14px; color:#526071; margin-top:8px }
+.step { display:grid; grid-template-columns:1fr 300px; column-gap:7%; grid-template-rows:auto auto 1fr; padding:28px 0; border-top:1px solid #edf0f4 }
+.step p:has(img) { grid-column:2; grid-row:1 / 5; margin:0 }
+.actions { flex-wrap:wrap }
+.guide pre { font:inherit; white-space:pre-wrap; overflow-wrap:anywhere }
+.guide time { color:#526071 }
+.step:first-of-type { margin-top:22px }
+.step:last-child { padding-bottom:0 }
+@media(max-width:720px) {
+  .step { grid-template-columns:1fr; gap:8px }
+  .step p:has(img) { grid-column:auto; grid-row:auto }
+  .step img { margin:auto }
+  .guide { margin:28px auto }
+}
