@@ -1,0 +1,13 @@
+name: Pages release signal
+run-name: Pages · release ${{ github.event.action }} ${{ github.ref_name }}
+on:
+  release:
+    types: [published, edited, unpublished, deleted, released]
+permissions: {}
+jobs:
+  signal:
+    name: Notify the main branch of a Release change
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Record the release event
+        run: echo "Reconcile public releases from the default branch"

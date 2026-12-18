@@ -1,0 +1,114 @@
+"""Offline release fixtures and public site contracts."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import unittest
+from unittest.mock import patch
+
+from scripts import build_pages as site
+from scripts import pages_release as releases
+
+
+def fixture(version="1.2.0", day=9):
+    tag = "v" + version
+    names = [f"KiCad_Forge-{target}-{version}.{suffix}" for target, suffix in [
+        ("linux-x86_64", "deb"), ("mingw-x86_64", "exe"), ("macosx-arm64", "dmg"),
+        ("linux-x86_64", "tar.gz"), ("mingw-x86_64", "zip"), ("macosx-x86_64", "dmg")]]
+    names.extend(["SHA256SUMS.txt", "symbols-macos-arm64.tar.gz"])
+    return dict(tag_name=tag, id=day, published_at=f"2026-12-{day:02d}T12:00:00Z",
+                draft=False, prerelease=False, html_url=f"{releases.BASE}/tag/{tag}",
+                body="<script>bad()</script>", assets=[
+                    dict(id=i, name=name, state="uploaded", size=42,
+                         browser_download_url=f"{releases.BASE}/download/{tag}/{name}")
+                    for i, name in enumerate(names)])
+
+
+class Pages(unittest.TestCase):
+    def test_version_switch(self):
+        for version, day in [("1.2.0", 9), ("1.3.0", 12)]:
+            item = fixture(version, day)
+            with TemporaryDirectory() as temp:
+                out = Path(temp) / "site"
+                site.build(dict(latest=item, history=[item]), out)
+                page = (out / "index.html").read_text(encoding="utf8")
+                self.assertEqual(page.count(f"/download/v{version}/"), 7)
+                self.assertIn(item["published_at"][:10], page)
+                self.assertNotIn("symbols-macos", page)
+                self.assertNotIn("C403697", page)
+                guide = (out / "guide.html").read_text(encoding="utf8")
+                self.assertIn("C403697", guide)
+                self.assertEqual(guide.count("<img "), 7)
+                notes = (out / "releases.html").read_text(encoding="utf8")
+                self.assertIn("&lt;script&gt;", notes)
+                self.assertNotIn("<script>", notes)
+                (out / "target.png").unlink()
+                with self.assertRaisesRegex(ValueError, "target.png"):
+                    site.validate(out)
+
+    def test_bad_downloads_abort(self):
+        for change in ("duplicate", "missing", "empty", "wrong", "pending", "draft", "prerelease"):
+            item = fixture()
+            assets = item["assets"]
+            if change == "duplicate":
+                assets.append(assets[0])
+            elif change == "missing":
+                assets.pop(-2)
+            elif change == "empty":
+                assets[0]["size"] = 0
+            elif change == "wrong":
+                assets[0]["browser_download_url"] = "https://example.com/fake"
+            elif change == "pending":
+                assets[0]["state"] = "new"
+            else:
+                item[change] = True
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                site.downloads(item)
+
+    def test_history_is_stable_and_unique(self):
+        latest = fixture()
+        older = fixture("1.1.0", 2)
+        items = [older, dict(fixture(day=10), draft=True), latest,
+                 dict(fixture(day=11), prerelease=True), latest]
+        with patch.object(releases, "api", side_effect=[latest, items, latest, items]):
+            data = releases.collect()
+            self.assertEqual([x["id"] for x in data["history"]], [9, 2])
+            latest["assets"][0]["download_count"] = 90
+            self.assertEqual(releases.digest(data), releases.digest(releases.collect()))
+        self.assertNotIn("/download/", site.downloads(None))
+        self.assertIn("未附", site.notes({"history": [dict(latest, body=None)]}))
+
+    def test_reject_stale_snapshot_and_recover(self):
+        old = releases.snapshot_key("abc", fixture())
+        with self.assertRaises(ValueError):
+            releases.snapshot_key("def", fixture(), old)
+        with self.assertRaises(ValueError):
+            releases.snapshot_key("abc", fixture("1.3.0"), old)
+        self.assertEqual(releases.snapshot_key("abc", fixture(), old), old)
+
+    def test_retry_timeout_without_publishing_bad_data(self):
+        import subprocess
+        with patch.object(releases, "collect", side_effect=[
+            subprocess.TimeoutExpired("gh", 45), {"latest": None, "history": []}
+        ]) as collect, patch.object(releases.time, "sleep"), patch.object(
+            releases.subprocess, "check_output", return_value="abc"
+        ), patch.dict(releases.os.environ, {}, clear=True), patch(
+            "sys.argv", ["pages_release", "--check", releases.snapshot_key("abc", {"latest": None, "history": []})]
+        ):
+            releases.main()
+            self.assertEqual(collect.call_count, 2)
+
+    def test_publication_gate(self):
+        run = dict(head_repository={"full_name": releases.REPO}, head_branch="release", conclusion="success")
+        job = dict(name="Publish the requested Release", conclusion="success")
+        self.assertTrue(releases.published(run, [job]))
+        self.assertTrue(releases.eligible({"ref": "refs/heads/main"}))
+        for result in ["skipped", "cancelled", "failure"]:
+            self.assertFalse(releases.published(run, [dict(job, conclusion=result)]))
+        self.assertFalse(releases.published(dict(run, head_branch="main"), [job]))
+        self.assertFalse(releases.published(dict(run, head_repository={"full_name": "other"}), [job]))
+
+
+if __name__ == "__main__":
+    release = fixture()
+    Path("build").mkdir(exist_ok=True)
+    Path("build/releases.json").write_text(json.dumps(dict(latest=release, history=[release])))
