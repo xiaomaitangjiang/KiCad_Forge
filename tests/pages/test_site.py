@@ -37,7 +37,12 @@ class Pages(unittest.TestCase):
                 self.assertNotIn("C403697", page)
                 guide = (out / "guide.html").read_text(encoding="utf8")
                 self.assertIn("C403697", guide)
-                self.assertEqual(guide.count("<img "), 7)
+                self.assertIn('href="#git"', guide)
+                self.assertIn('id="git"', guide)
+                self.assertIn("git add -A", guide)
+                for name in ("git-changes", "git-diff", "git-commit", "git-history"):
+                    self.assertIn(f'src="{name}.png"', guide)
+                    self.assertTrue((out / f"{name}.png").is_file())
                 notes = (out / "releases.html").read_text(encoding="utf8")
                 self.assertIn("&lt;script&gt;", notes)
                 self.assertNotIn("<script>", notes)

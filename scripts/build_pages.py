@@ -87,7 +87,8 @@ def guide(out):
     md.renderer.rules["image"] = image
     source = ROOT / "docs/user/quick-start.zh-CN.md"
     tokens = md.parse(source.read_text(encoding="utf8"))
-    sections = {"library": "添加库", "find": "查找元件", "lcsc": "立创导入", "verify": "检查结果"}
+    sections = {"library": "添加库", "find": "查找元件", "lcsc": "立创导入", "verify": "检查结果",
+                "git": "Git 版本管理"}
     toc = "".join(f'<a href="#{key}">{text}</a>' for key, text in sections.items())
     anchors = iter(sections)
     blocks = []
@@ -124,6 +125,8 @@ def guide(out):
                     child.attrSet("href", "index.html#download")
         current.append(token)
     blocks.append(md.renderer.render(current, md.options, {}))
+    if step:
+        blocks.append("</div>")
     blocks.append("</section>")
     return "".join(blocks)
 
