@@ -5,45 +5,38 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Winnow · KiCad_Forge — KiCad 元件库管理器</title>
 <meta name="description" content="用 Winnow 在 Windows、macOS 和 Linux 上管理 KiCad 符号、封装和 3D 模型，按立创编号导入元件，跟踪库文件变更。">
-<link rel="icon" href="w.svg">
+<link rel="icon" href="app.ico">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header><nav>
-<a class="brand" href="./"><img src="w.svg" width="32" height="32" alt="">Winnow</a>
-<a href="#features">功能</a><a href="#start">快速上手</a><a href="#download">下载</a>
-<a class="repo" href="https://github.com/xiaomaitangjiang/KiCad_Forge">GitHub ↗</a>
+<a class="brand" href="./"><img src="app.ico" width="36" height="36" alt="">KiCad_Forge</a>
+<a href="#start">快速上手</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/issues">反馈问题</a>
+<a class="repo" href="https://github.com/xiaomaitangjiang/KiCad_Forge">GitHub</a>
 </nav></header>
 <main>
-<div class="grid"><section class="hero">
-<div>
-<small>KiCad_Forge <a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/tag/v1.2.0">v1.2.0</a></small>
-<h1>Winnow<span>.</span></h1>
-<h2>KiCad 元件库管理器</h2>
-<p>跨库查找元件，一次核对符号、封装与 3D 模型。<br>输入立创编号，把新器件直接加入你的库。</p>
-<div class="actions"><a class="primary" href="#download"><svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 1v12m-5-5 5 5 5-5M2 13v5h16v-5"/></svg>下载 Winnow</a><a href="#start">快速上手 →</a></div>
-</div>
-<img src="chip.svg" width="600" height="470" alt="芯片的 3D 模型与封装焊盘分层示意">
-</section></div>
-<section id="features" aria-label="主要功能">
-<article><svg viewBox="0 0 32 32"><path d="m2 9 14-7 14 7-14 7zM2 16l14 7 14-7M2 23l14 7 14-7"/></svg><h3>跨库检索</h3><p>批量扫描符号库和封装库。按名称模糊搜索，再按库筛选，找到同名元件中需要的那一个。</p></article>
-<article><svg viewBox="0 0 32 32"><path d="M10 4H4v6m18-6h6v6M4 22v6h6m12 0h6v-6M16 8v15m-6-6 6 6 6-6"/></svg><h3>LCSC 导入</h3><p>用立创编号查询器件，选定目标符号子库。确认候选封装后，复用已有封装或新建一个。</p></article>
-<article><svg viewBox="0 0 32 32"><circle cx="8" cy="6" r="4"/><circle cx="24" cy="8" r="4"/><circle cx="8" cy="26" r="4"/><path d="M8 10v12m16-10c0 9-16 3-16 10"/></svg><h3>Git 版本管理</h3><p>在工作台侧栏查看库文件差异，提交修改，沿历史记录追溯变更。使用前请先安装 Git。</p></article>
-</section>
-<section id="start">
-<div><small>QUICK START</small><h2>接入第一个元件库</h2>
-<ol><li>安装并启动 Winnow，等待程序检测本机的 KiCad 官方库。</li><li>添加自建库时，打开「设置 → 库路径」，选择符号和封装目录。3D 模型目录可选。</li><li>在「全部元件」搜索器件名称，检查封装和 3D 模型的关联。</li></ol>
-<a href="https://github.com/xiaomaitangjiang/KiCad_Forge/blob/main/docs/user/usage-notes.zh-CN.md">阅读使用注意事项 ↗</a></div>
-<a href="workbench.png"><img loading="lazy" src="workbench.png" width="2560" height="1440" alt="KIForge 工作台截图，点击查看原图"></a>
-</section>
-<section id="download"><small>DOWNLOADS</small><h2>下载 Winnow</h2>
-<p>v1.2.0 · 安装包沿用 KiCad_Forge 文件名。</p>
+<section id="download">
+<h1>Winnow <span>KiCad 元件库管理器</span></h1>
+<p>跨库搜索符号，检查封装和 3D 模型关联，按立创编号导入新元件。</p>
 <div class="systems">
-<article><h3>Windows</h3><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-mingw-x86_64-1.2.0.exe">x64 · EXE ↓</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-mingw-x86_64-1.2.0.zip">免安装 ZIP ↓</a></article>
-<article><h3>macOS</h3><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-macosx-arm64-1.2.0.dmg">Apple Silicon · DMG ↓</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-macosx-x86_64-1.2.0.dmg">Intel · DMG ↓</a></article>
-<article><h3>Linux</h3><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-linux-x86_64-1.2.0.deb">Ubuntu / Debian x64 · DEB ↓</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-linux-x86_64-1.2.0.tar.gz">x64 · tar.gz ↓</a></article>
+<article><h2>Windows</h2><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-mingw-x86_64-1.2.0.exe">x64 · EXE</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-mingw-x86_64-1.2.0.zip">ZIP 免安装</a></article>
+<article><h2>macOS</h2><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-macosx-arm64-1.2.0.dmg">Apple Silicon</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-macosx-x86_64-1.2.0.dmg">Intel</a></article>
+<article><h2>Linux</h2><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-linux-x86_64-1.2.0.deb">x64 · DEB</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/download/v1.2.0/KiCad_Forge-linux-x86_64-1.2.0.tar.gz">x64 tar.gz</a></article>
 </div>
-<a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest">查看最新版本和校验文件 ↗</a></section>
+<div class="actions">下载 v1.2.0 <a href="https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest">最新发布与校验文件</a></div></section>
+
+
+<a class="screen" href="workbench.png"><img src="workbench.png" width="2560" height="1440" alt="KiCad_Forge 工作台，左侧按库筛选，中间搜索元件，右侧查看属性。点击放大。"></a>
+<section id="start">
+<h2>快速上手</h2>
+<dl>
+<dt>导入已有库</dt><dd>首次启动会自动检测 KiCad 官方库。添加自建库时，打开「设置 → 库路径」，选择符号和封装目录。3D 模型目录可选。</dd>
+<dt>查找元件</dt><dd>在「全部元件」输入名称，按库筛选，再检查符号关联的封装和 3D 模型。</dd>
+<dt>从立创导入</dt><dd>打开左侧 LCSC 面板，输入器件编号。选好目标库和符号子库后，确认复用已有封装或新建封装。整次导入无法撤销。</dd>
+<dt>追踪库文件变更</dt><dd>安装 Git 后，在左侧 Git 面板查看文件差异、提交修改或浏览历史记录。</dd>
+</dl>
+<a href="https://github.com/xiaomaitangjiang/KiCad_Forge/blob/main/docs/user/usage-notes.zh-CN.md">使用注意事项</a>
+</section>
 </main>
-<footer><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/blob/main/LICENSE">KiCad_Forge · MIT License</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/issues">反馈问题 ↗</a></footer>
+<footer><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/blob/main/LICENSE">KiCad_Forge · MIT License</a><a href="https://github.com/xiaomaitangjiang/KiCad_Forge/issues">反馈问题</a></footer>
 </body></html>
