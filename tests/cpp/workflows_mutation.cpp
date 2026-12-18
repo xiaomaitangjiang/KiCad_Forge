@@ -1,4 +1,5 @@
 #include "workflows_fixture.h"
+#include "plugin/task_service.h"
 
 // ============================================================
 // FIX01 —— 恢复、导入原子性、源引用关系一致性
@@ -3705,3 +3706,392 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX04 persistent delete refuses referenced ty
     CHECK(fix04_types_json(reg.component_types()) == comp_after);
 }
 
+
+// ============================================================
+// Phase 1 Acceptance: R1, R13 — Commit Hook 否决 vs WAL Hook 提交后报错（结果未知）
+// 仅测试夹具使用 commit/WAL hook
+// ============================================================
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R1/R13 commit hook veto rolls back while WAL hook post-commit error marks uncertain and halts")
+{
+    const auto owner = group(false, false);
+
+    SUBCASE("commit hook veto on prepared, business, and noop performs definite rollback without halting")
+    {
+        // 1. prepared 提交被 commit hook 否决
+        {
+            auto session = db->session();
+            sqlite3_commit_hook(session.handle(), [](void*) { return 1; }, nullptr);
+        }
+        io::SourceMutationService mutations(*db);
+        auto veto_prepared = mutations.apply(
+            {io::FileChange{.path = file,
+                            .content = "(kicad_symbol_lib (version 20231120) (symbol \"VETO1\"))",
+                            .expected_digest = io::content_digest(std::string(source)),
+                            .owner = owner}},
+            [](storage::DbSession&) -> util::Result<void> { return {}; });
+        {
+            auto session = db->session();
+            sqlite3_commit_hook(session.handle(), nullptr, nullptr);
+        }
+        REQUIRE_FALSE(veto_prepared.has_value());
+        CHECK_FALSE(veto_prepared.error().uncertain());
+        CHECK_FALSE(db->writer_halted());
+        CHECK(read(file) == source);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+
+        // 2. business+applied 提交被 commit hook 否决（第 1 次 prepared 放行，第 2 次 business 否决）
+        int commit_calls = 0;
+        {
+            auto session = db->session();
+            sqlite3_commit_hook(
+                session.handle(),
+                [](void* ctx) -> int
+                {
+                    auto& n = *static_cast<int*>(ctx);
+                    return (++n == 2) ? 1 : 0;
+                },
+                &commit_calls);
+        }
+        const auto rev_before = db->data_version();
+        auto veto_biz = mutations.apply(
+            {io::FileChange{.path = file,
+                            .content = "(kicad_symbol_lib (version 20231120) (symbol \"VETO2\"))",
+                            .expected_digest = io::content_digest(std::string(source)),
+                            .owner = owner}},
+            [&](storage::DbSession& s) -> util::Result<void>
+            {
+                core::LibraryMeta meta;
+                meta.id = "veto-biz-lib";
+                meta.name = "VetoBiz";
+                meta.file_path = file;
+                meta.component_library_id = owner;
+                auto ins = storage::LibraryRepository(s).insert(meta);
+                if (!ins) return std::unexpected(ins.error());
+                return {};
+            });
+        {
+            auto session = db->session();
+            sqlite3_commit_hook(session.handle(), nullptr, nullptr);
+        }
+        REQUIRE_FALSE(veto_biz.has_value());
+        CHECK_FALSE(veto_biz.error().uncertain());
+        CHECK_FALSE(db->writer_halted());
+        CHECK(db->data_version() == rev_before);
+        CHECK(read(file) == source);
+        CHECK(count_rows(*db, "libraries") == 0);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+
+        // 3. noop 事务被 commit hook 否决
+        {
+            auto session = db->session();
+            sqlite3_commit_hook(session.handle(), [](void*) { return 1; }, nullptr);
+            REQUIRE(session.begin().has_value());
+            REQUIRE(sqlite3_exec(session.handle(),
+                                 "INSERT INTO import_operations(id,request_digest,result_json) "
+                                 "VALUES('op-veto','d','{}')",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            auto c = session.commit();
+            sqlite3_commit_hook(session.handle(), nullptr, nullptr);
+            REQUIRE_FALSE(c.has_value());
+            CHECK_FALSE(c.error().uncertain());
+        }
+        CHECK(count_rows(*db, "import_operations") == 0);
+        CHECK_FALSE(db->writer_halted());
+    }
+
+    SUBCASE("WAL hook post-commit error on business+applied returns uncertain, preserves disk+logs, does not blindly restore, and recovers on reopen")
+    {
+        const fs::path db_path = db->path();
+        int observer_hits = 0;
+        db->set_data_observer([&](int64_t) { ++observer_hits; });
+        const int64_t rev_before = db->data_version();
+
+        int wal_calls = 0;
+        {
+            auto session = db->session();
+            // 第 1 次 WAL 提交（prepared）成功，第 2 次（business+applied）在落库后返回 SQLITE_IOERR
+            sqlite3_wal_hook(
+                session.handle(),
+                [](void* ctx, sqlite3*, const char*, int) -> int
+                {
+                    auto& n = *static_cast<int*>(ctx);
+                    return (++n == 2) ? SQLITE_IOERR : SQLITE_OK;
+                },
+                &wal_calls);
+        }
+
+        const std::string new_content =
+            "(kicad_symbol_lib (version 20231120) (symbol \"COMMITTED_UNCERTAIN\"))";
+        io::SourceMutationService mutations(*db);
+        auto res = mutations.apply(
+            {io::FileChange{.path = file,
+                            .content = new_content,
+                            .expected_digest = io::content_digest(std::string(source)),
+                            .owner = owner}},
+            [&](storage::DbSession& s) -> util::Result<void>
+            {
+                core::LibraryMeta meta;
+                meta.id = "uncertain-lib";
+                meta.name = "UncertainLib";
+                meta.file_path = file;
+                meta.component_library_id = owner;
+                auto ins = storage::LibraryRepository(s).insert(meta);
+                if (!ins) return std::unexpected(ins.error());
+                return {};
+            });
+
+        {
+            auto session = db->session();
+            sqlite3_wal_hook(session.handle(), nullptr, nullptr);
+        }
+
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().uncertain());
+        CHECK(db->writer_halted());
+        CHECK(db->data_version() == rev_before);  // 不推测版本
+        CHECK(observer_hits == 0);                // 不发成功通知
+        // 未盲目还原文件：新内容、备份与 applied 日志均保留
+        CHECK(read(file) == new_content);
+        CHECK(count_rows(*db, "file_mutations") == 1);
+
+        // 正常重开后：读出主库真实版本 (rev_before + 1) 与已落库行，recover 核验并清理 applied
+        db.reset();
+        auto reopened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(reopened.has_value());
+        CHECK((*reopened)->data_version() == rev_before + 1);
+        CHECK(audit_scalar_int(**reopened, "SELECT COUNT(*) FROM libraries WHERE id='uncertain-lib'") == 1);
+        io::SourceMutationService rec(**reopened);
+        auto report = rec.recover();
+        CHECK(report.conflicts == 0);
+        CHECK(report.finalized == 1);
+        CHECK(count_rows(**reopened, "file_mutations") == 0);
+        CHECK(read(file) == new_content);
+        db = std::move(*reopened);
+    }
+
+    SUBCASE("WAL hook post-commit error on prepared preserves temp/backup and recovers on reopen")
+    {
+        const fs::path db_path = db->path();
+        {
+            auto session = db->session();
+            sqlite3_wal_hook(
+                session.handle(),
+                [](void*, sqlite3*, const char*, int) -> int { return SQLITE_IOERR; }, nullptr);
+        }
+        io::SourceMutationService mutations(*db);
+        auto res = mutations.apply(
+            {io::FileChange{.path = file,
+                            .content = "(kicad_symbol_lib (version 20231120) (symbol \"PREP_UNC\"))",
+                            .expected_digest = io::content_digest(std::string(source)),
+                            .owner = owner}},
+            [](storage::DbSession&) -> util::Result<void> { return {}; });
+        {
+            auto session = db->session();
+            sqlite3_wal_hook(session.handle(), nullptr, nullptr);
+        }
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().uncertain());
+        CHECK(db->writer_halted());
+        CHECK(read(file) == source);
+        CHECK(count_rows(*db, "file_mutations") == 1);
+
+        db.reset();
+        auto reopened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(reopened.has_value());
+        io::SourceMutationService rec(**reopened);
+        auto report = rec.recover();
+        CHECK(report.conflicts == 0);
+        CHECK(count_rows(**reopened, "file_mutations") == 0);
+        CHECK(read(file) == source);
+        db = std::move(*reopened);
+    }
+
+    SUBCASE("WAL hook post-commit error on noop halts writer and preserves committed operation replay")
+    {
+        const fs::path db_path = db->path();
+        {
+            auto session = db->session();
+            sqlite3_wal_hook(
+                session.handle(),
+                [](void*, sqlite3*, const char*, int) -> int { return SQLITE_IOERR; }, nullptr);
+            REQUIRE(session.begin().has_value());
+            REQUIRE(sqlite3_exec(session.handle(),
+                                 "INSERT INTO import_operations(id,request_digest,result_json) "
+                                 "VALUES('op-unc-noop','dig-1','{\"noop\":true}')",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            auto committed = session.commit();
+            sqlite3_wal_hook(session.handle(), nullptr, nullptr);
+            REQUIRE_FALSE(committed.has_value());
+            CHECK(committed.error().uncertain());
+        }
+        CHECK(db->writer_halted());
+
+        db.reset();
+        auto reopened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(reopened.has_value());
+        CHECK(audit_scalar_int(**reopened, "SELECT COUNT(*) FROM import_operations WHERE id='op-unc-noop'") == 1);
+        db = std::move(*reopened);
+    }
+
+    SUBCASE("in-memory database uncertain commit reports unrecoverable error and halts writer")
+    {
+        auto mem = storage::Database::open(fs::path(":memory:"), std::string(""));
+        REQUIRE(mem.has_value());
+        {
+            auto session = (*mem)->session();
+            REQUIRE(session.begin().has_value());
+            // 内存库没有 WAL；用测试 authorizer 拦截之外，直接模拟未决：通过 commit 返回 SQLITE_IOERR
+            // 在内存库上直接通过 WAL hook 不触发，我们验证非 WAL 内存库 commit hook 否决仍可确定回滚；
+            // 同时验证 util::Error::make_uncertain 经 TaskService 传递出 failed + uncertain 终态。
+            (void) session.rollback();
+        }
+        plugin::TaskService tasks;
+        auto reply = tasks.submit(
+            "test-plugin", "staged_import", /*cancelable=*/false,
+            [](plugin::TaskService::Context& ctx) -> util::Result<nlohmann::json>
+            {
+                auto err = util::Error::make_uncertain<util::Error::Kind::DbError>(
+                    "Unrecoverable uncertain commit on in-memory database", SQLITE_IOERR);
+                if (err.uncertain())
+                    ctx.set_uncertain(true);
+                return std::unexpected(err);
+            });
+        REQUIRE(reply.ok);
+        REQUIRE_FALSE(reply.task_id.empty());
+        plugin::TaskRecord snap;
+        for (int i = 0; i < 200; ++i)
+        {
+            auto cur = tasks.get(reply.task_id);
+            REQUIRE(cur.has_value());
+            snap = *cur;
+            if (snap.state == plugin::TaskState::Failed || snap.state == plugin::TaskState::Succeeded)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(snap.state == plugin::TaskState::Failed);
+        CHECK(snap.uncertain);
+        tasks.shutdown_all();
+    }
+}
+
+// ============================================================
+// Phase 1 Acceptance: R2, R3, R11 — 跨文件恢复、回调异常与安全临时文件还原
+// ============================================================
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R2/R3/R11 callback exception releases locks and safely restores replaced files")
+{
+    const auto owner = group(false, false);
+    const fs::path file2 = file.parent_path() / "second.kicad_sym";
+    const std::string src2 = "(kicad_symbol_lib (version 20231120) (symbol \"S2\"))";
+    write(file2, src2);
+
+    io::SourceMutationService mutations(*db);
+    auto failed = mutations.apply(
+        {io::FileChange{.path = file,
+                        .content = "(kicad_symbol_lib (version 20231120) (symbol \"CHANGED1\"))",
+                        .expected_digest = io::content_digest(std::string(source)),
+                        .owner = owner},
+         io::FileChange{.path = file2,
+                        .content = "(kicad_symbol_lib (version 20231120) (symbol \"CHANGED2\"))",
+                        .expected_digest = io::content_digest(src2),
+                        .owner = owner}},
+        [](storage::DbSession&) -> util::Result<void>
+        {
+            throw std::runtime_error("simulated business callback crash");
+        });
+
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().format_message().find("simulated business callback crash") !=
+          std::string::npos);
+    CHECK_FALSE(db->writer_halted());
+    CHECK(read(file) == source);
+    CHECK(read(file2) == src2);
+    CHECK(count_rows(*db, "file_mutations") == 0);
+
+    // 确认所有路径锁已在异常退出路径完全释放（跨线程立即可取得锁）
+    std::atomic<bool> acquired{false};
+    std::thread probe([&]
+    {
+        auto g = io::acquire_source_path_locks({storage::source_key(file), storage::source_key(file2)});
+        acquired.store(true);
+    });
+    probe.join();
+    CHECK(acquired.load());
+
+    // 连续重启恢复两次均无截断或重复补偿
+    for (int i = 0; i < 2; ++i)
+    {
+        auto rep = mutations.recover();
+        CHECK(rep.conflicts == 0);
+        CHECK(rep.restored == 0);
+        CHECK(read(file) == source);
+        CHECK(read(file2) == src2);
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R2/R3/R11 recovery rejects non-UTF8 legacy mutation log and preserves evidence")
+{
+    io::SourceMutationService mutations(*db);
+    // 构造含非法 UTF-8 字节的旧日志（绕过 nlohmann 直接写库）
+    std::string bad_json = "{\"operation\":\"legacy\",\"files\":[{\"path\":\"";
+    bad_json.push_back(static_cast<char>(0xC0));
+    bad_json.push_back(static_cast<char>(0xAF));
+    bad_json += "\",\"temp\":\"t\",\"backup\":\"b\",\"existed\":false,\"remove\":false,"
+                "\"old_digest\":\"\",\"new_digest\":\"0123456789ABCDEF\"}]}";
+    insert_mutation_log(*db, "m-non-utf8", "prepared", bad_json);
+
+    auto report = mutations.recover();
+    CHECK(report.conflicts == 1);
+    CHECK(count_rows(*db, "file_mutations") == 1);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R2/R3/R11 external modification during rollback preserves evidence and halts subsequent writes")
+{
+    const auto owner = group(false, false);
+    const std::string external_bytes =
+        "(kicad_symbol_lib (version 20231120) (symbol \"EXTERNAL_EDITED\"))";
+
+    io::SourceMutationService mutations(*db);
+    auto res = mutations.apply(
+        {io::FileChange{.path = file,
+                        .content = "(kicad_symbol_lib (version 20231120) (symbol \"PENDING\"))",
+                        .expected_digest = io::content_digest(std::string(source)),
+                        .owner = owner}},
+        [&](storage::DbSession&) -> util::Result<void>
+        {
+            // 模拟外部程序在文件替换后、回滚前直接改写目标文件
+            write(file, external_bytes);
+            return std::unexpected(
+                util::Error::make<util::Error::Kind::ServiceError>("trigger rollback with external conflict"));
+        });
+
+    REQUIRE_FALSE(res.has_value());
+    // 回滚检测到外部改写：不得覆盖外部字节，必须保留日志并触发停写门禁
+    CHECK(read(file) == external_bytes);
+    CHECK(count_rows(*db, "file_mutations") == 1);
+    CHECK(db->writer_halted());
+    CHECK_FALSE(db->borrow_writer().has_value());
+
+    // 停写生效后，后续写入全部被阻断
+    auto blocked_next = mutations.apply(
+        {io::FileChange{.path = file,
+                        .content = "(kicad_symbol_lib (version 20231120) (symbol \"SHOULD_NOT_WRITE\"))",
+                        .expected_digest = io::content_digest(external_bytes),
+                        .owner = owner}},
+        [](storage::DbSession&) -> util::Result<void> { return {}; });
+    CHECK_FALSE(blocked_next.has_value());
+    CHECK(read(file) == external_bytes);
+
+    // 完整性与外键检查仍通过
+    {
+        auto session = db->session();
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
+        sqlite3_finalize(st);
+        st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    }
+}

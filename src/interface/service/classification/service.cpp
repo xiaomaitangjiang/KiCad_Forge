@@ -241,7 +241,9 @@ util::Result<std::optional<ClassificationPlan>> scan_plan(
     {
         auto session = db.session();
         const auto acquired = SessionTiming::Clock::now();
-        counts.data_revision = db.data_version();
+        auto rev = session.current_revision();
+        if (!rev) return std::unexpected(rev.error());
+        counts.data_revision = *rev;
         if (auto valid = scope.validate(session); !valid)
             return std::unexpected(valid.error());
         storage::SymbolRepository repo(session);
@@ -286,7 +288,9 @@ util::Result<std::optional<ClassificationPlan>> scan_plan(
         {
             auto session = db.session();
             const auto acquired = SessionTiming::Clock::now();
-            if (db.data_version() != counts.data_revision) return std::nullopt;
+            auto rev = session.current_revision();
+            if (!rev) return std::unexpected(rev.error());
+            if (*rev != counts.data_revision) return std::nullopt;
             auto page = storage::SymbolRepository(session).classification_rows(
                 scope, true, kReadPageSize, cursor);
             if (!page) return std::unexpected(page.error());
@@ -326,7 +330,9 @@ util::Result<std::optional<ClassificationPlan>> scan_plan(
     {
         auto session = db.session();
         const auto acquired = SessionTiming::Clock::now();
-        if (db.data_version() != counts.data_revision) return std::nullopt;
+        auto rev = session.current_revision();
+        if (!rev) return std::unexpected(rev.error());
+        if (*rev != counts.data_revision) return std::nullopt;
         locks.record(acquired);
     }
     util::log_debug{}("Classification scan total={} elapsed_ms={} read_lock_total_us={} read_lock_max_us={}",

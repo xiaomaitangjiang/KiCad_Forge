@@ -84,10 +84,34 @@ public:
         return 0;
     }
 
+    [[nodiscard]] bool uncertain() const noexcept
+    {
+        return uncertain_;
+    }
+    [[nodiscard]] int sqlite_extended_code() const noexcept
+    {
+        return sqlite_extended_code_;
+    }
+
     template <Kind K>
     static Error make(std::string msg, int line = 0, int column = 0)
     {
         return {K, std::move(msg), line, column};
+    }
+
+    template <Kind K>
+    static Error make_with_sqlite_code(std::string msg, int extended_code, bool uncertain = false)
+    {
+        Error err{K, std::move(msg)};
+        err.sqlite_extended_code_ = extended_code;
+        err.uncertain_ = uncertain;
+        return err;
+    }
+
+    template <Kind K>
+    static Error make_uncertain(std::string msg, int extended_code = 0)
+    {
+        return make_with_sqlite_code<K>(std::move(msg), extended_code, true);
     }
 
 private:
@@ -120,6 +144,8 @@ public:
 
 private:
     StatusResult<Kind, Info> result_;
+    int sqlite_extended_code_{0};
+    bool uncertain_{false};
 };
 
 template <typename T>

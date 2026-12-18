@@ -25,6 +25,17 @@ services::ImportPipeline::Result run_import(storage::Database& db, util::ConfigS
                                             classifier::TypeMatchingStore* store, bool force,
                                             services::progress progress)
 {
+    if (db.writer_halted())
+    {
+        const std::string message =
+            "import paused because database writer is halted: " + db.writer_halt_reason();
+        kforge::util::log_error{}("Import: {}", message);
+        services::ImportPipeline::Result failed;
+        failed.error_count = 1;
+        failed.errors.push_back(message);
+        return failed;
+    }
+
     auto libs = [&db]
     {
         auto session = db.session();

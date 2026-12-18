@@ -1295,8 +1295,8 @@ struct U04B1SourceRace
         {
             sqlite3* conn = nullptr;
             std::unique_ptr<sqlite3, decltype(&sqlite3_close)> conn_guard(nullptr, &sqlite3_close);
-            if (sqlite3_open_v2(db_path.string().c_str(), &conn, SQLITE_OPEN_READWRITE, nullptr) !=
-                SQLITE_OK)
+            if (sqlite3_open_v2(storage::path_to_utf8(db_path).c_str(), &conn,
+                                SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK)
             {
                 error = conn ? sqlite3_errmsg(conn) : std::string("open failed");
                 if (conn != nullptr)
@@ -1313,11 +1313,22 @@ struct U04B1SourceRace
                 ok = rc == SQLITE_OK;
                 if (!ok)
                     error = raw_error ? std::string(raw_error) : sqlite3_errmsg(conn);
+                else if (point == TracePoint::AfterReadPage)
+                {
+                    // 第二连接真实推进主库持久化版本 kforge_data_revision
+                    char* rev_err = nullptr;
+                    const int rrc = sqlite3_exec(
+                        conn, "UPDATE kforge_data_revision SET revision = revision + 1 WHERE id = 1",
+                        nullptr, nullptr, &rev_err);
+                    if (rrc != SQLITE_OK)
+                    {
+                        ok = false;
+                        error = rev_err ? std::string(rev_err) : sqlite3_errmsg(conn);
+                    }
+                    sqlite3_free(rev_err);
+                }
             }
         }
-        // The second connection bypasses the primary connection's temporary
-        // revision triggers. Publish its commit as a host-visible test revision.
-        if (ok && point == TracePoint::AfterReadPage) db.bump_data_version();
         {
             std::lock_guard lock(mutex);
             worker_ok = ok;

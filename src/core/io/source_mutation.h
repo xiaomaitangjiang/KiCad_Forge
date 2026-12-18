@@ -7,6 +7,8 @@
 
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -20,6 +22,50 @@ class DbSession;
 
 namespace kforge::io
 {
+
+/// 进程内按规范路径（source_key）排序加锁的 RAII 护栏：
+/// - 统一锁序：editing_commit_mutex → SourcePathLockGuard（规范路径升序）→ DbSession；
+/// - 保证每个 mutex 的 shared_ptr 活到对应 unique_lock 解锁之后，异常路径绝不泄漏锁。
+class SourcePathLockGuard
+{
+public:
+    SourcePathLockGuard() = default;
+    ~SourcePathLockGuard() noexcept { unlock(); }
+
+    SourcePathLockGuard(SourcePathLockGuard&&) noexcept = default;
+    SourcePathLockGuard& operator=(SourcePathLockGuard&& other) noexcept
+    {
+        if (this != &other)
+        {
+            unlock();
+            mutexes_ = std::move(other.mutexes_);
+            locks_ = std::move(other.locks_);
+        }
+        return *this;
+    }
+    SourcePathLockGuard(const SourcePathLockGuard&) = delete;
+    SourcePathLockGuard& operator=(const SourcePathLockGuard&) = delete;
+
+    void unlock() noexcept
+    {
+        while (!locks_.empty())
+            locks_.pop_back();
+        mutexes_.clear();
+    }
+
+    [[nodiscard]] bool empty() const noexcept { return locks_.empty(); }
+
+private:
+    friend SourcePathLockGuard acquire_source_path_locks(const std::vector<std::string>& keys);
+    // 成员声明顺序保证即使绕过 unlock() 也先析构 locks_ 再释放 mutexes_
+    std::vector<std::shared_ptr<std::mutex>> mutexes_;
+    std::vector<std::unique_lock<std::mutex>> locks_;
+};
+
+/// 按规范路径排序去重后一次取得全部来源文件锁；空键自动忽略。
+SourcePathLockGuard acquire_source_path_locks(const std::vector<std::string>& keys);
+/// 单路径来源锁便捷入口。
+SourcePathLockGuard acquire_source_path_lock(const std::string& key);
 
 /// 单个目标文件的变更请求
 struct FileChange
@@ -103,8 +149,9 @@ public:
     ///   - 4. 业务事务（调用方在给定 session 里写 DB）+ 标记 applied，同一事务提交
     ///   - 5. 锁内复核提交结果，清理临时产物，再移除 applied 日志
     ///
-    /// 业务事务失败：回滚 DB，并按备份还原已被替换的文件。
-    /// 提交后收尾失败：返回业务成功，保留日志供启动恢复重试并记录告警。
+    /// 业务事务确定失败：回滚 DB，并按备份通过同目录临时文件安全还原本次实际发布的内容。
+    /// 提交结果未知（uncertain）：不补偿、不清理，保留全部日志/文件/备份并暂停后续写入。
+    /// 提交后收尾失败：返回业务成功，保留日志供启动恢复重试，并在放锁前暂停后续写入。
     util::Result<void> apply(const std::vector<FileChange>& changes,
                              const std::function<util::Result<void>(storage::DbSession&)>& business);
 

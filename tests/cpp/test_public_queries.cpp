@@ -10,6 +10,7 @@
 #include "classifier/type_matching.h"
 #include "core/db/database.h"
 #include "core/io/parser/footprint_parser.h"
+#include "core/io/source_mutation.h"
 #include "core/repo/repositories.h"
 #include "correspondence/footprint_matching.h"
 #include "interface/api/footprint_matching.h"
@@ -19,6 +20,7 @@
 #include "interface/service/correspondence/service.h"
 #include "interface/service/classification/duplicates.h"
 #include "interface/service/library/binding.h"
+#include "interface/service/library/service.h"
 #include "../support/test_environment.h"
 
 using namespace kforge;
@@ -1434,4 +1436,355 @@ TEST_CASE("SDKQUERY type_id=Unknown matches NULL, empty, and Unknown across subl
     REQUIRE(res_page.has_value());
     CHECK(res_page->at("total") == 1);
     CHECK(res_page->at("items")[0].at("id") == "k-res");
+}
+
+// ============================================================
+// Phase 1 Acceptance: R1, R8, R14 — 单次发布版本协议、事务边界与失败收尾
+// ============================================================
+TEST_CASE("PHASE1 R1/R8/R14 single-publish revision covers noop, revert, file-only, default lib, library delete, and failure injections")
+{
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "phase1_tx.db";
+    auto opened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    auto read_main_rev = [&]() -> int64_t
+    {
+        auto session = db.session();
+        auto rev = session.current_revision();
+        REQUIRE(rev.has_value());
+        return *rev;
+    };
+    auto check_integrity = [&]()
+    {
+        auto session = db.session();
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &stmt, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0))) == "ok");
+        sqlite3_finalize(stmt);
+
+        stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &stmt, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+    };
+
+    std::vector<int64_t> observed;
+    db.set_data_observer([&](int64_t rev) { observed.push_back(rev); });
+
+    CHECK(db.data_version() == 0);
+    CHECK(read_main_rev() == 0);
+
+    // 1. 默认库补建：单条 SymbolRepository::insert(library_id="default") 显式提交，只增版一次
+    {
+        auto session = db.session();
+        core::Symbol sym;
+        sym.set_id("sym-def-1");
+        sym.set_library_id("default");
+        sym.set_name("R_Default");
+        sym.set_lib_id("default:R_Default");
+        REQUIRE(storage::SymbolRepository(session).insert(sym).has_value());
+    }
+    CHECK(db.data_version() == 1);
+    CHECK(read_main_rev() == 1);
+    REQUIRE(observed.size() == 1);
+    CHECK(observed.back() == 1);
+
+    // 2. 原值 UPDATE、零行 UPDATE、仅时间戳 UPDATE、保存点回滚、外层回滚：零增版、零通知
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name = name WHERE id='sym-def-1'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name = 'Ghost' WHERE id='no-such'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE libraries SET updated_at = '2099-01-01 00:00:00' WHERE id='default'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(session.savepoint("sp_undo").has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name = 'Temp' WHERE id='sym-def-1'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(session.rollback_to_savepoint("sp_undo").has_value());
+        REQUIRE(session.release_savepoint("sp_undo").has_value());
+        REQUIRE(session.commit().has_value());
+
+        // 外层回滚同样不增版、不通知
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name = 'Aborted' WHERE id='sym-def-1'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(session.rollback().has_value());
+    }
+    CHECK(db.data_version() == 1);
+    CHECK(read_main_rev() == 1);
+    CHECK(observed.size() == 1);
+
+    // 3. 先改后还原（保守失效）：同一事务只增版一次
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name = 'Flip' WHERE id='sym-def-1'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET name = 'R_Default' WHERE id='sym-def-1'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(session.commit().has_value());
+    }
+    CHECK(db.data_version() == 2);
+    CHECK(read_main_rev() == 2);
+    CHECK(observed.size() == 2);
+
+    // 4. 仅文件变更（SourceMutationService 空业务回调）：事务内定版递增一次并通知
+    const auto sym_dir = temp.path() / "user_syms";
+    std::filesystem::create_directories(sym_dir);
+    const auto sym_file = sym_dir / "FileOnly.kicad_sym";
+    {
+        std::ofstream out(sym_file, std::ios::binary);
+        out << "(kicad_symbol_lib (version 20231120) (symbol \"A\"))";
+        REQUIRE(out.good());
+    }
+    std::string pkg_id;
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository::ComponentLibrary cl;
+        cl.name = "UserPkg";
+        cl.symbol_path = storage::path_to_utf8(sym_dir);
+        auto ins = storage::ComponentLibraryRepository(session).insert(cl);
+        REQUIRE(ins.has_value());
+        pkg_id = ins->id;
+    }
+    CHECK(db.data_version() == 3);
+    {
+        io::SourceMutationService mut(db);
+        auto res = mut.apply(
+            {io::FileChange{.path = sym_file,
+                            .content = "(kicad_symbol_lib (version 20231120) (symbol \"B\"))",
+                            .owner = pkg_id}},
+            [](storage::DbSession&) -> util::Result<void> { return {}; });
+        REQUIRE(res.has_value());
+    }
+    CHECK(db.data_version() == 4);
+    CHECK(read_main_rev() == 4);
+    CHECK(observed.back() == 4);
+
+    // 5. 重复定版幂等（不双增）+ 定版后违规写业务表/文件意图/版本表被拒绝
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET description = 'v5' WHERE id='sym-def-1'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto r1 = session.finalize_revision();
+        REQUIRE(r1.has_value());
+        CHECK(*r1 == 5);
+        auto r2 = session.finalize_revision();
+        REQUIRE(r2.has_value());
+        CHECK(*r2 == 5);  // 重复定版不双增
+        REQUIRE(session.commit().has_value());
+    }
+    CHECK(db.data_version() == 5);
+    CHECK(read_main_rev() == 5);
+
+    {
+        // 定版后再改业务表 → commit 拒绝并回滚
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET description = 'ok' WHERE id='sym-def-1'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto fin = session.finalize_revision();
+        REQUIRE(fin.has_value());
+        CHECK(*fin == 6);
+        REQUIRE(sqlite3_exec(session.handle(), "UPDATE symbols SET description = 'illegal-after-finalize' WHERE id='sym-def-1'",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK_FALSE(session.commit().has_value());
+        CHECK(sqlite3_get_autocommit(session.handle()) == 1);
+    }
+    CHECK(db.data_version() == 5);
+    CHECK(read_main_rev() == 5);
+
+    {
+        // 定版后再设文件意图 → commit 拒绝并回滚
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        auto fin = session.finalize_revision();
+        REQUIRE(fin.has_value());
+        CHECK(*fin == 5);
+        REQUIRE(session.mark_file_change_intent().has_value());
+        CHECK_FALSE(session.commit().has_value());
+        CHECK(sqlite3_get_autocommit(session.handle()) == 1);
+    }
+    CHECK(db.data_version() == 5);
+    CHECK(read_main_rev() == 5);
+
+    // 6. 自动回滚（INSERT OR ROLLBACK 撞唯一约束）+ 延迟外键 COMMIT 失败 + applied 写失败
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        const int rc = sqlite3_exec(
+            session.handle(),
+            "INSERT OR ROLLBACK INTO libraries(id,name,file_path) VALUES('default','Dup','');",
+            nullptr, nullptr, nullptr);
+        CHECK(rc != SQLITE_OK);
+        CHECK(sqlite3_get_autocommit(session.handle()) == 1);
+        CHECK_FALSE(session.transaction_active());
+        CHECK_FALSE(session.savepoint("sp_after_auto").has_value());
+        CHECK(session.rollback().has_value());  // 不重复执行 ROLLBACK 报错
+    }
+    CHECK(db.data_version() == 5);
+
+    // 6b. 延迟外键在 COMMIT 时失败 → 显式回滚，不增版不通知，下一会话干净
+    {
+        const size_t obs_before = observed.size();
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(), "PRAGMA defer_foreign_keys = ON;",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(session.handle(),
+                             "INSERT INTO symbols(id,library_id,name,lib_id) "
+                             "VALUES('sym-bad-fk','no-such-lib','BadFK','Bad:FK');",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto c = session.commit();
+        CHECK_FALSE(c.has_value());
+        CHECK(sqlite3_get_autocommit(session.handle()) == 1);
+        CHECK(observed.size() == obs_before);
+    }
+    CHECK(db.data_version() == 5);
+    CHECK(read_main_rev() == 5);
+
+    // 6c. applied 状态写失败 → 整笔业务事务与文件替换一起回滚，不增版不通知
+    {
+        const size_t obs_before = observed.size();
+        REQUIRE(db.execute(
+            "CREATE TRIGGER block_applied_update BEFORE UPDATE OF state ON file_mutations "
+            "WHEN NEW.state='applied' BEGIN SELECT RAISE(ABORT, 'applied write failed'); END;").has_value());
+        io::SourceMutationService mut(db);
+        auto res = mut.apply(
+            {io::FileChange{.path = sym_file,
+                            .content = "(kicad_symbol_lib (version 20231120) (symbol \"SHOULD_ROLLBACK\"))",
+                            .owner = pkg_id}},
+            [](storage::DbSession& s) -> util::Result<void>
+            {
+                if (sqlite3_exec(s.handle(),
+                                 "UPDATE symbols SET description='rollback-with-applied' WHERE id='sym-def-1'",
+                                 nullptr, nullptr, nullptr) != SQLITE_OK)
+                    return std::unexpected(util::Error::make<util::Error::Kind::DbError>("update failed"));
+                return {};
+            });
+        CHECK_FALSE(res.has_value());
+        REQUIRE(db.execute("DROP TRIGGER block_applied_update").has_value());
+        CHECK(db.data_version() == 5);
+        CHECK(read_main_rev() == 5);
+        CHECK(observed.size() == obs_before);
+        // 源文件被恢复为 B，库行未被改写
+        std::ifstream in(sym_file, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(content.find("SHOULD_ROLLBACK") == std::string::npos);
+        CHECK(content.find("(symbol \"B\")") != std::string::npos);
+    }
+
+    // 7. 整库删除入口（虚拟库、不存在库、仅注销、实删文件、行删除失败传播）
+    {
+        services::LibraryService svc(&db);
+        // 不存在的库报 NotFound
+        auto missing = svc.delete_library("does-not-exist", true);
+        REQUIRE_FALSE(missing.has_value());
+        CHECK(missing.error().kind() == util::Error::Kind::NotFound);
+
+        // 空路径虚拟库可正常删行（不走 apply）
+        auto del_virtual = svc.delete_library("default", true);
+        REQUIRE(del_virtual.has_value());
+        CHECK(del_virtual->symbols_removed == 1);
+        CHECK(del_virtual->deleted_file.empty());
+        CHECK(db.data_version() == 6);
+
+        // 带真实源文件的库：行删除失败必须整笔传播并保留文件
+        std::string lib_file_id;
+        {
+            auto session = db.session();
+            core::LibraryMeta meta;
+            meta.id = "lib-real-file";
+            meta.name = "FileOnly";
+            meta.file_path = sym_file;
+            meta.component_library_id = pkg_id;
+            REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+            core::Symbol s;
+            s.set_id("sym-block-del");
+            s.set_library_id("lib-real-file");
+            s.set_name("B");
+            s.set_lib_id("FileOnly:B");
+            REQUIRE(storage::SymbolRepository(session).insert(s).has_value());
+            lib_file_id = meta.id;
+        }
+        REQUIRE(db.execute(
+            "CREATE TRIGGER block_sym_delete BEFORE DELETE ON symbols "
+            "WHEN OLD.id='sym-block-del' BEGIN SELECT RAISE(ABORT, 'row delete failed'); END;").has_value());
+        auto blocked_del = svc.delete_library(lib_file_id, true);
+        CHECK_FALSE(blocked_del.has_value());
+        CHECK(std::filesystem::exists(sym_file));  // 文件被安全还原保留
+        REQUIRE(db.execute("DROP TRIGGER block_sym_delete").has_value());
+
+        // 仅注销（delete_file=false）保留磁盘文件
+        auto unreg = svc.delete_library(lib_file_id, false);
+        REQUIRE(unreg.has_value());
+        CHECK(unreg->deleted_file.empty());
+        CHECK(std::filesystem::exists(sym_file));
+
+        // 真实删文件（delete_file=true）经 SourceMutationService::apply 原子删行并删盘，只增版一次
+        {
+            auto session = db.session();
+            core::LibraryMeta meta;
+            meta.id = "lib-real-delete-disk";
+            meta.name = "FileOnly";
+            meta.file_path = sym_file;
+            meta.component_library_id = pkg_id;
+            REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+        }
+        const int64_t rev_before_real_del = db.data_version();
+        const size_t obs_before_real_del = observed.size();
+        auto real_del = svc.delete_library("lib-real-delete-disk", true);
+        REQUIRE(real_del.has_value());
+        CHECK_FALSE(real_del->deleted_file.empty());
+        CHECK_FALSE(std::filesystem::exists(sym_file));
+        CHECK(db.data_version() == rev_before_real_del + 1);
+        CHECK(read_main_rev() == rev_before_real_del + 1);
+        CHECK(observed.size() == obs_before_real_del + 1);
+    }
+
+    // 8. 重开读取原持久化版本（无变化不增版，启动期不发 SSE）
+    const int64_t rev_before_reopen = db.data_version();
+    check_integrity();
+    opened->reset();
+    {
+        auto reopened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(reopened.has_value());
+        CHECK((*reopened)->data_version() == rev_before_reopen);
+    }
+
+    // 9. 永久拒绝 ROLLBACK（连析构兜底也被拒）→ 触发停写门禁，禁止下一会话借用 writer
+    {
+        auto halt_db = storage::Database::open(temp.path() / "halt_rollback.db", std::string(""));
+        REQUIRE(halt_db.has_value());
+        {
+            auto session = (*halt_db)->session();
+            REQUIRE(session.begin().has_value());
+            sqlite3_set_authorizer(
+                session.handle(),
+                [](void*, int action, const char* arg1, const char*, const char*, const char*) -> int
+                {
+                    if (action == SQLITE_TRANSACTION && arg1 && std::string_view(arg1) == "ROLLBACK")
+                        return SQLITE_DENY;
+                    return SQLITE_OK;
+                },
+                nullptr);
+            CHECK_FALSE(session.rollback().has_value());
+        }
+        // 析构兜底 ROLLBACK 也被拒 → 事务仍活动 → 必须停写
+        CHECK((*halt_db)->writer_halted());
+        CHECK_FALSE((*halt_db)->borrow_writer().has_value());
+        {
+            auto next = (*halt_db)->session();
+            CHECK_FALSE(next.begin().has_value());
+            // 释放授权器以便正常析构关闭连接
+            sqlite3_set_authorizer(next.handle(), nullptr, nullptr);
+            (void) sqlite3_exec(next.handle(), "ROLLBACK", nullptr, nullptr, nullptr);
+        }
+    }
 }

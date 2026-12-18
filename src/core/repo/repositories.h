@@ -102,6 +102,7 @@ struct SymbolMembership {
 class LibraryRepository {
 public:
     // 借用 session 的连接；仓储不得比 session 活得久
+    explicit LibraryRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit LibraryRepository(const DbSession& session) : db_(session.handle()) {}
 
     /// 身份是来源键（同名不同来源是两行）；虚拟库（来源键为空）按 UUID 落行
@@ -115,6 +116,7 @@ public:
 
 private:
     sqlite3* db_;
+    DbSession* session_{nullptr};
 };
 
 // ============================================================
@@ -123,6 +125,7 @@ private:
 /// @brief CRUD repository for symbols.
 class SymbolRepository {
 public:
+    explicit SymbolRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit SymbolRepository(const DbSession& session) : db_(session.handle()) {}
 
     util::Result<core::Symbol> insert(const core::Symbol& sym);
@@ -205,6 +208,7 @@ private:
     core::Symbol row_to_symbol(sqlite3_stmt* stmt) const;
     void bind_symbol_params(sqlite3_stmt* stmt, const core::Symbol& sym) const;
     sqlite3* db_;
+    DbSession* session_{nullptr};
 };
 
 // ============================================================
@@ -213,6 +217,7 @@ private:
 /// @brief CRUD repository for footprints.
 class FootprintRepository {
 public:
+    explicit FootprintRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit FootprintRepository(const DbSession& session) : db_(session.handle()) {}
 
     util::Result<core::Footprint> insert(const core::Footprint& fp);
@@ -243,6 +248,7 @@ public:
 private:
     core::Footprint row_to_footprint(sqlite3_stmt* stmt) const;
     sqlite3* db_;
+    DbSession* session_{nullptr};
 };
 
 // ============================================================
@@ -251,6 +257,7 @@ private:
 /// @brief CRUD repository for 3D models.
 class Model3DRepository {
 public:
+    explicit Model3DRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit Model3DRepository(const DbSession& session) : db_(session.handle()) {}
 
     util::Result<core::Model3D> insert(const core::Model3D& m);
@@ -267,6 +274,7 @@ public:
 private:
     core::Model3D row_to_model(sqlite3_stmt* stmt) const;
     sqlite3* db_;
+    DbSession* session_{nullptr};
 };
 
 // ============================================================
@@ -275,6 +283,7 @@ private:
 /// @brief Repository for symbol ↔ footprint ↔ 3D-model links.
 class RelationshipRepository {
 public:
+    explicit RelationshipRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit RelationshipRepository(const DbSession& session) : db_(session.handle()) {}
 
     // Symbol ↔ Footprint
@@ -330,6 +339,7 @@ public:
 
 private:
     sqlite3* db_;
+    DbSession* session_{nullptr};
 };
 
 // ============================================================
@@ -338,6 +348,7 @@ private:
 /// @brief Repository for component libraries (symbol + footprint + 3D roots).
 class ComponentLibraryRepository {
 public:
+    explicit ComponentLibraryRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit ComponentLibraryRepository(const DbSession& session) : db_(session.handle()) {}
 
     struct ComponentLibrary {
@@ -362,6 +373,7 @@ public:
 private:
     ComponentLibrary row_to_library(sqlite3_stmt* stmt) const;
     sqlite3* db_;
+    DbSession* session_{nullptr};
 };
 
 // ============================================================
@@ -370,6 +382,7 @@ private:
 /// @brief Repository for per-file mtimes used by incremental import.
 class ImportedFilesRepository {
 public:
+    explicit ImportedFilesRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit ImportedFilesRepository(const DbSession& session) : db_(session.handle()) {}
 
     // Returns the stored mtime (seconds since epoch) if the file was imported before
@@ -380,6 +393,7 @@ public:
 
 private:
     sqlite3* db_;
+    DbSession* session_{nullptr};
 };
 
 }  // namespace kforge::storage

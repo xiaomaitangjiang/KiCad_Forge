@@ -22,6 +22,8 @@ namespace kforge::storage {
 /// 仓储只接受 session 提供的连接，服务不得缓存裸 sqlite3*。
 class Database {
 public:
+    static constexpr int kLatestSchemaVersion = 6;
+
     ~Database();
 
     /// 打开或新建数据库并执行迁移。kicad_share_override 为 nullopt 时自动探测系统 KiCad 路径；
@@ -31,7 +33,17 @@ public:
         std::optional<std::string> kicad_share_override = std::nullopt);
 
     /// 取一次独占数据库操作（不可重入：同一线程不可嵌套两个 session）
-    [[nodiscard]] DbSession session() { return DbSession(db_, mutex_, data_revision_); }
+    [[nodiscard]] DbSession session() { return DbSession(db_, mutex_, data_revision_, writer_state_); }
+
+    /// 借用写会话：停写门禁已触发时拒绝借出。
+    [[nodiscard]] util::Result<DbSession> borrow_writer()
+    {
+        std::unique_lock lock(mutex_);
+        if (writer_state_.halted())
+            return std::unexpected(util::Error::make<util::Error::Kind::DbError>(
+                "Database writer is halted: " + writer_state_.halt_reason()));
+        return DbSession(db_, std::move(lock), data_revision_, writer_state_);
+    }
 
     /// 限时取会话；被长操作占住时返回 nullopt。
     /// 心跳/状态这类不能被拖住的调用用它 —— 超时即降级，不排队。
@@ -40,34 +52,62 @@ public:
         std::unique_lock lock(mutex_, std::defer_lock);
         if (!lock.try_lock_for(timeout))
             return std::nullopt;
-        return DbSession(db_, std::move(lock), data_revision_);
+        return DbSession(db_, std::move(lock), data_revision_, writer_state_);
     }
 
     util::Result<void> execute(const std::string& sql);
 
     /// 一致性快照（SQLite backup API）——迁移前留存原始证据，
     /// 不能直接复制文件：WAL 里可能还有未检查点的页。
-    util::Result<void> backup_to(const std::filesystem::path& path);
+    /// 使用 steady_clock 截止时间、BUSY 有限退避，并独立重开验证结构及完整性。
+    util::Result<void> backup_to(const std::filesystem::path& path,
+                                 std::chrono::milliseconds timeout = std::chrono::seconds(15),
+                                 const std::atomic<bool>* cancel = nullptr);
 
-    /// 统一数据版本：任何写入（导入、源文件变更、删除）成功后自增。
-    /// 只观察导入序号会让绑定索引在别的写入后继续用旧快照。
+    /// 统一数据版本：任何有效业务或文件变更事务确认提交后递增一次。
     [[nodiscard]] int64_t data_version() const { return data_revision_.value(); }
-    /// Use only for a file-only commit while the writing session is still held.
-    void bump_data_version() { data_revision_.bump(); }
     void set_data_observer(DataRevision::Observer observer);
     [[nodiscard]] static const std::string& instance_id();
 
-    int schema_version() const { return schema_version_; }
-    const std::filesystem::path& path() const { return path_; }
+    [[nodiscard]] bool writer_halted() const noexcept { return writer_state_.halted(); }
+    [[nodiscard]] std::string writer_halt_reason() const { return writer_state_.halt_reason(); }
+    void halt_writer(std::string reason) noexcept { writer_state_.halt(std::move(reason)); }
+
+    [[nodiscard]] bool is_memory() const noexcept { return writer_state_.is_memory(); }
+    [[nodiscard]] bool is_wal() const noexcept { return is_wal_; }
+    [[nodiscard]] const std::string& journal_mode() const noexcept { return journal_mode_; }
+    [[nodiscard]] int synchronous_mode() const noexcept { return synchronous_mode_; }
+    [[nodiscard]] int schema_version() const noexcept { return schema_version_; }
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
 private:
     Database() = default;
-    util::Result<void> run_migrations(const std::optional<std::string>& kicad_share_override);
+
+    enum class DbOrigin : std::uint8_t
+    {
+        Memory,
+        New,
+        Empty,
+        KnownApp,
+    };
+
+    util::Result<void> backup_to_locked(const std::filesystem::path& dest_path,
+                                        std::chrono::milliseconds timeout,
+                                        const std::atomic<bool>* cancel,
+                                        bool verify_integrity);
+    util::Result<void> configure_connection();
+    util::Result<void> run_migrations(DbOrigin origin,
+                                      const std::optional<std::string>& kicad_share_override);
+    util::Result<void> run_startup_maintenance(const std::optional<std::string>& kicad_share_override);
 
     sqlite3* db_{nullptr};
     std::timed_mutex mutex_;
     DataRevision data_revision_;
+    WriterState writer_state_;
     std::filesystem::path path_;
+    std::string journal_mode_;
+    int synchronous_mode_{-1};
+    bool is_wal_{false};
     int schema_version_{0};
 };
 

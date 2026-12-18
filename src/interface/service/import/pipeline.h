@@ -181,10 +181,14 @@ private:
     // from more than one thread at a time
     struct SourceStamp
     {
-        std::filesystem::file_time_type modified;
+        std::filesystem::file_time_type modified{};
+        std::uintmax_t size{0};
         std::string key;
+        std::string digest;  // 非空时在写事务内一并复核内容摘要，防同时间戳改写
     };
-    static util::Result<SourceStamp> source_stamp(const std::filesystem::path& path);
+    static util::Result<SourceStamp> source_stamp(const std::filesystem::path& path,
+                                                  bool compute_digest = false);
+    static bool same_source_stamp(const SourceStamp& a, const SourceStamp& b) noexcept;
     struct ParsedSymbolLib
     {
         std::filesystem::path path;
@@ -220,7 +224,7 @@ private:
     };
     /// batch 是批级（已 RELEASE 的 SAVEPOINT 合并结果），local 是本文件自己的
     /// 暂存：查找按 local → batch → 已提交池的顺序，写入只落在 local。
-    IMP_Result write_footprint(const storage::DbSession& session, const std::filesystem::path& path,
+    IMP_Result write_footprint(storage::DbSession& session, const std::filesystem::path& path,
                                const ParsedFootprint& parsed, PendingPublish& batch,
                                PendingPublish& local);
     /// 一个文件的 SAVEPOINT RELEASE 成功后，把它的局部发布合入批级暂存
@@ -257,16 +261,15 @@ private:
     // Per-file mtime snapshot: true when the file is unchanged since the last import。
     // force 入口的本次语义：忽略已缓存 mtime（不删全局快照表）。
     bool file_unchanged(const std::filesystem::path& p);
-    // Record the file's current mtime as imported（独立事务路径：BEGIN/写/
-    // COMMIT 各自的失败主因先报，显式 rollback 控制失败追加独立事件，
-    // 每个 error 只报告一次；提交成功才 publish 内存快照）
-    util::Result<void> record_file(const std::filesystem::path& p, ImportCounts& counts);
-    // 同上，但复用调用方的 session —— 让快照与业务行落在同一事务；只有
-    // ImportedFilesRepository::upsert 真的成功才把 mtime 挂到 publish 上，
-    // 事务提交成功才真正发布（回滚过的文件下次必须重新导入）。
-    // mtime 读取失败或 SQL 失败一律返回错误，由调用方回滚该文件/批。
-    util::Result<void> record_file(const storage::DbSession& session, const std::filesystem::path& p,
-                                   PendingPublish& publish);
+    // Record the file's current mtime as imported（独立事务路径：按来源锁 → writer 顺序获取锁，
+    // 若给出 expected_digest 则先复核磁盘内容仍匹配，禁止把其他编辑的时间记给旧解析结果）。
+    util::Result<void> record_file(const std::filesystem::path& p, ImportCounts& counts,
+                                   const std::string& expected_digest = "");
+    // 同上，但复用调用方的 session —— 让快照与业务行落在同一事务；
+    // 若给出 expected_stamp 则复核物理身份与原精度时间戳并记录该戳。
+    util::Result<void> record_file(storage::DbSession& session, const std::filesystem::path& p,
+                                   PendingPublish& publish,
+                                   const SourceStamp* expected_stamp = nullptr);
     // True when the orchestrator requested a stop
     bool cancelled() const { return cancel_ && cancel_->load(std::memory_order_relaxed); }
     // Resolve a footprint's 3D model reference to an existing absolute path

@@ -6148,3 +6148,173 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A retired matching target IDs map to current
     CHECK((*compiled)->evaluate(sample).type_id == "PowerManagement");
 }
 
+
+// ============================================================
+// Phase 1 Acceptance: R10 — 普通导入与编辑相遇（同源提交/回滚 + 无关路径不阻塞）
+// ============================================================
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import serialize on the same source without importing uncommitted bytes")
+{
+    const auto owner = group(false, false);
+
+    auto run_race = [&](bool edit_commits)
+    {
+        const fs::path target = temp.path() / (edit_commits ? "r10_commit" : "r10_rollback") /
+                                "Race.kicad_sym";
+        const std::string v1 =
+            "(kicad_symbol_lib (version 20231120)\n"
+            "  (symbol \"ORIG_SYM\" (property \"Reference\" \"R\") (property \"Footprint\" \"\"))\n)\n";
+        const std::string v2 =
+            "(kicad_symbol_lib (version 20231120)\n"
+            "  (symbol \"EDITED_SYM\" (property \"Reference\" \"R\") (property \"Footprint\" \"\"))\n)\n";
+        write(target, v1);
+
+        // 先为该目录登记可写组件库，并完成初始导入
+        std::string pkg_id;
+        {
+            auto session = db->session();
+            storage::ComponentLibraryRepository::ComponentLibrary cl;
+            cl.name = edit_commits ? "R10CommitPkg" : "R10RollbackPkg";
+            cl.symbol_path = storage::path_to_utf8(target.parent_path());
+            auto ins = storage::ComponentLibraryRepository(session).insert(cl);
+            REQUIRE(ins.has_value());
+            pkg_id = ins->id;
+        }
+        {
+            services::ImportPipeline init_pipe(*db, nullptr, false, &matching_store);
+            auto r0 = init_pipe | services::symbols_from{target.parent_path().string(), pkg_id} |
+                      services::execute;
+            REQUIRE(r0.ok());
+            REQUIRE(r0.symbols == 1);
+        }
+
+        // 在文件替换完成后、业务提交前暂停编辑线程；同时并发启动对同一来源的强制导入
+        std::mutex sync_mtx;
+        std::condition_variable sync_cv;
+        bool in_business = false;
+        bool release_edit = false;
+
+        std::thread edit_thread([&]
+        {
+            io::SourceMutationService mutations(*db);
+            (void) mutations.apply(
+                {io::FileChange{.path = target,
+                                .content = v2,
+                                .expected_digest = io::content_digest(v1),
+                                .owner = pkg_id}},
+                [&](storage::DbSession& s) -> util::Result<void>
+                {
+                    {
+                        std::lock_guard lk(sync_mtx);
+                        in_business = true;
+                    }
+                    sync_cv.notify_all();
+                    {
+                        std::unique_lock lk(sync_mtx);
+                        sync_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_edit; });
+                    }
+                    if (!edit_commits)
+                        return std::unexpected(
+                            util::Error::make<util::Error::Kind::ServiceError>("forced rollback"));
+                    // 同步更新数据库符号名以反映提交后的源文件
+                    auto syms = storage::SymbolRepository(s).find_all();
+                    if (!syms) return std::unexpected(syms.error());
+                    for (auto sym : *syms)
+                    {
+                        if (sym.name() == "ORIG_SYM")
+                        {
+                            sym.set_name("EDITED_SYM");
+                            if (auto u = storage::SymbolRepository(s).update(sym); !u)
+                                return u;
+                        }
+                    }
+                    return {};
+                });
+        });
+
+        {
+            std::unique_lock lk(sync_mtx);
+            REQUIRE(sync_cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_business; }));
+        }
+        // 此时磁盘已被替换为 v2，但编辑事务尚未提交或回滚；启动并发导入线程
+        services::ImportPipeline::Result import_res;
+        std::thread import_thread([&]
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store,
+                                          /*force_reimport=*/true);
+            import_res = pipe | services::symbols_from{target.parent_path().string(), pkg_id} |
+                         services::execute;
+        });
+
+        // 稍候让导入线程到达来源锁处等待，随后放行编辑完成提交或回滚
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        {
+            std::lock_guard lk(sync_mtx);
+            release_edit = true;
+        }
+        sync_cv.notify_all();
+
+        edit_thread.join();
+        import_thread.join();
+
+        for (const auto& e : import_res.errors)
+            MESSAGE("R10 import error: ", e);
+        CHECK(import_res.ok());
+        if (edit_commits)
+        {
+            CHECK(read(target) == v2);
+            CHECK(u04b1_count_symbols(*db, "name = 'EDITED_SYM'") == 1);
+            CHECK(u04b1_count_symbols(*db, "name = 'ORIG_SYM'") == 0);
+        }
+        else
+        {
+            // 编辑回滚后：磁盘回到 v1，数据库绝不能出现未提交的 EDITED_SYM
+            CHECK(read(target) == v1);
+            CHECK(u04b1_count_symbols(*db, "name = 'ORIG_SYM'") == 1);
+            CHECK(u04b1_count_symbols(*db, "name = 'EDITED_SYM'") == 0);
+        }
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        // 校验版本一致、integrity_check=ok、foreign_key_check=0 行
+        {
+            auto session = db->session();
+            auto main_rev = session.current_revision();
+            REQUIRE(main_rev.has_value());
+            CHECK(*main_rev == db->data_version());
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
+            sqlite3_finalize(st);
+            st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) == SQLITE_OK);
+            CHECK(sqlite3_step(st) == SQLITE_DONE);
+            sqlite3_finalize(st);
+        }
+    };
+
+    SUBCASE("edit commits while import waits on source lock") { run_race(true); }
+    SUBCASE("edit rolls back while import waits on source lock — no uncommitted bytes imported")
+    {
+        run_race(false);
+    }
+
+    SUBCASE("unrelated source import proceeds while another path has an in-flight prepared record")
+    {
+        const fs::path other_dir = temp.path() / "r10_unrelated";
+        const fs::path other_file = other_dir / "Independent.kicad_sym";
+        write(other_file,
+              "(kicad_symbol_lib (version 20231120)\n"
+              "  (symbol \"INDEP\" (property \"Reference\" \"R\") (property \"Footprint\" \"\"))\n)\n");
+        // 另一路径存在正常在途的 prepared 日志，不应阻断无关来源导入
+        insert_mutation_log(*db, "m-other-path-in-flight", "prepared",
+                            "{\"operation\":\"m-other\",\"files\":[{\"path\":\"other.kicad_sym\","
+                            "\"temp\":\"other.tmp\",\"backup\":\"other.bak\",\"existed\":true,"
+                            "\"remove\":false,\"old_digest\":\"0123456789ABCDEF\","
+                            "\"new_digest\":\"FEDCBA9876543210\"}]}");
+        CHECK_FALSE(db->writer_halted());
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        auto res = pipe | services::symbols_from{other_dir.string(), owner} | services::execute;
+        CHECK(res.ok());
+        CHECK(res.symbols == 1);
+        CHECK(u04b1_count_symbols(*db, "name = 'INDEP'") == 1);
+    }
+}

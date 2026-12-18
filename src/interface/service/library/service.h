@@ -52,7 +52,8 @@ public:
     util::Result<int> merge_into_library(const std::filesystem::path& source_sym,
                                           const std::filesystem::path& target_sym);
     struct DeleteLibResult { int symbols_removed; std::string deleted_file; };
-    util::Result<DeleteLibResult> delete_library(const core::Uuid& lib_id);
+    util::Result<DeleteLibResult> delete_library(const core::Uuid& lib_id,
+                                                 bool delete_file = true);
     util::Result<void> delete_symbol(const core::Uuid& sym_id);
     int patch_kf_id_to_file(const std::filesystem::path& sym_file,
                             const std::unordered_map<std::string, std::string>& name_to_kf_id);

@@ -240,6 +240,13 @@ ImportPipeline::Result ImportPipeline::execute_steps()
     }
     if (!r.ok()) return r;
 
+    if (db_->writer_halted())
+    {
+        report_error(r, "import paused because database writer is halted: " +
+                            db_->writer_halt_reason());
+        return r;
+    }
+
     // 健康门：一次 execute 只领取一次已保存配置的业务快照，失败时在任何写入
     // （库行 / 符号 / 封装 / imported_files / 源文件改写）之前明确报错。
     // 只有可能读到符号的步骤（symbols_from / footprints_from —— 封装目录里同样
@@ -671,15 +678,45 @@ IMP_Result ImportPipeline::import_symbol_library(const std::string& path_str,
     return write_symbol_library(**lib, comp_lib_id, snapshot, counts);
 }
 
-util::Result<ImportPipeline::SourceStamp> ImportPipeline::source_stamp(const fs::path& path)
+util::Result<ImportPipeline::SourceStamp> ImportPipeline::source_stamp(const fs::path& path,
+                                                                       bool compute_digest)
 {
     std::error_code error;
     auto modified = fs::last_write_time(path, error);
-    auto key = storage::existing_source_key(path);
-    if (error || key.empty())
+    if (error)
         return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
-            "cannot identify import source: " + path.string()));
-    return SourceStamp{modified, std::move(key)};
+            "cannot identify import source: " + storage::path_to_utf8(path)));
+    auto size = fs::file_size(path, error);
+    if (error)
+        return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+            "cannot identify import source size: " + storage::path_to_utf8(path)));
+    auto key = storage::existing_source_key(path);
+    if (key.empty())
+        return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+            "cannot identify import source: " + storage::path_to_utf8(path)));
+    std::string digest;
+    if (compute_digest)
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+            return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+                "cannot read import source: " + storage::path_to_utf8(path)));
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (in.bad())
+            return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+                "cannot read import source: " + storage::path_to_utf8(path)));
+        digest = io::content_digest(bytes);
+    }
+    return SourceStamp{modified, size, std::move(key), std::move(digest)};
+}
+
+bool ImportPipeline::same_source_stamp(const SourceStamp& a, const SourceStamp& b) noexcept
+{
+    if (a.key != b.key || a.modified != b.modified || a.size != b.size)
+        return false;
+    if (!a.digest.empty() && !b.digest.empty() && a.digest != b.digest)
+        return false;
+    return true;
 }
 
 util::Result<std::optional<ImportPipeline::ParsedSymbolLib>> ImportPipeline::parse_symbol_library(
@@ -687,15 +724,23 @@ util::Result<std::optional<ImportPipeline::ParsedSymbolLib>> ImportPipeline::par
 {
     fs::path path(path_str);
 
+    // 复用同一来源路径锁保护文件读取，防止消费刚替换、尚未提交的源文件；读完即释放。
+    const std::string lock_key = storage::source_key(path);
+    if (lock_key.empty())
+        return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+            "cannot normalize import source: " + storage::path_to_utf8(path)));
+    auto file_lock = io::acquire_source_path_lock(lock_key);
+
     // Per-file mtime snapshot — skip parsing entirely when unchanged
     if (file_unchanged(path))
     {
         return std::nullopt;
     }
 
-    auto stamp = source_stamp(path);
+    auto stamp = source_stamp(path, /*compute_digest=*/true);
     if (!stamp) return std::unexpected(stamp.error());
     auto result = parser::SymbolLibParser::parse_import(path);
+    file_lock.unlock();
     if (!result)
     {
         kforge::util::log_warn{}("SYM PARSE FAIL: {} -> {}", path_str,
@@ -738,12 +783,24 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
     bool locked = false;
     std::optional<int64_t> snapshot_mtime;
     {
+        // 统一锁序：先取本次来源锁，再借 writer，持锁至提交或撤销
+        auto file_lock = io::acquire_source_path_lock(lib.stamp.key);
         auto session = db_->session();
         // 一个符号库的完整导入 = 一个事务：库行、每条符号行、源锁检查与
         // mtime 快照要么一起提交，要么由 DbSession 析构整体回滚
         if (auto begun = session.begin(); !begun)
         {
             return imp_failed(begun.error().format_message());
+        }
+        // 在锁内独立复核物理身份与原精度 source_stamp（含内容摘要），防止并发编辑覆盖后仍写入旧解析结果
+        {
+            auto current = source_stamp(path, /*compute_digest=*/true);
+            if (!current || !same_source_stamp(*current, lib.stamp))
+            {
+                (void) session.rollback();
+                return imp_failed("symbol source changed after parsing: " +
+                                  storage::path_to_utf8(path));
+            }
         }
         storage::LibraryRepository lr(session);
         std::string lib_id = lib.lib_name;
@@ -841,11 +898,15 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
             return imp_failed(locked_result.error().format_message());
         }
 
-        // 快照与符号行同一事务记账（A04）：先写库，提交成功后发布到内存
+        // 快照与符号行同一事务记账（A04）：先复核来源未变再写库，严格记录已解析的 lib.stamp 时间
         {
-            auto current = source_stamp(path);
-            if (!current || current->key != lib.stamp.key || current->modified != lib.stamp.modified)
-                return imp_failed("symbol source changed after parsing: " + path.string());
+            auto current = source_stamp(path, /*compute_digest=*/true);
+            if (!current || !same_source_stamp(*current, lib.stamp))
+            {
+                (void) session.rollback();
+                return imp_failed("symbol source changed after parsing: " +
+                                  storage::path_to_utf8(path));
+            }
             snapshot_mtime = std::chrono::duration_cast<std::chrono::seconds>(
                                  std::chrono::file_clock::to_sys(lib.stamp.modified).time_since_epoch())
                                  .count();
@@ -866,7 +927,7 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
         }
         // 提交成功才发布这次导入的决策计数与告警
         merge_counts(counts, decided);
-    }
+    }  // 先释放 DbSession，再释放 file_lock，避免后续调用 apply 发生递归加锁
 
     // 提交成功后才公布内存快照：回滚过的文件下次必须重新导入
     if (snapshot_mtime)
@@ -888,38 +949,54 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
         }
         if (!name_to_kf.empty())
         {
-            // 读 + 改在锁外算好，落盘交给统一变更服务（备份 + 恢复日志）
+            // 先在来源锁下读取并核对文件仍为本次导入的版本，再放开来源锁调用 apply（避免递归加锁）
             std::string original;
+            bool still_matches = false;
             {
-                std::ifstream in(path, std::ios::binary);
-                original.assign(std::istreambuf_iterator<char>(in), {});
-            }
-            std::string patched = original;
-            int changed = sexpr::patch_kf_id_content(patched, name_to_kf);
-            if (changed > 0)
-            {
-                io::SourceMutationService mutations(*db_);
-                auto written = mutations.apply(
-                    {io::FileChange{.path = path,
-                                    .content = std::move(patched),
-                                    .expected_digest = io::content_digest(original)}},
-                    [](storage::DbSession&) -> util::Result<void> { return {}; });
-                if (written)
+                auto read_lock = io::acquire_source_path_lock(lib.stamp.key);
+                auto current = source_stamp(path, /*compute_digest=*/true);
+                if (current && same_source_stamp(*current, lib.stamp))
                 {
-                    // 文件已改写：快照刷新走真实事务路径，失败也要可见
-                    // （刷新不了只是下次重新解析，但绝不能假称已记账）；
-                    // 错误事件由 record_file 内部统一报告，这里只留日志
-                    if (auto recorded = record_file(path, counts); !recorded)
+                    std::ifstream in(path, std::ios::binary);
+                    if (in)
                     {
-                        kforge::util::log_error{}("Cannot refresh snapshot for {}: {}",
-                                                  path.string(),
-                                                  recorded.error().format_message());
+                        original.assign(std::istreambuf_iterator<char>(in), {});
+                        still_matches = !in.bad() &&
+                                        (lib.stamp.digest.empty() ||
+                                         io::content_digest(original) == lib.stamp.digest);
                     }
                 }
-                else
+            }
+            if (still_matches)
+            {
+                std::string patched = original;
+                int changed = sexpr::patch_kf_id_content(patched, name_to_kf);
+                if (changed > 0)
                 {
-                    kforge::util::log_error{}("KF ID write failed for {}: {}", path.string(),
-                                              written.error().format_message());
+                    const std::string patched_digest = io::content_digest(patched);
+                    io::SourceMutationService mutations(*db_);
+                    auto written = mutations.apply(
+                        {io::FileChange{.path = path,
+                                        .content = std::move(patched),
+                                        .expected_digest = io::content_digest(original),
+                                        .owner = comp_lib_id}},
+                        [](storage::DbSession&) -> util::Result<void> { return {}; });
+                    if (written)
+                    {
+                        // 文件已改写：快照刷新先复核磁盘内容仍等于刚写回的 patched_digest，
+                        // 禁止把其他并发编辑的时间记给旧解析结果。
+                        if (auto recorded = record_file(path, counts, patched_digest); !recorded)
+                        {
+                            kforge::util::log_error{}("Cannot refresh snapshot for {}: {}",
+                                                      path.string(),
+                                                      recorded.error().format_message());
+                        }
+                    }
+                    else
+                    {
+                        kforge::util::log_error{}("KF ID write failed for {}: {}", path.string(),
+                                                  written.error().format_message());
+                    }
                 }
             }
         }
@@ -934,6 +1011,18 @@ IMP_Result ImportPipeline::import_footprint(const std::string& path_str)
     auto fp = parse_footprint_file(path);
     if (!fp) return imp_failed(fp.error().format_message());
     if (!*fp) return imp_skipped();
+
+    std::vector<std::string> lock_keys;
+    lock_keys.push_back((*fp)->stamp.key);
+    for (const auto& m : (*fp)->footprint.models_3d())
+    {
+        if (m.path.empty()) continue;
+        auto resolved = resolve_model_path(m.path, path.parent_path());
+        if (!resolved.empty())
+            lock_keys.push_back(storage::source_key(resolved));
+    }
+    auto file_locks = io::acquire_source_path_locks(lock_keys);
+
     auto session = db_->session();
     if (auto begun = session.begin(); !begun)
     {
@@ -943,6 +1032,7 @@ IMP_Result ImportPipeline::import_footprint(const std::string& path_str)
     auto result = write_footprint(session, path, **fp, publish, publish);
     if (result.is(ImportStatus::Failed))
     {
+        (void) session.rollback();
         return result;  // publish 丢掉，不发布
     }
     if (auto committed = session.commit(); !committed)
@@ -984,15 +1074,22 @@ void ImportPipeline::publish_pending(PendingPublish&& pending)
 
 util::Result<std::optional<ImportPipeline::ParsedFootprint>> ImportPipeline::parse_footprint_file(const fs::path& path)
 {
+    const std::string lock_key = storage::source_key(path);
+    if (lock_key.empty())
+        return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+            "cannot normalize import source: " + storage::path_to_utf8(path)));
+    auto file_lock = io::acquire_source_path_lock(lock_key);
+
     // Per-file mtime snapshot — skip parsing entirely when unchanged
     if (file_unchanged(path))
     {
         return std::nullopt;
     }
 
-    auto stamp = source_stamp(path);
+    auto stamp = source_stamp(path, /*compute_digest=*/true);
     if (!stamp) return std::unexpected(stamp.error());
     auto result = parser::FootprintParser::parse_import(path);
+    file_lock.unlock();
     if (!result)
     {
         return std::unexpected(result.error());  // not recorded — retried next run
@@ -1000,10 +1097,17 @@ util::Result<std::optional<ImportPipeline::ParsedFootprint>> ImportPipeline::par
     return ParsedFootprint{std::move(*result), std::move(*stamp)};
 }
 
-IMP_Result ImportPipeline::write_footprint(const storage::DbSession& session, const fs::path& path,
+IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs::path& path,
                                            const ParsedFootprint& parsed, PendingPublish& batch,
                                            PendingPublish& local)
 {
+    // 锁内第一时间复核物理身份与原精度 source_stamp，防止把旧解析结果写给已被并发修改的文件
+    {
+        auto current = source_stamp(path, /*compute_digest=*/true);
+        if (!current || !same_source_stamp(*current, parsed.stamp))
+            return imp_failed("footprint source changed after parsing: " +
+                              storage::path_to_utf8(path));
+    }
     core::Footprint fp = parsed.footprint;  // mutable copy for id assignment
     fp.set_library_path(path.string());
     // 来源身份：规范路径 + .pretty 库名（同名不同目录靠它区分）
@@ -1147,11 +1251,11 @@ IMP_Result ImportPipeline::write_footprint(const storage::DbSession& session, co
     {
         logger->trace("FP 3D: {} refs, {} linked for {}", model_refs, model_linked, fp.name());
     }
-    auto current = source_stamp(path);
-    if (!current || current->key != parsed.stamp.key || current->modified != parsed.stamp.modified)
-        return imp_failed("footprint source changed after parsing: " + path.string());
+    auto current = source_stamp(path, /*compute_digest=*/true);
+    if (!current || !same_source_stamp(*current, parsed.stamp))
+        return imp_failed("footprint source changed after parsing: " + storage::path_to_utf8(path));
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::file_clock::to_sys(current->modified).time_since_epoch()).count();
+        std::chrono::file_clock::to_sys(parsed.stamp.modified).time_since_epoch()).count();
     if (auto recorded = storage::ImportedFilesRepository(session).upsert(path.string(), seconds); !recorded)
     {
         return imp_failed("Record footprint snapshot failed for " + path.filename().string()
@@ -1198,7 +1302,18 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
         {
             const auto& entry = *cursor;
             const auto status = entry.symlink_status(error);
-            if (error) return scan_error();
+            if (error)
+            {
+                // 并发编辑会创建并删除同目录 .tmp/.bak 临时文件；仅该条目消失时跳过，不中断整目录扫描
+                if (error == std::errc::no_such_file_or_directory)
+                {
+                    error.clear();
+                    cursor.increment(error);
+                    if (error) return scan_error();
+                    continue;
+                }
+                return scan_error();
+            }
             // 不跟随链接；.pretty 在独立批次里扫描，父扫描不再遍历其子树。
             const bool is_directory = fs::is_directory(status);
             const bool is_regular = fs::is_regular_file(status);
@@ -1399,6 +1514,22 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
         if (cancelled()) return local;
         if (!pending.empty())
         {
+            // 批量写按本批所有来源路径排序去重后一次取锁，再借 writer；禁止在 writer 内逐个等锁
+            std::vector<std::string> batch_keys;
+            batch_keys.reserve(pending.size());
+            for (const auto& p : pending)
+            {
+                batch_keys.push_back(p.fp.stamp.key);
+                for (const auto& m : p.fp.footprint.models_3d())
+                {
+                    if (m.path.empty()) continue;
+                    auto resolved = resolve_model_path(m.path, p.path.parent_path());
+                    if (!resolved.empty())
+                        batch_keys.push_back(storage::source_key(resolved));
+                }
+            }
+            auto batch_locks = io::acquire_source_path_locks(batch_keys);
+
             auto session = db_->session();
             auto begun = session.begin();
             if (!begun)
@@ -1433,6 +1564,13 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
                 auto written = write_footprint(session, p.path, p.fp, publish, file_publish);
                 if (written.is(ImportStatus::Added))
                 {
+                    if (!session.transaction_active())
+                    {
+                        advance();
+                        abort_batch = true;
+                        abort_reason = "transaction was automatically rolled back by SQLite";
+                        break;
+                    }
                     if (auto released =
                             exec_control(session.handle(), "RELEASE SAVEPOINT kforge_fp_file");
                         !released)
@@ -1448,18 +1586,29 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
                     continue;
                 }
                 // 这一条写入失败：原子写原因先入账（后面的控制失败不能把它挤掉），
-                // 再回滚该文件的全部行并丢掉它的局部发布，批内其他文件继续；
-                // 回滚控制本身失败就终止整批 —— 此时错误里同时有写原因和控制原因
+                // D6：先核对事务仍活动才操作保存点；已自动回滚时立即停批不再操作保存点
                 failed_files++;
                 report_error(local,
                              "footprint " + p.path.filename().string() + ": " + written.info);
                 advance();
+                if (!session.transaction_active())
+                {
+                    abort_batch = true;
+                    abort_reason = "transaction was automatically rolled back by SQLite";
+                    break;
+                }
                 if (auto rolled =
                         exec_control(session.handle(), "ROLLBACK TO SAVEPOINT kforge_fp_file");
                     !rolled)
                 {
                     abort_batch = true;
                     abort_reason = rolled.error().format_message();
+                    break;
+                }
+                if (!session.transaction_active())
+                {
+                    abort_batch = true;
+                    abort_reason = "transaction was automatically rolled back by SQLite";
                     break;
                 }
                 if (auto released =
@@ -1567,7 +1716,16 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
     {
         const auto& entry = *cursor;
         const auto status = entry.symlink_status(scan_error);
-        if (scan_error) break;
+        if (scan_error)
+        {
+            if (scan_error == std::errc::no_such_file_or_directory)
+            {
+                scan_error.clear();
+                cursor.increment(scan_error);
+                continue;
+            }
+            break;
+        }
         if (fs::is_regular_file(status))
         {
             if (!sexpr::model_format_of(entry.path().extension().string()).empty())
@@ -1603,6 +1761,9 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             continue;
         }
 
+        const std::string model_lock_key = storage::source_key(store_path);
+        auto file_lock = io::acquire_source_path_lock(model_lock_key);
+
         auto it = models_by_path_.find(store_path.string());
         if (it != models_by_path_.end())
         {
@@ -1610,6 +1771,15 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             if (file_unchanged(store_path))
             {
                 report.skipped++;
+                advance();
+                continue;
+            }
+            auto stamp = source_stamp(store_path, /*compute_digest=*/false);
+            if (!stamp)
+            {
+                report.counts.failed_files++;
+                report_error(report.counts, "3D model stamp " + store_path.filename().string() +
+                                                ": " + stamp.error().format_message());
                 advance();
                 continue;
             }
@@ -1635,8 +1805,6 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                 advance();
                 if (auto undone = session.rollback(); !undone)
                 {
-                    // 显式 ROLLBACK 被拒是第二个真实错误事件：连接状态不明，
-                    // 终止扫描，不继续写别的文件；析构重试兜底清理
                     report_error(report.counts,
                                  "rollback 3D model update " + store_path.filename().string()
                                      + ": " + undone.error().format_message());
@@ -1644,7 +1812,7 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                 }
                 continue;
             }
-            if (auto recorded = record_file(session, store_path, publish); !recorded)
+            if (auto recorded = record_file(session, store_path, publish, &*stamp); !recorded)
             {
                 report.counts.failed_files++;
                 report_error(report.counts,
@@ -1667,7 +1835,6 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                              "commit 3D model " + store_path.filename().string() + ": "
                                  + committed.error().format_message());
                 advance();
-                // COMMIT 失败事务仍打开：显式 cleanup，成功不额外计错
                 if (auto undone = session.rollback(); !undone)
                 {
                     report_error(report.counts,
@@ -1676,10 +1843,21 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                                      + undone.error().format_message());
                     break;
                 }
+                if (db_->writer_halted())
+                    break;
                 continue;  // publish 丢掉，不发布
             }
             publish_pending(std::move(publish));
             report.imported++;
+            advance();
+            continue;
+        }
+        auto stamp = source_stamp(store_path, /*compute_digest=*/false);
+        if (!stamp)
+        {
+            report.counts.failed_files++;
+            report_error(report.counts, "3D model stamp " + store_path.filename().string() +
+                                            ": " + stamp.error().format_message());
             advance();
             continue;
         }
@@ -1708,8 +1886,6 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             advance();
             if (auto undone = session.rollback(); !undone)
             {
-                // 显式 ROLLBACK 被拒是第二个真实错误事件：连接状态不明，
-                // 终止扫描，不继续写别的文件；析构重试兜底清理
                 report_error(report.counts,
                              "rollback 3D model insert " + store_path.filename().string()
                                  + ": " + undone.error().format_message());
@@ -1717,7 +1893,7 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             }
             continue;
         }
-        if (auto recorded = record_file(session, store_path, publish); !recorded)
+        if (auto recorded = record_file(session, store_path, publish, &*stamp); !recorded)
         {
             report.counts.failed_files++;
             report_error(report.counts,
@@ -1740,7 +1916,6 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                          "commit 3D model " + store_path.filename().string() + ": "
                              + committed.error().format_message());
             advance();
-            // COMMIT 失败事务仍打开：显式 cleanup，成功不额外计错
             if (auto undone = session.rollback(); !undone)
             {
                 report_error(report.counts,
@@ -1749,6 +1924,8 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                                  + undone.error().format_message());
                 break;
             }
+            if (db_->writer_halted())
+                break;
             continue;  // publish 丢掉，池与 mtime 都不发布
         }
         publish_pending(std::move(publish));
@@ -1782,10 +1959,28 @@ bool ImportPipeline::file_unchanged(const fs::path& p)
     return it != file_mtimes_.end() && it->second == mtime_s;
 }
 
-util::Result<void> ImportPipeline::record_file(const fs::path& p, ImportCounts& counts)
+util::Result<void> ImportPipeline::record_file(const fs::path& p, ImportCounts& counts,
+                                               const std::string& expected_digest)
 {
-    // KF ID 写回后的快照刷新：真实事务，主因与控制原因各自独立成事件、
-    // 每个只报告一次，顺序先主因后控制；失败一律不 publish
+    // KF ID 写回后的快照刷新：统一锁序（来源锁 → writer），若给出 expected_digest
+    // 则核对磁盘内容仍与刚写回版本一致，禁止把其他编辑的时间记给旧解析结果。
+    auto file_lock = io::acquire_source_path_lock(storage::source_key(p));
+    auto stamp = source_stamp(p, /*compute_digest=*/!expected_digest.empty());
+    if (!stamp)
+    {
+        report_error(counts, "record snapshot " + p.filename().string() + ": " +
+                                 stamp.error().format_message());
+        return std::unexpected(stamp.error());
+    }
+    if (!expected_digest.empty() && stamp->digest != expected_digest)
+    {
+        auto err = util::Error::make<util::Error::Kind::ValidationError>(
+            "source changed before snapshot refresh: " + storage::path_to_utf8(p));
+        report_error(counts, "record snapshot " + p.filename().string() + ": " +
+                                 err.format_message());
+        return std::unexpected(std::move(err));
+    }
+
     auto session = db_->session();
     if (auto begun = session.begin(); !begun)
     {
@@ -1794,7 +1989,7 @@ util::Result<void> ImportPipeline::record_file(const fs::path& p, ImportCounts& 
         return begun;
     }
     PendingPublish publish;
-    if (auto recorded = record_file(session, p, publish); !recorded)
+    if (auto recorded = record_file(session, p, publish, &*stamp); !recorded)
     {
         // 主因先报；显式回滚控制失败才追加独立 ROLLBACK 事件
         report_error(counts, "record snapshot " + p.filename().string() + ": "
@@ -1822,19 +2017,33 @@ util::Result<void> ImportPipeline::record_file(const fs::path& p, ImportCounts& 
     return {};
 }
 
-util::Result<void> ImportPipeline::record_file(const storage::DbSession& session, const fs::path& p,
-                                               PendingPublish& publish)
+util::Result<void> ImportPipeline::record_file(storage::DbSession& session, const fs::path& p,
+                                               PendingPublish& publish,
+                                               const SourceStamp* expected_stamp)
 {
-    std::error_code ec;
-    auto ft = fs::last_write_time(p, ec);
-    if (ec)
+    std::filesystem::file_time_type recorded_time{};
+    if (expected_stamp != nullptr)
     {
-        // 读不到 mtime 就不能记「已导入」：文件下次仍会被重新解析
-        return util::Result<void>(std::unexpected(util::Error::make<util::Error::Kind::IoError>(
-            "cannot read mtime of " + p.string() + ": " + ec.message())));
+        auto current = source_stamp(p, /*compute_digest=*/!expected_stamp->digest.empty());
+        if (!current || !same_source_stamp(*current, *expected_stamp))
+        {
+            return util::Result<void>(std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+                "source changed before snapshot write: " + storage::path_to_utf8(p))));
+        }
+        recorded_time = expected_stamp->modified;
+    }
+    else
+    {
+        std::error_code ec;
+        recorded_time = fs::last_write_time(p, ec);
+        if (ec)
+        {
+            return util::Result<void>(std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+                "cannot read mtime of " + p.string() + ": " + ec.message())));
+        }
     }
     auto mtime_s = std::chrono::duration_cast<std::chrono::seconds>(
-                       std::chrono::file_clock::to_sys(ft).time_since_epoch())
+                       std::chrono::file_clock::to_sys(recorded_time).time_since_epoch())
                        .count();
     // 先真正写进 imported_files，成功之后才暂存内存快照（提交成功才发布）
     storage::ImportedFilesRepository ifr(session);

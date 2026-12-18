@@ -384,7 +384,10 @@ plugin::TaskService::Runner make_task_runner(const PreparedTaskRequest& prepared
                     ctx.set_phase(plugin::TaskPhase::Committing);
             };
             hooks.try_enter_commit = [&ctx] { return ctx.try_enter_commit(); };
-            return importer.run(request, hooks);
+            auto result = importer.run(request, hooks);
+            if (!result && result.error().uncertain())
+                ctx.set_uncertain(true);
+            return result;
         };
     }
 
@@ -689,83 +692,22 @@ void register_library_routes(httplib::Server& srv, storage::Database& db)
                      std::string action = body.value("action", "");
                      if (action == "delete")
                      {
-                         bool history_changed = false;
+                         const std::string id = body.value("id", "");
+                         const bool delete_file = body.value("delete_file", true);
+                         services::LibraryService library_service(&db);
+                         auto res = library_service.delete_library(id, delete_file);
+                         if (!res)
                          {
-                             auto session = db.session();
-                             std::string id = body.value("id", "");
-                             storage::LibraryRepository lrr(session);
-                             storage::SymbolRepository sr(session);
-                             auto libs = lrr.find_all();
-                             std::string file_path;
-                             std::string component_library_id;
-                             if (libs)
-                                 for (auto& l : *libs)
-                                     if (l.id == id)
-                                     {
-                                         file_path = l.file_path.string();
-                                         component_library_id = l.component_library_id;
-                                     }
-                             // Unified protection: owner lock OR the file living in
-                             // an official/locked source path (share/kicad, any
-                             // locked component library root). File deletion must
-                             // never bypass the app-level guard via a missing owner.
-                             bool protected_source = false;
-                             if (!component_library_id.empty() &&
-                                 library_locked(session, component_library_id))
-                             {
-                                 protected_source = true;
-                             }
-                             if (!protected_source && !file_path.empty())
-                             {
-                                 if (auto locked = services::source_is_locked(session, file_path))
-                                 {
-                                     protected_source = *locked;
-                                 }
-                                 else
-                                 {
-                                     j["ok"] = false;
-                                     j["error"] = locked.error().format_message();
-                                 }
-                             }
-                             if (protected_source)
-                             {
-                                 j["ok"] = false;
-                                 j["error"] = "Library is locked";
-                             }
-                             else if (j.contains("error"))
-                             {
-                                 // protection lookup failed 鈥?reported above
-                             }
-                             else
-                             {
-                                 int removed = 0;
-                                 auto syms = sr.find_by_library(id);
-                                 if (syms)
-                                     for (auto& s : *syms)
-                                         if (sr.remove(s.id()))
-                                             removed++;
-                                 // delete_file=false 鈫?unregister only (DB row removed,
-                                 // the .kicad_sym file on disk stays)
-                                 const bool delete_file = body.value("delete_file", true);
-                                 bool file_deleted = false;
-                                 if (delete_file && !file_path.empty() &&
-                                     std::filesystem::exists(file_path))
-                                 {
-                                     std::filesystem::remove(file_path);
-                                     file_deleted = true;
-                                 }
-                                 auto db_r = lrr.remove(id);
-                                 j["ok"] = db_r.has_value();
-                                 history_changed = db_r.has_value();
-                                 j["unregistered_only"] = !delete_file;
-                                 if (file_deleted)
-                                     j["deleted_file"] = file_path;
-                             }
+                             j["ok"] = false;
+                             j["error"] = res.error().format_message();
                          }
-                         // 先释放 DbSession 再记历史：锁序固定为
-                         // editing_commit_mutex -> DB session，避免与 undo 倒序互等。
-                         if (history_changed)
-                             services::note_successful_edit();
+                         else
+                         {
+                             j["ok"] = true;
+                             j["unregistered_only"] = !delete_file;
+                             if (!res->deleted_file.empty())
+                                 j["deleted_file"] = res->deleted_file;
+                         }
                      }
                      else if (action == "delete_symbol")
                      {

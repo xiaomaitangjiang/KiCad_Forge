@@ -52,18 +52,7 @@ inline int col_int(sqlite3_stmt* stmt, int idx) {
     return sqlite3_column_int(stmt, idx);
 }
 
-/// 数据库里的路径文本是 UTF-8 契约：路径列一律按 UTF-8 存、按 UTF-8 读。
-/// 窄串会被按 ANSI 代码页重新解释（中文路径直接变坏），必须经 char8_t 转换。
-inline std::filesystem::path path_from_utf8(const std::string& utf8) {
-    if (utf8.empty()) return {};
-    const auto* bytes = reinterpret_cast<const char8_t*>(utf8.data());
-    return std::filesystem::path(std::u8string_view(bytes, utf8.size()));
-}
-
-inline std::string path_to_utf8(const std::filesystem::path& path) {
-    auto text = path.u8string();
-    return std::string(text.begin(), text.end());
-}
+// UTF-8 路径转换复用 core/db/source_key.h 中的 path_from_utf8 / path_to_utf8。
 
 inline double col_double(sqlite3_stmt* stmt, int idx) {
     return sqlite3_column_double(stmt, idx);
@@ -177,6 +166,10 @@ json_to_properties(const std::string& json,
 // ============================================================
 
 util::Result<core::LibraryMeta> LibraryRepository::insert(const core::LibraryMeta& lib) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     // 身份是来源路径，不是名字：同名不同来源的库必须落在不同行上。
     // 未落盘的虚拟库来源键为空，此时身份就是 UUID，不做去重。
     core::LibraryMeta l = lib;
@@ -184,6 +177,8 @@ util::Result<core::LibraryMeta> LibraryRepository::insert(const core::LibraryMet
         l.source_key = existing_source_key(l.file_path);
     if (!l.source_key.empty()) {
         if (auto existing = find_by_source_key(l.source_key)) {
+            if (auto committed = tx.finish(); !committed)
+                return std::unexpected(committed.error());
             return *existing;  // 同一来源已在册 —— 保留原 UUID
         }
     }
@@ -201,6 +196,8 @@ util::Result<core::LibraryMeta> LibraryRepository::insert(const core::LibraryMet
     bind_text_nullable(stmt, 6, l.source_key);
     rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return l;
 }
 
@@ -234,15 +231,31 @@ util::Result<core::LibraryMeta> LibraryRepository::find_by_source_key(const std:
 
 util::Result<core::LibraryMeta> LibraryRepository::upsert_by_source_key(
     const core::LibraryMeta& lib) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     core::LibraryMeta incoming = lib;
     if (incoming.source_key.empty())
         incoming.source_key = existing_source_key(incoming.file_path);
-    if (incoming.source_key.empty())
-        return insert(incoming);  // 虚拟库：按 UUID 落行
+    if (incoming.source_key.empty()) {
+        auto res = insert(incoming);  // 虚拟库：按 UUID 落行
+        if (!res) return res;
+        if (auto committed = tx.finish(); !committed)
+            return std::unexpected(committed.error());
+        return res;
+    }
 
     auto existing = find_by_source_key(incoming.source_key);
-    if (!existing)
-        return insert(incoming);
+    if (!existing) {
+        if (existing.error().kind() != Kind::NotFound)
+            return std::unexpected(existing.error());
+        auto res = insert(incoming);
+        if (!res) return res;
+        if (auto committed = tx.finish(); !committed)
+            return std::unexpected(committed.error());
+        return res;
+    }
 
     // 同一源文件被配置到两个不同组件库：报归属冲突，不暗中改 owner
     if (!existing->component_library_id.empty() && !incoming.component_library_id.empty() &&
@@ -279,6 +292,8 @@ util::Result<core::LibraryMeta> LibraryRepository::upsert_by_source_key(
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Upsert library step: " + std::string(sqlite3_errmsg(db_))));
     }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return updated;
 }
 
@@ -316,13 +331,16 @@ int LibraryRepository::count() const {
 }
 
 util::Result<void> LibraryRepository::remove(const core::Uuid& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_, "DELETE FROM libraries WHERE id = ?", -1, stmt.ref(), nullptr);
     if (rc != SQLITE_OK) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
     sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_STATIC);
     if (sqlite3_step(stmt) != SQLITE_DONE)
         return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    return {};
+    return tx.finish();
 }
 
 // ============================================================
@@ -408,6 +426,10 @@ void SymbolRepository::bind_symbol_params(sqlite3_stmt* stmt,
 }
 
 util::Result<core::Symbol> SymbolRepository::insert(const core::Symbol& sym) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     // Ensure default library exists for foreign key
     if (sym.library_id() == "default" &&
         sqlite3_exec(db_, "INSERT OR IGNORE INTO libraries(id,name,file_path,component_library_id) "
@@ -440,10 +462,16 @@ util::Result<core::Symbol> SymbolRepository::insert(const core::Symbol& sym) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Insert symbol step: " + std::string(sqlite3_errmsg(db_))));
     }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return s;
 }
 
 util::Result<void> SymbolRepository::update(const core::Symbol& sym) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "UPDATE symbols SET name=?1, default_value=?2, footprint_ref=?3, "
         "datasheet=?4, description=?5, mpn=?6, reference_prefix=?7, "
@@ -479,12 +507,16 @@ util::Result<void> SymbolRepository::update(const core::Symbol& sym) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Update symbol step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<bool> SymbolRepository::update_component_type_if_current(
     const core::Uuid& id, const std::string& expected_type_id,
     const std::string& new_type_id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     // COALESCE 把 NULL 和空串当成同一件事（老行的 component_type 可能是 NULL）；
     // 值与目标相同不算变更，不让「没改」被计成 updated
     const char* sql =
@@ -508,10 +540,17 @@ util::Result<bool> SymbolRepository::update_component_type_if_current(
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Update symbol type step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return sqlite3_changes(db_) > 0;
+    const bool updated = sqlite3_changes(db_) > 0;
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
+    return updated;
 }
 
 util::Result<void> SymbolRepository::remove(const core::Uuid& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql = "DELETE FROM symbols WHERE id = ?1";
 
     ScopedStmt stmt;
@@ -528,7 +567,7 @@ util::Result<void> SymbolRepository::remove(const core::Uuid& id) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Delete symbol step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<core::Symbol> SymbolRepository::find_by_name(const std::string& name) {
@@ -1393,6 +1432,10 @@ core::Footprint FootprintRepository::row_to_footprint(sqlite3_stmt* stmt) const 
 
 util::Result<core::Footprint> FootprintRepository::insert(
     const core::Footprint& fp) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "INSERT OR IGNORE INTO footprints (id, name, library_path, description, tags, "
         "pad_count, courtyard_w, courtyard_h, package_type, properties_json, "
@@ -1428,6 +1471,8 @@ util::Result<core::Footprint> FootprintRepository::insert(
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Insert footprint step: " + std::string(sqlite3_errmsg(db_))));
     }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return f;
 }
 
@@ -1489,6 +1534,10 @@ util::Result<core::Footprint> FootprintRepository::resolve_legacy_reference(
 }
 
 util::Result<void> FootprintRepository::update(const core::Footprint& fp) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "UPDATE footprints SET name=?1, description=?2, tags=?3, "
         "pad_count=?4, package_type=?5, properties_json=?6, library_path=?8, "
@@ -1517,10 +1566,14 @@ util::Result<void> FootprintRepository::update(const core::Footprint& fp) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Update footprint step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<void> FootprintRepository::remove(const core::Uuid& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql = "DELETE FROM footprints WHERE id = ?1";
 
     ScopedStmt stmt;
@@ -1537,7 +1590,7 @@ util::Result<void> FootprintRepository::remove(const core::Uuid& id) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Delete footprint step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<core::Footprint> FootprintRepository::find_by_id(
@@ -1735,6 +1788,10 @@ core::Model3D Model3DRepository::row_to_model(sqlite3_stmt* stmt) const {
 }
 
 util::Result<core::Model3D> Model3DRepository::insert(const core::Model3D& m) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "INSERT INTO models_3d (id, file_path, format, description, "
         "width, height, depth, source) "
@@ -1764,10 +1821,16 @@ util::Result<core::Model3D> Model3DRepository::insert(const core::Model3D& m) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Insert 3D model step: " + std::string(sqlite3_errmsg(db_))));
     }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return model;
 }
 
 util::Result<void> Model3DRepository::update(const core::Model3D& m) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "UPDATE models_3d SET file_path=?1, format=?2, description=?3, "
         "width=?4, height=?5, depth=?6, source=?7 WHERE id=?8";
@@ -1793,10 +1856,14 @@ util::Result<void> Model3DRepository::update(const core::Model3D& m) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Update 3D model step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<void> Model3DRepository::remove(const core::Uuid& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql = "DELETE FROM models_3d WHERE id = ?1";
 
     ScopedStmt stmt;
@@ -1813,7 +1880,7 @@ util::Result<void> Model3DRepository::remove(const core::Uuid& id) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Delete 3D model step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<core::Model3D> Model3DRepository::find_by_id(
@@ -1967,6 +2034,10 @@ int Model3DRepository::count() const {
 util::Result<void> RelationshipRepository::link_symbol_to_footprint(
     const core::Uuid& sym_id, const core::Uuid& fp_id,
     const std::string& link_type, double confidence) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "INSERT OR REPLACE INTO symbol_footprint_links "
         "(id, symbol_id, footprint_id, link_type, confidence) "
@@ -1990,11 +2061,15 @@ util::Result<void> RelationshipRepository::link_symbol_to_footprint(
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Link symbol-footprint step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<void> RelationshipRepository::unlink_symbol_footprint(
     const core::Uuid& sym_id, const core::Uuid& fp_id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "DELETE FROM symbol_footprint_links "
         "WHERE symbol_id = ?1 AND footprint_id = ?2";
@@ -2014,7 +2089,7 @@ util::Result<void> RelationshipRepository::unlink_symbol_footprint(
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Unlink symbol-footprint step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::optional<core::Uuid>>
@@ -2073,6 +2148,10 @@ RelationshipRepository::find_symbols_for_footprint(const core::Uuid& fp_id) {
 util::Result<void> RelationshipRepository::link_footprint_to_model(
     const core::Uuid& fp_id, const core::Uuid& model_id,
     const std::string& link_type) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "INSERT OR REPLACE INTO footprint_model_links "
         "(id, footprint_id, model_id, link_type) VALUES (?1, ?2, ?3, ?4)";
@@ -2094,7 +2173,7 @@ util::Result<void> RelationshipRepository::link_footprint_to_model(
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Link footprint-model step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::unordered_map<std::string, std::string>>
@@ -2168,6 +2247,10 @@ RelationshipRepository::find_symbol_link_rows(const core::Uuid& sym_id) {
 }
 
 util::Result<void> RelationshipRepository::unlink_all_symbol_footprints(    const core::Uuid& sym_id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,
         "DELETE FROM symbol_footprint_links WHERE symbol_id = ?1",
@@ -2182,7 +2265,7 @@ util::Result<void> RelationshipRepository::unlink_all_symbol_footprints(    cons
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Unlink all symbol footprints step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::unordered_map<std::string, std::vector<std::string>>>
@@ -2210,6 +2293,10 @@ RelationshipRepository::find_all_model_links() {
 
 util::Result<void> RelationshipRepository::unlink_footprint_model(
     const core::Uuid& fp_id, const core::Uuid& model_id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "DELETE FROM footprint_model_links "
         "WHERE footprint_id = ?1 AND model_id = ?2";
@@ -2229,7 +2316,7 @@ util::Result<void> RelationshipRepository::unlink_footprint_model(
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Unlink footprint-model step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::vector<core::Uuid>>
@@ -2400,6 +2487,10 @@ ComponentLibraryRepository::row_to_library(sqlite3_stmt* stmt) const {
 
 util::Result<ComponentLibraryRepository::ComponentLibrary>
 ComponentLibraryRepository::insert(const ComponentLibrary& lib) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "INSERT INTO component_libraries (id, name, symbol_path, footprint_path, "
         "model_3d_path, enabled, sort_order, locked, protected) "
@@ -2433,10 +2524,16 @@ ComponentLibraryRepository::insert(const ComponentLibrary& lib) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Insert component library step: " + std::string(sqlite3_errmsg(db_))));
     }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return l;
 }
 
 util::Result<void> ComponentLibraryRepository::update(const ComponentLibrary& lib) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "UPDATE component_libraries SET name=?1, symbol_path=?2, footprint_path=?3, "
         "model_3d_path=?4, enabled=?5, sort_order=?6, locked=?8, protected=?9 WHERE id=?7";
@@ -2463,10 +2560,14 @@ util::Result<void> ComponentLibraryRepository::update(const ComponentLibrary& li
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Update component library step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<void> ComponentLibraryRepository::remove(const std::string& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql = "DELETE FROM component_libraries WHERE id = ?1";
 
     ScopedStmt stmt;
@@ -2482,7 +2583,7 @@ util::Result<void> ComponentLibraryRepository::remove(const std::string& id) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Delete component library step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::vector<ComponentLibraryRepository::ComponentLibrary>>
@@ -2566,6 +2667,10 @@ util::Result<std::optional<int64_t>> ImportedFilesRepository::find_mtime(
 
 util::Result<void> ImportedFilesRepository::upsert(const std::string& path, int64_t mtime)
 {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,
         "INSERT INTO imported_files(file_path, mtime) VALUES(?,?) "
@@ -2576,7 +2681,7 @@ util::Result<void> ImportedFilesRepository::upsert(const std::string& path, int6
     sqlite3_bind_int64(stmt, 2, mtime);
     rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::unordered_map<std::string, int64_t>> ImportedFilesRepository::all()
