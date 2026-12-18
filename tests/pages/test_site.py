@@ -43,6 +43,11 @@ class Pages(unittest.TestCase):
                 for name in ("git-changes", "git-diff", "git-commit", "git-history"):
                     self.assertIn(f'src="{name}.png"', guide)
                     self.assertTrue((out / f"{name}.png").is_file())
+                self.assertIn('href="#remote"', guide)
+                self.assertIn('id="remote"', guide)
+                self.assertIn("免责声明", guide)
+                for name in ("bind", "push", "pull", "resolve"):
+                    self.assertIn(f'src="git-{name}.png"', guide)
                 notes = (out / "releases.html").read_text(encoding="utf8")
                 self.assertIn("&lt;script&gt;", notes)
                 self.assertNotIn("<script>", notes)
