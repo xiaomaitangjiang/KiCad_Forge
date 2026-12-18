@@ -55,16 +55,17 @@ try {
     await evaluate("document.querySelector('nav a[href=\"guide.html\"]').click()")
     await waitForPage('.guide')
     assert(await evaluate("location.pathname.endsWith('/guide.html') && !document.querySelector('#download')"))
-    assert.equal(await evaluate("new Set([...document.querySelectorAll('.guide img')].map(i=>i.src)).size"),6)
+    assert.equal(await evaluate("new Set([...document.querySelectorAll('.guide img')].map(i=>i.src)).size"),10)
     if(process.env.PREVIEW && [1440,390].includes(width)){
       const {data}=await send('Page.captureScreenshot',{format:'png'})
       writeFileSync('docs/AgentDocs/guide-'+width+'.png',Buffer.from(data,'base64'))
     }
     assert(await evaluate("Array.from(document.querySelectorAll('.guide img')).every(img=>img.closest('a')?.href===img.src)"))
-    for(const target of ['library','find','lcsc','verify']){
+    for(const target of ['library','find','lcsc','verify','git']){
       await evaluate(`document.querySelector('.contents a[href="#${target}"]').click()`)
       assert(await evaluate(`location.hash==='#${target}' && document.getElementById('${target}').getBoundingClientRect().top<innerHeight`))
     }
+    assert.equal(await evaluate("document.querySelectorAll('#git img').length"),4)
     await evaluate("document.querySelector('nav a[href*=download]').click()")
     await waitForPage('#download')
     console.log(width,'OK')

@@ -5,7 +5,7 @@
 ## 维护内容
 
 - 首页编辑 site/index.tmpl，公共导航见 site/layout.tmpl。版本与日期取 GitHub 最新正式发布。更新日志按发布时间列出最近五个正式版本，按纯文本显示发布说明。
-- 编辑[快速上手](../user/quick-start.zh-CN.md)时同步核对适用版本。保留四个二级标题的顺序，对应 library、find、lcsc、verify。操作步骤使用三级标题。截图使用 docs/assets/screenshots 内的相对 PNG 路径，提交前检查隐私信息。图标取 resources/icons/app.ico。
+- 编辑[快速上手](../user/quick-start.zh-CN.md)时同步核对适用版本。保留五个二级标题的顺序，对应 library、find、lcsc、verify、git。操作步骤使用三级标题。截图使用 docs/assets/screenshots 内的相对 PNG 路径，提交前检查隐私信息。图标取 resources/icons/app.ico。
 - 新增下载格式时先核对 scripts/verify_distributions.py 和实际发布附件，再更新 scripts/build_pages.py 的 FORMATS、tests/pages/test_site.py 的独立样本及浏览器断言。校验文件和每个列出的下载都必须精确匹配。
 - 只有构建环境使用 MIT 许可的 markdown-it-py 和 mdurl。更新依赖需核查许可证、公告与 wheel 哈希，同步 site/requirements.txt。禁用原始 HTML，输出仅接受本地文件和 GitHub HTTPS 链接。
 
