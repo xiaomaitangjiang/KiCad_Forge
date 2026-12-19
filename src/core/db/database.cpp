@@ -293,14 +293,29 @@ util::Result<std::set<std::string>> read_user_tables(sqlite3* db)
     return tables;
 }
 
-/// 将 CREATE UNIQUE INDEX ... WHERE <predicate> 的完整 WHERE 谓词切分为规范 token 序列：
+/// 将 CREATE UNIQUE INDEX ... WHERE <predicate> 的完整 WHERE 谓词切分为带类别的规范 token 序列：
 /// - 跳过空白、-- 行注释与 /* ... */ 块注释；
-/// - 仅在索引列列表闭合右括号之后定位 WHERE；
-/// - 去除引号标识符外围定界符并统一小写，去除整段/单标识符冗余外层括号；
-/// - 要求整个谓词精确等价于 `<col> IS NOT NULL`（或 `<col> NOTNULL`），拒绝任何 `AND 0` 等额外条件。
+/// - 保留每个 token 的类别（未引用关键字/标识符、引用标识符、字符串字面量、标点），
+///   绝不把 `[null]`/`"null"`/`` `null` `` 误当成关键字 NULL；
+/// - 仅在索引列列表闭合右括号之后定位未引用的 WHERE 关键字；
+/// - 仅左侧列名允许未引用或合法引用，IS/NOT/NULL/NOTNULL 必须全部是未引用关键字，
+///   且整个谓词精确等价于 `<col> IS NOT NULL` 或 `<col> NOTNULL`。
 bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view expected_col)
 {
-    std::vector<std::string> tokens;
+    struct SqlToken
+    {
+        enum class Kind : std::uint8_t
+        {
+            Unquoted,
+            QuotedIdent,
+            StringLiteral,
+            Punct,
+        };
+        Kind kind;
+        std::string text;
+    };
+
+    std::vector<SqlToken> tokens;
     std::size_t i = 0;
     while (i < ddl.size())
     {
@@ -328,7 +343,7 @@ bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view
         }
         if (ddl[i] == '(' || ddl[i] == ')' || ddl[i] == ';' || ddl[i] == ',')
         {
-            tokens.emplace_back(1, ddl[i]);
+            tokens.push_back(SqlToken{SqlToken::Kind::Punct, std::string(1, ddl[i])});
             ++i;
             continue;
         }
@@ -336,6 +351,7 @@ bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view
         {
             const char quote = ddl[i++];
             std::string ident;
+            bool closed = false;
             while (i < ddl.size())
             {
                 if (ddl[i] == quote)
@@ -347,14 +363,17 @@ bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view
                         continue;
                     }
                     ++i;
+                    closed = true;
                     break;
                 }
                 ident.push_back(ddl[i++]);
             }
+            if (!closed)
+                return false;
             if (quote == '\'')
-                tokens.push_back("'" + ident + "'");
+                tokens.push_back(SqlToken{SqlToken::Kind::StringLiteral, std::move(ident)});
             else
-                tokens.push_back(to_lower_ascii(ident));
+                tokens.push_back(SqlToken{SqlToken::Kind::QuotedIdent, to_lower_ascii(ident)});
             continue;
         }
         if (ddl[i] == '[')
@@ -363,9 +382,10 @@ bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view
             std::string ident;
             while (i < ddl.size() && ddl[i] != ']')
                 ident.push_back(ddl[i++]);
-            if (i < ddl.size() && ddl[i] == ']')
-                ++i;
-            tokens.push_back(to_lower_ascii(ident));
+            if (i >= ddl.size() || ddl[i] != ']')
+                return false;
+            ++i;
+            tokens.push_back(SqlToken{SqlToken::Kind::QuotedIdent, to_lower_ascii(ident)});
             continue;
         }
         if (std::isalnum(ch) || ddl[i] == '_')
@@ -374,25 +394,36 @@ bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view
             while (i < ddl.size() &&
                    (std::isalnum(static_cast<unsigned char>(ddl[i])) || ddl[i] == '_'))
                 ++i;
-            tokens.push_back(to_lower_ascii(std::string(ddl.substr(start, i - start))));
+            tokens.push_back(SqlToken{SqlToken::Kind::Unquoted,
+                                      to_lower_ascii(std::string(ddl.substr(start, i - start)))});
             continue;
         }
-        // 其他运算符/标点单独记作 token，保证 AND 0 / != / = 等不会被忽略
-        tokens.emplace_back(1, ddl[i++]);
+        // 其他运算符/标点单独记作 Punct token，保证 AND 0 / != / = 等不会被忽略
+        tokens.push_back(SqlToken{SqlToken::Kind::Punct, std::string(1, ddl[i++])});
     }
+
+    auto is_punct = [](const SqlToken& tok, std::string_view p)
+    { return tok.kind == SqlToken::Kind::Punct && tok.text == p; };
+    auto is_keyword = [](const SqlToken& tok, std::string_view kw)
+    { return tok.kind == SqlToken::Kind::Unquoted && tok.text == kw; };
+    auto is_col_ident = [](const SqlToken& tok, std::string_view col)
+    {
+        return (tok.kind == SqlToken::Kind::Unquoted || tok.kind == SqlToken::Kind::QuotedIdent) &&
+               tok.text == col;
+    };
 
     // 跳过 CREATE [UNIQUE] INDEX ... ON table (...) 直到列列表外层括号闭合
     std::size_t pos = 0;
-    while (pos < tokens.size() && tokens[pos] != "(")
+    while (pos < tokens.size() && !is_punct(tokens[pos], "("))
         ++pos;
     if (pos >= tokens.size())
         return false;
     int depth = 0;
     while (pos < tokens.size())
     {
-        if (tokens[pos] == "(")
+        if (is_punct(tokens[pos], "("))
             ++depth;
-        else if (tokens[pos] == ")")
+        else if (is_punct(tokens[pos], ")"))
         {
             --depth;
             if (depth == 0)
@@ -403,26 +434,26 @@ bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view
         }
         ++pos;
     }
-    if (depth != 0 || pos >= tokens.size() || tokens[pos] != "where")
+    if (depth != 0 || pos >= tokens.size() || !is_keyword(tokens[pos], "where"))
         return false;
     ++pos;
 
-    std::vector<std::string> pred(tokens.begin() + static_cast<std::ptrdiff_t>(pos), tokens.end());
-    while (!pred.empty() && pred.back() == ";")
+    std::vector<SqlToken> pred(tokens.begin() + static_cast<std::ptrdiff_t>(pos), tokens.end());
+    while (!pred.empty() && is_punct(pred.back(), ";"))
         pred.pop_back();
 
     // 剥离包裹整个谓词的多余配对括号，例如 WHERE ((source_key IS NOT NULL))
-    auto strip_outer_parens = [](std::vector<std::string>& seq)
+    auto strip_outer_parens = [&](std::vector<SqlToken>& seq)
     {
-        while (seq.size() >= 2 && seq.front() == "(" && seq.back() == ")")
+        while (seq.size() >= 2 && is_punct(seq.front(), "(") && is_punct(seq.back(), ")"))
         {
             int d = 0;
             bool wraps_all = true;
             for (std::size_t k = 0; k + 1 < seq.size(); ++k)
             {
-                if (seq[k] == "(")
+                if (is_punct(seq[k], "("))
                     ++d;
-                else if (seq[k] == ")")
+                else if (is_punct(seq[k], ")"))
                     --d;
                 if (d == 0)
                 {
@@ -439,14 +470,15 @@ bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view
     strip_outer_parens(pred);
 
     // 也兼容单列带括号写法，例如 WHERE (source_key) IS NOT NULL
-    if (pred.size() >= 3 && pred[0] == "(")
+    if (pred.size() >= 3 && is_punct(pred[0], "("))
     {
         std::size_t close_idx = 0;
         int d = 0;
         for (std::size_t k = 0; k < pred.size(); ++k)
         {
-            if (pred[k] == "(") ++d;
-            else if (pred[k] == ")")
+            if (is_punct(pred[k], "("))
+                ++d;
+            else if (is_punct(pred[k], ")"))
             {
                 --d;
                 if (d == 0)
@@ -458,13 +490,13 @@ bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view
         }
         if (close_idx > 1)
         {
-            std::vector<std::string> lhs(pred.begin(),
-                                         pred.begin() + static_cast<std::ptrdiff_t>(close_idx + 1));
+            std::vector<SqlToken> lhs(pred.begin(),
+                                      pred.begin() + static_cast<std::ptrdiff_t>(close_idx + 1));
             strip_outer_parens(lhs);
             if (lhs.size() == 1)
             {
-                std::vector<std::string> rebuilt;
-                rebuilt.push_back(lhs[0]);
+                std::vector<SqlToken> rebuilt;
+                rebuilt.push_back(std::move(lhs[0]));
                 rebuilt.insert(rebuilt.end(),
                                pred.begin() + static_cast<std::ptrdiff_t>(close_idx + 1),
                                pred.end());
@@ -474,10 +506,10 @@ bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view
     }
 
     const std::string target_col = to_lower_ascii(std::string(expected_col));
-    if (pred.size() == 4 && pred[0] == target_col && pred[1] == "is" && pred[2] == "not" &&
-        pred[3] == "null")
+    if (pred.size() == 4 && is_col_ident(pred[0], target_col) && is_keyword(pred[1], "is") &&
+        is_keyword(pred[2], "not") && is_keyword(pred[3], "null"))
         return true;
-    if (pred.size() == 2 && pred[0] == target_col && pred[1] == "notnull")
+    if (pred.size() == 2 && is_col_ident(pred[0], target_col) && is_keyword(pred[1], "notnull"))
         return true;
     return false;
 }

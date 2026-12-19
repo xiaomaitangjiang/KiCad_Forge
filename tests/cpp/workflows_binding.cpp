@@ -2545,6 +2545,42 @@ TEST_CASE("PHASE1 R7/R9/R12 legacy upgrade repairs FKs, converts empty owner to 
         }
         CHECK_FALSE(storage::Database::open(weakened_idx_db, std::string("")).has_value());
 
+        // 2c. 反例：引用标识符 `[null]` 绝不可误当成关键字 NULL（WHERE source_key IS NOT [null] 必须拒开）
+        const fs::path quoted_null_idx_db = temp.path() / "quoted_null_where_idx.db";
+        {
+            auto opened = storage::Database::open(quoted_null_idx_db, std::string(""));
+            REQUIRE(opened.has_value());
+            auto s = (*opened)->session();
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "ALTER TABLE libraries ADD COLUMN [null] TEXT;"
+                                 "DROP INDEX uq_libraries_source_key;"
+                                 "CREATE UNIQUE INDEX uq_libraries_source_key "
+                                 "ON libraries(source_key) WHERE source_key IS NOT [null];",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        CHECK_FALSE(storage::Database::open(quoted_null_idx_db, std::string("")).has_value());
+
+        // 2d. 正例：仅左侧列名合法引用（"source_key" / [source_key]）且右侧为未引用 IS NOT NULL 正常放行
+        const fs::path quoted_col_idx_db = temp.path() / "quoted_col_where_idx.db";
+        {
+            auto opened = storage::Database::open(quoted_col_idx_db, std::string(""));
+            REQUIRE(opened.has_value());
+            auto s = (*opened)->session();
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "DROP INDEX uq_libraries_source_key;"
+                                 "CREATE UNIQUE INDEX uq_libraries_source_key "
+                                 "ON libraries(source_key) WHERE \"source_key\" IS NOT NULL;"
+                                 "DROP INDEX uq_footprints_source_key;"
+                                 "CREATE UNIQUE INDEX uq_footprints_source_key "
+                                 "ON footprints(source_key) WHERE [source_key] IS NOT NULL;",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        {
+            auto reopened = storage::Database::open(quoted_col_idx_db, std::string(""));
+            REQUIRE(reopened.has_value());
+            phase1_check_db_healthy(**reopened);
+        }
+
         // 3. P1 #2：旧表含白名单外额外有值列时，表重建前通过 table_xinfo 拒升并完整保留原表与列值
         const fs::path extra_col_db = temp.path() / "legacy_extra_col.db";
         phase1_create_legacy_v4_db(
