@@ -92,7 +92,7 @@ private:
     };
 
     util::Result<void> backup_to_locked(const std::filesystem::path& dest_path,
-                                        std::chrono::milliseconds timeout,
+                                        std::chrono::steady_clock::time_point deadline,
                                         const std::atomic<bool>* cancel,
                                         bool verify_integrity);
     util::Result<void> configure_connection();

@@ -879,6 +879,15 @@ util::Result<void> SourceMutationService::apply(
                     "Cannot back up source: " + display_path + ": error " +
                     std::to_string(ec.value())));
             }
+            // 校验刚写入的备份摘要确实与已授权的 old_digest 一致
+            std::string backup_bytes;
+            if (probe_file(file.backup, backup_bytes) != Probe::Ok ||
+                content_digest(backup_bytes) != file.old_digest)
+            {
+                cleanup_temp_backups();
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Source changed during backup creation: " + display_path));
+            }
         }
     }
 
@@ -909,27 +918,37 @@ util::Result<void> SourceMutationService::apply(
             return std::unexpected(begun.error());
         }
         sqlite3_stmt* stmt = nullptr;
+        auto* raw_db = session.handle();
         const char* sql = "INSERT INTO file_mutations(id,state,plan_json) VALUES(?1,'prepared',?2)";
-        if (sqlite3_prepare_v2(session.handle(), sql, -1, &stmt, nullptr) != SQLITE_OK)
+        if (sqlite3_prepare_v2(raw_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
         {
-            std::string msg = sqlite3_errmsg(session.handle());
+            const int ext = sqlite3_extended_errcode(raw_db);
+            std::string msg = sqlite3_errmsg(raw_db);
             (void) session.rollback();
             cleanup_temp_backups();
-            return std::unexpected(util::Error::make<Kind::DbError>(std::move(msg)));
+            return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                "Cannot prepare mutation log: " + msg, ext));
         }
         const bool bound =
             sqlite3_bind_text(stmt, 1, operation.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
             sqlite3_bind_text(stmt, 2, plan_payload.c_str(),
                               static_cast<int>(plan_payload.size()), SQLITE_TRANSIENT) == SQLITE_OK;
-        const bool inserted = bound && sqlite3_step(stmt) == SQLITE_DONE;
-        const std::string insert_err = inserted ? std::string{} : sqlite3_errmsg(session.handle());
+        const int step_rc = bound ? sqlite3_step(stmt) : SQLITE_ERROR;
+        const int changed = (bound && step_rc == SQLITE_DONE) ? sqlite3_changes(raw_db) : 0;
+        const bool inserted = bound && step_rc == SQLITE_DONE && changed == 1;
+        const int insert_ext = inserted ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
+        const std::string insert_err =
+            inserted ? std::string{}
+                     : (bound && step_rc == SQLITE_DONE
+                            ? ("affected " + std::to_string(changed) + " rows (expected 1)")
+                            : std::string(sqlite3_errmsg(raw_db)));
         sqlite3_finalize(stmt);
         if (!inserted)
         {
             (void) session.rollback();
             cleanup_temp_backups();
-            return std::unexpected(
-                util::Error::make<Kind::DbError>("Cannot write mutation log: " + insert_err));
+            return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                "Cannot write mutation log: " + insert_err, insert_ext));
         }
         if (auto committed = session.commit(); !committed)
         {
@@ -940,10 +959,180 @@ util::Result<void> SourceMutationService::apply(
         }
     }
 
-    // ---- 5. 替换目标文件（不持数据库写锁）----
+    // ---- 5. 替换目标文件（不持数据库写锁）：提前 reserve + 异常守卫保证已发布项必定进入统一收尾 ----
     std::vector<PlannedFile*> replaced;
+    replaced.reserve(planned.size());
+
+    // ---- 统一回滚收尾：不持 DB 写锁执行安全还原，整组核验后才清 temp/backup/log；
+    //      无法安全收尾时在放开文件锁前暂停后续写入，保留现场证据。 ----
+    auto finish_rollback_unlocked = [&]() noexcept
+    {
+        try
+        {
+            std::string rollback_failure;
+            for (auto it = replaced.rbegin(); it != replaced.rend(); ++it)
+            {
+                auto* file = *it;
+                if (file->existed)
+                {
+                    bool skipped = false;
+                    std::string step_err;
+                    if (!restore_from_backup_safely(file->path, file->backup, file->old_digest,
+                                                    file->remove, file->new_digest, operation,
+                                                    skipped, step_err))
+                    {
+                        rollback_failure = step_err;
+                        kforge::util::log_error{}("Restore failed for {}: {}",
+                                                  storage::path_to_utf8(file->path), step_err);
+                        break;
+                    }
+                }
+                else
+                {
+                    // 新建项仅在摘要仍匹配本次发布内容时才删除
+                    std::string current_bytes;
+                    const Probe state = probe_file(file->path, current_bytes);
+                    if (state == Probe::Missing)
+                        continue;
+                    if (state == Probe::Ok && content_digest(current_bytes) == file->new_digest)
+                    {
+                        std::error_code ec;
+                        fs::remove(file->path, ec);
+                        if (ec)
+                        {
+                            rollback_failure = "cannot remove newly created file " +
+                                               storage::path_to_utf8(file->path) + ": error " +
+                                               std::to_string(ec.value());
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        rollback_failure = storage::path_to_utf8(file->path) +
+                                           " changed externally before rollback delete";
+                        break;
+                    }
+                }
+            }
+
+            // 整组核验：确认所有已发布项均回到操作前状态，未发布项保持原样
+            if (rollback_failure.empty())
+            {
+                for (const auto* file : replaced)
+                {
+                    std::string verified;
+                    const Probe state = probe_file(file->path, verified);
+                    const bool ok = file->existed
+                                        ? (state == Probe::Ok &&
+                                           content_digest(verified) == file->old_digest)
+                                        : (state == Probe::Missing);
+                    if (!ok)
+                    {
+                        rollback_failure = "rollback verification failed for " +
+                                           storage::path_to_utf8(file->path);
+                        break;
+                    }
+                }
+            }
+
+            if (rollback_failure.empty())
+            {
+                for (const auto& file : planned)
+                {
+                    rollback_failure = cleanup_artifact(file.temp);
+                    if (rollback_failure.empty())
+                        rollback_failure = cleanup_artifact(file.backup);
+                    if (!rollback_failure.empty())
+                        break;
+                }
+            }
+
+            if (rollback_failure.empty())
+            {
+                auto session = db_->session();
+                rollback_failure = clear_mutation_in_txn(session, operation, "prepared");
+            }
+
+            if (!rollback_failure.empty())
+            {
+                kforge::util::log_error{}(
+                    "Source mutation {} rollback finalization incomplete: {}", operation,
+                    rollback_failure);
+                // 在放开文件锁之前暂停后续写入，防止残留未清时继续改写
+                db_->halt_writer("Source mutation " + operation + " rollback incomplete: " +
+                                 rollback_failure);
+            }
+        }
+        catch (const std::exception& e)
+        {
+            db_->halt_writer("Source mutation " + operation + " rollback threw exception: " +
+                             e.what());
+        }
+        catch (...)
+        {
+            db_->halt_writer("Source mutation " + operation + " rollback threw unknown exception");
+        }
+    };
+
+    struct RollbackGuard
+    {
+        decltype(finish_rollback_unlocked)& fn;
+        bool armed = true;
+        void disarm() noexcept { armed = false; }
+        ~RollbackGuard() noexcept
+        {
+            if (armed)
+                fn();
+        }
+    } rollback_guard{finish_rollback_unlocked, true};
+
+    // 发布前逐项复核目标文件与备份/临时文件，杜绝跨越 prepared 期间被外部改写后静默覆盖或删除
+    auto verify_before_publish = [](const PlannedFile& file, std::string& out_error) -> bool
+    {
+        const std::string display = storage::path_to_utf8(file.path);
+        std::string current_bytes;
+        const Probe target_state = probe_file(file.path, current_bytes);
+        if (file.existed)
+        {
+            if (target_state != Probe::Ok || content_digest(current_bytes) != file.old_digest ||
+                storage::existing_source_key(file.path) != file.key)
+            {
+                out_error = "Source changed externally before publish: " + display;
+                return false;
+            }
+            std::string backup_bytes;
+            if (probe_file(file.backup, backup_bytes) != Probe::Ok ||
+                content_digest(backup_bytes) != file.old_digest)
+            {
+                out_error = "Backup missing or digest mismatch before publish: " + display;
+                return false;
+            }
+        }
+        else
+        {
+            if (target_state != Probe::Missing)
+            {
+                out_error = "Source appeared externally before publish: " + display;
+                return false;
+            }
+        }
+        if (!file.remove)
+        {
+            std::string temp_bytes;
+            if (probe_file(file.temp, temp_bytes) != Probe::Ok ||
+                content_digest(temp_bytes) != file.new_digest)
+            {
+                out_error = "Staged temp file missing or digest mismatch before publish: " + display;
+                return false;
+            }
+        }
+        return true;
+    };
+
     for (auto& file : planned)
     {
+        if (!verify_before_publish(file, error))
+            break;
         if (file.remove)
         {
             if (file.existed)
@@ -956,7 +1145,7 @@ util::Result<void> SourceMutationService::apply(
                             std::to_string(ec.value());
                     break;
                 }
-                replaced.push_back(&file);
+                replaced.push_back(&file);  // 已提前 reserve，不抛分配异常
             }
             continue;
         }
@@ -964,109 +1153,12 @@ util::Result<void> SourceMutationService::apply(
                                             : publish_new_target(file.path, file.temp, error);
         if (!published)
             break;
-        replaced.push_back(&file);
+        replaced.push_back(&file);  // 已提前 reserve，不抛分配异常
     }
-
-    // ---- 统一回滚收尾：不持 DB 写锁执行安全还原，整组核验后才清 temp/backup/log；
-    //      无法安全收尾时在放开文件锁前暂停后续写入，保留现场证据。 ----
-    auto finish_rollback_unlocked = [&]()
-    {
-        std::string rollback_failure;
-        for (auto it = replaced.rbegin(); it != replaced.rend(); ++it)
-        {
-            auto* file = *it;
-            if (file->existed)
-            {
-                bool skipped = false;
-                std::string step_err;
-                if (!restore_from_backup_safely(file->path, file->backup, file->old_digest,
-                                                file->remove, file->new_digest, operation, skipped,
-                                                step_err))
-                {
-                    rollback_failure = step_err;
-                    kforge::util::log_error{}("Restore failed for {}: {}",
-                                              storage::path_to_utf8(file->path), step_err);
-                    break;
-                }
-            }
-            else
-            {
-                // 新建项仅在摘要仍匹配本次发布内容时才删除
-                std::string current_bytes;
-                const Probe state = probe_file(file->path, current_bytes);
-                if (state == Probe::Missing)
-                    continue;
-                if (state == Probe::Ok && content_digest(current_bytes) == file->new_digest)
-                {
-                    std::error_code ec;
-                    fs::remove(file->path, ec);
-                    if (ec)
-                    {
-                        rollback_failure = "cannot remove newly created file " +
-                                           storage::path_to_utf8(file->path) + ": error " +
-                                           std::to_string(ec.value());
-                        break;
-                    }
-                }
-                else
-                {
-                    rollback_failure = storage::path_to_utf8(file->path) +
-                                       " changed externally before rollback delete";
-                    break;
-                }
-            }
-        }
-
-        // 整组核验：确认所有已发布项均回到操作前状态，未发布项保持原样
-        if (rollback_failure.empty())
-        {
-            for (const auto* file : replaced)
-            {
-                std::string verified;
-                const Probe state = probe_file(file->path, verified);
-                const bool ok = file->existed
-                                    ? (state == Probe::Ok &&
-                                       content_digest(verified) == file->old_digest)
-                                    : (state == Probe::Missing);
-                if (!ok)
-                {
-                    rollback_failure = "rollback verification failed for " +
-                                       storage::path_to_utf8(file->path);
-                    break;
-                }
-            }
-        }
-
-        if (rollback_failure.empty())
-        {
-            for (const auto& file : planned)
-            {
-                rollback_failure = cleanup_artifact(file.temp);
-                if (rollback_failure.empty())
-                    rollback_failure = cleanup_artifact(file.backup);
-                if (!rollback_failure.empty())
-                    break;
-            }
-        }
-
-        if (rollback_failure.empty())
-        {
-            auto session = db_->session();
-            rollback_failure = clear_mutation_in_txn(session, operation, "prepared");
-        }
-
-        if (!rollback_failure.empty())
-        {
-            kforge::util::log_error{}("Source mutation {} rollback finalization incomplete: {}",
-                                      operation, rollback_failure);
-            // 在放开文件锁之前暂停后续写入，防止残留未清时继续改写
-            db_->halt_writer("Source mutation " + operation + " rollback incomplete: " +
-                             rollback_failure);
-        }
-    };
 
     if (!error.empty())
     {
+        rollback_guard.disarm();
         finish_rollback_unlocked();
         return std::unexpected(util::Error::make<Kind::IoError>(error));
     }
@@ -1120,20 +1212,28 @@ util::Result<void> SourceMutationService::apply(
             {
                 auto* db = session.handle();
                 sqlite3_stmt* stmt = nullptr;
-                const bool marked =
-                    sqlite3_prepare_v2(
-                        db,
-                        "UPDATE file_mutations SET state='applied' WHERE id=?1 AND state='prepared'",
-                        -1, &stmt, nullptr) == SQLITE_OK &&
+                const int prep_rc = sqlite3_prepare_v2(
+                    db,
+                    "UPDATE file_mutations SET state='applied' WHERE id=?1 AND state='prepared'",
+                    -1, &stmt, nullptr);
+                const bool bound =
+                    prep_rc == SQLITE_OK &&
                     sqlite3_bind_text(stmt, 1, operation.c_str(), -1, SQLITE_TRANSIENT) ==
-                        SQLITE_OK &&
-                    sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1;
-                const auto failure = marked ? std::string{} : sqlite3_errmsg(db);
+                        SQLITE_OK;
+                const int step_rc = bound ? sqlite3_step(stmt) : SQLITE_ERROR;
+                const int changed = (bound && step_rc == SQLITE_DONE) ? sqlite3_changes(db) : 0;
+                const bool marked = bound && step_rc == SQLITE_DONE && changed == 1;
+                const int ext = marked ? SQLITE_OK : sqlite3_extended_errcode(db);
+                const std::string failure =
+                    marked ? std::string{}
+                           : (bound && step_rc == SQLITE_DONE
+                                  ? ("affected " + std::to_string(changed) + " rows (expected 1)")
+                                  : std::string(sqlite3_errmsg(db)));
                 sqlite3_finalize(stmt);
                 if (!marked)
                 {
-                    tx_error = util::Error::make<Kind::DbError>(
-                        "Cannot mark source mutation applied: " + failure);
+                    tx_error = util::Error::make_with_sqlite_code<Kind::DbError>(
+                        "Cannot mark source mutation applied: " + failure, ext);
                 }
             }
 
@@ -1156,13 +1256,18 @@ util::Result<void> SourceMutationService::apply(
         if (commit_uncertain)
         {
             // 提交结果未知：绝不盲目还原文件、绝不清日志/备份，保留现场并保持停写状态
+            rollback_guard.disarm();
             kforge::util::log_error{}("Source mutation {} commit outcome uncertain: {}", operation,
                                       tx_error->format_message());
             return std::unexpected(*tx_error);
         }
+        rollback_guard.disarm();
         finish_rollback_unlocked();
         return std::unexpected(*tx_error);
     }
+
+    // 业务事务已确认提交：解除回滚守卫，进入提交后清理阶段
+    rollback_guard.disarm();
 
     // ---- 7. 业务已确认提交：锁内整组核验后才清 temp/backup，最后按 ID 与状态清 applied 日志 ----
     for (const auto& file : planned)

@@ -204,10 +204,17 @@ private:
                                     ImportCounts& counts);
 
     // Footprint import split: parallel-safe parse (no DB access) + serial DB write
+    struct ResolvedModelCandidate
+    {
+        std::string raw_ref;
+        std::filesystem::path resolved_path;
+        std::optional<SourceStamp> stamp;
+    };
     struct ParsedFootprint
     {
         core::Footprint footprint;
         SourceStamp stamp;
+        std::vector<ResolvedModelCandidate> resolved_models;
     };
     util::Result<std::optional<ParsedFootprint>> parse_footprint_file(const std::filesystem::path& path);
 

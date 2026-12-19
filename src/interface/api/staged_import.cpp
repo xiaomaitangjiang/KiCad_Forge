@@ -1761,29 +1761,41 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                 result["data_revision"] = *main_rev;
 
                 sqlite3_stmt* insert = nullptr;
+                auto* raw_db = session.handle();
                 const char* insert_sql =
                     "INSERT INTO import_operations(id,request_digest,result_json) VALUES(?1,?2,?3)";
-                if (sqlite3_prepare_v2(session.handle(), insert_sql, -1, &insert, nullptr) !=
-                    SQLITE_OK)
+                if (sqlite3_prepare_v2(raw_db, insert_sql, -1, &insert, nullptr) != SQLITE_OK)
                 {
-                    std::string err = sqlite3_errmsg(session.handle());
+                    const int ext = sqlite3_extended_errcode(raw_db);
+                    std::string err = sqlite3_errmsg(raw_db);
                     (void) session.rollback();
-                    return std::unexpected(
-                        util::Error::make<Kind::DbError>("Cannot record operation: " + err));
+                    return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                        "Cannot record operation: " + err, ext));
                 }
                 std::string payload = result.dump();
-                sqlite3_bind_text(insert, 1, operation_id.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(insert, 2, request_digest.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(insert, 3, payload.c_str(), -1, SQLITE_TRANSIENT);
-                const bool recorded = sqlite3_step(insert) == SQLITE_DONE;
+                const bool bound =
+                    sqlite3_bind_text(insert, 1, operation_id.c_str(), -1, SQLITE_TRANSIENT) ==
+                        SQLITE_OK &&
+                    sqlite3_bind_text(insert, 2, request_digest.c_str(), -1, SQLITE_TRANSIENT) ==
+                        SQLITE_OK &&
+                    sqlite3_bind_text(insert, 3, payload.c_str(),
+                                      static_cast<int>(payload.size()), SQLITE_TRANSIENT) ==
+                        SQLITE_OK;
+                const int step_rc = bound ? sqlite3_step(insert) : SQLITE_ERROR;
+                const int changed = (bound && step_rc == SQLITE_DONE) ? sqlite3_changes(raw_db) : 0;
+                const bool recorded = bound && step_rc == SQLITE_DONE && changed == 1;
+                const int insert_ext = recorded ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
                 const std::string insert_err =
-                    recorded ? std::string{} : sqlite3_errmsg(session.handle());
+                    recorded ? std::string{}
+                             : (bound && step_rc == SQLITE_DONE
+                                    ? ("affected " + std::to_string(changed) + " rows (expected 1)")
+                                    : std::string(sqlite3_errmsg(raw_db)));
                 sqlite3_finalize(insert);
                 if (!recorded)
                 {
                     (void) session.rollback();
-                    return std::unexpected(util::Error::make<Kind::DbError>(
-                        "Cannot record operation result: " + insert_err));
+                    return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                        "Cannot record operation result: " + insert_err, insert_ext));
                 }
                 if (auto committed = session.commit(); !committed)
                     return std::unexpected(committed.error());
@@ -2124,21 +2136,37 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             result["instance_id"] = storage::Database::instance_id();
             result["data_revision"] = *finalized_revision;
             sqlite3_stmt* op_stmt = nullptr;
-            if (sqlite3_prepare_v2(session.handle(),
+            auto* raw_db = session.handle();
+            if (sqlite3_prepare_v2(raw_db,
                                    "INSERT INTO import_operations(id,request_digest,result_json) "
                                    "VALUES(?1,?2,?3)",
                                    -1, &op_stmt, nullptr) != SQLITE_OK)
-                return std::unexpected(
-                    util::Error::make<Kind::DbError>(sqlite3_errmsg(session.handle())));
+            {
+                const int ext = sqlite3_extended_errcode(raw_db);
+                return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                    sqlite3_errmsg(raw_db), ext));
+            }
             std::string payload = result.dump();
-            sqlite3_bind_text(op_stmt, 1, operation_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(op_stmt, 2, request_digest.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(op_stmt, 3, payload.c_str(), -1, SQLITE_TRANSIENT);
-            bool recorded = sqlite3_step(op_stmt) == SQLITE_DONE;
+            const bool bound =
+                sqlite3_bind_text(op_stmt, 1, operation_id.c_str(), -1, SQLITE_TRANSIENT) ==
+                    SQLITE_OK &&
+                sqlite3_bind_text(op_stmt, 2, request_digest.c_str(), -1, SQLITE_TRANSIENT) ==
+                    SQLITE_OK &&
+                sqlite3_bind_text(op_stmt, 3, payload.c_str(), static_cast<int>(payload.size()),
+                                  SQLITE_TRANSIENT) == SQLITE_OK;
+            const int step_rc = bound ? sqlite3_step(op_stmt) : SQLITE_ERROR;
+            const int changed = (bound && step_rc == SQLITE_DONE) ? sqlite3_changes(raw_db) : 0;
+            const bool recorded = bound && step_rc == SQLITE_DONE && changed == 1;
+            const int ext = recorded ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
+            const std::string op_err =
+                recorded ? std::string{}
+                         : (bound && step_rc == SQLITE_DONE
+                                ? ("affected " + std::to_string(changed) + " rows (expected 1)")
+                                : std::string(sqlite3_errmsg(raw_db)));
             sqlite3_finalize(op_stmt);
             if (!recorded)
-                return std::unexpected(
-                    util::Error::make<Kind::DbError>("Cannot record operation result"));
+                return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                    "Cannot record operation result: " + op_err, ext));
 
             last_result = std::move(result);
             return {};

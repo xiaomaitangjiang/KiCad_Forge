@@ -138,11 +138,18 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
     if (lib_id.empty())
         return std::unexpected(util::Error::make<Kind::ValidationError>("Missing library id"));
 
+    // 严格遵守统一锁序：editing_commit_mutex() → 来源路径锁 → 写会话。
+    std::lock_guard<std::mutex> edit_lock(editing_commit_mutex());
+
     std::filesystem::path file_path;
+    std::string source_key;
     std::string component_library_id;
     bool found = false;
     {
-        auto session = db_->session();
+        auto borrowed = db_->borrow_writer();
+        if (!borrowed)
+            return std::unexpected(borrowed.error());
+        auto& session = *borrowed;
         auto libs = storage::LibraryRepository(session).find_all();
         if (!libs)
             return std::unexpected(libs.error());
@@ -151,6 +158,7 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
             if (l.id == lib_id)
             {
                 file_path = l.file_path;
+                source_key = l.source_key;
                 component_library_id = l.component_library_id;
                 found = true;
                 break;
@@ -184,6 +192,9 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
         }
     }
 
+    const bool is_virtual = file_path.empty();
+    const std::string expected_key = is_virtual ? std::string{} : storage::source_key(file_path);
+
     int removed = 0;
     auto drop_rows = [&](storage::DbSession& session) -> util::Result<void>
     {
@@ -191,7 +202,7 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
         storage::LibraryRepository lr(session);
         storage::SymbolRepository sr(session);
 
-        // 事务内复核目标存在性与锁/保护状态，防止并发修改绕过
+        // 事务内复核目标存在性、路径身份（file_path/source_key/owner）与锁/保护状态，防止并发改指绕过
         auto libs = lr.find_all();
         if (!libs)
             return std::unexpected(libs.error());
@@ -207,6 +218,12 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
         if (!current_lib)
             return std::unexpected(
                 util::Error::make<Kind::NotFound>("Library not found: " + lib_id));
+        if (current_lib->file_path != file_path || current_lib->source_key != source_key ||
+            current_lib->component_library_id != component_library_id)
+        {
+            return std::unexpected(util::Error::make<Kind::ValidationError>(
+                "Library source identity changed concurrently; retry delete"));
+        }
         if (!current_lib->component_library_id.empty())
         {
             auto groups = storage::ComponentLibraryRepository(session).find_all();
@@ -245,15 +262,86 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
         return {};
     };
 
-    const bool is_virtual = file_path.empty();
-    std::error_code ec;
-    const bool has_source_file = !is_virtual && std::filesystem::is_regular_file(file_path, ec) && !ec;
+    // 区分“真实文件缺失”与“I/O/权限/非普通文件探测失败”，严禁把探测失败误判为源缺失直接删库行。
+    std::string expected_digest;
+    if (!is_virtual && delete_file)
+    {
+        if (expected_key.empty())
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot normalize library source path: " + storage::path_to_utf8(file_path)));
 
-    // 仅注销 / 空路径虚拟库 / 源文件已缺失：只走显式数据库事务，不经过文件删除 apply
-    if (!delete_file || is_virtual || !has_source_file)
+        auto file_lock = io::acquire_source_path_lock(expected_key);
+        std::error_code ec;
+        const auto sym_st = std::filesystem::symlink_status(file_path, ec);
+        bool source_missing = false;
+        if (sym_st.type() == std::filesystem::file_type::not_found)
+        {
+            source_missing = true;
+        }
+        else if (ec)
+        {
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot inspect library source: " + storage::path_to_utf8(file_path) +
+                ": error " + std::to_string(ec.value())));
+        }
+        else
+        {
+            const auto target_st = std::filesystem::status(file_path, ec);
+            if (ec)
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Cannot inspect library source target: " + storage::path_to_utf8(file_path) +
+                    ": error " + std::to_string(ec.value())));
+            if (!std::filesystem::is_regular_file(target_st))
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Library source path is not a regular file: " +
+                    storage::path_to_utf8(file_path)));
+            std::ifstream in(file_path, std::ios::binary);
+            if (!in)
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Cannot read library source: " + storage::path_to_utf8(file_path)));
+            std::string bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+            if (in.bad())
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Cannot read library source: " + storage::path_to_utf8(file_path)));
+            expected_digest = io::content_digest(bytes);
+        }
+
+        if (source_missing)
+        {
+            // 源确实缺失：在仍持有来源锁的情况下借 writer 删除数据库行，防止并发抢建同名文件
+            {
+                auto borrowed = db_->borrow_writer();
+                if (!borrowed)
+                    return std::unexpected(borrowed.error());
+                auto& session = *borrowed;
+                if (auto begun = session.begin(); !begun)
+                    return std::unexpected(begun.error());
+                if (auto dropped = drop_rows(session); !dropped)
+                {
+                    (void) session.rollback();
+                    return std::unexpected(dropped.error());
+                }
+                if (auto committed = session.commit(); !committed)
+                    return std::unexpected(committed.error());
+            }
+            file_lock.unlock();
+            note_successful_edit_locked();
+            return DeleteLibResult{removed, ""};
+        }
+    }
+
+    // 仅注销 或 空路径虚拟库：不删盘，走显式数据库事务（若带文件路径则按锁序先取来源锁）
+    if (!delete_file || is_virtual)
     {
         {
-            auto session = db_->session();
+            io::SourcePathLockGuard file_lock;
+            if (!expected_key.empty())
+                file_lock = io::acquire_source_path_lock(expected_key);
+            auto borrowed = db_->borrow_writer();
+            if (!borrowed)
+                return std::unexpected(borrowed.error());
+            auto& session = *borrowed;
             if (auto begun = session.begin(); !begun)
                 return std::unexpected(begun.error());
             if (auto dropped = drop_rows(session); !dropped)
@@ -264,19 +352,30 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
             if (auto committed = session.commit(); !committed)
                 return std::unexpected(committed.error());
         }
-        // 先释放会话，再按 editing_commit_mutex -> DB session 锁序记一次历史
-        note_successful_edit();
+        // 已释放会话与来源锁，在 editing_commit_mutex() 下按规则处理一次历史
+        note_successful_edit_locked();
         return DeleteLibResult{removed, ""};
     }
 
-    // 实际删文件：文件删除与行删除同一次 SourceMutationService::apply 变更
+    // 实际删文件：文件删除与行删除同一次 SourceMutationService::apply 变更（持 editing_commit_mutex -> 来源锁 -> writer）
     io::SourceMutationService mutations(*db_);
     auto applied = mutations.apply(
-        {io::FileChange{.path = file_path, .remove = true, .owner = component_library_id}},
-        drop_rows);
+        {io::FileChange{.path = file_path,
+                        .expected_digest = expected_digest,
+                        .remove = true,
+                        .owner = component_library_id}},
+        [&](storage::DbSession& session) -> util::Result<void>
+        {
+            if (!source_key.empty() && source_key != expected_key)
+            {
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Library source_key does not match file identity"));
+            }
+            return drop_rows(session);
+        });
     if (!applied)
         return std::unexpected(applied.error());
-    note_successful_edit();
+    note_successful_edit_locked();
     return DeleteLibResult{removed, storage::path_to_utf8(file_path)};
 }
 

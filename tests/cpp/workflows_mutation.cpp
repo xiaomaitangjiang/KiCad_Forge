@@ -3933,33 +3933,61 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R1/R13 commit hook veto rolls back whi
         db = std::move(*reopened);
     }
 
-    SUBCASE("in-memory database uncertain commit reports unrecoverable error and halts writer")
+    SUBCASE("end-to-end real WAL hook uncertain commit propagates through TaskService to Failed + uncertain=true")
     {
-        auto mem = storage::Database::open(fs::path(":memory:"), std::string(""));
-        REQUIRE(mem.has_value());
+        const fs::path db_path = db->path();
+        const int64_t rev_before = db->data_version();
+        int wal_calls = 0;
         {
-            auto session = (*mem)->session();
-            REQUIRE(session.begin().has_value());
-            // 内存库没有 WAL；用测试 authorizer 拦截之外，直接模拟未决：通过 commit 返回 SQLITE_IOERR
-            // 在内存库上直接通过 WAL hook 不触发，我们验证非 WAL 内存库 commit hook 否决仍可确定回滚；
-            // 同时验证 util::Error::make_uncertain 经 TaskService 传递出 failed + uncertain 终态。
-            (void) session.rollback();
+            auto session = db->session();
+            // 第 1 次 WAL 提交（prepared）成功，第 2 次（business+applied）落库后真实返回 SQLITE_IOERR
+            sqlite3_wal_hook(
+                session.handle(),
+                [](void* ctx, sqlite3*, const char*, int) -> int
+                {
+                    auto& n = *static_cast<int*>(ctx);
+                    return (++n == 2) ? SQLITE_IOERR : SQLITE_OK;
+                },
+                &wal_calls);
         }
+
+        const std::string new_content =
+            "(kicad_symbol_lib (version 20231120) (symbol \"TASK_UNCERTAIN_E2E\"))";
         plugin::TaskService tasks;
         auto reply = tasks.submit(
             "test-plugin", "staged_import", /*cancelable=*/false,
-            [](plugin::TaskService::Context& ctx) -> util::Result<nlohmann::json>
+            [&](plugin::TaskService::Context& ctx) -> util::Result<nlohmann::json>
             {
-                auto err = util::Error::make_uncertain<util::Error::Kind::DbError>(
-                    "Unrecoverable uncertain commit on in-memory database", SQLITE_IOERR);
-                if (err.uncertain())
-                    ctx.set_uncertain(true);
-                return std::unexpected(err);
+                io::SourceMutationService mut(*db);
+                auto res = mut.apply(
+                    {io::FileChange{.path = file,
+                                    .content = new_content,
+                                    .expected_digest = io::content_digest(std::string(source)),
+                                    .owner = owner}},
+                    [&](storage::DbSession& s) -> util::Result<void>
+                    {
+                        core::LibraryMeta meta;
+                        meta.id = "task-unc-e2e-lib";
+                        meta.name = "TaskUncE2E";
+                        meta.file_path = file;
+                        meta.component_library_id = owner;
+                        auto ins = storage::LibraryRepository(s).insert(meta);
+                        if (!ins) return std::unexpected(ins.error());
+                        return {};
+                    });
+                if (!res)
+                {
+                    if (res.error().uncertain())
+                        ctx.set_uncertain(true);
+                    return std::unexpected(res.error());
+                }
+                return nlohmann::json{{"ok", true}};
             });
         REQUIRE(reply.ok);
         REQUIRE_FALSE(reply.task_id.empty());
+
         plugin::TaskRecord snap;
-        for (int i = 0; i < 200; ++i)
+        for (int i = 0; i < 400; ++i)
         {
             auto cur = tasks.get(reply.task_id);
             REQUIRE(cur.has_value());
@@ -3968,9 +3996,30 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R1/R13 commit hook veto rolls back whi
                 break;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+        tasks.shutdown_all();
+        {
+            auto session = db->session();
+            sqlite3_wal_hook(session.handle(), nullptr, nullptr);
+        }
+
+        CHECK(wal_calls == 2);
         CHECK(snap.state == plugin::TaskState::Failed);
         CHECK(snap.uncertain);
-        tasks.shutdown_all();
+        CHECK(db->writer_halted());
+        CHECK(db->data_version() == rev_before);
+        CHECK(read(file) == new_content);
+
+        // 重开验证主库真实已提交版本与记录，并通过 recover 清理 applied
+        db.reset();
+        auto reopened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(reopened.has_value());
+        CHECK((*reopened)->data_version() == rev_before + 1);
+        CHECK(audit_scalar_int(**reopened, "SELECT COUNT(*) FROM libraries WHERE id='task-unc-e2e-lib'") == 1);
+        io::SourceMutationService rec(**reopened);
+        auto report = rec.recover();
+        CHECK(report.conflicts == 0);
+        CHECK(report.finalized == 1);
+        db = std::move(*reopened);
     }
 }
 
@@ -4093,5 +4142,79 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R2/R3/R11 external modification during
         REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(st) == SQLITE_DONE);
         sqlite3_finalize(st);
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R2/R3/R11 pre-publish re-check catches external edit after prepared and RAISE(IGNORE) prepared insert")
+{
+    const auto owner = group(false, false);
+
+    SUBCASE("P0 #3 external modification after prepared commit is detected before overwriting target")
+    {
+        const std::string ext_bytes =
+            "(kicad_symbol_lib (version 20231120) (symbol \"EXTERNAL_BEFORE_PUBLISH\"))";
+        struct HookCtx
+        {
+            fs::path target;
+            std::string payload;
+            bool fired = false;
+        } hook_ctx{file, ext_bytes, false};
+
+        {
+            auto session = db->session();
+            // 在 prepared 事务落库瞬间模拟外部程序修改目标文件（位于备份之后、publish 之前）
+            sqlite3_wal_hook(
+                session.handle(),
+                [](void* raw, sqlite3*, const char*, int) -> int
+                {
+                    auto* ctx = static_cast<HookCtx*>(raw);
+                    if (!ctx->fired)
+                    {
+                        ctx->fired = true;
+                        std::ofstream out(ctx->target, std::ios::binary | std::ios::trunc);
+                        out << ctx->payload;
+                    }
+                    return SQLITE_OK;
+                },
+                &hook_ctx);
+        }
+
+        io::SourceMutationService mutations(*db);
+        auto res = mutations.apply(
+            {io::FileChange{.path = file,
+                            .content = "(kicad_symbol_lib (version 20231120) (symbol \"MUST_NOT_OVERWRITE\"))",
+                            .expected_digest = io::content_digest(std::string(source)),
+                            .owner = owner}},
+            [](storage::DbSession&) -> util::Result<void> { return {}; });
+        {
+            auto session = db->session();
+            sqlite3_wal_hook(session.handle(), nullptr, nullptr);
+        }
+
+        CHECK(hook_ctx.fired);
+        REQUIRE_FALSE(res.has_value());
+        // 外部写入完好保留，未被静默覆盖；且因未替换任何目标文件，收尾干净不误停写
+        CHECK(read(file) == ext_bytes);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        CHECK_FALSE(db->writer_halted());
+    }
+
+    SUBCASE("P1 #3 prepared INSERT swallowed by RAISE(IGNORE) fails changes check without touching file")
+    {
+        REQUIRE(db->execute(
+            "CREATE TRIGGER ignore_prepared BEFORE INSERT ON file_mutations "
+            "BEGIN SELECT RAISE(IGNORE); END;").has_value());
+        io::SourceMutationService mutations(*db);
+        auto res = mutations.apply(
+            {io::FileChange{.path = file,
+                            .content = "(kicad_symbol_lib (version 20231120) (symbol \"SHOULD_FAIL\"))",
+                            .expected_digest = io::content_digest(std::string(source)),
+                            .owner = owner}},
+            [](storage::DbSession&) -> util::Result<void> { return {}; });
+        REQUIRE(db->execute("DROP TRIGGER ignore_prepared").has_value());
+
+        REQUIRE_FALSE(res.has_value());
+        CHECK(read(file) == source);
+        CHECK(count_rows(*db, "file_mutations") == 0);
     }
 }

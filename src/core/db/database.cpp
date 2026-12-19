@@ -239,6 +239,39 @@ bool has_foreign_key(const std::vector<ForeignKeyInfo>& fks, std::string_view fr
     return false;
 }
 
+struct UserSchemaObject
+{
+    std::string type;
+    std::string name;
+    std::string tbl_name;
+    std::string sql;
+};
+
+util::Result<std::vector<UserSchemaObject>> read_user_objects(sqlite3* db)
+{
+    std::vector<UserSchemaObject> objects;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return std::unexpected(make_sqlite_error(db, "Inspect sqlite_master objects"));
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+    {
+        auto col = [&](int idx) -> std::string
+        {
+            const auto* p = reinterpret_cast<const char*>(sqlite3_column_text(stmt, idx));
+            return p ? p : "";
+        };
+        objects.push_back(UserSchemaObject{col(0), col(1), col(2), col(3)});
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE)
+        return std::unexpected(make_sqlite_error(db, "Inspect sqlite_master objects step"));
+    return objects;
+}
+
 util::Result<std::set<std::string>> read_user_tables(sqlite3* db)
 {
     std::set<std::string> tables;
@@ -260,25 +293,129 @@ util::Result<std::set<std::string>> read_user_tables(sqlite3* db)
     return tables;
 }
 
-util::Result<std::set<std::string>> read_user_indexes(sqlite3* db)
+std::string normalize_sql_whitespace_lower(std::string_view sql)
 {
-    std::set<std::string> indexes;
+    std::string out;
+    out.reserve(sql.size());
+    bool prev_space = true;
+    for (unsigned char c : sql)
+    {
+        if (std::isspace(c))
+        {
+            if (!prev_space)
+            {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        }
+        else
+        {
+            out.push_back(static_cast<char>(std::tolower(c)));
+            prev_space = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    return out;
+}
+
+util::Result<void> verify_partial_unique_index(sqlite3* db, const char* table,
+                                               const char* index_name, const char* column_name)
+{
+    // 1. PRAGMA index_list(table) 核对 unique=1 且 partial=1
+    char* list_sql = sqlite3_mprintf("PRAGMA index_list(\"%w\")", table);
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            db, "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'",
-            -1, &stmt, nullptr) != SQLITE_OK)
-        return std::unexpected(make_sqlite_error(db, "Inspect sqlite_master indexes"));
+    if (sqlite3_prepare_v2(db, list_sql, -1, &stmt, nullptr) != SQLITE_OK)
+    {
+        auto err = make_sqlite_error(db, std::string("index_list(") + table + ")");
+        sqlite3_free(list_sql);
+        return std::unexpected(std::move(err));
+    }
+    sqlite3_free(list_sql);
+    bool found = false;
+    bool is_unique = false;
+    bool is_partial = false;
     int rc = SQLITE_OK;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
     {
-        const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-        if (name)
-            indexes.insert(name);
+        const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        if (name && std::string_view(name) == index_name)
+        {
+            found = true;
+            is_unique = (sqlite3_column_int(stmt, 2) == 1);
+            is_partial = (sqlite3_column_int(stmt, 4) == 1);
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW)
+        return std::unexpected(make_sqlite_error(db, std::string("index_list step(") + table + ")"));
+    if (!found || !is_unique || !is_partial)
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            std::string("Index definition mismatch for ") + index_name + " on " + table +
+            " (must be UNIQUE partial index)"));
+
+    // 2. PRAGMA index_info(index_name) 核对仅包含目标单列
+    char* info_sql = sqlite3_mprintf("PRAGMA index_info(\"%w\")", index_name);
+    stmt = nullptr;
+    if (sqlite3_prepare_v2(db, info_sql, -1, &stmt, nullptr) != SQLITE_OK)
+    {
+        auto err = make_sqlite_error(db, std::string("index_info(") + index_name + ")");
+        sqlite3_free(info_sql);
+        return std::unexpected(std::move(err));
+    }
+    sqlite3_free(info_sql);
+    std::vector<std::string> cols;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+    {
+        const auto* cname = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+        cols.push_back(cname ? cname : "");
     }
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE)
-        return std::unexpected(make_sqlite_error(db, "Inspect sqlite_master indexes step"));
-    return indexes;
+        return std::unexpected(
+            make_sqlite_error(db, std::string("index_info step(") + index_name + ")"));
+    if (cols.size() != 1 || cols[0] != column_name)
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            std::string("Index ") + index_name + " must index only column " + column_name));
+
+    // 3. 核对 sqlite_master 中 partial WHERE 子句确实为 WHERE source_key IS NOT NULL
+    stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            db, "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=?1 AND name=?2", -1,
+            &stmt, nullptr) != SQLITE_OK)
+        return std::unexpected(make_sqlite_error(db, "Inspect index DDL"));
+    if (sqlite3_bind_text(stmt, 1, table, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_text(stmt, 2, index_name, -1, SQLITE_STATIC) != SQLITE_OK)
+    {
+        auto err = make_sqlite_error(db, "Inspect index DDL bind");
+        sqlite3_finalize(stmt);
+        return std::unexpected(std::move(err));
+    }
+    std::string ddl;
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW)
+    {
+        const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        if (txt)
+            ddl = txt;
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW)
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            std::string("Missing sqlite_master DDL for index ") + index_name));
+    const std::string norm = normalize_sql_whitespace_lower(ddl);
+    const std::string expected_where =
+        std::string("where ") + to_lower_ascii(column_name) + " is not null";
+    const std::string expected_where_quoted =
+        std::string("where \"") + to_lower_ascii(column_name) + "\" is not null";
+    if (norm.find(expected_where) == std::string::npos &&
+        norm.find(expected_where_quoted) == std::string::npos)
+    {
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            std::string("Index ") + index_name + " has unexpected partial WHERE clause: " + ddl));
+    }
+    return {};
 }
 
 util::Result<std::map<int, std::string>> read_schema_migrations(sqlite3* db)
@@ -301,11 +438,29 @@ util::Result<std::map<int, std::string>> read_schema_migrations(sqlite3* db)
     return versions;
 }
 
-bool is_known_kforge_migration_name(std::string_view name)
+struct ExpectedMigration
 {
-    return name == "001_initial.sql" || name == "002_plugin_registry.sql" ||
-           name == "003_drop_settings.sql" || name == "004_component_libraries.sql" ||
-           name == "005_source_key.sql" || name == "006_data_revision_and_fk.sql";
+    int version;
+    const char* name;
+};
+
+constexpr ExpectedMigration kExpectedMigrations[] = {
+    {1, "001_initial.sql"},
+    {2, "002_plugin_registry.sql"},
+    {3, "003_drop_settings.sql"},
+    {4, "004_component_libraries.sql"},
+    {5, "005_source_key.sql"},
+    {6, "006_data_revision_and_fk.sql"},
+};
+
+bool is_known_kforge_migration_entry(int version, std::string_view name)
+{
+    for (const auto& entry : kExpectedMigrations)
+    {
+        if (entry.version == version && name == entry.name)
+            return true;
+    }
+    return false;
 }
 
 enum class ProbeClass
@@ -317,49 +472,96 @@ enum class ProbeClass
 
 util::Result<ProbeClass> classify_schema(sqlite3* db)
 {
-    auto tables = read_user_tables(db);
-    if (!tables)
-        return std::unexpected(tables.error());
-    if (tables->empty())
+    // 检查 sqlite_master 中全部非内部对象（table/view/index/trigger），绝不可把仅含视图或触发器的未知库判为空库。
+    auto objects = read_user_objects(db);
+    if (!objects)
+        return std::unexpected(objects.error());
+    if (objects->empty())
         return ProbeClass::Empty;
 
-    if (tables->contains("kforge_data_revision"))
-        return ProbeClass::KnownApp;
+    std::set<std::string> tables;
+    for (const auto& obj : *objects)
+    {
+        if (obj.type == "table")
+            tables.insert(obj.name);
+    }
+    if (tables.empty())
+        return ProbeClass::Unknown;
 
-    if (tables->contains("schema_migrations"))
+    // 无论常规打开还是 776 热日志恢复前验证，均强制核验 KiCad_Forge 专有多表及核心列签名，
+    // 禁止仅凭通用表名 schema_migrations 或 001_initial.sql 放行未知库。
+    const bool has_core_tables = tables.contains("libraries") && tables.contains("symbols") &&
+                                 tables.contains("footprints") && tables.contains("models_3d") &&
+                                 tables.contains("symbol_footprint_links") &&
+                                 tables.contains("footprint_model_links");
+    if (!has_core_tables)
+        return ProbeClass::Unknown;
+
+    auto require_cols = [&](const char* table,
+                            std::initializer_list<const char*> required) -> util::Result<bool>
+    {
+        auto cols = read_table_columns(db, table);
+        if (!cols)
+            return std::unexpected(cols.error());
+        for (const char* col : required)
+        {
+            if (!find_column(*cols, col))
+                return false;
+        }
+        return true;
+    };
+
+    auto lib_ok = require_cols("libraries", {"id", "name", "file_path"});
+    if (!lib_ok) return std::unexpected(lib_ok.error());
+    if (!*lib_ok) return ProbeClass::Unknown;
+
+    auto sym_ok = require_cols("symbols", {"id", "library_id", "name", "lib_id", "footprint_ref",
+                                           "reference_prefix", "component_type", "package_type",
+                                           "properties_json"});
+    if (!sym_ok) return std::unexpected(sym_ok.error());
+    if (!*sym_ok) return ProbeClass::Unknown;
+
+    auto fp_ok = require_cols("footprints",
+                              {"id", "name", "library_path", "pad_count", "courtyard_w", "courtyard_h"});
+    if (!fp_ok) return std::unexpected(fp_ok.error());
+    if (!*fp_ok) return ProbeClass::Unknown;
+
+    auto m3d_ok = require_cols("models_3d", {"id", "file_path", "format"});
+    if (!m3d_ok) return std::unexpected(m3d_ok.error());
+    if (!*m3d_ok) return ProbeClass::Unknown;
+
+    auto sfl_ok =
+        require_cols("symbol_footprint_links", {"id", "symbol_id", "footprint_id", "link_type"});
+    if (!sfl_ok) return std::unexpected(sfl_ok.error());
+    if (!*sfl_ok) return ProbeClass::Unknown;
+
+    auto fml_ok =
+        require_cols("footprint_model_links", {"id", "footprint_id", "model_id", "link_type"});
+    if (!fml_ok) return std::unexpected(fml_ok.error());
+    if (!*fml_ok) return ProbeClass::Unknown;
+
+    if (tables.contains("schema_migrations"))
     {
         auto migs = read_schema_migrations(db);
         if (!migs)
             return std::unexpected(migs.error());
-        for (const auto& [_, name] : *migs)
+        if (migs->empty())
+            return ProbeClass::Unknown;
+        for (const auto& [ver, name] : *migs)
         {
-            if (is_known_kforge_migration_name(name))
-                return ProbeClass::KnownApp;
+            if (!is_known_kforge_migration_entry(ver, name))
+                return ProbeClass::Unknown;
         }
     }
 
-    // 兼容尚未建 schema_migrations 的 001_initial.sql 历史库：核对全部核心表及关键列
-    const bool has_core_tables = tables->contains("libraries") && tables->contains("symbols") &&
-                                 tables->contains("footprints") && tables->contains("models_3d") &&
-                                 tables->contains("symbol_footprint_links") &&
-                                 tables->contains("footprint_model_links");
-    if (has_core_tables)
+    if (tables.contains("kforge_data_revision"))
     {
-        auto lib_cols = read_table_columns(db, "libraries");
-        auto sym_cols = read_table_columns(db, "symbols");
-        if (!lib_cols)
-            return std::unexpected(lib_cols.error());
-        if (!sym_cols)
-            return std::unexpected(sym_cols.error());
-        if (find_column(*lib_cols, "id") && find_column(*lib_cols, "name") &&
-            find_column(*lib_cols, "file_path") && find_column(*sym_cols, "id") &&
-            find_column(*sym_cols, "library_id") && find_column(*sym_cols, "name") &&
-            find_column(*sym_cols, "lib_id"))
-        {
-            return ProbeClass::KnownApp;
-        }
+        auto rev_ok = require_cols("kforge_data_revision", {"id", "revision"});
+        if (!rev_ok) return std::unexpected(rev_ok.error());
+        if (!*rev_ok) return ProbeClass::Unknown;
     }
-    return ProbeClass::Unknown;
+
+    return ProbeClass::KnownApp;
 }
 
 /// 对已有文件在切换 WAL 或任何写操作前进行只读预检。
@@ -508,16 +710,13 @@ util::Result<int64_t> read_revision_row_strict(sqlite3* db)
     return rev;
 }
 
-/// 校验库结构是否满足指定历史迁移版本或最终 v6 约定，禁止静默跳过缺表/缺列/约束不符的旧库。
+/// 校验库结构是否满足指定历史迁移版本或最终 v6 约定，禁止静默跳过缺表/缺列/约束或定义不符的旧库。
 util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, std::string>& migs,
                                               bool require_latest_v6)
 {
     auto tables = read_user_tables(db);
     if (!tables)
         return std::unexpected(tables.error());
-    auto indexes = read_user_indexes(db);
-    if (!indexes)
-        return std::unexpected(indexes.error());
 
     auto require_table = [&](const char* name) -> util::Result<void>
     {
@@ -537,6 +736,15 @@ util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, s
         return {};
     };
 
+    // 所有已登记迁移条目必须与已知迁移表严格一致（禁止异常/篡改版本名）
+    for (const auto& [ver, name] : migs)
+    {
+        if (!is_known_kforge_migration_entry(ver, name))
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Unexpected schema_migrations entry: version=" + std::to_string(ver) +
+                " name=" + name));
+    }
+
     if (migs.contains(1) || require_latest_v6)
     {
         for (const char* t : {"libraries", "symbols", "footprints", "models_3d",
@@ -554,14 +762,28 @@ util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, s
         if (auto r = require_column("libraries", "source_key"); !r) return r;
         if (auto r = require_column("footprints", "source_key"); !r) return r;
         if (auto r = require_column("footprints", "footprint_lib_name"); !r) return r;
-        if (!indexes->contains("uq_libraries_source_key") ||
-            !indexes->contains("uq_footprints_source_key"))
-            return std::unexpected(util::Error::make<Kind::DbError>(
-                "Registered v5 schema missing required source_key unique index"));
+        if (auto r = verify_partial_unique_index(db, "libraries", "uq_libraries_source_key",
+                                                 "source_key");
+            !r)
+            return r;
+        if (auto r = verify_partial_unique_index(db, "footprints", "uq_footprints_source_key",
+                                                 "source_key");
+            !r)
+            return r;
     }
 
     if (require_latest_v6)
     {
+        // v6 必须完整登记 1..6 全部迁移版本，禁止缺号或静默跳过
+        for (const auto& expected : kExpectedMigrations)
+        {
+            auto it = migs.find(expected.version);
+            if (it == migs.end() || it->second != expected.name)
+                return std::unexpected(util::Error::make<Kind::DbError>(
+                    "Registered v6 schema missing or mismatched migration entry: " +
+                    std::to_string(expected.version) + " (" + expected.name + ")"));
+        }
+
         for (const char* t : {"plugin_registry", "correspondence_issues", "import_sources",
                               "import_operations", "file_mutations", "imported_files",
                               "schema_migrations", "import_link_state", "kforge_data_revision"})
@@ -823,10 +1045,8 @@ fs::path choose_unique_backup_path(const fs::path& db_path)
     return fallback;
 }
 
-/// 识别不能包在 BEGIN...COMMIT 里的维护/事务控制 SQL（跳过前导空白与注释）。
-bool is_maintenance_or_control_sql(std::string_view sql)
+std::size_t skip_sql_ws_and_comments(std::string_view sql, std::size_t i = 0)
 {
-    std::size_t i = 0;
     while (i < sql.size())
     {
         while (i < sql.size() && std::isspace(static_cast<unsigned char>(sql[i])))
@@ -848,6 +1068,18 @@ bool is_maintenance_or_control_sql(std::string_view sql)
         }
         break;
     }
+    return i;
+}
+
+bool is_whitespace_or_sql_comments_only(std::string_view tail)
+{
+    return skip_sql_ws_and_comments(tail, 0) == tail.size();
+}
+
+/// 识别不能包在 BEGIN...COMMIT 里的维护/事务控制 SQL（跳过前导空白与注释）。
+bool is_maintenance_or_control_sql(std::string_view sql)
+{
+    std::size_t i = skip_sql_ws_and_comments(sql, 0);
     std::size_t start = i;
     while (i < sql.size() && std::isalpha(static_cast<unsigned char>(sql[i])))
         ++i;
@@ -991,26 +1223,28 @@ constexpr const char* kFinalSchemaStatements[] = {
 
 util::Result<void> register_all_migrations(sqlite3* db)
 {
-    struct Entry
-    {
-        int version;
-        const char* name;
-    };
-    static constexpr Entry kEntries[] = {
-        {1, "001_initial.sql"},
-        {2, "002_plugin_registry.sql"},
-        {3, "003_drop_settings.sql"},
-        {4, "004_component_libraries.sql"},
-        {5, "005_source_key.sql"},
-        {6, "006_data_revision_and_fk.sql"},
-    };
+    auto existing = read_schema_migrations(db);
+    if (!existing)
+        return std::unexpected(existing.error());
+
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            db, "INSERT OR IGNORE INTO schema_migrations(version,name) VALUES(?1,?2)", -1, &stmt,
-            nullptr) != SQLITE_OK)
+    if (sqlite3_prepare_v2(db, "INSERT INTO schema_migrations(version,name) VALUES(?1,?2)", -1,
+                           &stmt, nullptr) != SQLITE_OK)
         return std::unexpected(make_sqlite_error(db, "Register schema_migrations prepare"));
-    for (const auto& entry : kEntries)
+    for (const auto& entry : kExpectedMigrations)
     {
+        if (auto it = existing->find(entry.version); it != existing->end())
+        {
+            if (it->second != entry.name)
+            {
+                sqlite3_finalize(stmt);
+                return std::unexpected(util::Error::make<Kind::DbError>(
+                    "Conflicting schema_migrations entry for version " +
+                    std::to_string(entry.version) + ": expected " + entry.name + ", found " +
+                    it->second));
+            }
+            continue;
+        }
         sqlite3_reset(stmt);
         sqlite3_clear_bindings(stmt);
         if (sqlite3_bind_int(stmt, 1, entry.version) != SQLITE_OK ||
@@ -1026,8 +1260,29 @@ util::Result<void> register_all_migrations(sqlite3* db)
             sqlite3_finalize(stmt);
             return std::unexpected(std::move(err));
         }
+        if (sqlite3_changes(db) != 1)
+        {
+            sqlite3_finalize(stmt);
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Register schema_migrations failed to insert version " +
+                std::to_string(entry.version) + " (changes=" + std::to_string(sqlite3_changes(db)) +
+                ")"));
+        }
     }
     sqlite3_finalize(stmt);
+
+    // 登记结束后重读核验 1..6 全部到位，禁止 RAISE(IGNORE) 或静默漏登
+    auto verified = read_schema_migrations(db);
+    if (!verified)
+        return std::unexpected(verified.error());
+    for (const auto& entry : kExpectedMigrations)
+    {
+        auto it = verified->find(entry.version);
+        if (it == verified->end() || it->second != entry.name)
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "schema_migrations verification failed for version " +
+                std::to_string(entry.version)));
+    }
     return {};
 }
 
@@ -1182,7 +1437,8 @@ util::Result<std::unique_ptr<Database>> Database::open(
             if (!already_v6)
             {
                 const fs::path backup_path = choose_unique_backup_path(abs_path);
-                auto backed = db->backup_to_locked(backup_path, std::chrono::seconds(15), nullptr,
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                auto backed = db->backup_to_locked(backup_path, deadline, nullptr,
                                                    /*verify_integrity=*/true);
                 if (!backed)
                 {
@@ -1278,22 +1534,44 @@ util::Result<void> Database::execute(const std::string& sql)
     auto access = session();
     if (is_maintenance_or_control_sql(sql))
     {
+        // 维护/控制入口仅允许单条 SQL，严禁借首词 PRAGMA 夹带后续 DML 绕过定版协议
+        sqlite3_stmt* stmt = nullptr;
+        const char* tail = nullptr;
+        if (sqlite3_prepare_v2(db_, sql.c_str(), static_cast<int>(sql.size()), &stmt, &tail) !=
+            SQLITE_OK)
+        {
+            return std::unexpected(make_sqlite_error(db_, "SQL"));
+        }
+        if (tail && !is_whitespace_or_sql_comments_only(tail))
+        {
+            sqlite3_finalize(stmt);
+            return std::unexpected(util::Error::make<Kind::ValidationError>(
+                "Maintenance/control execute only accepts a single SQL statement"));
+        }
         if (access.writer_halted())
         {
             const std::string lower = to_lower_ascii(sql);
             if (lower.find("vacuum") != std::string::npos ||
-                lower.find("reindex") != std::string::npos)
+                lower.find("reindex") != std::string::npos ||
+                lower.find("analyze") != std::string::npos)
+            {
+                sqlite3_finalize(stmt);
                 return std::unexpected(access.writer_halted_error());
+            }
         }
-        char* err = nullptr;
-        const int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &err);
-        if (rc != SQLITE_OK)
+        if (stmt)
         {
-            const int ext = sqlite3_extended_errcode(db_);
-            std::string msg(err ? err : "unknown");
-            sqlite3_free(err);
-            return std::unexpected(
-                util::Error::make_with_sqlite_code<Kind::DbError>("SQL: " + msg, ext));
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+            {
+            }
+            if (rc != SQLITE_DONE)
+            {
+                auto err = make_sqlite_error(db_, "SQL", rc);
+                sqlite3_finalize(stmt);
+                return std::unexpected(std::move(err));
+            }
+            sqlite3_finalize(stmt);
         }
         return {};
     }
@@ -1365,7 +1643,7 @@ util::Result<void> DataRevision::install(sqlite3* db)
                            " AFTER " + operation + " ON main." + table;
             if (operation == "UPDATE")
                 trigger += " WHEN " + changed;
-            trigger += " BEGIN UPDATE temp.kforge_data_changes SET value = value + 1; END;";
+            trigger += " BEGIN UPDATE kforge_data_changes SET value = value + 1; END;";
             if (sqlite3_exec(db, trigger.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK)
                 return fail();
         }
@@ -1482,17 +1760,39 @@ util::Result<void> DataRevision::advance_main_revision(sqlite3* db, int64_t expe
 util::Result<void> Database::backup_to(const fs::path& path, std::chrono::milliseconds timeout,
                                        const std::atomic<bool>* cancel)
 {
-    std::lock_guard lock(mutex_);
-    return backup_to_locked(path, timeout, cancel, /*verify_integrity=*/true);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          (timeout.count() > 0 ? timeout : std::chrono::milliseconds(1));
+    std::unique_lock lock(mutex_, std::defer_lock);
+    while (true)
+    {
+        if (cancel && cancel->load(std::memory_order_relaxed))
+            return std::unexpected(util::Error::make<Kind::DbError>("Backup cancelled"));
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                "SQLITE_BUSY Backup timed out waiting for database lock", SQLITE_BUSY));
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        const auto slice = std::min(std::chrono::milliseconds(20),
+                                    std::max(remaining, std::chrono::milliseconds(1)));
+        if (lock.try_lock_for(slice))
+            break;
+    }
+    return backup_to_locked(path, deadline, cancel, /*verify_integrity=*/true);
 }
 
 util::Result<void> Database::backup_to_locked(const fs::path& path,
-                                              std::chrono::milliseconds timeout,
+                                              std::chrono::steady_clock::time_point deadline,
                                               const std::atomic<bool>* cancel,
                                               bool verify_integrity)
 {
     if (!db_)
         return std::unexpected(util::Error::make<Kind::DbError>("Backup: database not open"));
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        return std::unexpected(util::Error::make<Kind::DbError>("Backup cancelled"));
+    if (std::chrono::steady_clock::now() >= deadline)
+        return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+            "SQLITE_BUSY Backup timed out before open", SQLITE_BUSY));
 
     // LOCKED 先排除自身写事务
     if (sqlite3_get_autocommit(db_) == 0)
@@ -1541,7 +1841,10 @@ util::Result<void> Database::backup_to_locked(const fs::path& path,
         return std::unexpected(util::Error::make<Kind::IoError>("Backup open: " + message));
     }
     // 使用较短的底层 busy_timeout，让 steady_clock 截止时间与取消检查精准生效
-    sqlite3_busy_timeout(dest, 50);
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - std::chrono::steady_clock::now())
+                            .count();
+    sqlite3_busy_timeout(dest, static_cast<int>(std::clamp<int64_t>(rem_ms, 1, 50)));
 
     sqlite3_backup* backup = sqlite3_backup_init(dest, "main", db_, "main");
     if (backup == nullptr)
@@ -1552,8 +1855,6 @@ util::Result<void> Database::backup_to_locked(const fs::path& path,
         return std::unexpected(std::move(err));
     }
 
-    const auto deadline = std::chrono::steady_clock::now() +
-                          (timeout.count() > 0 ? timeout : std::chrono::milliseconds(1));
     int rc = SQLITE_OK;
     bool timed_out = false;
     bool cancelled = false;
@@ -1628,6 +1929,18 @@ util::Result<void> Database::backup_to_locked(const fs::path& path,
 
     if (verify_integrity)
     {
+        if (cancel && cancel->load(std::memory_order_relaxed))
+        {
+            remove_failed_copy();
+            return std::unexpected(util::Error::make<Kind::DbError>("Backup cancelled"));
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            remove_failed_copy();
+            return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                "SQLITE_BUSY Backup timed out before verification", SQLITE_BUSY));
+        }
+
         auto src_tables = read_user_tables(db_);
         if (!src_tables)
         {
@@ -1645,11 +1958,63 @@ util::Result<void> Database::backup_to_locked(const fs::path& path,
             remove_failed_copy();
             return std::unexpected(std::move(err));
         }
-        sqlite3_busy_timeout(verify_db, 2000);
+
+        const auto verify_rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       deadline - std::chrono::steady_clock::now())
+                                       .count();
+        if (verify_rem_ms <= 0)
+        {
+            sqlite3_close(verify_db);
+            remove_failed_copy();
+            return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                "SQLITE_BUSY Backup timed out during verification", SQLITE_BUSY));
+        }
+        sqlite3_busy_timeout(verify_db, static_cast<int>(std::clamp<int64_t>(verify_rem_ms, 1, 2000)));
+
+        struct VerifyBudget
+        {
+            std::chrono::steady_clock::time_point deadline;
+            const std::atomic<bool>* cancel = nullptr;
+            bool cancelled = false;
+            bool timed_out = false;
+        } budget{deadline, cancel, false, false};
+
+        sqlite3_progress_handler(
+            verify_db, 512,
+            [](void* ctx) -> int
+            {
+                auto* b = static_cast<VerifyBudget*>(ctx);
+                if (b->cancel && b->cancel->load(std::memory_order_relaxed))
+                {
+                    b->cancelled = true;
+                    return 1;
+                }
+                if (std::chrono::steady_clock::now() >= b->deadline)
+                {
+                    b->timed_out = true;
+                    return 1;
+                }
+                return 0;
+            },
+            &budget);
 
         auto integrity = query_pragma_text(verify_db, "PRAGMA integrity_check", "Backup integrity_check");
-        auto dst_tables = read_user_tables(verify_db);
+        auto dst_tables = integrity ? read_user_tables(verify_db)
+                                    : util::Result<std::set<std::string>>(std::unexpected(integrity.error()));
+        sqlite3_progress_handler(verify_db, 0, nullptr, nullptr);
         const int vclose = sqlite3_close(verify_db);
+
+        if (budget.cancelled || (cancel && cancel->load(std::memory_order_relaxed)))
+        {
+            remove_failed_copy();
+            return std::unexpected(util::Error::make<Kind::DbError>("Backup cancelled"));
+        }
+        if (budget.timed_out || std::chrono::steady_clock::now() >= deadline)
+        {
+            remove_failed_copy();
+            return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                "SQLITE_BUSY Backup timed out during verification", SQLITE_BUSY));
+        }
         if (!integrity || to_lower_ascii(*integrity) != "ok" || !dst_tables ||
             *dst_tables != *src_tables || vclose != SQLITE_OK)
         {
@@ -1900,9 +2265,31 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
         }
     }
 
-    // 4. 如需补齐 libraries 外键/DEFAULT NULL，按 SQLite 表重建步骤保留 UUID、子表、索引与业务规则
+    // 4. 如需补齐 libraries 外键/DEFAULT NULL，按 SQLite 表重建步骤保留 UUID、子表、额外索引/触发器与业务规则
+    std::vector<UserSchemaObject> preserved_library_objects;
     if (need_libraries_rebuild)
     {
+        auto all_objs = read_user_objects(db_);
+        if (!all_objs)
+            return rollback_upgrade(all_objs.error());
+        for (const auto& obj : *all_objs)
+        {
+            if (obj.tbl_name != "libraries")
+                continue;
+            if (obj.type != "index" && obj.type != "trigger")
+                continue;
+            // uq_libraries_source_key 将由步骤 5 以权威定义重建；其余自定义索引/触发器完整保留
+            if (obj.type == "index" && obj.name == "uq_libraries_source_key")
+                continue;
+            if (obj.sql.empty())
+            {
+                return rollback_upgrade(util::Error::make<Kind::DbError>(
+                    "Upgrade aborted: cannot preserve libraries " + obj.type + " '" + obj.name +
+                    "' without DDL"));
+            }
+            preserved_library_objects.push_back(obj);
+        }
+
         const char* create_rebuild = R"SQL(CREATE TABLE libraries_kforge_rebuild (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, file_path TEXT NOT NULL,
             component_library_id TEXT DEFAULT NULL REFERENCES component_libraries(id) ON DELETE SET DEFAULT,
@@ -1947,7 +2334,7 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
             return rollback_upgrade(r.error());
     }
 
-    // 5. 建齐所有索引
+    // 5. 建齐所有索引，并恢复表重建前挂在 libraries 上的额外索引与触发器
     for (const char* sql : kFinalSchemaStatements)
     {
         if (std::strstr(sql, "CREATE ") != nullptr && std::strstr(sql, "INDEX ") != nullptr)
@@ -1955,6 +2342,13 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
             if (auto r = exec_checked(db_, sql, "Upgrade CREATE INDEX"); !r)
                 return rollback_upgrade(r.error());
         }
+    }
+    for (const auto& obj : preserved_library_objects)
+    {
+        if (auto r = exec_checked(db_, obj.sql.c_str(),
+                                  ("Rebuild libraries restore " + obj.type + " " + obj.name).c_str());
+            !r)
+            return rollback_upgrade(r.error());
     }
 
     // 6. 清理历史死表与一次性关系去重（不再在每次打开时重复执行）
@@ -1992,11 +2386,27 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
     }
 
     // 8. 种子化主库版本表（升级后以 0 为基准）、安装 link tracking、更新官方保护与默认库、登记迁移 1..6
-    if (auto r = exec_checked(
-            db_, "INSERT OR IGNORE INTO kforge_data_revision(id,revision) VALUES(1,0)",
-            "Seed kforge_data_revision");
-        !r)
-        return rollback_upgrade(r.error());
+    {
+        sqlite3_stmt* cnt_stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM kforge_data_revision", -1, &cnt_stmt,
+                               nullptr) != SQLITE_OK)
+            return rollback_upgrade(make_sqlite_error(db_, "Check kforge_data_revision count"));
+        int rev_rows = -1;
+        if (sqlite3_step(cnt_stmt) == SQLITE_ROW)
+            rev_rows = sqlite3_column_int(cnt_stmt, 0);
+        sqlite3_finalize(cnt_stmt);
+        if (rev_rows == 0)
+        {
+            if (auto r = exec_checked(db_,
+                                      "INSERT INTO kforge_data_revision(id,revision) VALUES(1,0)",
+                                      "Seed kforge_data_revision");
+                !r)
+                return rollback_upgrade(r.error());
+            if (sqlite3_changes(db_) != 1)
+                return rollback_upgrade(util::Error::make<Kind::DbError>(
+                    "Seed kforge_data_revision failed to insert baseline row"));
+        }
+    }
     if (auto r = read_revision_row_strict(db_); !r)
         return rollback_upgrade(r.error());
     if (auto r = install_link_tracking(db_); !r)

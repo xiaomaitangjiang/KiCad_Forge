@@ -1997,37 +1997,63 @@ TEST_CASE("PHASE1 R7/R9/R12 open handles new, empty, Chinese UTF-8, parentless r
 TEST_CASE("PHASE1 R7/R9/R12 unknown non-WAL DB is rejected without modifying page 1 or creating WAL")
 {
     test_support::TempDirectory temp;
-    const fs::path alien = temp.path() / "alien.db";
+
+    SUBCASE("unknown table DB is rejected untouched")
     {
-        sqlite3* raw = nullptr;
-        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(alien).c_str(), &raw,
-                                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
-        REQUIRE(sqlite3_exec(raw,
-                             "PRAGMA journal_mode=DELETE;"
-                             "CREATE TABLE foreign_records(id INTEGER PRIMARY KEY, payload TEXT);"
-                             "INSERT INTO foreign_records VALUES(1, 'keep-me');",
-                             nullptr, nullptr, nullptr) == SQLITE_OK);
-        REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        const fs::path alien = temp.path() / "alien.db";
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(alien).c_str(), &raw,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(raw,
+                                 "PRAGMA journal_mode=DELETE;"
+                                 "CREATE TABLE foreign_records(id INTEGER PRIMARY KEY, payload TEXT);"
+                                 "INSERT INTO foreign_records VALUES(1, 'keep-me');",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
+
+        const std::string before_bytes = read(alien);
+        REQUIRE(before_bytes.size() >= 4096);
+
+        auto rejected = storage::Database::open(alien, std::string(""));
+        CHECK_FALSE(rejected.has_value());
+        CHECK(read(alien) == before_bytes);  // 首页与整库字节一字未改
+        CHECK_FALSE(fs::exists(fs::path(alien.string() + "-wal")));
+        CHECK_FALSE(fs::exists(fs::path(alien.string() + "-shm")));
+        CHECK(phase1_count_bak_files(temp.path()) == 0);
     }
 
-    const std::string before_bytes = read(alien);
-    REQUIRE(before_bytes.size() >= 4096);
+    SUBCASE("view-only unknown non-WAL DB is not misclassified as empty and stays untouched")
+    {
+        const fs::path view_only = temp.path() / "view_only.db";
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(view_only).c_str(), &raw,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(raw,
+                                 "PRAGMA journal_mode=DELETE;"
+                                 "CREATE VIEW foreign_view AS SELECT 1 AS x;",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
 
-    auto rejected = storage::Database::open(alien, std::string(""));
-    CHECK_FALSE(rejected.has_value());
-    CHECK(read(alien) == before_bytes);  // 首页与整库字节一字未改
-    CHECK_FALSE(fs::exists(fs::path(alien.string() + "-wal")));
-    CHECK_FALSE(fs::exists(fs::path(alien.string() + "-shm")));
-    CHECK(phase1_count_bak_files(temp.path()) == 0);
+        const std::string before_bytes = read(view_only);
+        REQUIRE(before_bytes.size() >= 4096);
+
+        auto rejected = storage::Database::open(view_only, std::string(""));
+        CHECK_FALSE(rejected.has_value());
+        CHECK(read(view_only) == before_bytes);
+        CHECK_FALSE(fs::exists(fs::path(view_only.string() + "-wal")));
+        CHECK_FALSE(fs::exists(fs::path(view_only.string() + "-shm")));
+        CHECK(phase1_count_bak_files(temp.path()) == 0);
+    }
 }
 
 TEST_CASE("PHASE1 R7/R9/R12 independent process interrupted non-WAL write recovers known DB and rejects unknown DB")
 {
-    if (!audit_python_available())
-    {
-        MESSAGE("Python unavailable; skipping independent-process hot-journal test");
-        return;
-    }
+    // 禁止静默跳过：环境缺 Python 时显式失败以防止假绿
+    REQUIRE(audit_python_available());
     test_support::TempDirectory temp;
 
     auto spawn_hot_journal = [&](const fs::path& db_path, const std::string& update_sql) -> bool
@@ -2126,9 +2152,50 @@ TEST_CASE("PHASE1 R7/R9/R12 independent process interrupted non-WAL write recove
         CHECK_FALSE(fs::exists(fs::path(unknown.string() + "-wal")));
         CHECK_FALSE(fs::exists(fs::path(unknown.string() + "-shm")));
     }
+
+    SUBCASE("spoofed schema_migrations(001_initial.sql) hot-journal DB is rejected without touching DB or journal")
+    {
+        const fs::path spoofed = temp.path() / "spoofed_migrations_hot.db";
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(spoofed).c_str(), &raw,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(raw,
+                                 "PRAGMA journal_mode=DELETE;"
+                                 "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                                 "INSERT INTO schema_migrations VALUES(1, '001_initial.sql');"
+                                 "CREATE TABLE alien_payload(id INTEGER PRIMARY KEY, body TEXT);"
+                                 "INSERT INTO alien_payload VALUES(1, 'orig');",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
+        REQUIRE(spawn_hot_journal(spoofed, "UPDATE alien_payload SET body=? WHERE id=1"));
+        {
+            sqlite3* ro = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(spoofed).c_str(), &ro, SQLITE_OPEN_READONLY,
+                                    nullptr) == SQLITE_OK);
+            sqlite3_stmt* st = nullptr;
+            const int prep = sqlite3_prepare_v2(ro, "SELECT name FROM sqlite_master", -1, &st, nullptr);
+            const int ext = sqlite3_extended_errcode(ro);
+            sqlite3_finalize(st);
+            sqlite3_close(ro);
+            CHECK(prep != SQLITE_OK);
+            CHECK(ext == SQLITE_READONLY_ROLLBACK);
+        }
+        const fs::path journal = fs::path(spoofed.string() + "-journal");
+        const std::string db_before = read(spoofed);
+        const std::string j_before = read(journal);
+
+        auto rejected = storage::Database::open(spoofed, std::string(""));
+        CHECK_FALSE(rejected.has_value());
+        CHECK(read(spoofed) == db_before);
+        CHECK(read(journal) == j_before);
+        CHECK_FALSE(fs::exists(fs::path(spoofed.string() + "-wal")));
+        CHECK_FALSE(fs::exists(fs::path(spoofed.string() + "-shm")));
+    }
 }
 
-TEST_CASE("PHASE1 R7/R9/R12 backup exits within deadline when target is locked and succeeds after unlock")
+TEST_CASE("PHASE1 R7/R9/R12 backup exits within deadline when target or source is locked and succeeds after unlock")
 {
     test_support::TempDirectory temp;
     auto opened = storage::Database::open(temp.path() / "src.db", std::string(""));
@@ -2157,6 +2224,43 @@ TEST_CASE("PHASE1 R7/R9/R12 backup exits within deadline when target is locked a
 
     REQUIRE(sqlite3_exec(locker, "ROLLBACK;", nullptr, nullptr, nullptr) == SQLITE_OK);
     REQUIRE(sqlite3_close(locker) == SQLITE_OK);
+
+    // 源库锁被另一线程长期占用时，backup_to 同样在总截止时间内有界退出（不无限阻塞在互斥锁上）
+    {
+        std::mutex hold_mtx;
+        std::condition_variable hold_cv;
+        bool holding = false;
+        bool release = false;
+        std::thread holder([&]
+        {
+            auto s = (*opened)->session();
+            {
+                std::lock_guard lk(hold_mtx);
+                holding = true;
+            }
+            hold_cv.notify_all();
+            std::unique_lock lk(hold_mtx);
+            hold_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release; });
+        });
+        {
+            std::unique_lock lk(hold_mtx);
+            REQUIRE(hold_cv.wait_for(lk, std::chrono::seconds(5), [&] { return holding; }));
+        }
+        const fs::path src_locked_dest = temp.path() / "src_locked_backup.db";
+        const auto s0 = std::chrono::steady_clock::now();
+        auto src_timed_out = (*opened)->backup_to(src_locked_dest, std::chrono::milliseconds(150));
+        const auto src_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - s0);
+        CHECK_FALSE(src_timed_out.has_value());
+        CHECK(src_elapsed.count() < 1500);
+        CHECK_FALSE(fs::exists(src_locked_dest));
+        {
+            std::lock_guard lk(hold_mtx);
+            release = true;
+        }
+        hold_cv.notify_all();
+        holder.join();
+    }
 
     // 取消标志同样能及时退出
     std::atomic<bool> cancelled{true};
@@ -2320,7 +2424,7 @@ TEST_CASE("PHASE1 R7/R9/R12 legacy upgrade repairs FKs, converts empty owner to 
         CHECK_FALSE(storage::Database::open(corrupt, std::string("")).has_value());
     }
 
-    SUBCASE("A03 backfill propagates SQL failure instead of counting as unresolved")
+    SUBCASE("A03 backfill propagates SQL failure both directly and across full Database::open upgrade")
     {
         auto mem = storage::Database::open(fs::path(":memory:"), std::string(""));
         REQUIRE(mem.has_value());
@@ -2333,5 +2437,73 @@ TEST_CASE("PHASE1 R7/R9/R12 legacy upgrade repairs FKs, converts empty owner to 
                              nullptr, nullptr, nullptr) == SQLITE_OK);
         auto res = storage::backfill_source_keys(session.handle());
         CHECK_FALSE(res.has_value());
+
+        // 经完整 Database::open 迁移入口：A03 回填中途触发 SQL 失败必须整笔原子回滚且保留备份
+        const fs::path mid_fail = temp.path() / "legacy_mid_a03_fail.db";
+        phase1_create_legacy_v4_db(
+            mid_fail,
+            "INSERT INTO component_libraries(id,name) VALUES('pkg-mid','PkgMid');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib-mid','Mid','" +
+                storage::path_to_utf8(sym_unique) + "','pkg-mid');"
+            "CREATE TRIGGER block_a03_mid BEFORE UPDATE ON libraries "
+            "WHEN NEW.source_key IS NOT NULL BEGIN SELECT RAISE(ABORT, 'mid-migration a03 fail'); END;");
+        auto failed = storage::Database::open(mid_fail, std::string(""));
+        CHECK_FALSE(failed.has_value());
+        CHECK(phase1_count_bak_files(temp.path()) >= 1);
+
+        sqlite3* check = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(mid_fail).c_str(), &check, SQLITE_OPEN_READONLY,
+                                nullptr) == SQLITE_OK);
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(check, "SELECT MAX(version) FROM schema_migrations", -1, &st,
+                                   nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(st, 0) == 4);  // 整笔升级已原子回滚，未假升 v6
+        sqlite3_finalize(st);
+        sqlite3_close(check);
+    }
+
+    SUBCASE("P1 #2 table rebuild preserves extra indexes/triggers, rejects wrong index definition and RAISE(IGNORE) migration registration")
+    {
+        // 1. 表重建保留自定义索引与触发器
+        const fs::path custom_obj_db = temp.path() / "legacy_extra_objs.db";
+        phase1_create_legacy_v4_db(
+            custom_obj_db,
+            "INSERT INTO component_libraries(id,name) VALUES('pkg-x','PkgX');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib-x','LibX','','pkg-x');"
+            "CREATE INDEX idx_custom_lib_name ON libraries(name);"
+            "CREATE TABLE custom_lib_audit(lib_id TEXT);"
+            "CREATE TRIGGER trg_custom_lib_audit AFTER INSERT ON libraries "
+            "BEGIN INSERT INTO custom_lib_audit(lib_id) VALUES(NEW.id); END;");
+        auto upgraded = storage::Database::open(custom_obj_db, std::string(""));
+        REQUIRE(upgraded.has_value());
+        CHECK(audit_scalar_int(**upgraded,
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_custom_lib_name'") == 1);
+        CHECK(audit_scalar_int(**upgraded,
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='trg_custom_lib_audit'") == 1);
+        REQUIRE((*upgraded)->execute("INSERT INTO libraries(id,name,file_path) VALUES('lib-x2','LibX2','')").has_value());
+        CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM custom_lib_audit WHERE lib_id='lib-x2'") == 1);
+        phase1_check_db_healthy(**upgraded);
+
+        // 2. 同名但定义错误的索引（非 UNIQUE / 非 partial）在重开校验时必须被拒绝
+        const fs::path bad_idx_db = temp.path() / "bad_index_def.db";
+        {
+            auto opened = storage::Database::open(bad_idx_db, std::string(""));
+            REQUIRE(opened.has_value());
+            auto s = (*opened)->session();
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "DROP INDEX uq_libraries_source_key;"
+                                 "CREATE INDEX uq_libraries_source_key ON libraries(name);",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        CHECK_FALSE(storage::Database::open(bad_idx_db, std::string("")).has_value());
+
+        // 3. RAISE(IGNORE) 静默吞掉 schema_migrations v6 登记必须中止升级
+        const fs::path ignore_reg_db = temp.path() / "ignore_reg.db";
+        phase1_create_legacy_v4_db(
+            ignore_reg_db,
+            "CREATE TRIGGER silent_skip_v6 BEFORE INSERT ON schema_migrations "
+            "WHEN NEW.version = 6 BEGIN SELECT RAISE(IGNORE); END;");
+        CHECK_FALSE(storage::Database::open(ignore_reg_db, std::string("")).has_value());
     }
 }

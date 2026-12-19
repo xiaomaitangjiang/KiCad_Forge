@@ -1746,6 +1746,57 @@ TEST_CASE("PHASE1 R1/R8/R14 single-publish revision covers noop, revert, file-on
         CHECK(db.data_version() == rev_before_real_del + 1);
         CHECK(read_main_rev() == rev_before_real_del + 1);
         CHECK(observed.size() == obs_before_real_del + 1);
+
+        // P1 #4：非普通文件（目录路径）探测失败不得被误判为「源文件缺失」直接删库行
+        const auto fake_dir = sym_dir / "NotAFile.kicad_sym";
+        std::filesystem::create_directories(fake_dir);
+        {
+            auto session = db.session();
+            core::LibraryMeta meta;
+            meta.id = "lib-dir-error";
+            meta.name = "DirError";
+            meta.file_path = fake_dir;
+            meta.component_library_id = pkg_id;
+            REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+        }
+        auto dir_del = svc.delete_library("lib-dir-error", true);
+        REQUIRE_FALSE(dir_del.has_value());
+        CHECK(dir_del.error().kind() == util::Error::Kind::IoError);
+        {
+            auto session = db.session();
+            auto libs = storage::LibraryRepository(session).find_all();
+            REQUIRE(libs.has_value());
+            CHECK(std::any_of(libs->begin(), libs->end(),
+                              [](const core::LibraryMeta& l) { return l.id == "lib-dir-error"; }));
+        }
+        // 真实缺失文件（delete_file=true）才可走数据库删行分支
+        {
+            auto session = db.session();
+            core::LibraryMeta meta;
+            meta.id = "lib-genuinely-missing";
+            meta.name = "MissingFile";
+            meta.file_path = sym_dir / "Gone.kicad_sym";
+            meta.component_library_id = pkg_id;
+            REQUIRE(storage::LibraryRepository(session).insert(meta).has_value());
+        }
+        auto missing_file_del = svc.delete_library("lib-genuinely-missing", true);
+        REQUIRE(missing_file_del.has_value());
+        CHECK(missing_file_del->deleted_file.empty());
+    }
+
+    // 7b. P2：维护 execute 严禁以首词 PRAGMA 夹带后续 DML 绕过定版协议
+    {
+        const int64_t rev_before = db.data_version();
+        const size_t obs_before = observed.size();
+        auto mixed = db.execute(
+            "PRAGMA foreign_keys=ON; INSERT INTO libraries(id,name,file_path) VALUES('p2-bypass','Bypass','');");
+        REQUIRE_FALSE(mixed.has_value());
+        CHECK(mixed.error().kind() == util::Error::Kind::ValidationError);
+        CHECK(db.data_version() == rev_before);
+        CHECK(read_main_rev() == rev_before);
+        CHECK(observed.size() == obs_before);
+        // 确认单条 PRAGMA 仍可正常执行
+        CHECK(db.execute("PRAGMA foreign_keys=ON; -- trailing comment").has_value());
     }
 
     // 8. 重开读取原持久化版本（无变化不增版，启动期不发 SSE）

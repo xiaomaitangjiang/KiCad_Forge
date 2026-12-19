@@ -6187,12 +6187,52 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
             REQUIRE(r0.symbols == 1);
         }
 
-        // 在文件替换完成后、业务提交前暂停编辑线程；同时并发启动对同一来源的强制导入
+        // 使用同步屏障精确证明是来源路径锁（而非 writer 锁）阻断并发导入读取未提交文件：
+        // 1. import_thread 先完成入口 borrow_writer 与目录扫描，在 symbols_parse 回调处停在屏障（此时不持 DB 锁）；
+        // 2. edit_thread 拿来源锁、写 prepared、将磁盘替换为 v2，并在进入 business 前/内挂起；
+        // 3. 放行 import_thread 进入 parse_symbol_library -> 直接撞上来源锁（此时完全不碰 DB 锁）；
+        // 4. 随后放行 edit_thread 提交或回滚，验证结果严格一致。
         std::mutex sync_mtx;
         std::condition_variable sync_cv;
+        bool import_at_parse_barrier = false;
+        bool release_import_parse = false;
         bool in_business = false;
         bool release_edit = false;
+        std::atomic<bool> parse_entered{false};
 
+        services::ImportPipeline::Result import_res;
+        std::thread import_thread([&]
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store,
+                                          /*force_reimport=*/true);
+            import_res = pipe | services::symbols_from{target.parent_path().string(), pkg_id} |
+                         services::progress{[&](const std::string& phase, int completed, int total)
+                         {
+                             if (phase == "symbols_parse" && completed == 0 && total > 0)
+                             {
+                                 {
+                                     std::lock_guard lk(sync_mtx);
+                                     import_at_parse_barrier = true;
+                                 }
+                                 sync_cv.notify_all();
+                                 {
+                                     std::unique_lock lk(sync_mtx);
+                                     sync_cv.wait_for(lk, std::chrono::seconds(5),
+                                                      [&] { return release_import_parse; });
+                                 }
+                                 parse_entered.store(true, std::memory_order_release);
+                             }
+                         }} |
+                         services::execute;
+        });
+
+        {
+            std::unique_lock lk(sync_mtx);
+            REQUIRE(sync_cv.wait_for(lk, std::chrono::seconds(5),
+                                     [&] { return import_at_parse_barrier; }));
+        }
+
+        // 此时 import_thread 已释放入口 DB 会话并停在 parse 屏障；启动 edit_thread 替换磁盘为 v2
         std::thread edit_thread([&]
         {
             io::SourceMutationService mutations(*db);
@@ -6215,7 +6255,6 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
                     if (!edit_commits)
                         return std::unexpected(
                             util::Error::make<util::Error::Kind::ServiceError>("forced rollback"));
-                    // 同步更新数据库符号名以反映提交后的源文件
                     auto syms = storage::SymbolRepository(s).find_all();
                     if (!syms) return std::unexpected(syms.error());
                     for (auto sym : *syms)
@@ -6235,18 +6274,18 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
             std::unique_lock lk(sync_mtx);
             REQUIRE(sync_cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_business; }));
         }
-        // 此时磁盘已被替换为 v2，但编辑事务尚未提交或回滚；启动并发导入线程
-        services::ImportPipeline::Result import_res;
-        std::thread import_thread([&]
+        // 磁盘已是未提交的 v2；放行 import_thread 直接调用 parse_symbol_library 撞向来源锁
         {
-            services::ImportPipeline pipe(*db, nullptr, false, &matching_store,
-                                          /*force_reimport=*/true);
-            import_res = pipe | services::symbols_from{target.parent_path().string(), pkg_id} |
-                         services::execute;
-        });
+            std::lock_guard lk(sync_mtx);
+            release_import_parse = true;
+        }
+        sync_cv.notify_all();
+        // 等待 import_thread 确实越过屏障进入 parse_symbol_library 并撞上来源锁
+        for (int i = 0; i < 200 && !parse_entered.load(std::memory_order_acquire); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        REQUIRE(parse_entered.load(std::memory_order_acquire));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-        // 稍候让导入线程到达来源锁处等待，随后放行编辑完成提交或回滚
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
         {
             std::lock_guard lk(sync_mtx);
             release_edit = true;
@@ -6316,5 +6355,131 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
         CHECK(res.ok());
         CHECK(res.symbols == 1);
         CHECK(u04b1_count_symbols(*db, "name = 'INDEP'") == 1);
+    }
+
+    SUBCASE("P0 #4 queued force-import cannot write import_link_state.dirty after prior writer halts uncertain")
+    {
+        const fs::path sym_dir = temp.path() / "p0_4_queued";
+        write(sym_dir / "Queued.kicad_sym",
+              "(kicad_symbol_lib (version 20231120)\n"
+              "  (symbol \"QUEUED\" (property \"Reference\" \"R\") (property \"Footprint\" \"\"))\n)\n");
+        // 先将 import_link_state.dirty 归零
+        {
+            auto s = db->session();
+            REQUIRE(s.begin().has_value());
+            REQUIRE(sqlite3_exec(s.handle(), "UPDATE import_link_state SET dirty=0 WHERE id=1",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(s.commit().has_value());
+        }
+
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool writer_holding = false;
+        bool finish_writer = false;
+
+        // 线程 A 持 writer，并在放行后经真实 WAL hook 触发 uncertain 停写门禁
+        std::thread holder([&]
+        {
+            auto s = db->session();
+            REQUIRE(s.begin().has_value());
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "INSERT INTO libraries(id,name,file_path) VALUES('h-lib','H','')",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_wal_hook(
+                s.handle(),
+                [](void*, sqlite3*, const char*, int) -> int { return SQLITE_IOERR; }, nullptr);
+            {
+                std::lock_guard lk(mtx);
+                writer_holding = true;
+            }
+            cv.notify_all();
+            {
+                std::unique_lock lk(mtx);
+                cv.wait_for(lk, std::chrono::seconds(5), [&] { return finish_writer; });
+            }
+            auto c = s.commit();
+            sqlite3_wal_hook(s.handle(), nullptr, nullptr);
+            CHECK_FALSE(c.has_value());
+            CHECK(c.error().uncertain());
+        });
+
+        {
+            std::unique_lock lk(mtx);
+            REQUIRE(cv.wait_for(lk, std::chrono::seconds(5), [&] { return writer_holding; }));
+        }
+
+        // 线程 B 发起强制导入：入口时 writer 尚未 halted，将在 borrow_writer 排队等待线程 A 释放
+        services::ImportPipeline::Result queued_res;
+        std::thread queued_import([&]
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store,
+                                          /*force_reimport=*/true);
+            queued_res = pipe | services::symbols_from{sym_dir.string(), owner} | services::execute;
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        {
+            std::lock_guard lk(mtx);
+            finish_writer = true;
+        }
+        cv.notify_all();
+        holder.join();
+        queued_import.join();
+
+        CHECK(db->writer_halted());
+        CHECK_FALSE(queued_res.ok());
+        // 核心断言：排队的强制导入绝不可绕过停写门禁把 import_link_state.dirty 改回 1
+        CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state WHERE id=1") == 0);
+    }
+
+    SUBCASE("P1 #5 footprint 3D model candidate drift between parse and write aborts without writing unlocked path")
+    {
+        const fs::path pretty = temp.path() / "DriftPkg.pretty";
+        const fs::path model_root = temp.path() / "drift_models";
+        const fs::path lower_model = model_root / "DriftPart.step";
+        const fs::path higher_model = pretty / "DriftPart.step";
+        write(lower_model, "ISO-10303-21;\n/* lower priority root */\n");
+        const fs::path fp_file = pretty / "DriftFP.kicad_mod";
+        write(fp_file,
+              "(footprint \"DriftFP\" (layer \"F.Cu\")\n"
+              "  (model \"DriftPart.step\" (offset (xyz 0 0 0)))\n)\n");
+
+        // 在 parse 完成、write_footprint 开始前（footprints 进度回调 0/1）往高优先级目录抢建同名模型，制造候选漂移
+        bool injected_drift = false;
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        auto first = pipe | services::footprints_from{pretty.string()} |
+                     services::models_from{model_root.string()} |
+                     services::progress{[&](const std::string& phase, int completed, int total)
+                     {
+                         if (!injected_drift && phase == "footprints" && completed == 0 && total > 0)
+                         {
+                             injected_drift = true;
+                             write(higher_model, "ISO-10303-21;\n/* higher priority drift */\n");
+                         }
+                     }} |
+                     services::execute;
+
+        REQUIRE(injected_drift);
+        CHECK_FALSE(first.ok());
+        CHECK(first.footprints == 0);
+        // 绝不能把未持来源锁的漂移模型 higher_model 写进 models_3d 或关联表
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='DriftFP'") == 0);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprint_model_links") == 0);
+        {
+            auto s = db->session();
+            auto models = storage::Model3DRepository(s).find_all();
+            REQUIRE(models.has_value());
+            for (const auto& m : *models)
+                CHECK(storage::source_key(m.file_path()) != storage::source_key(higher_model));
+        }
+
+        // 再次导入时新候选被正确锁定并干净落库
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        auto second = retry | services::footprints_from{pretty.string()} |
+                      services::models_from{model_root.string()} | services::execute;
+        CHECK(second.ok());
+        CHECK(second.footprints == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='DriftFP'") == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprint_model_links") == 1);
     }
 }
