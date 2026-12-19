@@ -38,11 +38,22 @@ public:
     /// 借用写会话：停写门禁已触发时拒绝借出。
     [[nodiscard]] util::Result<DbSession> borrow_writer()
     {
-        std::unique_lock lock(mutex_);
+        std::unique_lock lock(mutex_, std::defer_lock);
+        if (!lock.try_lock())
+        {
+            writer_lock_contentions_.fetch_add(1, std::memory_order_release);
+            lock.lock();
+        }
         if (writer_state_.halted())
             return std::unexpected(util::Error::make<util::Error::Kind::DbError>(
                 "Database writer is halted: " + writer_state_.halt_reason()));
         return DbSession(db_, std::move(lock), data_revision_, writer_state_);
+    }
+
+    /// 累计写会话互斥锁竞争次数（仅在 borrow_writer 进入阻塞等待时递增）。
+    [[nodiscard]] std::uint64_t writer_lock_contentions() const noexcept
+    {
+        return writer_lock_contentions_.load(std::memory_order_acquire);
     }
 
     /// 限时取会话；被长操作占住时返回 nullopt。
@@ -102,6 +113,7 @@ private:
 
     sqlite3* db_{nullptr};
     std::timed_mutex mutex_;
+    std::atomic<std::uint64_t> writer_lock_contentions_{0};
     DataRevision data_revision_;
     WriterState writer_state_;
     std::filesystem::path path_;

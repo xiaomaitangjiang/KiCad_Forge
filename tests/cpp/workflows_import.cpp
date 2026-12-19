@@ -6198,7 +6198,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
         bool release_import_parse = false;
         bool in_business = false;
         bool release_edit = false;
-        std::atomic<bool> parse_entered{false};
+        std::atomic<bool> parse_finished{false};
 
         services::ImportPipeline::Result import_res;
         std::thread import_thread([&]
@@ -6220,7 +6220,10 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
                                      sync_cv.wait_for(lk, std::chrono::seconds(5),
                                                       [&] { return release_import_parse; });
                                  }
-                                 parse_entered.store(true, std::memory_order_release);
+                             }
+                             else if (phase == "symbols_parse" && total > 0 && completed >= total)
+                             {
+                                 parse_finished.store(true, std::memory_order_release);
                              }
                          }} |
                          services::execute;
@@ -6274,17 +6277,22 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
             std::unique_lock lk(sync_mtx);
             REQUIRE(sync_cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_business; }));
         }
-        // 磁盘已是未提交的 v2；放行 import_thread 直接调用 parse_symbol_library 撞向来源锁
+        // 磁盘已是未提交的 v2；记录来源锁竞争计数，放行 import_thread 并确定性等待其真实命中来源锁竞争点
+        const std::uint64_t contentions_before = io::source_path_lock_contention_count();
         {
             std::lock_guard lk(sync_mtx);
             release_import_parse = true;
         }
         sync_cv.notify_all();
-        // 等待 import_thread 确实越过屏障进入 parse_symbol_library 并撞上来源锁
-        for (int i = 0; i < 200 && !parse_entered.load(std::memory_order_acquire); ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        REQUIRE(parse_entered.load(std::memory_order_acquire));
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (io::source_path_lock_contention_count() == contentions_before &&
+               std::chrono::steady_clock::now() < wait_deadline)
+        {
+            std::this_thread::yield();
+        }
+        // 确定性证明：并发导入线程确实已进入 parse_symbol_library 并阻塞在来源路径锁上，且未能读完未提交文件
+        REQUIRE(io::source_path_lock_contention_count() > contentions_before);
+        CHECK_FALSE(parse_finished.load(std::memory_order_acquire));
 
         {
             std::lock_guard lk(sync_mtx);
@@ -6408,7 +6416,8 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
             REQUIRE(cv.wait_for(lk, std::chrono::seconds(5), [&] { return writer_holding; }));
         }
 
-        // 线程 B 发起强制导入：入口时 writer 尚未 halted，将在 borrow_writer 排队等待线程 A 释放
+        // 线程 B 发起强制导入：入口时 writer 尚未 halted，确定性等待其真实命中 borrow_writer 竞争点
+        const std::uint64_t writer_contentions_before = db->writer_lock_contentions();
         services::ImportPipeline::Result queued_res;
         std::thread queued_import([&]
         {
@@ -6417,7 +6426,14 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
             queued_res = pipe | services::symbols_from{sym_dir.string(), owner} | services::execute;
         });
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (db->writer_lock_contentions() == writer_contentions_before &&
+               std::chrono::steady_clock::now() < wait_deadline)
+        {
+            std::this_thread::yield();
+        }
+        // 确定性证明：排队强制导入已越过入口检查并阻塞在 borrow_writer 互斥锁上
+        REQUIRE(db->writer_lock_contentions() > writer_contentions_before);
         {
             std::lock_guard lk(mtx);
             finish_writer = true;

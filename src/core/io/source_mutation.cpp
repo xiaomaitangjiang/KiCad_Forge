@@ -37,6 +37,7 @@ namespace
 // ---- 进程内文件锁：按规范路径共享同一把锁，取锁顺序固定（小 → 大） ----
 
 std::mutex g_registry_mutex;
+std::atomic<std::uint64_t> g_source_lock_contentions{0};
 std::map<std::string, std::weak_ptr<std::mutex>>& lock_registry()
 {
     static std::map<std::string, std::weak_ptr<std::mutex>> registry;
@@ -494,7 +495,15 @@ SourcePathLockGuard acquire_source_path_locks(const std::vector<std::string>& ke
     guard.locks_.reserve(guard.mutexes_.size());
     // 已按规范路径排序 → 全局取锁顺序一致，不会互相等待
     for (auto& mutex : guard.mutexes_)
-        guard.locks_.emplace_back(*mutex);
+    {
+        std::unique_lock<std::mutex> lk(*mutex, std::defer_lock);
+        if (!lk.try_lock())
+        {
+            g_source_lock_contentions.fetch_add(1, std::memory_order_release);
+            lk.lock();
+        }
+        guard.locks_.push_back(std::move(lk));
+    }
     return guard;
 }
 
@@ -503,6 +512,11 @@ SourcePathLockGuard acquire_source_path_lock(const std::string& key)
     if (key.empty())
         return {};
     return acquire_source_path_locks(std::vector<std::string>{key});
+}
+
+std::uint64_t source_path_lock_contention_count() noexcept
+{
+    return g_source_lock_contentions.load(std::memory_order_acquire);
 }
 
 bool is_official_kicad_source(const fs::path& path)

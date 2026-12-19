@@ -2048,6 +2048,31 @@ TEST_CASE("PHASE1 R7/R9/R12 unknown non-WAL DB is rejected without modifying pag
         CHECK_FALSE(fs::exists(fs::path(view_only.string() + "-shm")));
         CHECK(phase1_count_bak_files(temp.path()) == 0);
     }
+
+    SUBCASE("P0 #1 view named sqliteX is not misclassified as internal or empty and stays untouched")
+    {
+        const fs::path sqlite_x = temp.path() / "sqliteX_view.db";
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(sqlite_x).c_str(), &raw,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(raw,
+                                 "PRAGMA journal_mode=DELETE;"
+                                 "CREATE VIEW sqliteX AS SELECT 1;",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
+
+        const std::string before_bytes = read(sqlite_x);
+        REQUIRE(before_bytes.size() >= 4096);
+
+        auto rejected = storage::Database::open(sqlite_x, std::string(""));
+        CHECK_FALSE(rejected.has_value());
+        CHECK(read(sqlite_x) == before_bytes);
+        CHECK_FALSE(fs::exists(fs::path(sqlite_x.string() + "-wal")));
+        CHECK_FALSE(fs::exists(fs::path(sqlite_x.string() + "-shm")));
+        CHECK(phase1_count_bak_files(temp.path()) == 0);
+    }
 }
 
 TEST_CASE("PHASE1 R7/R9/R12 independent process interrupted non-WAL write recovers known DB and rejects unknown DB")
@@ -2463,26 +2488,34 @@ TEST_CASE("PHASE1 R7/R9/R12 legacy upgrade repairs FKs, converts empty owner to 
         sqlite3_close(check);
     }
 
-    SUBCASE("P1 #2 table rebuild preserves extra indexes/triggers, rejects wrong index definition and RAISE(IGNORE) migration registration")
+    SUBCASE("P1 #2 table rebuild preserves extra indexes/triggers (including sqliteX*), rejects tampered WHERE predicate, extra columns, and RAISE(IGNORE) migration registration")
     {
-        // 1. 表重建保留自定义索引与触发器
+        // 1. 表重建保留自定义索引与触发器（包含易被 LIKE 'sqlite_%' 误过滤的 sqliteX 前缀对象）
         const fs::path custom_obj_db = temp.path() / "legacy_extra_objs.db";
         phase1_create_legacy_v4_db(
             custom_obj_db,
             "INSERT INTO component_libraries(id,name) VALUES('pkg-x','PkgX');"
             "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib-x','LibX','','pkg-x');"
             "CREATE INDEX idx_custom_lib_name ON libraries(name);"
+            "CREATE INDEX sqliteX_lib_idx ON libraries(file_path);"
             "CREATE TABLE custom_lib_audit(lib_id TEXT);"
             "CREATE TRIGGER trg_custom_lib_audit AFTER INSERT ON libraries "
-            "BEGIN INSERT INTO custom_lib_audit(lib_id) VALUES(NEW.id); END;");
+            "BEGIN INSERT INTO custom_lib_audit(lib_id) VALUES(NEW.id); END;"
+            "CREATE TRIGGER sqliteX_lib_trg AFTER INSERT ON libraries "
+            "BEGIN INSERT INTO custom_lib_audit(lib_id) VALUES('sx:' || NEW.id); END;");
         auto upgraded = storage::Database::open(custom_obj_db, std::string(""));
         REQUIRE(upgraded.has_value());
         CHECK(audit_scalar_int(**upgraded,
                                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_custom_lib_name'") == 1);
         CHECK(audit_scalar_int(**upgraded,
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='sqliteX_lib_idx'") == 1);
+        CHECK(audit_scalar_int(**upgraded,
                                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='trg_custom_lib_audit'") == 1);
+        CHECK(audit_scalar_int(**upgraded,
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='sqliteX_lib_trg'") == 1);
         REQUIRE((*upgraded)->execute("INSERT INTO libraries(id,name,file_path) VALUES('lib-x2','LibX2','')").has_value());
         CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM custom_lib_audit WHERE lib_id='lib-x2'") == 1);
+        CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM custom_lib_audit WHERE lib_id='sx:lib-x2'") == 1);
         phase1_check_db_healthy(**upgraded);
 
         // 2. 同名但定义错误的索引（非 UNIQUE / 非 partial）在重开校验时必须被拒绝
@@ -2498,7 +2531,51 @@ TEST_CASE("PHASE1 R7/R9/R12 legacy upgrade repairs FKs, converts empty owner to 
         }
         CHECK_FALSE(storage::Database::open(bad_idx_db, std::string("")).has_value());
 
-        // 3. RAISE(IGNORE) 静默吞掉 schema_migrations v6 登记必须中止升级
+        // 2b. P1 #1：WHERE 谓词被弱化为 `WHERE source_key IS NOT NULL AND 0` 时重开必须明确拒绝
+        const fs::path weakened_idx_db = temp.path() / "weakened_where_idx.db";
+        {
+            auto opened = storage::Database::open(weakened_idx_db, std::string(""));
+            REQUIRE(opened.has_value());
+            auto s = (*opened)->session();
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "DROP INDEX uq_libraries_source_key;"
+                                 "CREATE UNIQUE INDEX uq_libraries_source_key "
+                                 "ON libraries(source_key) WHERE source_key IS NOT NULL AND 0;",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        CHECK_FALSE(storage::Database::open(weakened_idx_db, std::string("")).has_value());
+
+        // 3. P1 #2：旧表含白名单外额外有值列时，表重建前通过 table_xinfo 拒升并完整保留原表与列值
+        const fs::path extra_col_db = temp.path() / "legacy_extra_col.db";
+        phase1_create_legacy_v4_db(
+            extra_col_db,
+            "ALTER TABLE libraries ADD COLUMN custom_note TEXT DEFAULT '';"
+            "INSERT INTO component_libraries(id,name) VALUES('pkg-ec','PkgEC');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id,custom_note) "
+            "VALUES('lib-ec','LibEC','','pkg-ec','preserve-my-value');");
+        CHECK_FALSE(storage::Database::open(extra_col_db, std::string("")).has_value());
+        {
+            sqlite3* check = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(extra_col_db).c_str(), &check,
+                                    SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(check,
+                                       "SELECT custom_note FROM libraries WHERE id='lib-ec'",
+                                       -1, &st, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            const auto* val = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+            CHECK(std::string(val ? val : "") == "preserve-my-value");
+            sqlite3_finalize(st);
+            st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(check, "SELECT MAX(version) FROM schema_migrations",
+                                       -1, &st, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            CHECK(sqlite3_column_int(st, 0) == 4);
+            sqlite3_finalize(st);
+            sqlite3_close(check);
+        }
+
+        // 4. RAISE(IGNORE) 静默吞掉 schema_migrations v6 登记必须中止升级
         const fs::path ignore_reg_db = temp.path() / "ignore_reg.db";
         phase1_create_legacy_v4_db(
             ignore_reg_db,

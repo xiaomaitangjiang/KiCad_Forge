@@ -1,4 +1,5 @@
 #include "workflows_fixture.h"
+#include "interface/api/routes.h"
 #include "plugin/task_service.h"
 
 // ============================================================
@@ -3933,14 +3934,30 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R1/R13 commit hook veto rolls back whi
         db = std::move(*reopened);
     }
 
-    SUBCASE("end-to-end real WAL hook uncertain commit propagates through TaskService to Failed + uncertain=true")
+    SUBCASE("end-to-end real WAL hook uncertain commit propagates through production make_staged_import_task_runner to Failed + uncertain=true")
     {
+        REQUIRE(audit_python_available());
         const fs::path db_path = db->path();
+        const fs::path pkg_root = temp.path() / "task_unc_e2e_pkg";
+        const fs::path pkg_sym_dir = pkg_root / "symbols";
+        const fs::path pkg_fp_dir = pkg_root / "footprints";
+        fs::create_directories(pkg_sym_dir);
+        fs::create_directories(pkg_fp_dir);
+        const std::string pkg_id = lcsc01_register_package(
+            *db, "TaskUncE2EPkg", storage::path_to_utf8(pkg_sym_dir),
+            storage::path_to_utf8(pkg_fp_dir));
+
+        const fs::path scan = temp.path() / "plugins_task_unc_e2e";
+        write(scan / "stub" / "manifest.json", STUB_PLUGIN_MANIFEST);
+        write(scan / "stub" / "plugin.py", LCSC01_STUB_PLUGIN_PY);
+        plugin::PluginManager manager({scan});
+        manager.discover();
+
         const int64_t rev_before = db->data_version();
         int wal_calls = 0;
         {
             auto session = db->session();
-            // 第 1 次 WAL 提交（prepared）成功，第 2 次（business+applied）落库后真实返回 SQLITE_IOERR
+            // 第 1 次 WAL 提交（prepared）成功，第 2 次（business+applied+import_operations）落库后真实返回 SQLITE_IOERR
             sqlite3_wal_hook(
                 session.handle(),
                 [](void* ctx, sqlite3*, const char*, int) -> int
@@ -3951,50 +3968,24 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R1/R13 commit hook veto rolls back whi
                 &wal_calls);
         }
 
-        const std::string new_content =
-            "(kicad_symbol_lib (version 20231120) (symbol \"TASK_UNCERTAIN_E2E\"))";
+        // 直接通过与 HTTP 路由共用的生产任务适配器 make_staged_import_task_runner 驱动（测试代码不手工 set_uncertain）
+        auto req = lcsc01_request(pkg_id, "C999", "op-wal-task-e2e");
         plugin::TaskService tasks;
         auto reply = tasks.submit(
-            "test-plugin", "staged_import", /*cancelable=*/false,
-            [&](plugin::TaskService::Context& ctx) -> util::Result<nlohmann::json>
-            {
-                io::SourceMutationService mut(*db);
-                auto res = mut.apply(
-                    {io::FileChange{.path = file,
-                                    .content = new_content,
-                                    .expected_digest = io::content_digest(std::string(source)),
-                                    .owner = owner}},
-                    [&](storage::DbSession& s) -> util::Result<void>
-                    {
-                        core::LibraryMeta meta;
-                        meta.id = "task-unc-e2e-lib";
-                        meta.name = "TaskUncE2E";
-                        meta.file_path = file;
-                        meta.component_library_id = owner;
-                        auto ins = storage::LibraryRepository(s).insert(meta);
-                        if (!ins) return std::unexpected(ins.error());
-                        return {};
-                    });
-                if (!res)
-                {
-                    if (res.error().uncertain())
-                        ctx.set_uncertain(true);
-                    return std::unexpected(res.error());
-                }
-                return nlohmann::json{{"ok", true}};
-            });
+            req.plugin_id, req.action, /*cancelable=*/false,
+            api::make_staged_import_task_runner(req, manager, *db, &matching_store));
         REQUIRE(reply.ok);
         REQUIRE_FALSE(reply.task_id.empty());
 
         plugin::TaskRecord snap;
-        for (int i = 0; i < 400; ++i)
+        for (int i = 0; i < 1000; ++i)
         {
             auto cur = tasks.get(reply.task_id);
             REQUIRE(cur.has_value());
             snap = *cur;
             if (snap.state == plugin::TaskState::Failed || snap.state == plugin::TaskState::Succeeded)
                 break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         tasks.shutdown_all();
         {
@@ -4007,18 +3998,20 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R1/R13 commit hook veto rolls back whi
         CHECK(snap.uncertain);
         CHECK(db->writer_halted());
         CHECK(db->data_version() == rev_before);
-        CHECK(read(file) == new_content);
+        CHECK(fs::exists(pkg_sym_dir / "LCSC.kicad_sym"));
 
-        // 重开验证主库真实已提交版本与记录，并通过 recover 清理 applied
+        // 重开验证主库真实已提交版本、符号行与操作回放记录，并通过 recover 清理 applied
         db.reset();
         auto reopened = storage::Database::open(db_path, std::string(""));
         REQUIRE(reopened.has_value());
         CHECK((*reopened)->data_version() == rev_before + 1);
-        CHECK(audit_scalar_int(**reopened, "SELECT COUNT(*) FROM libraries WHERE id='task-unc-e2e-lib'") == 1);
+        CHECK(audit_scalar_int(**reopened, "SELECT COUNT(*) FROM symbols WHERE name='STUB_C999'") == 1);
+        CHECK(audit_scalar_int(**reopened, "SELECT COUNT(*) FROM import_operations WHERE id='op-wal-task-e2e'") == 1);
         io::SourceMutationService rec(**reopened);
         auto report = rec.recover();
         CHECK(report.conflicts == 0);
-        CHECK(report.finalized == 1);
+        CHECK(report.finalized == 2);  // symbol + footprint 两个目标文件均完成核验清理
+        CHECK(count_rows(**reopened, "file_mutations") == 0);
         db = std::move(*reopened);
     }
 }

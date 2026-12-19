@@ -253,7 +253,7 @@ util::Result<std::vector<UserSchemaObject>> read_user_objects(sqlite3* db)
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE lower(name) NOT GLOB 'sqlite_*'",
             -1, &stmt, nullptr) != SQLITE_OK)
         return std::unexpected(make_sqlite_error(db, "Inspect sqlite_master objects"));
     int rc = SQLITE_OK;
@@ -277,7 +277,7 @@ util::Result<std::set<std::string>> read_user_tables(sqlite3* db)
     std::set<std::string> tables;
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(
-            db, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            db, "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) NOT GLOB 'sqlite_*'",
             -1, &stmt, nullptr) != SQLITE_OK)
         return std::unexpected(make_sqlite_error(db, "Inspect sqlite_master tables"));
     int rc = SQLITE_OK;
@@ -293,30 +293,228 @@ util::Result<std::set<std::string>> read_user_tables(sqlite3* db)
     return tables;
 }
 
-std::string normalize_sql_whitespace_lower(std::string_view sql)
+/// 将 CREATE UNIQUE INDEX ... WHERE <predicate> 的完整 WHERE 谓词切分为规范 token 序列：
+/// - 跳过空白、-- 行注释与 /* ... */ 块注释；
+/// - 仅在索引列列表闭合右括号之后定位 WHERE；
+/// - 去除引号标识符外围定界符并统一小写，去除整段/单标识符冗余外层括号；
+/// - 要求整个谓词精确等价于 `<col> IS NOT NULL`（或 `<col> NOTNULL`），拒绝任何 `AND 0` 等额外条件。
+bool partial_index_where_matches_not_null(std::string_view ddl, std::string_view expected_col)
 {
-    std::string out;
-    out.reserve(sql.size());
-    bool prev_space = true;
-    for (unsigned char c : sql)
+    std::vector<std::string> tokens;
+    std::size_t i = 0;
+    while (i < ddl.size())
     {
-        if (std::isspace(c))
+        const unsigned char ch = static_cast<unsigned char>(ddl[i]);
+        if (std::isspace(ch))
         {
-            if (!prev_space)
+            ++i;
+            continue;
+        }
+        if (i + 1 < ddl.size() && ddl[i] == '-' && ddl[i + 1] == '-')
+        {
+            i += 2;
+            while (i < ddl.size() && ddl[i] != '\n')
+                ++i;
+            continue;
+        }
+        if (i + 1 < ddl.size() && ddl[i] == '/' && ddl[i + 1] == '*')
+        {
+            i += 2;
+            while (i + 1 < ddl.size() && !(ddl[i] == '*' && ddl[i + 1] == '/'))
+                ++i;
+            if (i + 1 < ddl.size())
+                i += 2;
+            continue;
+        }
+        if (ddl[i] == '(' || ddl[i] == ')' || ddl[i] == ';' || ddl[i] == ',')
+        {
+            tokens.emplace_back(1, ddl[i]);
+            ++i;
+            continue;
+        }
+        if (ddl[i] == '"' || ddl[i] == '`' || ddl[i] == '\'')
+        {
+            const char quote = ddl[i++];
+            std::string ident;
+            while (i < ddl.size())
             {
-                out.push_back(' ');
-                prev_space = true;
+                if (ddl[i] == quote)
+                {
+                    if (i + 1 < ddl.size() && ddl[i + 1] == quote)
+                    {
+                        ident.push_back(quote);
+                        i += 2;
+                        continue;
+                    }
+                    ++i;
+                    break;
+                }
+                ident.push_back(ddl[i++]);
+            }
+            if (quote == '\'')
+                tokens.push_back("'" + ident + "'");
+            else
+                tokens.push_back(to_lower_ascii(ident));
+            continue;
+        }
+        if (ddl[i] == '[')
+        {
+            ++i;
+            std::string ident;
+            while (i < ddl.size() && ddl[i] != ']')
+                ident.push_back(ddl[i++]);
+            if (i < ddl.size() && ddl[i] == ']')
+                ++i;
+            tokens.push_back(to_lower_ascii(ident));
+            continue;
+        }
+        if (std::isalnum(ch) || ddl[i] == '_')
+        {
+            std::size_t start = i;
+            while (i < ddl.size() &&
+                   (std::isalnum(static_cast<unsigned char>(ddl[i])) || ddl[i] == '_'))
+                ++i;
+            tokens.push_back(to_lower_ascii(std::string(ddl.substr(start, i - start))));
+            continue;
+        }
+        // 其他运算符/标点单独记作 token，保证 AND 0 / != / = 等不会被忽略
+        tokens.emplace_back(1, ddl[i++]);
+    }
+
+    // 跳过 CREATE [UNIQUE] INDEX ... ON table (...) 直到列列表外层括号闭合
+    std::size_t pos = 0;
+    while (pos < tokens.size() && tokens[pos] != "(")
+        ++pos;
+    if (pos >= tokens.size())
+        return false;
+    int depth = 0;
+    while (pos < tokens.size())
+    {
+        if (tokens[pos] == "(")
+            ++depth;
+        else if (tokens[pos] == ")")
+        {
+            --depth;
+            if (depth == 0)
+            {
+                ++pos;
+                break;
             }
         }
-        else
+        ++pos;
+    }
+    if (depth != 0 || pos >= tokens.size() || tokens[pos] != "where")
+        return false;
+    ++pos;
+
+    std::vector<std::string> pred(tokens.begin() + static_cast<std::ptrdiff_t>(pos), tokens.end());
+    while (!pred.empty() && pred.back() == ";")
+        pred.pop_back();
+
+    // 剥离包裹整个谓词的多余配对括号，例如 WHERE ((source_key IS NOT NULL))
+    auto strip_outer_parens = [](std::vector<std::string>& seq)
+    {
+        while (seq.size() >= 2 && seq.front() == "(" && seq.back() == ")")
         {
-            out.push_back(static_cast<char>(std::tolower(c)));
-            prev_space = false;
+            int d = 0;
+            bool wraps_all = true;
+            for (std::size_t k = 0; k + 1 < seq.size(); ++k)
+            {
+                if (seq[k] == "(")
+                    ++d;
+                else if (seq[k] == ")")
+                    --d;
+                if (d == 0)
+                {
+                    wraps_all = false;
+                    break;
+                }
+            }
+            if (!wraps_all)
+                break;
+            seq.erase(seq.begin());
+            seq.pop_back();
+        }
+    };
+    strip_outer_parens(pred);
+
+    // 也兼容单列带括号写法，例如 WHERE (source_key) IS NOT NULL
+    if (pred.size() >= 3 && pred[0] == "(")
+    {
+        std::size_t close_idx = 0;
+        int d = 0;
+        for (std::size_t k = 0; k < pred.size(); ++k)
+        {
+            if (pred[k] == "(") ++d;
+            else if (pred[k] == ")")
+            {
+                --d;
+                if (d == 0)
+                {
+                    close_idx = k;
+                    break;
+                }
+            }
+        }
+        if (close_idx > 1)
+        {
+            std::vector<std::string> lhs(pred.begin(),
+                                         pred.begin() + static_cast<std::ptrdiff_t>(close_idx + 1));
+            strip_outer_parens(lhs);
+            if (lhs.size() == 1)
+            {
+                std::vector<std::string> rebuilt;
+                rebuilt.push_back(lhs[0]);
+                rebuilt.insert(rebuilt.end(),
+                               pred.begin() + static_cast<std::ptrdiff_t>(close_idx + 1),
+                               pred.end());
+                pred = std::move(rebuilt);
+            }
         }
     }
-    if (!out.empty() && out.back() == ' ')
-        out.pop_back();
-    return out;
+
+    const std::string target_col = to_lower_ascii(std::string(expected_col));
+    if (pred.size() == 4 && pred[0] == target_col && pred[1] == "is" && pred[2] == "not" &&
+        pred[3] == "null")
+        return true;
+    if (pred.size() == 2 && pred[0] == target_col && pred[1] == "notnull")
+        return true;
+    return false;
+}
+
+struct XColumnInfo
+{
+    std::string name;
+    int hidden = 0;  // 0=normal, 1=hidden, 2=virtual generated, 3=stored generated
+};
+
+util::Result<std::vector<XColumnInfo>> read_table_xcolumns(sqlite3* db, const char* table)
+{
+    char* sql = sqlite3_mprintf("PRAGMA table_xinfo(\"%w\")", table);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    {
+        auto err = make_sqlite_error(db, std::string("table_xinfo(") + table + ")");
+        sqlite3_free(sql);
+        return std::unexpected(std::move(err));
+    }
+    sqlite3_free(sql);
+
+    std::vector<XColumnInfo> cols;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+    {
+        XColumnInfo info;
+        const auto* cname = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        info.name = cname ? cname : "";
+        info.hidden = sqlite3_column_int(stmt, 6);
+        cols.push_back(std::move(info));
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE)
+        return std::unexpected(
+            make_sqlite_error(db, std::string("table_xinfo step(") + table + ")"));
+    return cols;
 }
 
 util::Result<void> verify_partial_unique_index(sqlite3* db, const char* table,
@@ -379,7 +577,7 @@ util::Result<void> verify_partial_unique_index(sqlite3* db, const char* table,
         return std::unexpected(util::Error::make<Kind::DbError>(
             std::string("Index ") + index_name + " must index only column " + column_name));
 
-    // 3. 核对 sqlite_master 中 partial WHERE 子句确实为 WHERE source_key IS NOT NULL
+    // 3. 核对 sqlite_master 中 partial WHERE 完整谓词严格等价于 WHERE source_key IS NOT NULL
     stmt = nullptr;
     if (sqlite3_prepare_v2(
             db, "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=?1 AND name=?2", -1,
@@ -404,16 +602,10 @@ util::Result<void> verify_partial_unique_index(sqlite3* db, const char* table,
     if (rc != SQLITE_ROW)
         return std::unexpected(util::Error::make<Kind::DbError>(
             std::string("Missing sqlite_master DDL for index ") + index_name));
-    const std::string norm = normalize_sql_whitespace_lower(ddl);
-    const std::string expected_where =
-        std::string("where ") + to_lower_ascii(column_name) + " is not null";
-    const std::string expected_where_quoted =
-        std::string("where \"") + to_lower_ascii(column_name) + "\" is not null";
-    if (norm.find(expected_where) == std::string::npos &&
-        norm.find(expected_where_quoted) == std::string::npos)
+    if (!partial_index_where_matches_not_null(ddl, column_name))
     {
         return std::unexpected(util::Error::make<Kind::DbError>(
-            std::string("Index ") + index_name + " has unexpected partial WHERE clause: " + ddl));
+            std::string("Index ") + index_name + " has unexpected partial WHERE predicate: " + ddl));
     }
     return {};
 }
@@ -2269,6 +2461,35 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
     std::vector<UserSchemaObject> preserved_library_objects;
     if (need_libraries_rebuild)
     {
+        // 重建前用 PRAGMA table_xinfo 核对全量列（含生成列/隐藏列），存在白名单外额外列立即中止防静默丢列
+        auto lib_xcols = read_table_xcolumns(db_, "libraries");
+        if (!lib_xcols)
+            return rollback_upgrade(lib_xcols.error());
+        static const std::set<std::string> kAllowedLibraryCols = {
+            "id", "name", "file_path", "component_library_id",
+            "description", "created_at", "updated_at", "source_key"};
+        std::vector<std::string> unexpected_cols;
+        for (const auto& xc : *lib_xcols)
+        {
+            const std::string lname = to_lower_ascii(xc.name);
+            if (xc.hidden != 0 || !kAllowedLibraryCols.contains(lname))
+            {
+                unexpected_cols.push_back(xc.name + (xc.hidden != 0 ? "(generated/hidden)" : ""));
+            }
+        }
+        if (!unexpected_cols.empty())
+        {
+            std::string joined;
+            for (const auto& c : unexpected_cols)
+            {
+                if (!joined.empty()) joined += ", ";
+                joined += c;
+            }
+            return rollback_upgrade(util::Error::make<Kind::DbError>(
+                "Upgrade aborted: libraries table contains unexpected columns that would be lost on rebuild: " +
+                joined));
+        }
+
         auto all_objs = read_user_objects(db_);
         if (!all_objs)
             return rollback_upgrade(all_objs.error());

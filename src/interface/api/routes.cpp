@@ -370,25 +370,7 @@ plugin::TaskService::Runner make_task_runner(const PreparedTaskRequest& prepared
 {
     if (prepared.staged && prepared.staged_request)
     {
-        const StagedImporter::Request request = *prepared.staged_request;
-        return [plugins, db, request](plugin::TaskService::Context& ctx) -> util::Result<json>
-        {
-            StagedImporter importer(*db, *plugins);
-            StagedImporter::RunHooks hooks;
-            hooks.cancelled = [&ctx] { return ctx.cancelled(); };
-            hooks.on_phase = [&ctx](const std::string& phase)
-            {
-                if (phase == "staging")
-                    ctx.set_phase(plugin::TaskPhase::Staging);
-                else if (phase == "committing")
-                    ctx.set_phase(plugin::TaskPhase::Committing);
-            };
-            hooks.try_enter_commit = [&ctx] { return ctx.try_enter_commit(); };
-            auto result = importer.run(request, hooks);
-            if (!result && result.error().uncertain())
-                ctx.set_uncertain(true);
-            return result;
-        };
+        return make_staged_import_task_runner(*prepared.staged_request, *plugins, *db);
     }
 
     const std::string plugin_id = prepared.plugin_id;
@@ -425,6 +407,31 @@ plugin::TaskService::Runner make_task_runner(const PreparedTaskRequest& prepared
     };
 }
 }  // namespace
+
+plugin::TaskService::Runner make_staged_import_task_runner(
+    StagedImporter::Request request, plugin::PluginManager& plugins, storage::Database& db,
+    classifier::TypeMatchingStore* matching_store)
+{
+    return [&plugins, &db, matching_store,
+            req = std::move(request)](plugin::TaskService::Context& ctx) -> util::Result<json>
+    {
+        StagedImporter importer(db, plugins, matching_store);
+        StagedImporter::RunHooks hooks;
+        hooks.cancelled = [&ctx] { return ctx.cancelled(); };
+        hooks.on_phase = [&ctx](const std::string& phase)
+        {
+            if (phase == "staging")
+                ctx.set_phase(plugin::TaskPhase::Staging);
+            else if (phase == "committing")
+                ctx.set_phase(plugin::TaskPhase::Committing);
+        };
+        hooks.try_enter_commit = [&ctx] { return ctx.try_enter_commit(); };
+        auto result = importer.run(req, hooks);
+        if (!result && result.error().uncertain())
+            ctx.set_uncertain(true);
+        return result;
+    };
+}
 
 // ImportManager 杩斿洖 pipeline 鐨勭湡瀹炴姤鍛婏細鎬昏鏁扮嫭绔嬩簬鏈夐檺鐨勯敊璇?鍛婅鏄庣粏銆?
 inline json import_result_json(const services::ImportPipeline::Result& result)

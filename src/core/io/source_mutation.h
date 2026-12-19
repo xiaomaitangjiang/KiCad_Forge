@@ -66,6 +66,8 @@ private:
 SourcePathLockGuard acquire_source_path_locks(const std::vector<std::string>& keys);
 /// 单路径来源锁便捷入口。
 SourcePathLockGuard acquire_source_path_lock(const std::string& key);
+/// 累计来源锁竞争次数（仅在 try_lock 未命中进入阻塞等待时递增，供观测与并发验证使用）。
+std::uint64_t source_path_lock_contention_count() noexcept;
 
 /// 单个目标文件的变更请求
 struct FileChange

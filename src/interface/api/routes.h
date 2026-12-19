@@ -1,11 +1,15 @@
 // Route groups — extracted from setup_routes()
 #pragma once
 
+#include "interface/api/staged_import.h"
+#include "plugin/task_service.h"
+
 namespace httplib { class Server; struct Request; struct Response; }
 namespace kforge::plugin { class PluginManager; }
 namespace kforge::api { class ImportManager; struct TypeMatchingStartup; }
 namespace kforge::storage { class Database; }
 namespace kforge::util { class ConfigStore; }
+namespace kforge::classifier { class TypeMatchingStore; }
 
 namespace kforge::api {
 
@@ -19,5 +23,10 @@ void register_settings_routes(httplib::Server&, storage::Database& db, class Imp
 void register_type_routes(httplib::Server&, storage::Database& db, const TypeMatchingStartup* type_matching = nullptr);
 void register_status_routes(httplib::Server&, storage::Database& db);
 void register_classify_routes(httplib::Server&, storage::Database& db, class ImportManager* import_manager = nullptr);
+
+/// 生产暂存导入任务适配入口：与任务提交路由共用同一执行器逻辑（含 phase/cancel/uncertain 透传）。
+plugin::TaskService::Runner make_staged_import_task_runner(
+    StagedImporter::Request request, plugin::PluginManager& plugins, storage::Database& db,
+    classifier::TypeMatchingStore* matching_store = nullptr);
 
 }  // namespace kforge::api
