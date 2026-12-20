@@ -1,6 +1,7 @@
 #include "workflows_fixture.h"
 #include "core/io/sexpr/path_util.h"
 
+#include <atomic>
 #include <future>
 #include <map>
 #include <thread>
@@ -7781,16 +7782,20 @@ TEST_CASE_FIXTURE(
         write(root / ("Part_" + std::to_string(i) + ".step"), "solid wal");
 
     const auto start_rev = db->data_version();
+    // 先确认启用独立 WAL reader 再安装钩子，避免非 WAL 回退时主线程同步读与写锁互等
+    REQUIRE(db->uses_independent_reader());
     std::promise<void> entered_tx;
     std::promise<void> allow_commit;
     auto entered_fut = entered_tx.get_future();
     auto allow_fut = allow_commit.get_future();
+    std::atomic<bool> hook_timed_out{false};
     struct BarrierCtx
     {
         std::promise<void>* entered = nullptr;
         std::future<void>* allow = nullptr;
+        std::atomic<bool>* timed_out = nullptr;
         int inserts = 0;
-    } barrier{&entered_tx, &allow_fut, 0};
+    } barrier{&entered_tx, &allow_fut, &hook_timed_out, 0};
 
     {
         auto session = db->session();
@@ -7803,7 +7808,8 @@ TEST_CASE_FIXTURE(
                     ++b.inserts == 4)
                 {
                     b.entered->set_value();
-                    b.allow->wait();
+                    if (b.allow->wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+                        b.timed_out->store(true, std::memory_order_release);
                 }
             },
             &barrier);
@@ -7864,6 +7870,7 @@ TEST_CASE_FIXTURE(
     REQUIRE(reached);
     REQUIRE(writer_finished);
     const auto import_res = writer_fut.get();
+    CHECK_FALSE(hook_timed_out.load(std::memory_order_acquire));
     {
         auto session = db->session();
         sqlite3_update_hook(session.handle(), nullptr, nullptr);
