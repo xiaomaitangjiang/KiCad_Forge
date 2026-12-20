@@ -2658,6 +2658,14 @@ util::Result<void> Database::configure_connection()
             "PRAGMA main.synchronous verification failed: expected FULL (2), got " +
             std::to_string(*sync_read)));
     synchronous_mode_ = *sync_read;
+    // 在 TEMP 版本跟踪表/触发器建立前将临时存储设为 MEMORY，避免 SAVEPOINT 语句日志与 TEMP 脏表落盘；
+    // 严格保持 main.synchronous=FULL 不降级。
+    if (auto ts = exec_checked(db_, "PRAGMA temp_store=MEMORY", "Set temp_store=MEMORY"); !ts)
+        return ts;
+    auto ts_read = query_pragma_int(db_, "PRAGMA temp_store", "Verify temp_store=MEMORY");
+    if (!ts_read || *ts_read != 2)
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            "PRAGMA temp_store verification failed: expected MEMORY (2)"));
     return {};
 }
 

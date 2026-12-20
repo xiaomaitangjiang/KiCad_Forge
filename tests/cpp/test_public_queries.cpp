@@ -3070,6 +3070,16 @@ TEST_CASE("PHASE3 direct JSON serialization matches nlohmann reference for prope
     CHECK(read_raw_json(session, "footprints", fp.id()) == ref_fp.dump());
 
     sqlite3_stmt* st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA main.synchronous", -1, &st, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(st, 0) == 2);  // FULL 绝不降级
+    sqlite3_finalize(st);
+    st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA temp_store", -1, &st, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(st, 0) == 2);  // MEMORY，早于 TEMP 版本跟踪建立
+    sqlite3_finalize(st);
+    st = nullptr;
     REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) == SQLITE_OK);
     REQUIRE(sqlite3_step(st) == SQLITE_ROW);
     CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
