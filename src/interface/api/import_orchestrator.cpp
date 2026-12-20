@@ -173,10 +173,9 @@ struct ImportOrchestrator::ActiveGuard
 void ImportOrchestrator::mark_inactive() noexcept
 {
     running_.store(false, std::memory_order_release);
-    {
-        std::lock_guard state_lock(run_state_mutex_);
-        active_ = false;
-    }
+    std::lock_guard state_lock(run_state_mutex_);
+    active_ = false;
+    // 在持锁状态下唤醒，解锁后绝不再触碰 run_cv_（防并发析构 UAF）
     run_cv_.notify_all();
 }
 

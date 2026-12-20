@@ -26,12 +26,14 @@ struct ImportManager::GateState
     std::uint64_t lifecycle_generation{0};
     std::size_t pending_async_starts{0};
     std::size_t active_manual_imports{0};
+    std::size_t active_reset_calls{0};
     std::list<std::shared_ptr<std::atomic<bool>>> active_dir_imports;
     plugin::TaskService* tasks{nullptr};
     std::chrono::milliseconds default_reset_drain_timeout{ResetOptions::kDefaultDrainTimeout};
     // 测试注入钩子：生产环境为空
     std::function<util::Result<void>()> restart_hook;
     std::function<void()> before_async_start_hook;
+    std::function<void()> after_reset_readmit_hook;
 };
 
 namespace
@@ -167,11 +169,10 @@ util::Result<void> ImportManager::start_async_checked()
         GateState* gate;
         ~PendingStartGuard() noexcept
         {
-            {
-                std::lock_guard lock(gate->mutex);
-                if (gate->pending_async_starts > 0)
-                    --gate->pending_async_starts;
-            }
+            std::lock_guard lock(gate->mutex);
+            if (gate->pending_async_starts > 0)
+                --gate->pending_async_starts;
+            // 在持锁状态下唤醒等待者，解锁后绝不再触碰 gate/cv（防并发析构 UAF）
             gate->cv.notify_all();
         }
     } pending_guard{gate_.get()};
@@ -223,6 +224,14 @@ void ImportManager::set_before_async_start_hook(std::function<void()> hook)
     gate_->before_async_start_hook = std::move(hook);
 }
 
+void ImportManager::set_after_reset_readmit_hook(std::function<void()> hook)
+{
+    if (!gate_)
+        return;
+    std::lock_guard lock(gate_->mutex);
+    gate_->after_reset_readmit_hook = std::move(hook);
+}
+
 void ImportManager::set_default_reset_drain_timeout(std::chrono::milliseconds timeout)
 {
     if (!gate_)
@@ -243,17 +252,15 @@ void ImportManager::request_shutdown_cancel() noexcept
 {
     if (!gate_)
         return;
-    // 零堆分配：锁内置位关闭状态、递增代次并直接写原子取消标志，绝不触发 bad_alloc/terminate
-    {
-        std::lock_guard lock(gate_->mutex);
-        gate_->shutting_down = true;
-        ++gate_->lifecycle_generation;
-        if (orch_)
-            orch_->request_cancel();
-        for (const auto& flag : gate_->active_dir_imports)
-            if (flag)
-                flag->store(true, std::memory_order_release);
-    }
+    // 零堆分配：锁内置位关闭状态、递增代次、写原子取消标志并持锁唤醒，解锁后不再触碰成员
+    std::lock_guard lock(gate_->mutex);
+    gate_->shutting_down = true;
+    ++gate_->lifecycle_generation;
+    if (orch_)
+        orch_->request_cancel();
+    for (const auto& flag : gate_->active_dir_imports)
+        if (flag)
+            flag->store(true, std::memory_order_release);
     gate_->cv.notify_all();
 }
 
@@ -261,7 +268,7 @@ void ImportManager::stop_all_and_close()
 {
     if (!gate_)
         return;
-    // 零堆分配：锁内置位 shutting_down、递增代次并直接写原子取消标志（~ImportManager 析构安全）
+    // 零堆分配：锁内置位 shutting_down、递增代次、写原子取消标志并持锁唤醒（~ImportManager 析构安全）
     {
         std::lock_guard lock(gate_->mutex);
         gate_->shutting_down = true;
@@ -271,10 +278,10 @@ void ImportManager::stop_all_and_close()
         for (const auto& flag : gate_->active_dir_imports)
             if (flag)
                 flag->store(true, std::memory_order_release);
+        gate_->cv.notify_all();
     }
-    gate_->cv.notify_all();
     // 先等待在途 start_async_checked 交接退出（其令牌已被 lifecycle_generation 失效），
-    // 再停止后台导入线程并等待全部目录/手动/重置退出。
+    // 再停止后台导入线程并等待全部目录/手动/reset 调用（含恢复准入后的重启收尾）彻底退出。
     {
         std::unique_lock lock(gate_->mutex);
         gate_->cv.wait(lock, [this] { return gate_->pending_async_starts == 0; });
@@ -284,7 +291,8 @@ void ImportManager::stop_all_and_close()
     std::unique_lock lock(gate_->mutex);
     gate_->cv.wait(lock, [this] {
         return gate_->active_dir_imports.empty() && gate_->active_manual_imports == 0 &&
-               gate_->pending_async_starts == 0 && !gate_->reset_in_progress;
+               gate_->pending_async_starts == 0 && !gate_->reset_in_progress &&
+               gate_->active_reset_calls == 0;
     });
 }
 
@@ -340,11 +348,10 @@ services::ImportPipeline::Result ImportManager::import_all(const Options& opts)
         GateState* gate;
         ~ManualGuard() noexcept
         {
-            {
-                std::lock_guard lock(gate->mutex);
-                if (gate->active_manual_imports > 0)
-                    --gate->active_manual_imports;
-            }
+            std::lock_guard lock(gate->mutex);
+            if (gate->active_manual_imports > 0)
+                --gate->active_manual_imports;
+            // 在持锁状态下唤醒，解锁后绝不再触碰 gate/cv（防并发析构 UAF）
             gate->cv.notify_all();
         }
     } guard{gate_.get()};
@@ -391,10 +398,9 @@ services::ImportPipeline::Result ImportManager::import_directory(
         std::list<std::shared_ptr<std::atomic<bool>>>::iterator it;
         ~DirGuard() noexcept
         {
-            {
-                std::lock_guard lock(gate->mutex);
-                gate->active_dir_imports.erase(it);
-            }
+            std::lock_guard lock(gate->mutex);
+            gate->active_dir_imports.erase(it);
+            // 在持锁状态下唤醒，解锁后绝不再触碰 gate/cv（防并发析构 UAF）
             gate->cv.notify_all();
         }
     } guard{gate_.get(), slot};
@@ -416,8 +422,9 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
         return report;
     }
 
-    // 1. 关准入、递增代次并零堆分配直接置原子取消标志（同锁全序，防止旧启动清除 cancel_）
+    // 1. 关准入、登记 reset 存活计数、递增代次并零堆分配直接置原子取消标志（同锁全序）
     plugin::TaskService* tasks = nullptr;
+    std::function<void()> after_readmit_hook;
     std::chrono::milliseconds effective_drain_timeout = ResetOptions::kDefaultDrainTimeout;
     {
         std::lock_guard lock(gate_->mutex);
@@ -435,7 +442,9 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
         }
         effective_drain_timeout = opts.drain_timeout.value_or(gate_->default_reset_drain_timeout);
         tasks = gate_->tasks;
+        after_readmit_hook = gate_->after_reset_readmit_hook;
         gate_->reset_in_progress = true;
+        ++gate_->active_reset_calls;
         ++gate_->lifecycle_generation;
         if (orch_)
             orch_->request_cancel();
@@ -443,6 +452,20 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
             if (flag)
                 flag->store(true, std::memory_order_release);
     }
+
+    // 最外层存活守卫：与 reset_in_progress 解耦，覆盖到恢复准入后的重启判断与最后一次成员访问彻底结束，
+    // 递减与 notify_all 均在 gate 锁内完成，确保并发 destroy/析构不会提前清空 db_ 或释放 gate_。
+    struct ResetCallGuard
+    {
+        GateState* gate;
+        ~ResetCallGuard() noexcept
+        {
+            std::lock_guard lock(gate->mutex);
+            if (gate->active_reset_calls > 0)
+                --gate->active_reset_calls;
+            gate->cv.notify_all();
+        }
+    } reset_call_guard{gate_.get()};
 
     bool task_drain_active = false;
     bool staged_drain_active = false;
@@ -462,10 +485,8 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
             tasks->end_reset_drain();
             task_drain_active = false;
         }
-        {
-            std::lock_guard lock(gate_->mutex);
-            gate_->reset_in_progress = false;
-        }
+        std::lock_guard lock(gate_->mutex);
+        gate_->reset_in_progress = false;
         gate_->cv.notify_all();
     };
     struct RestoreGuard
@@ -589,16 +610,19 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
         }
     }  // 释放写会话（释放写锁并派发 data.changed 通知）
 
-    // 4. 释放写会话后恢复健康入口并刷新编辑历史边界
+    // 4. 释放写会话后恢复健康入口并刷新编辑历史边界（此时 active_reset_calls > 0 持续保活 db_/orch_/gate_）
+    restore_admission();
+    services::note_successful_edit();
+
+    if (after_readmit_hook)
+        after_readmit_hook();
+
+    // 5. 按原流程尝试重启；在恢复准入后再次核对 shutting_down，停机或停写时不重启；清空/维护/重启失败各自报告
     bool shutting_down_now = false;
     {
         std::lock_guard lock(gate_->mutex);
         shutting_down_now = gate_->shutting_down;
     }
-    restore_admission();
-    services::note_successful_edit();
-
-    // 5. 按原流程尝试重启；停机或停写时不重启；清空/维护/重启失败各自报告
     if (!opts.restart_after_reset || shutting_down_now || db_->writer_halted())
     {
         report.restart_skipped = true;
@@ -607,10 +631,22 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
     {
         if (auto started = start_async_checked(); !started)
         {
-            report.restarted = false;
-            report.restart_error =
-                "Data cleared, but auto-import restart failed: " +
-                started.error().format_message();
+            bool shutdown_raced = false;
+            {
+                std::lock_guard lock(gate_->mutex);
+                shutdown_raced = gate_->shutting_down;
+            }
+            if (shutdown_raced)
+            {
+                report.restart_skipped = true;
+            }
+            else
+            {
+                report.restarted = false;
+                report.restart_error =
+                    "Data cleared, but auto-import restart failed: " +
+                    started.error().format_message();
+            }
         }
         else
         {

@@ -474,6 +474,10 @@ struct ImportManagerTestAccess
     {
         mgr.set_before_async_start_hook(std::move(hook));
     }
+    static void set_after_reset_readmit_hook(ImportManager& mgr, std::function<void()> hook)
+    {
+        mgr.set_after_reset_readmit_hook(std::move(hook));
+    }
     static void set_default_reset_drain_timeout(ImportManager& mgr,
                                                 std::chrono::milliseconds timeout)
     {
@@ -1233,6 +1237,133 @@ TEST_CASE("PHASE2 P1-3 orchestrator active_ RAII recovers from throwing progress
         }
         auto dir_res = dir_future.get();
         CHECK(dir_res.error_count == 0);
+        check_db_integrity_and_fks(db);
+    }
+}
+
+TEST_CASE("PHASE2 P1-shutdown-race reset holds active_reset_calls across readmission and restart decision so concurrent destroy waits without UAF")
+{
+    using namespace std::chrono_literals;
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "p1_shutdown_race.db";
+    const auto sym_dir = temp.path() / "symbols";
+    fs::create_directories(sym_dir);
+    std::ofstream(sym_dir / "Shut.kicad_sym")
+        << "(kicad_symbol_lib (version 20231120) (symbol \"S1\" (property \"Reference\" \"R\") (property \"Value\" \"1k\")))";
+
+    const auto matching_cfg = temp.path() / "matching.json";
+    std::ofstream(matching_cfg) << R"({"schema_version":1,"revision":0,"rules":[],"exceptions":[]})";
+    classifier::TypeMatchingStore matching;
+    REQUIRE(matching.load(matching_cfg.string()).has_value());
+
+    auto opened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository::ComponentLibrary cl;
+        cl.id = "cl-shut-race";
+        cl.name = "ShutRace";
+        cl.symbol_path = sym_dir.string();
+        cl.enabled = true;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(cl).has_value());
+    }
+
+    SUBCASE("concurrent destroy waits until reset finishes post-readmission restart check and never clears db_ early")
+    {
+        auto mgr = std::make_unique<api::ImportManager>(db, nullptr, &matching);
+        REQUIRE(mgr->import_all(api::ImportManager::Options{.force = true}).symbols == 1);
+        REQUIRE(query_table_count(db, "symbols") == 1);
+
+        std::promise<void> paused_after_readmit, release_reset;
+        auto release_f = release_reset.get_future().share();
+        std::atomic<bool> restart_hook_called{false};
+        api::ImportManagerTestAccess::set_restart_hook(*mgr, [&]() -> util::Result<void> {
+            restart_hook_called.store(true, std::memory_order_release);
+            return {};
+        });
+        api::ImportManagerTestAccess::set_after_reset_readmit_hook(*mgr, [&] {
+            paused_after_readmit.set_value();
+            release_f.wait_for(5s);
+        });
+
+        auto reset_future = std::async(std::launch::async, [&] {
+            return mgr->reset_database(api::ResetOptions{.restart_after_reset = true});
+        });
+        REQUIRE(paused_after_readmit.get_future().wait_for(5s) == std::future_status::ready);
+        // 此时 reset_in_progress 已经恢复为 false，但 active_reset_calls 仍为 1
+        CHECK_FALSE(mgr->is_reset_in_progress());
+
+        std::atomic<bool> destroy_done{false};
+        auto destroy_future = std::async(std::launch::async, [&] {
+            auto r = mgr->destroy();
+            destroy_done.store(true, std::memory_order_release);
+            return r;
+        });
+
+        // 确定性等待 destroy 进入 shutting_down 状态；此时 destroy 必须被 active_reset_calls 阻塞而不得返回或清空 db_
+        const auto wait_end = std::chrono::steady_clock::now() + 3s;
+        while (!mgr->is_shutting_down() && std::chrono::steady_clock::now() < wait_end)
+            std::this_thread::yield();
+        REQUIRE(mgr->is_shutting_down());
+        CHECK_FALSE(destroy_done.load(std::memory_order_acquire));
+
+        // 放行 reset：reset 见到 shutting_down_now == true 跳过默认重启（绝不启动新导入或解引用失效 db_），
+        // 随后 ResetCallGuard 在锁内递减 active_reset_calls 并唤醒 destroy 完成退出
+        release_reset.set_value();
+        auto rep = reset_future.get();
+        auto d_res = destroy_future.get();
+        CHECK(d_res.has_value());
+        CHECK(destroy_done.load(std::memory_order_acquire));
+        CHECK(rep.ok);
+        CHECK(rep.cleared);
+        CHECK(rep.restart_skipped);
+        CHECK_FALSE(rep.restarted);
+        CHECK_FALSE(restart_hook_called.load(std::memory_order_acquire));
+        CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+    }
+
+    SUBCASE("concurrent destructor waits for paused reset and exits cleanly without UAF")
+    {
+        auto mgr = std::make_unique<api::ImportManager>(db, nullptr, &matching);
+        REQUIRE(mgr->import_all(api::ImportManager::Options{.force = true}).symbols == 1);
+        REQUIRE(query_table_count(db, "symbols") == 1);
+
+        std::promise<void> paused_after_readmit, release_reset;
+        auto release_f = release_reset.get_future().share();
+        api::ImportManagerTestAccess::set_after_reset_readmit_hook(*mgr, [&] {
+            paused_after_readmit.set_value();
+            release_f.wait_for(5s);
+        });
+
+        auto reset_future = std::async(std::launch::async, [&] {
+            return mgr->reset_database(api::ResetOptions{.restart_after_reset = true});
+        });
+        REQUIRE(paused_after_readmit.get_future().wait_for(5s) == std::future_status::ready);
+        CHECK_FALSE(mgr->is_reset_in_progress());
+
+        std::atomic<bool> dtor_done{false};
+        api::ImportManager* raw_mgr = mgr.get();
+        auto dtor_future = std::async(std::launch::async, [&] {
+            mgr.reset();
+            dtor_done.store(true, std::memory_order_release);
+        });
+
+        const auto wait_end = std::chrono::steady_clock::now() + 3s;
+        while (!raw_mgr->is_shutting_down() && std::chrono::steady_clock::now() < wait_end)
+            std::this_thread::yield();
+        REQUIRE(raw_mgr->is_shutting_down());
+        CHECK_FALSE(dtor_done.load(std::memory_order_acquire));
+
+        release_reset.set_value();
+        auto rep = reset_future.get();
+        dtor_future.get();
+        CHECK(dtor_done.load(std::memory_order_acquire));
+        CHECK(rep.ok);
+        CHECK(rep.cleared);
+        CHECK(rep.restart_skipped);
+        CHECK(query_table_count(db, "symbols") == 0);
         check_db_integrity_and_fks(db);
     }
 }

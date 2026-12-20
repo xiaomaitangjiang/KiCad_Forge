@@ -4963,6 +4963,16 @@ print(json.dumps({"ok": True}))
     plugin::PluginManager pm({plugin_scan});
     pm.discover();
 
+    std::promise<void> in_committing_cb, release_committing_cb;
+    auto release_committing_f = release_committing_cb.get_future().share();
+    std::atomic<bool> released_committing{false};
+    auto release_committing_once = [&]() noexcept {
+        if (!released_committing.exchange(true))
+        {
+            try { release_committing_cb.set_value(); } catch (...) {}
+        }
+    };
+
     std::promise<void> in_terminal_cb, release_terminal_cb;
     auto release_cb_f = release_terminal_cb.get_future().share();
     std::atomic<bool> released_cb{false};
@@ -4974,16 +4984,27 @@ print(json.dumps({"ok": True}))
     };
     struct CbReleaseGuard
     {
-        decltype(release_once)& fn;
-        ~CbReleaseGuard() noexcept { fn(); }
-    } cb_release_guard{release_once};
+        decltype(release_committing_once)& fn_commit;
+        decltype(release_once)& fn_term;
+        ~CbReleaseGuard() noexcept
+        {
+            fn_commit();
+            fn_term();
+        }
+    } cb_release_guard{release_committing_once, release_once};
 
+    std::atomic<bool> blocked_committing_once{false};
     std::atomic<bool> blocked_once{false};
     plugin::TaskLimits limits;
     limits.max_retained = 1;
     plugin::TaskService tasks(
         nullptr, limits,
         [&](const plugin::TaskUpdate& u) {
+            if (u.phase == plugin::TaskPhase::Committing && !blocked_committing_once.exchange(true))
+            {
+                in_committing_cb.set_value();
+                release_committing_f.wait_for(8s);
+            }
             if (u.state == plugin::TaskState::Succeeded && !blocked_once.exchange(true))
             {
                 in_terminal_cb.set_value();
@@ -5022,7 +5043,7 @@ print(json.dumps({"ok": True}))
     httplib::Client cli("127.0.0.1", port);
     cli.set_read_timeout(15, 0);
 
-    // 1. 经真实 HTTP POST /api/tasks 提交暂存导入任务 1，并阻塞在其终态观察者回调内（worker_completed=false）
+    // 1. 经真实 HTTP POST /api/tasks 提交暂存导入任务 1，先阻塞在 Committing 阶段
     const nlohmann::json import_body = {
         {"plugin_id", "stub.lcsc"},
         {"action", "import"},
@@ -5036,7 +5057,19 @@ print(json.dumps({"ok": True}))
     REQUIRE(r1 != nullptr);
     REQUIRE(r1->status == 200);
     const std::string task1_id = nlohmann::json::parse(r1->body)["task_id"].get<std::string>();
+    REQUIRE(in_committing_cb.get_future().wait_for(8s) == std::future_status::ready);
+
+    // 1a. Committing 阻塞期间短截止 reset 必须超时且未清库，并恢复准入
+    auto commit_timeout_rep = mgr.reset_database(
+        api::ResetOptions{.drain_timeout = 80ms, .restart_after_reset = false});
+    CHECK_FALSE(commit_timeout_rep.ok);
+    CHECK_FALSE(commit_timeout_rep.cleared);
+    CHECK_FALSE(mgr.is_reset_in_progress());
+
+    // 放行 Committing -> 任务 1 提交落库并进入终态观察者回调阻塞（worker_completed=false）
+    release_committing_once();
     REQUIRE(in_terminal_cb.get_future().wait_for(8s) == std::future_status::ready);
+    CHECK(count_rows(*db, "symbols") == 1);
 
     // 2. 在任务 1 终态回调未返回期间，经真实 HTTP 提交任务 2（ping）并等其完成以触发 max_retained=1 淘汰
     const nlohmann::json ping_body = {
@@ -5057,24 +5090,17 @@ print(json.dumps({"ok": True}))
     REQUIRE(check_t1 != nullptr);
     CHECK(check_t1->status == 200);
 
-    // 3. 此时触发 reset：必须被任务 1 阻塞，不得提前清库
-    std::atomic<bool> reset_done{false};
-    auto reset_future = std::async(std::launch::async, [&] {
-        auto rep = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
-        reset_done.store(true, std::memory_order_release);
-        return rep;
-    });
-    const auto w_reset = std::chrono::steady_clock::now() + 5s;
-    while (!mgr.is_reset_in_progress() && std::chrono::steady_clock::now() < w_reset)
-        std::this_thread::yield();
-    REQUIRE(mgr.is_reset_in_progress());
-    // 用带短超时的 reset_database 复核确实被阻在排空期，且数据尚未被清
-    CHECK_FALSE(reset_done.load(std::memory_order_acquire));
+    // 3. 终态观察者阻塞期间短截止 reset 必须超时且未清库（证明记录未被挤出且仍阻止 reset 清库）
+    auto term_timeout_rep = mgr.reset_database(
+        api::ResetOptions{.drain_timeout = 80ms, .restart_after_reset = false});
+    CHECK_FALSE(term_timeout_rep.ok);
+    CHECK_FALSE(term_timeout_rep.cleared);
+    CHECK_FALSE(mgr.is_reset_in_progress());
     CHECK(count_rows(*db, "symbols") == 1);
 
-    // 4. 放行任务 1 终态观察者回调 -> worker_completed 置真并补跑淘汰清理 -> reset 顺利清库
+    // 4. 放行任务 1 终态观察者回调 -> worker_completed 置真并补跑淘汰清理 -> 后续 reset 重试成功清库
     release_once();
-    auto reset_report = reset_future.get();
+    auto reset_report = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
     REQUIRE(reset_report.ok);
     CHECK(reset_report.cleared);
     CHECK(count_rows(*db, "symbols") == 0);

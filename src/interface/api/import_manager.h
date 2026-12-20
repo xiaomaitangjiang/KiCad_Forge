@@ -103,6 +103,7 @@ private:
     struct GateState;
     void set_restart_hook(std::function<util::Result<void>()> hook);
     void set_before_async_start_hook(std::function<void()> hook);
+    void set_after_reset_readmit_hook(std::function<void()> hook);
     void set_default_reset_drain_timeout(std::chrono::milliseconds timeout);
 
     storage::Database* db_{nullptr};
