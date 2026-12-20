@@ -1341,10 +1341,34 @@ util::Result<std::optional<ImportPipeline::ParsedFootprint>> ImportPipeline::par
     return ParsedFootprint{std::move(*result), std::move(*stamp), std::move(resolved_models)};
 }
 
+struct ImportPipeline::FootprintWriteRepos
+{
+    storage::FootprintRepository footprints;
+    storage::RelationshipRepository relationships;
+    storage::Model3DRepository models;
+    storage::ImportedFilesRepository imported_files;
+
+    explicit FootprintWriteRepos(storage::DbSession& session)
+        : footprints(session), relationships(session), models(session), imported_files(session)
+    {
+    }
+};
+
 IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs::path& path,
                                            const ParsedFootprint& parsed, PendingPublish& batch,
-                                           PendingPublish& local)
+                                           PendingPublish& local, FootprintWriteRepos* shared_repos)
 {
+    std::optional<FootprintWriteRepos> owned_repos;
+    if (shared_repos == nullptr)
+    {
+        owned_repos.emplace(session);
+        shared_repos = &*owned_repos;
+    }
+    auto& repo = shared_repos->footprints;
+    auto& rr = shared_repos->relationships;
+    auto& mrepo = shared_repos->models;
+    auto& ifr = shared_repos->imported_files;
+
     // 锁内第一时间复核物理身份与原精度 source_stamp，防止把旧解析结果写给已被并发修改的文件
     {
         auto current = source_stamp(path, /*compute_digest=*/true);
@@ -1361,7 +1385,6 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
     {
         fp.set_footprint_lib_name(storage::path_to_utf8(path.parent_path().stem()));
     }
-    storage::FootprintRepository repo(session);
     std::string fp_id;
     // 先看本文件尚未 RELEASE 的新值，再看批内已成功释放的，最后看已提交的内存池；
     // 回滚掉的文件留下的值不在任何一层里，后续文件不会误用。
@@ -1389,7 +1412,6 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
         fp_id = existing->id();
 
         // Clear old model links — the refs may have changed
-        storage::RelationshipRepository rr(session);
         auto olds = rr.find_models_for_footprint(fp_id);
         if (!olds)
         {
@@ -1429,8 +1451,6 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
     // 若候选或文件在解析后发生变化，放弃本次写入并留待重试，绝不写入未持锁的模型路径。
     int model_refs = 0;
     int model_linked = 0;
-    storage::RelationshipRepository rr(session);
-    storage::Model3DRepository mrepo(session);
     for (const auto& cand : parsed.resolved_models)
     {
         model_refs++;
@@ -1517,7 +1537,7 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
         return imp_failed("footprint source changed after parsing: " + fp_path_utf8);
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::file_clock::to_sys(parsed.stamp.modified).time_since_epoch()).count();
-    if (auto recorded = storage::ImportedFilesRepository(session).upsert(fp_path_utf8, seconds); !recorded)
+    if (auto recorded = ifr.upsert(fp_path_utf8, seconds); !recorded)
     {
         return imp_failed("Record footprint snapshot failed for " +
                           storage::path_to_utf8(path.filename())
@@ -1810,6 +1830,7 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
             }
             // 批级暂存：只有各文件自己的 SAVEPOINT RELEASE 成功才合进来；外层
             // COMMIT 成功之前不写任何成员池/计数（publish_pending 才公开）。
+            FootprintWriteRepos batch_repos(session);
             PendingPublish publish;
             int failed_files = 0;
             bool abort_batch = false;
@@ -1830,7 +1851,8 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
                     break;
                 }
                 PendingPublish file_publish;
-                auto written = write_footprint(session, p.path, p.fp, publish, file_publish);
+                auto written =
+                    write_footprint(session, p.path, p.fp, publish, file_publish, &batch_repos);
                 if (written.is(ImportStatus::Added))
                 {
                     if (!session.transaction_active())

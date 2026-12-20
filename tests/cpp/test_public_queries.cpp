@@ -2500,3 +2500,176 @@ TEST_CASE("PHASE2 P1-4 legacy /api/symbols and CorrespondenceService::suggest_ma
         sqlite3_finalize(st);
     }
 }
+
+TEST_CASE("PHASE3 repository statement reuse validates bindings, ignored inserts, missing updates and recovery")
+{
+    test_support::TempDirectory temp;
+    const auto path = temp.path() / "phase3-repo-reuse.db";
+    const std::string large(32768, 'q');
+    const std::string escaped = "电阻 \"Ω\" \\ value\nnext\tline";
+
+    {
+        auto opened = storage::Database::open(path, "");
+        REQUIRE(opened.has_value());
+        auto session = (*opened)->session();
+        sqlite3* sql = session.handle();
+
+        storage::SymbolRepository symbols(session);
+        storage::FootprintRepository footprints(session);
+        storage::Model3DRepository models(session);
+        storage::RelationshipRepository rels(session);
+        storage::ImportedFilesRepository snapshots(session);
+
+        REQUIRE(session.begin().has_value());
+
+        core::Symbol sym;
+        sym.set_id("sym-original");
+        sym.set_library_id("default");
+        sym.set_name("Part");
+        sym.set_description(large);
+        sym.add_pin({"1", "信号", "input", 1.5, -2.25});
+        sym.set_property("quoted", escaped);
+        sym.set_Kicad_Forge_ID("KF1");
+        sym.set_Pre_Kicad_Forge_ID("KF0");
+
+        core::Footprint fp;
+        fp.set_id("fp-original");
+        fp.set_name("Body");
+        fp.set_source_key("file-fp");
+        fp.set_description(large);
+
+        core::Model3D model;
+        model.set_id("model-original");
+        model.set_file_path("model.step");
+        model.set_description(large);
+
+        // 1. 限制 SQLITE_LIMIT_LENGTH 注入部分绑定失败（SQLITE_TOOBIG），核对保留首因扩展码且不污染后续复用
+        const int old_limit = sqlite3_limit(sql, SQLITE_LIMIT_LENGTH, 4096);
+        auto bad_sym = symbols.insert(sym);
+        auto bad_fp = footprints.insert(fp);
+        auto bad_model = models.insert(model);
+        auto bad_snap = snapshots.upsert(large, 100);
+        sqlite3_limit(sql, SQLITE_LIMIT_LENGTH, old_limit);
+
+        CHECK_FALSE(bad_sym.has_value());
+        CHECK_FALSE(bad_fp.has_value());
+        CHECK_FALSE(bad_model.has_value());
+        CHECK_FALSE(bad_snap.has_value());
+        if (!bad_sym)
+            CHECK(bad_sym.error().sqlite_extended_code() == SQLITE_TOOBIG);
+        if (!bad_fp)
+            CHECK(bad_fp.error().sqlite_extended_code() == SQLITE_TOOBIG);
+        if (!bad_model)
+            CHECK(bad_model.error().sqlite_extended_code() == SQLITE_TOOBIG);
+        if (!bad_snap)
+            CHECK(bad_snap.error().sqlite_extended_code() == SQLITE_TOOBIG);
+        CHECK(symbols.count_checked().value() == 0);
+        CHECK(footprints.count_checked().value() == 0);
+        CHECK(models.count_checked().value() == 0);
+        CHECK(snapshots.all()->empty());
+        REQUIRE(session.transaction_active());
+
+        // 2. 同一复用语句下一行立即正常插入（32KB 长文本、转义与 Unicode、NULL/空串与引脚）
+        REQUIRE(symbols.insert(sym).has_value());
+        REQUIRE(footprints.insert(fp).has_value());
+        REQUIRE(models.insert(model).has_value());
+        REQUIRE(snapshots.upsert("file-fp", 101).has_value());
+        REQUIRE(rels.link_symbol_to_footprint("sym-original", "fp-original", "explicit", 1.0).has_value());
+        REQUIRE(rels.link_footprint_to_model("fp-original", "model-original", "explicit").has_value());
+
+        // 3. 重复键（INSERT OR IGNORE 实际 0 行）与更新目标消失必须报错，绝不把忽略项计作新增
+        auto dup_sym = sym;
+        dup_sym.set_id("sym-dup-other");
+        CHECK_FALSE(symbols.insert(dup_sym).has_value());
+        CHECK_FALSE(symbols.find_by_id("sym-dup-other").has_value());
+        CHECK_FALSE(symbols.update(dup_sym).has_value());
+
+        // 清空引脚与描述后在同一复用语句插入第二行，确认无残留绑定且显式移除旧 _pins_json
+        dup_sym.set_name("PartNext");
+        dup_sym.set_description("");
+        dup_sym.pins().clear();
+        dup_sym.set_property("_pins_json", "stale");
+        REQUIRE(symbols.insert(dup_sym).has_value());
+
+        // 更新已有行保留原 UUID 与 KF/Pre 链
+        sym.set_Pre_Kicad_Forge_ID("KF1");
+        sym.set_Kicad_Forge_ID("KF2");
+        REQUIRE(symbols.update(sym).has_value());
+
+        auto dup_fp = fp;
+        dup_fp.set_id("fp-missing");
+        CHECK_FALSE(footprints.insert(dup_fp).has_value());
+        CHECK_FALSE(footprints.find_by_id("fp-missing").has_value());
+        CHECK_FALSE(footprints.update(dup_fp).has_value());
+        dup_fp.set_source_key("");  // NULL source_key（虚拟封装）允许插入
+        REQUIRE(footprints.insert(dup_fp).has_value());
+
+        auto missing_model = model;
+        missing_model.set_id("model-absent");
+        CHECK_FALSE(models.update(missing_model).has_value());
+
+        // 4. 触发器 RAISE(IGNORE) 导致 INSERT OR IGNORE 0 行变更时同样必须拒绝
+        REQUIRE(sqlite3_exec(sql,
+                             "CREATE TRIGGER p3_block_one BEFORE INSERT ON symbols "
+                             "WHEN NEW.name='IgnoredPart' BEGIN SELECT RAISE(IGNORE); END",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        dup_sym.set_id("sym-ignored");
+        dup_sym.set_name("IgnoredPart");
+        CHECK_FALSE(symbols.insert(dup_sym).has_value());
+        CHECK_FALSE(symbols.find_by_id("sym-ignored").has_value());
+
+        REQUIRE(session.commit().has_value());
+        CHECK((*opened)->data_version() == 1);
+    }
+
+    // 5. 重开核对持久化、原 UUID、KF/Pre、手工关系、长文本与完整性
+    auto reopened = storage::Database::open(path, "");
+    REQUIRE(reopened.has_value());
+    auto session = (*reopened)->session();
+    storage::SymbolRepository symbols(session);
+    REQUIRE(symbols.count_checked().value() == 2);
+
+    auto first = symbols.find_by_id("sym-original");
+    REQUIRE(first.has_value());
+    CHECK(first->description() == large);
+    CHECK(first->name() == "Part");
+    CHECK(first->property("quoted") == escaped);
+    CHECK(first->Kicad_Forge_ID() == "KF2");
+    CHECK(first->Pre_Kicad_Forge_ID() == "KF1");
+    REQUIRE(first->pins().size() == 1);
+    CHECK(first->pins().front().name == "信号");
+    CHECK(first->pins().front().x == 1.5);
+
+    auto second = symbols.find_by_id("sym-dup-other");
+    REQUIRE(second.has_value());
+    CHECK(second->pins().empty());
+    CHECK_FALSE(second->property("_pins_json").has_value());
+    CHECK(second->description().empty());
+
+    auto fp = storage::FootprintRepository(session).find_by_source_key("file-fp");
+    REQUIRE(fp.has_value());
+    CHECK(fp->id() == "fp-original");
+    CHECK(fp->description() == large);
+    CHECK(storage::Model3DRepository(session).find_by_id("model-original")->description() == large);
+    CHECK(storage::ImportedFilesRepository(session).find_mtime("file-fp").value() == 101);
+    auto sym_link = storage::RelationshipRepository(session).find_footprint_for_symbol("sym-original");
+    REQUIRE(sym_link.has_value());
+    CHECK(*sym_link == std::optional<core::Uuid>{"fp-original"});
+    auto mod_links = storage::RelationshipRepository(session).find_models_for_footprint("fp-original");
+    REQUIRE(mod_links.has_value());
+    CHECK(*mod_links == std::vector<core::Uuid>{"model-original"});
+
+    {
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
+        sqlite3_finalize(st);
+        st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    }
+}

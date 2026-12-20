@@ -21,6 +21,39 @@ struct sqlite3_stmt;
 
 namespace kforge::storage {
 
+namespace detail {
+void finalize_reusable_stmt(sqlite3_stmt* stmt) noexcept;
+
+/// 同一连接、同线程、同一显式事务内复用的 sqlite3_stmt 槽位；离开仓储作用域自动 finalize。
+struct ReusableStmt {
+    sqlite3_stmt* stmt{nullptr};
+    std::uint64_t tx_id{0};
+
+    ReusableStmt() = default;
+    ~ReusableStmt() { reset(); }
+    ReusableStmt(const ReusableStmt&) = delete;
+    ReusableStmt& operator=(const ReusableStmt&) = delete;
+    ReusableStmt(ReusableStmt&& other) noexcept
+        : stmt(std::exchange(other.stmt, nullptr)), tx_id(std::exchange(other.tx_id, 0)) {}
+    ReusableStmt& operator=(ReusableStmt&& other) noexcept {
+        if (this != &other) {
+            reset();
+            stmt = std::exchange(other.stmt, nullptr);
+            tx_id = std::exchange(other.tx_id, 0);
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (stmt != nullptr) {
+            finalize_reusable_stmt(stmt);
+            stmt = nullptr;
+        }
+        tx_id = 0;
+    }
+};
+}  // namespace detail
+
 /// @brief Keyword, foreign-key, and sort parameters accepted by repository queries.
 struct SymbolQueryFilter {
     std::string keyword;
@@ -209,9 +242,11 @@ public:
 
 private:
     core::Symbol row_to_symbol(sqlite3_stmt* stmt) const;
-    void bind_symbol_params(sqlite3_stmt* stmt, const core::Symbol& sym) const;
+    bool bind_symbol_params(sqlite3_stmt* stmt, const core::Symbol& sym) const;
     sqlite3* db_;
     DbSession* session_{nullptr};
+    detail::ReusableStmt insert_stmt_;
+    detail::ReusableStmt update_stmt_;
 };
 
 // ============================================================
@@ -253,6 +288,8 @@ private:
     core::Footprint row_to_footprint(sqlite3_stmt* stmt) const;
     sqlite3* db_;
     DbSession* session_{nullptr};
+    detail::ReusableStmt insert_stmt_;
+    detail::ReusableStmt update_stmt_;
 };
 
 // ============================================================
@@ -281,6 +318,8 @@ private:
     core::Model3D row_to_model(sqlite3_stmt* stmt) const;
     sqlite3* db_;
     DbSession* session_{nullptr};
+    detail::ReusableStmt insert_stmt_;
+    detail::ReusableStmt update_stmt_;
 };
 
 // ============================================================
@@ -347,6 +386,11 @@ public:
 private:
     sqlite3* db_;
     DbSession* session_{nullptr};
+    detail::ReusableStmt link_sym_fp_stmt_;
+    detail::ReusableStmt unlink_sym_fp_stmt_;
+    detail::ReusableStmt link_fp_model_stmt_;
+    detail::ReusableStmt unlink_fp_model_stmt_;
+    detail::ReusableStmt find_models_for_fp_stmt_;
 };
 
 // ============================================================
@@ -403,6 +447,7 @@ public:
 private:
     sqlite3* db_;
     DbSession* session_{nullptr};
+    detail::ReusableStmt upsert_stmt_;
 };
 
 }  // namespace kforge::storage

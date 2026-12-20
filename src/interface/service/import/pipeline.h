@@ -280,11 +280,12 @@ private:
         const std::filesystem::path& path, const std::string& exact_utf8,
         const std::optional<FileIdentity>& precomputed_id = std::nullopt,
         const PendingPublish* local = nullptr, const PendingPublish* batch = nullptr);
+    struct FootprintWriteRepos;
     /// batch 是批级（已 RELEASE 的 SAVEPOINT 合并结果），local 是本文件自己的
     /// 暂存：查找按 local → batch → 已提交池的顺序，写入只落在 local。
     IMP_Result write_footprint(storage::DbSession& session, const std::filesystem::path& path,
                                const ParsedFootprint& parsed, PendingPublish& batch,
-                               PendingPublish& local);
+                               PendingPublish& local, FootprintWriteRepos* shared_repos = nullptr);
     /// 一个文件的 SAVEPOINT RELEASE 成功后，把它的局部发布合入批级暂存
     static void merge_publish(PendingPublish& target, PendingPublish&& from);
     /// 真正 COMMIT 之后才公开批级暂存（池 / 模型数量 / mtime 快照）

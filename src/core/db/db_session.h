@@ -254,6 +254,8 @@ public:
           tx_finalized_temp_marker_(other.tx_finalized_temp_marker_),
           tx_finalized_file_intent_(std::exchange(other.tx_finalized_file_intent_, false)),
           savepoint_depth_(std::exchange(other.savepoint_depth_, 0)),
+          tx_id_(std::exchange(other.tx_id_, 0)),
+          tx_seq_(std::exchange(other.tx_seq_, 0)),
           notify_revision_(std::exchange(other.notify_revision_, std::nullopt)),
           last_committed_revision_(std::exchange(other.last_committed_revision_, std::nullopt))
     {
@@ -294,6 +296,7 @@ public:
 
     [[nodiscard]] sqlite3* handle() const noexcept { return db_; }
     [[nodiscard]] bool in_transaction() const noexcept { return in_transaction_; }
+    [[nodiscard]] std::uint64_t tx_id() const noexcept { return in_transaction_ ? tx_id_ : 0; }
     [[nodiscard]] bool transaction_active() const noexcept
     {
         return in_transaction_ && db_ && sqlite3_get_autocommit(db_) == 0;
@@ -352,6 +355,7 @@ public:
         }
 
         in_transaction_ = true;
+        tx_id_ = ++tx_seq_;
         tx_start_revision_ = *main_rev;
         tx_start_temp_marker_ = *temp_val;
         tx_file_change_intent_ = false;
@@ -708,6 +712,7 @@ private:
     void reset_tx_state() noexcept
     {
         in_transaction_ = false;
+        tx_id_ = 0;
         tx_file_change_intent_ = false;
         tx_finalized_ = false;
         tx_finalized_file_intent_ = false;
@@ -747,6 +752,8 @@ private:
     int64_t tx_finalized_temp_marker_{0};
     bool tx_finalized_file_intent_{false};
     int savepoint_depth_{0};
+    std::uint64_t tx_id_{0};
+    std::uint64_t tx_seq_{0};
     std::optional<int64_t> notify_revision_;
     std::optional<int64_t> last_committed_revision_;
 };
