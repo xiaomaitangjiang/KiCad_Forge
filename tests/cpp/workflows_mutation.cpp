@@ -1687,25 +1687,21 @@ TEST_CASE_FIXTURE(LibraryFixture, "FIX02 classification reports the already comm
 // ------------------------------------------------------------
 TEST_CASE_FIXTURE(LibraryFixture, "FIX02 classification surfaces a failed read instead of an empty summary")
 {
-    static int progress_calls = 0;
-    progress_calls = 0;
-    {
-        auto session = db->session();
-        sqlite3_progress_handler(session.handle(), 1,
-                                 [](void* data)
-                                 {
-                                     ++*static_cast<int*>(data);
-                                     return 1;  // 非零 → 打断当前语句
-                                 },
-                                 &progress_calls);
-    }
-
+    int progress_calls = 0;
     services::ClassificationService service(db.get(), &matching_store);
-    auto summary = service.classify_all();
+    auto summary = [&]
     {
-        auto session = db->session();
-        sqlite3_progress_handler(session.handle(), 0, nullptr, nullptr);  // 摘掉故障
-    }
+        storage::DatabaseTestAccess::ScopedReadProgressHandler guard(
+            *db, 1,
+            [](void* data)
+            {
+                ++*static_cast<int*>(data);
+                return 1;  // 非零 → 打断当前语句
+            },
+            &progress_calls);
+        REQUIRE(guard.installed());
+        return service.classify_all();
+    }();
     if (summary)
         MESSAGE("unexpected success: total=", summary->total);
     else

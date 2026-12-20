@@ -150,6 +150,40 @@ struct DatabaseTestAccess
         Database* db_{nullptr};
         bool installed_{false};
     };
+
+    /// RAII 在实际读连接上临时安装并自动撤销 SQLite progress_handler。
+    class ScopedReadProgressHandler
+    {
+    public:
+        using Callback = int (*)(void*);
+
+        ScopedReadProgressHandler(Database& db, int n_ops, Callback cb, void* arg) : db_(&db)
+        {
+            auto res = with_read_handle(db, [&](sqlite3* handle) {
+                sqlite3_progress_handler(handle, n_ops, cb, arg);
+                installed_ = true;
+            });
+            if (!res)
+                installed_ = false;
+        }
+        ~ScopedReadProgressHandler() noexcept
+        {
+            if (db_ && installed_)
+            {
+                (void) with_read_handle(*db_, [](sqlite3* handle) {
+                    sqlite3_progress_handler(handle, 0, nullptr, nullptr);
+                });
+            }
+        }
+        ScopedReadProgressHandler(const ScopedReadProgressHandler&) = delete;
+        ScopedReadProgressHandler& operator=(const ScopedReadProgressHandler&) = delete;
+
+        [[nodiscard]] bool installed() const noexcept { return installed_; }
+
+    private:
+        Database* db_{nullptr};
+        bool installed_{false};
+    };
 };
 
 }  // namespace kforge::storage

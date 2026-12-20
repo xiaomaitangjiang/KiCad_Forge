@@ -212,18 +212,50 @@ util::Result<VerifySymbolSelectionRequest> parse_verify_symbol_selection(const n
     return request;
 }
 
-util::Result<std::shared_ptr<const services::Snapshot>> SymbolPageReader::snapshot(
-    const storage::DbSession& session, int64_t revision)
+std::shared_ptr<const services::Snapshot> SymbolPageReader::lookup_cached(
+    std::uint64_t open_epoch, std::int64_t revision) noexcept
 {
-    if (cached_revision_ != revision)
+    std::lock_guard lock(cache_mutex_);
+    if (cached_snapshot_ && cached_epoch_ == open_epoch && cached_revision_ == revision)
     {
-        auto snapshot = services::load_snapshot_light(session);
-        if (!snapshot)
-            return std::unexpected(snapshot.error());
-        cached_snapshot_ = std::make_shared<services::Snapshot>(std::move(*snapshot));
-        cached_revision_ = revision;
+        cache_hits_.fetch_add(1, std::memory_order_relaxed);
+        return cached_snapshot_;
     }
-    return cached_snapshot_;
+    return {};
+}
+
+std::shared_ptr<const services::Snapshot> SymbolPageReader::build_and_publish(
+    std::uint64_t open_epoch, std::int64_t revision, services::Snapshot raw_data)
+{
+    // 锁外且 reader 释放后建索引
+    if (before_index_build_hook_)
+        before_index_build_hook_(revision);
+    services::build_snapshot_indices(raw_data);
+    auto built = std::make_shared<const services::Snapshot>(std::move(raw_data));
+    snapshot_builds_.fetch_add(1, std::memory_order_relaxed);
+
+    // 仅当所属打开周期有效且缓存为空或版本更旧时短锁替换；
+    // 相同版本先发布者保留，晚到旧构建不覆盖新版本；旧引用在锁外释放。
+    std::shared_ptr<const services::Snapshot> dropped;
+    {
+        std::lock_guard lock(cache_mutex_);
+        if (open_epoch == db_.open_epoch())
+        {
+            const bool same_epoch = cached_snapshot_ && cached_epoch_ == open_epoch;
+            if (!cached_snapshot_ || !same_epoch || cached_revision_ < revision)
+            {
+                dropped = std::exchange(cached_snapshot_, built);
+                cached_epoch_ = open_epoch;
+                cached_revision_ = revision;
+            }
+            else if (same_epoch && cached_revision_ == revision)
+            {
+                redundant_builds_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    dropped.reset();
+    return built;
 }
 
 util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& request)
@@ -246,68 +278,85 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
     int64_t total = 0;
     int64_t offset = request.offset;
     int64_t revision = 0;
+    uint64_t open_epoch = 0;
     std::optional<int64_t> located;
     std::vector<core::Uuid> ids;
     Rows rows;
     json facets;
     std::shared_ptr<const services::Snapshot> associated;
+    std::optional<services::Snapshot> raw_snapshot;
     Clock::duration session_time{};
     const auto request_start = Clock::now();
     {
-        auto session = db_.session();
-        const auto session_start = Clock::now();
-        storage::SymbolRepository repo(session);
-        revision = db_.data_version();
-        if (request.include_facets)
-        {
-            auto result = read_facets(repo, sql_filter);
-            if (!result)
-                return std::unexpected(result.error());
-            facets = std::move(*result);
-        }
-        if (!snapshot_path)
-        {
-            auto count = repo.count_summaries(sql_filter);
-            if (!count)
-                return std::unexpected(count.error());
-            total = *count;
-            if (!request.locate_id.empty())
+        auto read_res = db_.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
             {
-                auto index = repo.locate_summary(sql_filter, request.locate_id);
-                if (!index)
-                    return std::unexpected(index.error());
-                located = *index;
-                if (located)
-                    offset = (*located / request.limit) * request.limit;
-            }
-        }
-        if (snapshot_path || offset < total)
-        {
-            if (request.ids_only && !snapshot_path)
-            {
-                auto page = repo.page_ids(sql_filter, offset, request.limit);
-                if (!page)
-                    return std::unexpected(page.error());
-                ids = std::move(*page);
-            }
-            else
-            {
-                auto page = repo.page_summaries(sql_filter, snapshot_path ? 0 : offset,
-                                                 snapshot_path ? -1 : request.limit);
-                if (!page)
-                    return std::unexpected(page.error());
-                rows = std::move(*page);
-                if (!rows.empty())
+                const auto session_start = Clock::now();
+                storage::SymbolRepository repo(snap);
+                revision = snap.revision();
+                open_epoch = snap.open_epoch();
+                if (request.include_facets)
                 {
-                    auto snapshot_result = snapshot(session, revision);
-                    if (!snapshot_result)
-                        return std::unexpected(snapshot_result.error());
-                    associated = std::move(*snapshot_result);
+                    auto result = read_facets(repo, sql_filter);
+                    if (!result)
+                        return std::unexpected(result.error());
+                    facets = std::move(*result);
                 }
-            }
-        }
-        session_time = Clock::now() - session_start;
+                if (!snapshot_path)
+                {
+                    auto count = repo.count_summaries(sql_filter);
+                    if (!count)
+                        return std::unexpected(count.error());
+                    total = *count;
+                    if (!request.locate_id.empty())
+                    {
+                        auto index = repo.locate_summary(sql_filter, request.locate_id);
+                        if (!index)
+                            return std::unexpected(index.error());
+                        located = *index;
+                        if (located)
+                            offset = (*located / request.limit) * request.limit;
+                    }
+                }
+                if (snapshot_path || offset < total)
+                {
+                    if (request.ids_only && !snapshot_path)
+                    {
+                        auto page = repo.page_ids(sql_filter, offset, request.limit);
+                        if (!page)
+                            return std::unexpected(page.error());
+                        ids = std::move(*page);
+                    }
+                    else
+                    {
+                        auto page = repo.page_summaries(sql_filter, snapshot_path ? 0 : offset,
+                                                         snapshot_path ? -1 : request.limit);
+                        if (!page)
+                            return std::unexpected(page.error());
+                        rows = std::move(*page);
+                        // 空页与无需关联的纯 ID 请求绝不加载快照或建索引
+                        if (!rows.empty())
+                        {
+                            associated = lookup_cached(open_epoch, revision);
+                            if (!associated)
+                            {
+                                auto loaded = services::load_snapshot_light_data(snap);
+                                if (!loaded)
+                                    return std::unexpected(loaded.error());
+                                raw_snapshot.emplace(std::move(*loaded));
+                            }
+                        }
+                    }
+                }
+                session_time = Clock::now() - session_start;
+                return {};
+            });
+        if (!read_res)
+            return std::unexpected(read_res.error());
     }
+
+    if (!associated && raw_snapshot)
+        associated = build_and_publish(open_epoch, revision, std::move(*raw_snapshot));
 
     FileCheckContext files;
     auto items = json::array();
@@ -384,45 +433,62 @@ util::Result<nlohmann::json> SymbolPageReader::verify(const VerifySymbolSelectio
     std::vector<core::Uuid> locked;
     std::optional<int64_t> anchor;
     std::shared_ptr<const services::Snapshot> associated;
-    int64_t revision;
+    std::optional<services::Snapshot> raw_snapshot;
+    int64_t revision = 0;
+    uint64_t open_epoch = 0;
     {
-        auto session = db_.session();
-        storage::SymbolRepository repo(session);
-        revision = db_.data_version();
-        if (snapshot_path)
-        {
-            auto candidates = repo.page_summaries(sql_filter, 0, -1);
-            if (!candidates)
-                return std::unexpected(candidates.error());
-            rows = std::move(*candidates);
-            if (!rows.empty())
+        auto read_res = db_.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
             {
-                auto snapshot_result = snapshot(session, revision);
-                if (!snapshot_result)
-                    return std::unexpected(snapshot_result.error());
-                associated = std::move(*snapshot_result);
-            }
-        }
-        else
-        {
-            auto verified = repo.match_ids(sql_filter, request.ids);
-            if (!verified)
-                return std::unexpected(verified.error());
-            for (const auto& member : *verified)
-            {
-                matched.push_back(member.id);
-                if (member.locked)
-                    locked.push_back(member.id);
-            }
-            if (!request.anchor_id.empty())
-            {
-                auto index = repo.locate_summary(sql_filter, request.anchor_id);
-                if (!index)
-                    return std::unexpected(index.error());
-                anchor = *index;
-            }
-        }
+                storage::SymbolRepository repo(snap);
+                revision = snap.revision();
+                open_epoch = snap.open_epoch();
+                if (snapshot_path)
+                {
+                    auto candidates = repo.page_summaries(sql_filter, 0, -1);
+                    if (!candidates)
+                        return std::unexpected(candidates.error());
+                    rows = std::move(*candidates);
+                    if (!rows.empty())
+                    {
+                        associated = lookup_cached(open_epoch, revision);
+                        if (!associated)
+                        {
+                            auto loaded = services::load_snapshot_light_data(snap);
+                            if (!loaded)
+                                return std::unexpected(loaded.error());
+                            raw_snapshot.emplace(std::move(*loaded));
+                        }
+                    }
+                }
+                else
+                {
+                    auto verified = repo.match_ids(sql_filter, request.ids);
+                    if (!verified)
+                        return std::unexpected(verified.error());
+                    for (const auto& member : *verified)
+                    {
+                        matched.push_back(member.id);
+                        if (member.locked)
+                            locked.push_back(member.id);
+                    }
+                    if (!request.anchor_id.empty())
+                    {
+                        auto index = repo.locate_summary(sql_filter, request.anchor_id);
+                        if (!index)
+                            return std::unexpected(index.error());
+                        anchor = *index;
+                    }
+                }
+                return {};
+            });
+        if (!read_res)
+            return std::unexpected(read_res.error());
     }
+
+    if (!associated && raw_snapshot)
+        associated = build_and_publish(open_epoch, revision, std::move(*raw_snapshot));
+
     json result;
     if (snapshot_path)
     {

@@ -1,10 +1,13 @@
 // Symbol-Footprint-Model binding manager
-// OOP interface for callers, DOD internals (contiguous storage + hash indices)
+// OOP interface for callers, immutable snapshot catalog published via short lock (D5)
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -40,10 +43,12 @@ public:
 
     // Query current binding state for a symbol.
     // DB 读失败 / 符号不存在都返回 Error —— 绝不能被当成「没有绑定」的正常响应。
+    // 详情不构建搜索索引。
     util::Result<Binding> get(const std::string& symbol_id) const;
 
     // Update the source reference and DB links; roll back DB changes if the
     // source cannot be replaced. Models are read from the selected footprint.
+    // 指派不构建搜索索引。
     util::Result<void> assign_footprint(const std::string& symbol_id,
                                         const std::string& footprint_id);
 
@@ -53,7 +58,7 @@ public:
     util::Result<void> assign_model(const std::string& footprint_id,
                                     const std::string& model_id);
 
-    // Search from in-memory index, no DB queries.
+    // Search from immutable snapshot catalog (built lazily on first search).
     // 索引构建失败必须报错：返回空数组会被前端当成「没有候选」。
     struct FootprintRef
     {
@@ -62,6 +67,11 @@ public:
         std::string library;  // .pretty library name (for "Lib:Name" footprint refs)
         double score;         // similarity score (0-1) when anchor is used, else 1.0
         int pad_count;
+    };
+    struct FootprintCandidate
+    {
+        FootprintRef ref;
+        Resolution status;
     };
     struct FootprintSearchFilter
     {
@@ -73,15 +83,15 @@ public:
         std::optional<int> pad_count;
         int pad_tolerance{1};
     };
-    // `query` filters by substring; when query is empty and `anchor` is given,
-    // returns the Top-N most relevant candidates for that value instead of
-    // the first N rows (which would otherwise be a fixed, useless batch)
-    // (param named `anchor` because `near` is a Windows legacy macro)
     util::Result<std::vector<FootprintRef>> search_footprints(const std::string& query,
                                                               int limit = 20,
                                                               const std::string& anchor = "") const;
     util::Result<std::vector<FootprintRef>> search_footprints(
         const FootprintSearchFilter& filter) const;
+    /// 复用同版搜索快照按 UUID 核对封装物理文件状态，消除二次全库加载；
+    /// 保留同名歧义、根路径边界、排序、limit 与 available_only。
+    util::Result<std::vector<FootprintCandidate>> search_footprints_with_status(
+        const FootprintSearchFilter& filter, bool available_only, int final_limit) const;
     util::Result<std::vector<std::string>> list_footprint_libraries(
         const std::string& component_library_id = "") const;
 
@@ -114,31 +124,39 @@ public:
     util::Result<std::vector<SymbolRef>> search_symbols(const std::string& query, int limit = 20,
                                                         const std::string& anchor = "") const;
 
+    /// 基础观测计数（D5：记录索引构建次数、同版重复加载次数与缓存命中次数）
+    [[nodiscard]] std::uint64_t catalog_builds() const noexcept
+    {
+        return catalog_builds_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t redundant_builds() const noexcept
+    {
+        return redundant_builds_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t cache_hits() const noexcept
+    {
+        return cache_hits_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::int64_t cached_revision() const noexcept;
+
 private:
-    // ---- DOD internals ----
-    // 只借连接持有者，不缓存裸 sqlite3*：每次操作自取 session
+    friend struct BindingManagerTestAccess;
+    struct BindingCatalog;
+
     storage::Database* db_;
 
-    // Contiguous storage。搜索是 const 方法、故障恢复要能重读，所以索引部分
-    // 是 mutable：所有读写都在 index_mutex_ 下进行（读共享、重建独占）。
-    mutable std::vector<core::Footprint> footprints_;
-    mutable std::vector<core::Model3D> models_;
-    mutable std::vector<core::Symbol> symbols_;
-    // 读索引失败的记录：搜索时原样上报，不静默当空目录。
-    // 失败不是永久状态 —— 下次搜索会再试一次（数据库没变也要能恢复）。
-    mutable std::optional<util::Error> index_error_;
+    mutable std::mutex catalog_mutex_;
+    mutable std::shared_ptr<const BindingCatalog> catalog_;
+    mutable std::atomic<std::uint64_t> catalog_builds_{0};
+    mutable std::atomic<std::uint64_t> redundant_builds_{0};
+    mutable std::atomic<std::uint64_t> cache_hits_{0};
+    // 测试专用钩子（生产为空）：在释放 reader 后、建索引/发布前触发
+    mutable std::function<void(std::int64_t)> before_index_build_hook_;
 
-    // Hash indices: name/stem → offset into the vector（同受 index_mutex_ 保护）
-    mutable std::unordered_map<std::string, size_t> fp_by_name_;
-    mutable std::unordered_map<std::string, size_t> model_by_stem_;
-
-    // 索引读写锁：重建要独占，搜索共享。HTTP 请求线程之间不能无锁改写这些向量。
-    mutable std::shared_mutex index_mutex_;
-
-    /// 索引读失败后重新加载（没有失败时直接返回，健康索引照样复用）
-    util::Result<void> ensure_index() const;
-    /// 在持有 index_mutex_ 写锁的前提下整份重建；任一表读失败都不改动现有索引
-    util::Result<void> load_index_locked() const;
+    util::Result<std::shared_ptr<const BindingCatalog>> acquire_catalog() const;
+    static void build_catalog_indices(BindingCatalog& catalog);
+    static std::vector<FootprintRef> rank_footprints_from_catalog(
+        const BindingCatalog& catalog, const FootprintSearchFilter& filter);
 };
 
 }  // namespace kforge::services

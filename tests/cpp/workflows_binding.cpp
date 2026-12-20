@@ -2620,3 +2620,284 @@ TEST_CASE("PHASE1 R7/R9/R12 legacy upgrade repairs FKs, converts empty owner to 
         CHECK_FALSE(storage::Database::open(ignore_reg_db, std::string("")).has_value());
     }
 }
+
+namespace kforge::services
+{
+struct BindingManagerTestAccess
+{
+    static void set_before_index_build_hook(SymbolBindingManager& mgr,
+                                            std::function<void(std::int64_t)> hook)
+    {
+        mgr.before_index_build_hook_ = std::move(hook);
+    }
+
+    static bool has_live_catalog(const SymbolBindingManager& mgr)
+    {
+        std::lock_guard lock(mgr.catalog_mutex_);
+        return mgr.catalog_ != nullptr;
+    }
+
+    static std::weak_ptr<const void> weak_catalog(const SymbolBindingManager& mgr)
+    {
+        std::lock_guard lock(mgr.catalog_mutex_);
+        return mgr.catalog_;
+    }
+};
+}  // namespace kforge::services
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 R6 SymbolBindingManager lazy catalog, single-load status search, stale rejection, root boundary, and isolation")
+{
+    // 1. 准备严格根路径边界（libs vs libs2）、同名歧义（不同 .pretty 同名封装）与缺失文件候选
+    const fs::path root_a = temp.path() / "libs";
+    const fs::path root_b = temp.path() / "libs2";
+    const fs::path fp_a1_path = root_a / "PkgDup.pretty" / "DupPart.kicad_mod";
+    const fs::path fp_a2_path = root_a / "sub" / "PkgDup.pretty" / "DupPart.kicad_mod";
+    const fs::path fp_a_missing = root_a / "PkgDup.pretty" / "MissingPart.kicad_mod";
+    const fs::path fp_b_path = root_b / "PkgDup.pretty" / "DupPart.kicad_mod";
+    write(fp_a1_path, "(footprint \"DupPart\" (layer \"F.Cu\") (pad \"1\" smd rect))");
+    write(fp_a2_path, "(footprint \"DupPart\" (layer \"F.Cu\") (pad \"1\" smd rect))");
+    write(fp_b_path, "(footprint \"DupPart\" (layer \"F.Cu\") (pad \"1\" smd rect))");
+    // fp_a_missing 故意不落盘
+
+    std::string pkg_a_id;
+    std::string pkg_b_id;
+    std::string fp_a1_id;
+    std::string fp_a2_id;
+    std::string fp_a_missing_id;
+    std::string fp_b_id;
+    auto sym = symbol();
+    auto mdl = model_file("r6_model.step", true);
+
+    {
+        auto session = db->session();
+        REQUIRE(session.begin().has_value());
+        storage::ComponentLibraryRepository::ComponentLibrary pkg_a;
+        pkg_a.id = "pkg-root-a";
+        pkg_a.name = "RootA";
+        pkg_a.footprint_path = storage::path_to_utf8(root_a);
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(pkg_a).has_value());
+        pkg_a_id = pkg_a.id;
+
+        storage::ComponentLibraryRepository::ComponentLibrary pkg_b;
+        pkg_b.id = "pkg-root-b";
+        pkg_b.name = "RootB";
+        pkg_b.footprint_path = storage::path_to_utf8(root_b);
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(pkg_b).has_value());
+        pkg_b_id = pkg_b.id;
+
+        auto insert_fp = [&](const fs::path& p, const std::string& name) {
+            core::Footprint fp;
+            fp.set_name(name);
+            fp.set_library_path(storage::path_to_utf8(p));
+            auto inserted = storage::FootprintRepository(session).insert(fp);
+            REQUIRE(inserted.has_value());
+            return inserted->id();
+        };
+        fp_a1_id = insert_fp(fp_a1_path, "DupPart");
+        fp_a2_id = insert_fp(fp_a2_path, "DupPart");
+        fp_a_missing_id = insert_fp(fp_a_missing, "MissingPart");
+        fp_b_id = insert_fp(fp_b_path, "DupPart");
+        REQUIRE(session.commit().has_value());
+    }
+
+    // 2. 懒加载校验：构造、get()、assign_footprint()、assign_model() 绝不构建搜索索引
+    services::SymbolBindingManager mgr(*db);
+    CHECK(mgr.catalog_builds() == 0);
+    CHECK_FALSE(services::BindingManagerTestAccess::has_live_catalog(mgr));
+
+    auto detail = mgr.get(sym.id());
+    REQUIRE(detail.has_value());
+    CHECK(mgr.catalog_builds() == 0);
+
+    REQUIRE(mgr.assign_footprint(sym.id(), fp_a1_id).has_value());
+    CHECK(mgr.catalog_builds() == 0);
+
+    REQUIRE(mgr.assign_model(fp_a1_id, mdl.id()).has_value());
+    CHECK(mgr.catalog_builds() == 0);
+
+    // 3. 首次 search_footprints_with_status：只构建一次索引（无二次全库加载），
+    //    保留严格根路径边界（libs2 不命中 libs）、同名双 UUID 歧义候选、available_only 与 limit
+    services::SymbolBindingManager::FootprintSearchFilter filter_a;
+    filter_a.component_library_id = pkg_a_id;
+    filter_a.query = "Part";
+    auto all_a = mgr.search_footprints_with_status(filter_a, /*available_only=*/false, /*final_limit=*/10);
+    REQUIRE(all_a.has_value());
+    CHECK(mgr.catalog_builds() == 1);
+    CHECK(all_a->size() == 3);  // fp_a1, fp_a2, fp_a_missing — 绝不含 libs2 下的 fp_b
+
+    bool saw_a1 = false, saw_a2 = false, saw_missing = false, saw_b = false;
+    for (const auto& cand : *all_a)
+    {
+        if (cand.ref.id == fp_a1_id)
+        {
+            saw_a1 = true;
+            CHECK(cand.status.status == services::FootprintStatus::Available);
+        }
+        else if (cand.ref.id == fp_a2_id)
+        {
+            saw_a2 = true;
+            CHECK(cand.status.status == services::FootprintStatus::Available);
+        }
+        else if (cand.ref.id == fp_a_missing_id)
+        {
+            saw_missing = true;
+            CHECK(cand.status.status == services::FootprintStatus::Stale);
+        }
+        else if (cand.ref.id == fp_b_id)
+        {
+            saw_b = true;
+        }
+    }
+    CHECK(saw_a1);
+    CHECK(saw_a2);
+    CHECK(saw_missing);
+    CHECK_FALSE(saw_b);
+
+    // 4. 命中缓存的二次 search_footprints_with_status：仅检查持久化版本，不再全表扫描 footprints
+    int select_footprints_count = 0;
+    {
+        storage::DatabaseTestAccess::ScopedReadTrace trace(
+            *db, SQLITE_TRACE_STMT,
+            [](unsigned mask, void* ctx, void*, void* sql_ptr) -> int
+            {
+                if ((mask & SQLITE_TRACE_STMT) && sql_ptr)
+                {
+                    std::string_view sql(static_cast<const char*>(sql_ptr));
+                    if (sql.find("FROM footprints") != std::string_view::npos)
+                        ++*static_cast<int*>(ctx);
+                }
+                return 0;
+            },
+            &select_footprints_count);
+        REQUIRE(trace.installed());
+        auto avail_a = mgr.search_footprints_with_status(filter_a, /*available_only=*/true, /*final_limit=*/1);
+        REQUIRE(avail_a.has_value());
+        CHECK(avail_a->size() == 1);  // 遵守 final_limit=1 且过滤掉 missing
+        CHECK((*avail_a)[0].status.status == services::FootprintStatus::Available);
+    }
+    CHECK(select_footprints_count == 0);
+    CHECK(mgr.catalog_builds() == 1);
+    CHECK(mgr.cache_hits() >= 1);
+
+    auto weak_v_old = services::BindingManagerTestAccess::weak_catalog(mgr);
+    CHECK_FALSE(weak_v_old.expired());
+
+    // 5. 暂停 V7 旧构建 + 提交 V8 新封装 → 晚到 V7 绝不覆盖 V8，且旧引用在锁外释放回收
+    const fs::path fp_v7_path = root_a / "PkgDup.pretty" / "Ver7Part.kicad_mod";
+    const fs::path fp_v8_path = root_a / "PkgDup.pretty" / "Ver8Part.kicad_mod";
+    write(fp_v7_path, "(footprint \"Ver7Part\" (layer \"F.Cu\"))");
+    write(fp_v8_path, "(footprint \"Ver8Part\" (layer \"F.Cu\"))");
+    {
+        auto session = db->session();
+        REQUIRE(session.begin().has_value());
+        core::Footprint fp;
+        fp.set_name("Ver7Part");
+        fp.set_library_path(storage::path_to_utf8(fp_v7_path));
+        REQUIRE(storage::FootprintRepository(session).insert(fp).has_value());
+        REQUIRE(session.commit().has_value());
+    }
+    const std::int64_t v7 = db->data_version();
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool paused = false;
+    bool released = false;
+    services::BindingManagerTestAccess::set_before_index_build_hook(
+        mgr,
+        [&](std::int64_t rev)
+        {
+            if (rev != v7)
+                return;
+            std::unique_lock lk(mu);
+            paused = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return released; });
+        });
+
+    util::Result<std::vector<services::SymbolBindingManager::FootprintRef>> v7_res =
+        std::vector<services::SymbolBindingManager::FootprintRef>{};
+    std::thread t_v7([&] { v7_res = mgr.search_footprints("Ver", 20); });
+    {
+        std::unique_lock lk(mu);
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(5), [&] { return paused; }));
+    }
+
+    // 提交 V8
+    {
+        auto session = db->session();
+        REQUIRE(session.begin().has_value());
+        core::Footprint fp;
+        fp.set_name("Ver8Part");
+        fp.set_library_path(storage::path_to_utf8(fp_v8_path));
+        REQUIRE(storage::FootprintRepository(session).insert(fp).has_value());
+        REQUIRE(session.commit().has_value());
+    }
+    const std::int64_t v8 = db->data_version();
+    REQUIRE(v8 > v7);
+
+    auto v8_res = mgr.search_footprints("Ver", 20);
+    REQUIRE(v8_res.has_value());
+    CHECK(v8_res->size() == 2);
+    CHECK(mgr.cached_revision() == v8);
+    CHECK(weak_v_old.expired());
+
+    {
+        std::lock_guard lk(mu);
+        released = true;
+    }
+    cv.notify_all();
+    t_v7.join();
+    services::BindingManagerTestAccess::set_before_index_build_hook(mgr, {});
+
+    REQUIRE(v7_res.has_value());
+    CHECK(v7_res->size() == 1);  // V7 快照只含 Ver7Part，不含 Ver8Part
+    CHECK((*v7_res)[0].name == "Ver7Part");
+    CHECK(mgr.cached_revision() == v8);  // 晚到 V7 不覆盖 V8
+
+    // 6. 构建失败保留已有好缓存（V8），解除故障后同版 V9 恢复
+    {
+        auto session = db->session();
+        REQUIRE(session.begin().has_value());
+        core::Footprint fp;
+        fp.set_name("Ver9Part");
+        fp.set_library_path(storage::path_to_utf8(fp_v8_path));
+        REQUIRE(storage::FootprintRepository(session).insert(fp).has_value());
+        REQUIRE(session.commit().has_value());
+    }
+    const std::int64_t v9 = db->data_version();
+    {
+        int deny_hits = 0;
+        storage::DatabaseTestAccess::ScopedReadAuthorizer deny(
+            *db,
+            [](void* data, int action, const char* table, const char*, const char*,
+               const char*) -> int
+            {
+                if (action == SQLITE_READ && table && std::string_view(table) == "footprints")
+                {
+                    ++*static_cast<int*>(data);
+                    return SQLITE_DENY;
+                }
+                return SQLITE_OK;
+            },
+            &deny_hits);
+        REQUIRE(deny.installed());
+        auto failed = mgr.search_footprints("Ver", 20);
+        CHECK_FALSE(failed.has_value());
+        CHECK(deny_hits > 0);
+        CHECK(mgr.cached_revision() == v8);
+    }
+    auto recovered = mgr.search_footprints("Ver", 20);
+    REQUIRE(recovered.has_value());
+    CHECK(recovered->size() == 3);
+    CHECK(mgr.cached_revision() == v9);
+
+    // 7. 独立实例无全局状态串用：第二个同版本数据库上的 manager 完全隔离
+    auto other_opened = storage::Database::open(temp.path() / "other_r6.db", std::string(""));
+    REQUIRE(other_opened.has_value());
+    services::SymbolBindingManager other_mgr(**other_opened);
+    auto other_res = other_mgr.search_footprints("Ver", 20);
+    REQUIRE(other_res.has_value());
+    CHECK(other_res->empty());
+
+    phase1_check_db_healthy(*db);
+}

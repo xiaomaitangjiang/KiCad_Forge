@@ -27,6 +27,7 @@
 namespace kforge::storage
 {
 class DbSession;
+class ReadSnapshot;
 }
 
 namespace kforge::services
@@ -155,13 +156,20 @@ struct Snapshot
     std::string library_of(const core::Footprint& fp) const;
 };
 
-/// 同一 DbSession 内批量加载；任何一张表读失败都是错误（不返回「成功空集」）
+/// 同一 DbSession / ReadSnapshot 内批量加载；任何一张表读失败都是错误（不返回「成功空集」）
 util::Result<Snapshot> load_snapshot(const storage::DbSession& session);
+util::Result<Snapshot> load_snapshot(const storage::ReadSnapshot& snapshot);
 
 /// 只填 resolver 需要的身份字段（封装 id/名称/库路径/来源键，模型 id/路径），
 /// 跳过符号/封装的描述与属性 JSON。列表页必须用它，否则一次全量 JSON
 /// 反序列化会把 DbSession 占住几十秒，导入只能排队等锁。
 util::Result<Snapshot> load_snapshot_light(const storage::DbSession& session);
+util::Result<Snapshot> load_snapshot_light(const storage::ReadSnapshot& snapshot);
+
+/// 拆分阶段：仅在读事务内读齐自持数据（不建内存索引），释放 reader 后再在锁外调用 build_snapshot_indices。
+util::Result<Snapshot> load_snapshot_data(const storage::ReadSnapshot& snapshot);
+util::Result<Snapshot> load_snapshot_light_data(const storage::ReadSnapshot& snapshot);
+void build_snapshot_indices(Snapshot& snapshot);
 
 /// 解析结果：身份 + 状态 + 原因 + 模型展示字段
 struct Resolution

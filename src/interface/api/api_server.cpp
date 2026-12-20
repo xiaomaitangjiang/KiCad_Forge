@@ -6,11 +6,13 @@
 #include "interface/api/import_progress_throttle.h"
 #include "interface/api/graphics_routes.h"
 #include "interface/api/routes.h"
+#include "interface/api/symbol_page.h"
 #include "interface/api/footprint_matching.h"
 #include "interface/api/type_matching.h"
 #include "interface/service/classification/service.h"
 #include "interface/service/correspondence/service.h"
 #include "interface/service/editing/history.h"
+#include "interface/service/library/binding.h"
 #include "interface/service/library/service.h"
 #include "plugin/plugin_manager.h"
 #include "plugin/task_service.h"
@@ -149,6 +151,12 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
     import_manager_ = imports;
     type_matching_ = type_matching;
     footprint_matching_ = footprint_matching;
+
+    // 绑定服务、分页读取器与状态计数缓存全部归本次打开的 ApiServer 所有，
+    // 重开创建新实例，旧请求无法访问新缓存。
+    status_counts_.reset();
+    binding_manager_ = std::make_shared<services::SymbolBindingManager>(*db_);
+    symbol_page_reader_ = std::make_shared<SymbolPageReader>(*db_);
 
     // TaskService owns async plugin actions and admission; it is created before
     // route registration so handlers can be wired to the same instance.
@@ -365,6 +373,8 @@ void ApiServer::shutdown()
 
     // 3. 释放本实例拥有的服务与缓存，再关闭独立 reader（最后由 DbService 释放 writer 长期语句与连接）
     tasks_.reset();
+    binding_manager_.reset();
+    symbol_page_reader_.reset();
     status_counts_.reset();
     if (db_)
         db_->close_reader();
@@ -439,7 +449,7 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
 {
     // ---- Route groups (extracted to src/api/routes.cpp) ----
     register_library_routes(*srv_, *db_);
-    register_symbol_routes(*srv_, *db_);
+    register_symbol_routes(*srv_, *db_, binding_manager_, symbol_page_reader_);
     register_library_manifest_routes(*srv_, *db_);
     register_graphics_routes(*srv_, *db_);
     register_plugin_routes(*srv_, plugins_, *db_);

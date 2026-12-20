@@ -2,8 +2,11 @@
 #include <httplib.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <thread>
 
@@ -1849,4 +1852,388 @@ TEST_CASE("PHASE1 R1/R8/R14 single-publish revision covers noop, revert, file-on
             (void) sqlite3_exec(next.handle(), "ROLLBACK", nullptr, nullptr, nullptr);
         }
     }
+}
+
+namespace kforge::api
+{
+struct SymbolPageReaderTestAccess
+{
+    static void set_before_index_build_hook(SymbolPageReader& reader,
+                                            std::function<void(std::int64_t)> hook)
+    {
+        reader.before_index_build_hook_ = std::move(hook);
+    }
+
+    static std::weak_ptr<const services::Snapshot> weak_cached_snapshot(SymbolPageReader& reader)
+    {
+        std::lock_guard lock(reader.cache_mutex_);
+        return reader.cached_snapshot_;
+    }
+};
+}  // namespace kforge::api
+
+TEST_CASE("PHASE2 R6 SymbolPageReader version consistency, stale build rejection, cold concurrency, failure recovery, reopen isolation, and GC")
+{
+    namespace fs = std::filesystem;
+    test_support::TempDirectory temp;
+    const fs::path db_path = temp.path() / "phase2_r6_page.db";
+
+    auto write_file = [](const fs::path& p, std::string_view content) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+
+    const fs::path pretty_dir = temp.path() / "R6Pkg.pretty";
+    write_file(pretty_dir / "FpV6.kicad_mod", "(footprint \"FpV6\" (layer \"F.Cu\"))");
+    write_file(pretty_dir / "FpV7.kicad_mod", "(footprint \"FpV7\" (layer \"F.Cu\"))");
+    write_file(pretty_dir / "FpV8.kicad_mod", "(footprint \"FpV8\" (layer \"F.Cu\"))");
+
+    auto opened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    auto check_db_healthy = [&]() {
+        auto session = db.session();
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        const auto* ok = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+        CHECK(std::string(ok ? ok : "") == "ok");
+        sqlite3_finalize(st);
+        st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    };
+
+    // 1. 种子数据（初始版本 V6）：1 个组件库、1 个符号库、1 个符号 + 3 个封装
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        storage::ComponentLibraryRepository::ComponentLibrary pkg;
+        pkg.id = "pkg-r6";
+        pkg.name = "R6Package";
+        pkg.locked = false;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(pkg).has_value());
+
+        core::LibraryMeta lib;
+        lib.id = "lib-r6";
+        lib.name = "R6Lib";
+        lib.file_path = temp.path() / "R6Lib.kicad_sym";
+        lib.component_library_id = pkg.id;
+        REQUIRE(storage::LibraryRepository(session).insert(lib).has_value());
+
+        auto add_fp = [&](const std::string& id, const std::string& name) {
+            core::Footprint fp;
+            fp.set_id(id);
+            fp.set_name(name);
+            fp.set_library_path(storage::path_to_utf8(pretty_dir / (name + ".kicad_mod")));
+            REQUIRE(storage::FootprintRepository(session).insert(fp).has_value());
+        };
+        add_fp("fp-v6", "FpV6");
+        add_fp("fp-v7", "FpV7");
+        add_fp("fp-v8", "FpV8");
+
+        core::Symbol sym;
+        sym.set_id("sym-r6-1");
+        sym.set_library_id(lib.id);
+        sym.set_name("R6Part");
+        sym.set_lib_id("R6Lib:R6Part");
+        sym.set_footprint("R6Pkg:FpV6");
+        sym.component_type_id = "Inductor";
+        REQUIRE(storage::SymbolRepository(session).insert(sym).has_value());
+        REQUIRE(storage::RelationshipRepository(session)
+                    .link_symbol_to_footprint(sym.id(), "fp-v6", "explicit", 1.0)
+                    .has_value());
+        REQUIRE(session.commit().has_value());
+    }
+    const std::int64_t v_preheat = db.data_version();
+
+    // 2. 空页与无需关联的纯 ID 请求不触发快照加载/建索引
+    {
+        api::SymbolPageReader skipped_reader(db);
+        api::SymbolPageRequest empty_req;
+        empty_req.offset = 500;
+        empty_req.limit = 20;
+        auto empty_res = skipped_reader.read(empty_req);
+        REQUIRE(empty_res.has_value());
+        CHECK((*empty_res)["items"].empty());
+        CHECK(skipped_reader.snapshot_builds() == 0);
+
+        api::SymbolPageRequest ids_req;
+        ids_req.ids_only = true;
+        ids_req.limit = 20;
+        auto ids_res = skipped_reader.read(ids_req);
+        REQUIRE(ids_res.has_value());
+        REQUIRE((*ids_res)["ids"].size() == 1);
+        CHECK((*ids_res)["ids"][0] == "sym-r6-1");
+        CHECK(skipped_reader.snapshot_builds() == 0);
+    }
+
+    // 3. 预热 V_preheat（捕获旧快照 weak_ptr 以验证后续锁外释放回收）
+    api::SymbolPageReader reader(db);
+    api::SymbolPageRequest full_req;
+    full_req.include_facets = true;
+    full_req.limit = 20;
+    {
+        auto warm = reader.read(full_req);
+        REQUIRE(warm.has_value());
+        CHECK((*warm)["data_revision"].get<std::int64_t>() == v_preheat);
+        CHECK(reader.snapshot_builds() == 1);
+        CHECK(reader.cached_revision() == v_preheat);
+    }
+    auto weak_preheat = api::SymbolPageReaderTestAccess::weak_cached_snapshot(reader);
+    CHECK_FALSE(weak_preheat.expired());
+
+    // 4. 提交 V7（Resistor, locked=false, FpV7），暂停 V7 构建，
+    //    经第二连接真实提交 V8（Capacitor, locked=true, FpV8，推进持久化版本但尚未更新内存镜像），
+    //    在内存镜像更新前固定新读者 V8 → 断言各自版本/行/锁/facets/关联一致、旧结果不覆盖 V8、旧引用回收
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(),
+                             "UPDATE symbols SET component_type='Resistor', footprint_ref='R6Pkg:FpV7' "
+                             "WHERE id='sym-r6-1';"
+                             "DELETE FROM symbol_footprint_links WHERE symbol_id='sym-r6-1';"
+                             "INSERT INTO symbol_footprint_links(symbol_id,footprint_id,link_type,confidence) "
+                             "VALUES('sym-r6-1','fp-v7','explicit',1.0);",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(session.commit().has_value());
+    }
+    const std::int64_t v7 = db.data_version();
+    REQUIRE(v7 == v_preheat + 1);
+
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool v7_paused = false;
+    bool release_v7 = false;
+    api::SymbolPageReaderTestAccess::set_before_index_build_hook(
+        reader,
+        [&](std::int64_t rev)
+        {
+            if (rev != v7)
+                return;
+            std::unique_lock lk(gate_mu);
+            v7_paused = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lk, [&] { return release_v7; });
+        });
+
+    util::Result<nlohmann::json> v7_result = nlohmann::json{};
+    std::thread t_v7([&] { v7_result = reader.read(full_req); });
+    {
+        std::unique_lock lk(gate_mu);
+        REQUIRE(gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return v7_paused; }));
+    }
+
+    // 经独立第二连接提交 V8，此时主库 kforge_data_revision 已变为 v7+1，但 db.data_version() 镜像仍为 v7
+    const std::int64_t v8 = v7 + 1;
+    {
+        sqlite3* ext = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(db_path).c_str(), &ext,
+                                SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        sqlite3_busy_timeout(ext, 3000);
+        char* err = nullptr;
+        const int rc = sqlite3_exec(
+            ext,
+            "BEGIN IMMEDIATE;"
+            "UPDATE component_libraries SET locked=1 WHERE id='pkg-r6';"
+            "UPDATE symbols SET component_type='Capacitor', footprint_ref='R6Pkg:FpV8' WHERE id='sym-r6-1';"
+            "DELETE FROM symbol_footprint_links WHERE symbol_id='sym-r6-1';"
+            "INSERT INTO symbol_footprint_links(symbol_id,footprint_id,link_type,confidence) "
+            "VALUES('sym-r6-1','fp-v8','explicit',1.0);"
+            "UPDATE kforge_data_revision SET revision = revision + 1 WHERE id = 1;"
+            "COMMIT;",
+            nullptr, nullptr, &err);
+        if (err)
+        {
+            MESSAGE("ext V8 commit err: ", err);
+            sqlite3_free(err);
+        }
+        CHECK(rc == SQLITE_OK);
+        sqlite3_close(ext);
+    }
+    // 明确验证：此时内存镜像尚未更新（仍停在 v7）
+    CHECK(db.data_version() == v7);
+
+    // 在镜像更新前发起新读者 → 必须读到 SQLite 真实持久化版本 V8 及一致行/锁/facets/关联
+    auto v8_result = reader.read(full_req);
+    REQUIRE(v8_result.has_value());
+    CHECK((*v8_result)["data_revision"].get<std::int64_t>() == v8);
+    REQUIRE((*v8_result)["items"].size() == 1);
+    CHECK((*v8_result)["items"][0]["type_id"] == "Capacitor");
+    CHECK((*v8_result)["items"][0]["locked"] == true);
+    CHECK((*v8_result)["items"][0]["footprint_id"] == "fp-v8");
+    CHECK((*v8_result)["items"][0]["footprint_status"] == "available");
+    REQUIRE((*v8_result)["facets"]["type_counts"].size() == 1);
+    CHECK((*v8_result)["facets"]["type_counts"][0]["type_id"] == "Capacitor");
+    CHECK(reader.cached_revision() == v8);
+    // 旧预热快照引用已在锁外释放并被回收
+    CHECK(weak_preheat.expired());
+
+    // 放行被暂停的 V7 构建 → V7 仍返回完全一致的 V7 视图，且绝不覆盖已发布的 V8 缓存
+    {
+        std::lock_guard lk(gate_mu);
+        release_v7 = true;
+    }
+    gate_cv.notify_all();
+    t_v7.join();
+    api::SymbolPageReaderTestAccess::set_before_index_build_hook(reader, {});
+
+    REQUIRE(v7_result.has_value());
+    CHECK((*v7_result)["data_revision"].get<std::int64_t>() == v7);
+    REQUIRE((*v7_result)["items"].size() == 1);
+    CHECK((*v7_result)["items"][0]["type_id"] == "Resistor");
+    CHECK((*v7_result)["items"][0]["locked"] == false);
+    CHECK((*v7_result)["items"][0]["footprint_id"] == "fp-v7");
+    CHECK((*v7_result)["items"][0]["footprint_status"] == "available");
+    REQUIRE((*v7_result)["facets"]["type_counts"].size() == 1);
+    CHECK((*v7_result)["facets"]["type_counts"][0]["type_id"] == "Resistor");
+    CHECK(reader.cached_revision() == v8);
+
+    // 5. 同版并发冷读：允许同版重复构建，先发布者保留，记录 redundant_builds
+    {
+        api::SymbolPageReader cold_reader(db);
+        std::mutex cold_mu;
+        std::condition_variable cold_cv;
+        int entered = 0;
+        api::SymbolPageReaderTestAccess::set_before_index_build_hook(
+            cold_reader,
+            [&](std::int64_t)
+            {
+                std::unique_lock lk(cold_mu);
+                ++entered;
+                cold_cv.notify_all();
+                cold_cv.wait(lk, [&] { return entered >= 2; });
+            });
+
+        util::Result<nlohmann::json> r1 = nlohmann::json{};
+        util::Result<nlohmann::json> r2 = nlohmann::json{};
+        std::thread c1([&] { r1 = cold_reader.read(full_req); });
+        std::thread c2([&] { r2 = cold_reader.read(full_req); });
+        c1.join();
+        c2.join();
+        api::SymbolPageReaderTestAccess::set_before_index_build_hook(cold_reader, {});
+
+        REQUIRE(r1.has_value());
+        REQUIRE(r2.has_value());
+        CHECK((*r1)["data_revision"].get<std::int64_t>() == v8);
+        CHECK((*r2)["data_revision"].get<std::int64_t>() == v8);
+        CHECK(cold_reader.snapshot_builds() == 2);
+        CHECK(cold_reader.redundant_builds() == 1);
+        CHECK(cold_reader.cached_revision() == v8);
+
+        auto hit_res = cold_reader.read(full_req);
+        REQUIRE(hit_res.has_value());
+        CHECK(cold_reader.cache_hits() == 1);
+        CHECK(cold_reader.snapshot_builds() == 2);
+    }
+
+    // 6. 失败保留已有好缓存，故障解除后同版可重试恢复（核对实际读连接钩子命中次数 > 0）
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(session.handle(),
+                             "UPDATE symbols SET component_type='Diode' WHERE id='sym-r6-1';",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(session.commit().has_value());
+    }
+    const std::int64_t v9 = db.data_version();
+    REQUIRE(v9 > v8);
+    {
+        int deny_hits = 0;
+        storage::DatabaseTestAccess::ScopedReadAuthorizer deny(
+            db,
+            [](void* data, int action, const char* table, const char*, const char*,
+               const char*) -> int
+            {
+                if (action == SQLITE_READ && table && std::string_view(table) == "footprints")
+                {
+                    ++*static_cast<int*>(data);
+                    return SQLITE_DENY;
+                }
+                return SQLITE_OK;
+            },
+            &deny_hits);
+        REQUIRE(deny.installed());
+        auto failed = reader.read(full_req);
+        CHECK_FALSE(failed.has_value());
+        CHECK(deny_hits > 0);
+        // 保留原有好缓存 V8
+        CHECK(reader.cached_revision() == v8);
+    }
+    // 故障解除，不改库、同版 V9 可重试恢复
+    {
+        auto recovered = reader.read(full_req);
+        REQUIRE(recovered.has_value());
+        CHECK((*recovered)["data_revision"].get<std::int64_t>() == v9);
+        CHECK((*recovered)["items"][0]["type_id"] == "Diode");
+        CHECK(reader.cached_revision() == v9);
+    }
+
+    // 7. 持续写入期间并发查询（含慢读者持有旧版本）：每次响应内部版本/总数/facets 自洽
+    {
+        std::atomic<bool> stop_writing{false};
+        std::atomic<int> writes_done{0};
+        std::thread writer_thread([&] {
+            for (int i = 0; i < 6; ++i)
+            {
+                auto session = db.session();
+                if (!session.begin())
+                    continue;
+                core::Symbol extra;
+                extra.set_id("sym-stream-" + std::to_string(i));
+                extra.set_library_id("lib-r6");
+                extra.set_name("StreamPart_" + std::to_string(i));
+                extra.set_lib_id("R6Lib:StreamPart_" + std::to_string(i));
+                extra.set_footprint("R6Pkg:FpV8");
+                extra.component_type_id = "Diode";
+                if (storage::SymbolRepository(session).insert(extra) && session.commit())
+                    writes_done.fetch_add(1, std::memory_order_release);
+            }
+            stop_writing.store(true, std::memory_order_release);
+        });
+
+        int queries_checked = 0;
+        while (!stop_writing.load(std::memory_order_acquire) || queries_checked < 4)
+        {
+            auto page = reader.read(full_req);
+            REQUIRE(page.has_value());
+            const int64_t total = (*page)["total"].get<int64_t>();
+            const int64_t facet_total = (*page)["facets"]["workspace_total"].get<int64_t>();
+            CHECK(total == facet_total);
+            CHECK(static_cast<int64_t>((*page)["items"].size()) == total);
+            ++queries_checked;
+            if (stop_writing.load(std::memory_order_acquire) && queries_checked >= 4)
+                break;
+        }
+        writer_thread.join();
+        CHECK(writes_done.load() == 6);
+        auto final_page = reader.read(full_req);
+        REQUIRE(final_page.has_value());
+        CHECK((*final_page)["total"].get<int64_t>() == 7);
+    }
+
+    // 8. 同版本跨库重开隔离：不同打开周期 open_epoch 不同，独立 reader 实例互不串用
+    const std::uint64_t epoch_first = db.open_epoch();
+    const std::int64_t rev_before_reopen = db.data_version();
+    check_db_healthy();
+    opened->reset();
+
+    auto reopened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(reopened.has_value());
+    CHECK((*reopened)->open_epoch() != epoch_first);
+    CHECK((*reopened)->data_version() == rev_before_reopen);
+    api::SymbolPageReader reopened_reader(**reopened);
+    CHECK(reopened_reader.cached_revision() == -1);
+    auto reopened_page = reopened_reader.read(full_req);
+    REQUIRE(reopened_page.has_value());
+    CHECK((*reopened_page)["data_revision"].get<std::int64_t>() == rev_before_reopen);
+    CHECK((*reopened_page)["total"].get<int64_t>() == 7);
+    CHECK(reopened_reader.snapshot_builds() == 1);
 }

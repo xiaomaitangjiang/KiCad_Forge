@@ -2694,21 +2694,29 @@ TEST_CASE_FIXTURE(LibraryFixture, "FPSTATUS a manager recovers from an index fai
     const auto version_before = db->data_version();
 
     g_denied_table = "footprints";
+    int deny_hits = 0;
+    services::SymbolBindingManager manager(*db);  // 懒加载：构造期不读库
     {
-        auto session = db->session();
-        REQUIRE(sqlite3_set_authorizer(session.handle(), deny_table_read, nullptr) == SQLITE_OK);
+        storage::DatabaseTestAccess::ScopedReadAuthorizer guard(
+            *db,
+            [](void* data, int action, const char* arg1, const char* arg2, const char* arg3,
+               const char* arg4) -> int
+            {
+                const int decision = deny_table_read(nullptr, action, arg1, arg2, arg3, arg4);
+                if (decision == SQLITE_DENY)
+                    ++*static_cast<int*>(data);
+                return decision;
+            },
+            &deny_hits);
+        REQUIRE(guard.installed());
+        auto denied = manager.search_footprints("");
+        CHECK_FALSE(denied.has_value());
+        if (!denied)
+        {
+            CHECK(denied.error().kind() == util::Error::Kind::DbError);
+        }
     }
-    services::SymbolBindingManager manager(*db);  // 构造期读索引就被拒
-    auto denied = manager.search_footprints("");
-    CHECK_FALSE(denied.has_value());
-    if (!denied)
-    {
-        CHECK(denied.error().kind() == util::Error::Kind::DbError);
-    }
-    {
-        auto session = db->session();
-        sqlite3_set_authorizer(session.handle(), nullptr, nullptr);
-    }
+    CHECK(deny_hits > 0);
     g_denied_table.clear();
 
     // 同一个 manager：故障期间的失败不能变成永久 sticky（不写库、不换版本也要能恢复）

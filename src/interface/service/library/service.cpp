@@ -645,21 +645,27 @@ int LibraryService::patch_kf_id_to_file(
 // ============================================================
 
 int LibraryService::symbol_count() const {
-    auto session = db_->session();
-    storage::SymbolRepository repo(session);
-    return repo.count();
+    auto res = db_->with_read_snapshot(
+        [](const storage::ReadSnapshot& snap) -> util::Result<int> {
+            return storage::SymbolRepository(snap).count();
+        });
+    return res ? *res : 0;
 }
 
 int LibraryService::footprint_count() const {
-    auto session = db_->session();
-    storage::FootprintRepository repo(session);
-    return repo.count();
+    auto res = db_->with_read_snapshot(
+        [](const storage::ReadSnapshot& snap) -> util::Result<int> {
+            return storage::FootprintRepository(snap).count();
+        });
+    return res ? *res : 0;
 }
 
 int LibraryService::model_3d_count() const {
-    auto session = db_->session();
-    storage::Model3DRepository repo(session);
-    return repo.count();
+    auto res = db_->with_read_snapshot(
+        [](const storage::ReadSnapshot& snap) -> util::Result<int> {
+            return storage::Model3DRepository(snap).count();
+        });
+    return res ? *res : 0;
 }
 
 }  // namespace kforge::services

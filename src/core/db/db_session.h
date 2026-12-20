@@ -240,7 +240,8 @@ public:
           tx_finalized_temp_marker_(other.tx_finalized_temp_marker_),
           tx_finalized_file_intent_(std::exchange(other.tx_finalized_file_intent_, false)),
           savepoint_depth_(std::exchange(other.savepoint_depth_, 0)),
-          notify_revision_(std::exchange(other.notify_revision_, std::nullopt))
+          notify_revision_(std::exchange(other.notify_revision_, std::nullopt)),
+          last_committed_revision_(std::exchange(other.last_committed_revision_, std::nullopt))
     {
     }
     DbSession(const DbSession&) = delete;
@@ -359,6 +360,11 @@ public:
                 "file change intent must be set outside savepoints"));
         tx_file_change_intent_ = true;
         return {};
+    }
+
+    [[nodiscard]] std::optional<std::int64_t> last_committed_revision() const noexcept
+    {
+        return last_committed_revision_;
     }
 
     /// 读取事务内主库版本（供 noop 回放等读取真实主库版本）。
@@ -535,6 +541,7 @@ public:
         if (rc == SQLITE_OK)
         {
             reset_tx_state();
+            last_committed_revision_ = committed_rev;
             revision_->sync_mirror(committed_rev);
             if (advanced)
                 notify_revision_ = committed_rev;
@@ -724,6 +731,7 @@ private:
     bool tx_finalized_file_intent_{false};
     int savepoint_depth_{0};
     std::optional<int64_t> notify_revision_;
+    std::optional<int64_t> last_committed_revision_;
 };
 
 /// 外部进程占用导致的可重试错误 —— HTTP 层据此报 503 而不是 500

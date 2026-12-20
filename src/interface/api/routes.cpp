@@ -500,38 +500,6 @@ inline int param_limit(const httplib::Request& req, int default_limit)
     }
 }
 
-// ---- In-memory index holder: rebuilt when an import has finished, so
-// footprints/models imported after process start become searchable.
-// Defined at namespace scope so its static instance can outlive any local
-// lambda capture and survive the static-init order issues local classes have.
-struct BindingMgrHolder
-{
-    storage::Database* db{nullptr};
-    std::mutex mtx;
-    int64_t last_seq{0};
-    std::shared_ptr<services::SymbolBindingManager> mgr;
-
-    void init(storage::Database& d)
-    {
-        db = &d;
-    }
-
-    std::shared_ptr<services::SymbolBindingManager> get()
-    {
-        std::lock_guard lock(mtx);
-        // 缁熶竴鏁版嵁鐗堟湰锛氬鍏ャ€佹簮鏂囦欢鍙樻洿銆佸垹闄ら兘浼氳嚜澧?鈥斺€?
-        // 鍙洴瀵煎叆搴忓彿浼氳缁戝畾绱㈠紩鍦ㄥ埆鐨勫啓鍏ヤ箣鍚庣户缁敤鏃у揩鐓?
-        auto cur = db ? db->data_version() : 0;
-        if (!mgr || cur != last_seq)
-        {
-            mgr = std::make_shared<services::SymbolBindingManager>(*db);
-            last_seq = cur;
-        }
-        return mgr;
-    }
-};
-static BindingMgrHolder g_binding_mgr;
-
 // ---- Lock helpers: a locked component library protects its symbols from
 // delete/modify/bind/classify. Official KiCad libs are locked & protected.
 static bool library_locked(const storage::DbSession& session,
@@ -618,76 +586,66 @@ void register_library_routes(httplib::Server& srv, storage::Database& db)
     srv.Get("/api/libraries",
             [&db](const httplib::Request&, httplib::Response& r)
             {
-                auto session = db.session();
-                storage::SymbolRepository sr(session);
-                storage::LibraryRepository lr(session);
-                auto libs = lr.find_all();
-                if (!libs)
-                {
-                    send_json(r, {{"ok", false},
-                                  {"error", libs.error().format_message()}}, 500);
-                    return;
-                }
-                auto symbol_counts = sr.count_by_library();
-                if (!symbol_counts)
-                {
-                    r.status = 500;
-                    r.set_content(json{{"ok", false},
-                                       {"error", symbol_counts.error().format_message()}}.dump(),
-                                  "application/json");
-                    return;
-                }
-                storage::ComponentLibraryRepository cl_repo(session);
+                std::vector<core::LibraryMeta> libs_data;
+                std::unordered_map<std::string, int> symbol_counts;
                 std::unordered_map<std::string, std::string> group_name;
                 std::unordered_map<std::string, bool> cl_locked;
-                auto comp_libs = cl_repo.find_all();
-                if (!comp_libs)
+                auto read_res = db.with_read_snapshot(
+                    [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+                    {
+                        storage::SymbolRepository sr(snap);
+                        storage::LibraryRepository lr(snap);
+                        auto libs = lr.find_all();
+                        if (!libs)
+                            return std::unexpected(libs.error());
+                        auto counts = sr.count_by_library();
+                        if (!counts)
+                            return std::unexpected(counts.error());
+                        auto comp_libs = storage::ComponentLibraryRepository(snap).find_all();
+                        if (!comp_libs)
+                            return std::unexpected(comp_libs.error());
+                        libs_data = std::move(*libs);
+                        symbol_counts = std::move(*counts);
+                        for (auto& cl : *comp_libs)
+                        {
+                            group_name[cl.id] = cl.name;
+                            cl_locked[cl.id] = cl.locked;
+                        }
+                        return {};
+                    });
+                if (!read_res)
                 {
-                    send_json(r, {{"ok", false},
-                                  {"error", comp_libs.error().format_message()}}, 500);
+                    send_json(r, {{"ok", false}, {"error", read_res.error().format_message()}}, 500);
                     return;
                 }
-                if (comp_libs)
-                {
-                    for (auto& cl : *comp_libs)
-                    {
-                        group_name[cl.id] = cl.name;
-                        cl_locked[cl.id] = cl.locked;
-                    }
-                }
                 json arr = json::array();
-                if (libs)
+                for (auto& l : libs_data)
                 {
-                    for (auto& l : *libs)
+                    if (l.name.contains("_footprints"))
                     {
-                        if (l.name.contains("_footprints"))
-                        {
-                            continue;
-                        }
-                        json o;
-                        o["id"] = l.id;
-                        o["name"] = l.name;
-                        o["file_path"] = l.file_path.string();
-                        o["description"] = l.description;
-                        o["component_library_id"] = l.component_library_id;  // workspace filter
-                        if (!l.component_library_id.empty())
-                        {
-                            o["group"] = group_name[l.component_library_id];
-                            o["locked"] = cl_locked[l.component_library_id];
-                        }
-                        else
-                        {
-                            o["locked"] = false;
-                        }
-                        const auto count = symbol_counts->find(l.id);
-                        o["symbol_count"] = count == symbol_counts->end() ? 0 : count->second;
-                        arr.push_back(o);
+                        continue;
                     }
+                    json o;
+                    o["id"] = l.id;
+                    o["name"] = l.name;
+                    o["file_path"] = l.file_path.string();
+                    o["description"] = l.description;
+                    o["component_library_id"] = l.component_library_id;  // workspace filter
+                    if (!l.component_library_id.empty())
+                    {
+                        o["group"] = group_name[l.component_library_id];
+                        o["locked"] = cl_locked[l.component_library_id];
+                    }
+                    else
+                    {
+                        o["locked"] = false;
+                    }
+                    const auto count = symbol_counts.find(l.id);
+                    o["symbol_count"] = count == symbol_counts.end() ? 0 : count->second;
+                    arr.push_back(o);
                 }
                 r.set_content(arr.dump(), "application/json");
             });
-
-    g_binding_mgr.init(db);
 
     srv.Post("/api/libraries",
              [&db](const httplib::Request& req, httplib::Response& r)
@@ -828,9 +786,15 @@ static void send_symbol_page(httplib::Response& response, util::Result<json> res
                   result.error().kind() == util::Error::Kind::ValidationError ? 400 : 500);
 }
 
-void register_symbol_routes(httplib::Server& srv, storage::Database& db)
+void register_symbol_routes(httplib::Server& srv, storage::Database& db,
+                            std::shared_ptr<services::SymbolBindingManager> binding_manager,
+                            std::shared_ptr<SymbolPageReader> symbol_page_reader)
 {
-    const auto pages = std::make_shared<SymbolPageReader>(db);
+    const auto pages =
+        symbol_page_reader ? std::move(symbol_page_reader) : std::make_shared<SymbolPageReader>(db);
+    const auto mgr =
+        binding_manager ? std::move(binding_manager)
+                        : std::make_shared<services::SymbolBindingManager>(db);
     srv.Post("/api/symbols/verify-selection",
              [pages](const httplib::Request& req, httplib::Response& res)
              {
@@ -880,87 +844,74 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                 }
                 std::string q = req.get_param_value("q");
                 std::string lib_id = req.get_param_value("library");
-                // 鍒嗛〉/绛涢€?locked/蹇収鍦ㄥ悓涓€涓?session 閲屽彇瀹岋紝閲婃斁浼氳瘽涔嬪悗鍐嶅仛纾佺洏妫€鏌?
+                int limit = 0, offset = 0;
+                try
+                {
+                    auto lv = req.get_param_value("limit");
+                    if (!lv.empty())
+                        limit = std::stoi(lv);
+                    auto ov = req.get_param_value("offset");
+                    if (!ov.empty())
+                        offset = std::stoi(ov);
+                }
+                catch (const std::exception&)
+                {
+                }
+                offset = std::max(0, offset);
+                limit = std::clamp(limit, 0, 10000);  // 0 = no limit
+
                 services::Snapshot snapshot;
                 std::unordered_map<std::string, bool> lib_locked;
                 std::vector<core::Symbol> page_symbols;
                 const auto request_started = std::chrono::steady_clock::now();
                 std::chrono::steady_clock::duration session_time{};
-                {
-                    const auto wait_started = std::chrono::steady_clock::now();
-                    auto session = db.session();
-                    const auto session_started = std::chrono::steady_clock::now();
-                    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - wait_started);
-                    kforge::util::log_debug{}("symbols list: db session acquired after {} ms", waited.count());
-                    storage::SymbolRepository repo(session);
-                    // 列表页只读摘要列：properties_json 是全量快照里最贵的部分，
-                    // 分页发生在 SQL 之后，先读全量会把 session 锁住几十秒。
-                    auto result = repo.find_summaries(q, lib_id);
-                    if (!result)
+                auto read_res = db.with_read_snapshot(
+                    [&](const storage::ReadSnapshot& snap) -> util::Result<void>
                     {
-                        r.status = 500;
-                        json j;
-                        j["error"] = result.error().format_message();
-                        r.set_content(j.dump(), "application/json");
-                        return;
-                    }
-                    // Pagination: clamp to safe ranges 鈥?a negative offset or an
-                    // oversized limit must never index outside the vector or
-                    // overflow start+limit.
-                    int limit = 0, offset = 0;
-                    try
-                    {
-                        auto lv = req.get_param_value("limit");
-                        if (!lv.empty())
-                            limit = std::stoi(lv);
-                        auto ov = req.get_param_value("offset");
-                        if (!ov.empty())
-                            offset = std::stoi(ov);
-                    }
-                    catch (const std::exception&)
-                    {
-                    }
-                    offset = std::max(0, offset);
-                    limit = std::clamp(limit, 0, 10000);  // 0 = no limit
-                    int total = static_cast<int>(result->size());
-                    int start = std::min(offset, total);
-                    int end = (limit > 0) ? std::min(start + limit, total) : total;
-                    page_symbols.assign(result->begin() + start, result->begin() + end);
-                    // Resolve lock state once: library_id 鈫?locked, via
-                    // libraries.component_library_id 鈫?component_libraries.locked
-                    storage::ComponentLibraryRepository clr(session);
-                    std::unordered_map<std::string, bool> cl_locked;
-                    if (auto cls = clr.find_all())
-                        for (auto& cl : *cls)
-                            cl_locked[cl.id] = cl.locked;
-                    storage::LibraryRepository lr(session);
-                    if (auto libs = lr.find_all())
-                        for (auto& l : *libs)
+                        const auto session_started = std::chrono::steady_clock::now();
+                        storage::SymbolRepository repo(snap);
+                        auto result = repo.find_summaries(q, lib_id);
+                        if (!result)
+                            return std::unexpected(result.error());
+                        int total = static_cast<int>(result->size());
+                        int start = std::min(offset, total);
+                        int end = (limit > 0) ? std::min(start + limit, total) : total;
+                        page_symbols.assign(result->begin() + start, result->begin() + end);
+
+                        storage::ComponentLibraryRepository clr(snap);
+                        std::unordered_map<std::string, bool> cl_locked;
+                        if (auto cls = clr.find_all())
+                            for (auto& cl : *cls)
+                                cl_locked[cl.id] = cl.locked;
+                        storage::LibraryRepository lr(snap);
+                        if (auto libs = lr.find_all())
+                            for (auto& l : *libs)
+                            {
+                                auto it = cl_locked.find(l.component_library_id);
+                                lib_locked[l.id] = it != cl_locked.end() && it->second;
+                            }
+                        if (!page_symbols.empty())
                         {
-                            auto it = cl_locked.find(l.component_library_id);
-                            lib_locked[l.id] = it != cl_locked.end() && it->second;
+                            auto loaded = services::load_snapshot_light_data(snap);
+                            if (!loaded)
+                                return std::unexpected(loaded.error());
+                            snapshot = std::move(*loaded);
                         }
-                    // 一次取完关联表：读失败整体 500，DB 错误绝不能被当成
-                    // 「这些符号都没有封装」。
-                    auto loaded = services::load_snapshot_light(session);
-                    if (!loaded)
-                    {
-                        r.status = 500;
-                        json j;
-                        j["error"] = loaded.error().format_message();
-                        r.set_content(j.dump(), "application/json");
-                        return;
-                    }
-                    snapshot = std::move(*loaded);
-                    session_time = std::chrono::steady_clock::now() - session_started;
+                        session_time = std::chrono::steady_clock::now() - session_started;
+                        return {};
+                    });
+                if (!read_res)
+                {
+                    send_json(r, {{"error", read_res.error().format_message()}}, 500);
+                    return;
                 }
-                services::FileCheckContext files;  // 鏈〉娑夊強鐨勬枃浠跺悇 stat 涓€娆?
+                if (!page_symbols.empty())
+                    services::build_snapshot_indices(snapshot);
+                services::FileCheckContext files;
                 json arr = json::array();
                 for (auto& sym : page_symbols)
                 {
                     json s = symbol_summary_json(sym, lib_locked[sym.library_id()]);
-                    // 鐘舵€佺敱缁熶竴 resolver 鍐冲畾锛氬紩鐢ㄩ潪绌?鈮?灏佽瀛樺湪
                     auto resolved = services::resolve_symbol(sym, snapshot, files);
                     api::apply_footprint_status(s, resolved);
                     arr.push_back(s);
@@ -975,12 +926,11 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
             });
 
     srv.Get("/api/symbols/search",
-            [](const httplib::Request& req, httplib::Response& r)
+            [mgr](const httplib::Request& req, httplib::Response& r)
             {
                 auto q = req.get_param_value("q");
                 auto anchor = req.get_param_value("near");  // "near" is a Windows macro
                 int limit = param_limit(req, 20);
-                auto mgr = g_binding_mgr.get();
                 auto result = mgr->search_symbols(q.empty() ? "" : q, limit, anchor);
                 if (!result)
                 {
@@ -1005,22 +955,31 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
     srv.Get("/api/symbols/([^/]+)",
             [&db](const httplib::Request& req, httplib::Response& response)
             {
-                auto session = db.session();
-                storage::SymbolRepository symbols(session);
-                auto symbol = symbols.find_by_id(req.matches[1]);
-                if (!symbol)
+                const std::string sym_id = req.matches[1].str();
+                core::Symbol symbol_data;
+                bool locked_flag = false;
+                auto read_res = db.with_read_snapshot(
+                    [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+                    {
+                        storage::SymbolRepository symbols(snap);
+                        auto symbol = symbols.find_by_id(sym_id);
+                        if (!symbol)
+                            return std::unexpected(symbol.error());
+                        auto locked = symbols.is_library_locked(symbol->id());
+                        if (!locked)
+                            return std::unexpected(locked.error());
+                        symbol_data = std::move(*symbol);
+                        locked_flag = *locked;
+                        return {};
+                    });
+                if (!read_res)
                 {
-                    const bool missing = symbol.error().kind() == util::Error::Kind::NotFound;
-                    send_json(response, {{"error", symbol.error().format_message()}}, missing ? 404 : 500);
+                    const bool missing = read_res.error().kind() == util::Error::Kind::NotFound;
+                    send_json(response, {{"error", read_res.error().format_message()}},
+                              missing ? 404 : 500);
                     return;
                 }
-                auto locked = symbols.is_library_locked(symbol->id());
-                if (!locked)
-                {
-                    send_json(response, {{"error", locked.error().format_message()}}, 500);
-                    return;
-                }
-                send_json(response, symbol_summary_json(*symbol, *locked));
+                send_json(response, symbol_summary_json(symbol_data, locked_flag));
             });
 
     srv.Get("/api/footprints",
@@ -1028,29 +987,25 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
             {
                 services::Snapshot snapshot;
                 std::vector<core::Footprint> rows;
+                auto read_res = db.with_read_snapshot(
+                    [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+                    {
+                        auto result = storage::FootprintRepository(snap).find_all();
+                        if (!result)
+                            return std::unexpected(result.error());
+                        rows = std::move(*result);
+                        auto loaded = services::load_snapshot_data(snap);
+                        if (!loaded)
+                            return std::unexpected(loaded.error());
+                        snapshot = std::move(*loaded);
+                        return {};
+                    });
+                if (!read_res)
                 {
-                    auto session = db.session();
-                    auto result = storage::FootprintRepository(session).find_all();
-                    if (!result)
-                    {
-                        r.status = 500;
-                        json j;
-                        j["error"] = result.error().format_message();
-                        r.set_content(j.dump(), "application/json");
-                        return;
-                    }
-                    rows = std::move(*result);
-                    auto loaded = services::load_snapshot(session);
-                    if (!loaded)
-                    {
-                        r.status = 500;
-                        json j;
-                        j["error"] = loaded.error().format_message();
-                        r.set_content(j.dump(), "application/json");
-                        return;
-                    }
-                    snapshot = std::move(*loaded);
+                    send_json(r, {{"error", read_res.error().format_message()}}, 500);
+                    return;
                 }
+                services::build_snapshot_indices(snapshot);
                 services::FileCheckContext files;
                 json arr = json::array();
                 for (auto& fp : rows)
@@ -1060,7 +1015,6 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                     f["name"] = fp.name();
                     f["description"] = fp.description();
                     f["pad_count"] = fp.pad_count();
-                    // 鍒楄〃鍙垽瀹氬皝瑁呮湰韬細涓嶄负鏁村簱鍊欓€夊幓 stat 鍏ㄩ儴妯″瀷鏂囦欢
                     auto resolved = services::inspect_footprint(fp, snapshot, files, false);
                     api::apply_footprint_candidate_status(f, resolved);
                     arr.push_back(f);
@@ -1069,14 +1023,12 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
             });
 
     srv.Get("/api/symbols/([^/]+)/binding",
-            [](const httplib::Request& req, httplib::Response& r)
+            [mgr](const httplib::Request& req, httplib::Response& r)
             {
                 auto id = req.matches[1];
-                auto mgr = g_binding_mgr.get();
                 auto b = mgr->get(id);
                 if (!b)
                 {
-                    // 璇诲け璐?绗﹀彿涓嶅瓨鍦細闈?2xx + JSON error锛岀粷涓嶈兘琚綋鎴愩€屾病鏈夌粦瀹氥€?
                     r.status = (b.error().kind() == util::Error::Kind::NotFound) ? 404 : 500;
                     json j;
                     j["error"] = b.error().format_message();
@@ -1093,7 +1045,7 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
             });
 
     srv.Post("/api/symbols/([^/]+)/bind-footprint",
-             [&db](const httplib::Request& req, httplib::Response& r)
+             [&db, mgr](const httplib::Request& req, httplib::Response& r)
              {
                  auto id = req.matches[1];
                  bool locked = false;
@@ -1108,7 +1060,6 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                      return;
                  }
                  auto body = json::parse(req.body);
-                 auto mgr = g_binding_mgr.get();
                  auto res = mgr->assign_footprint(id, body["footprint_id"].get<std::string>());
                  json j;
                  if (!res)
@@ -1125,7 +1076,7 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
              });
 
     srv.Post("/api/footprints/([^/]+)/bind-model",
-             [&db](const httplib::Request& req, httplib::Response& r)
+             [&db, mgr](const httplib::Request& req, httplib::Response& r)
              {
                  auto id = req.matches[1];
                  bool locked = false;
@@ -1140,7 +1091,6 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                      return;
                  }
                  auto body = json::parse(req.body);
-                 auto mgr = g_binding_mgr.get();
                  auto res = mgr->assign_model(id, body["model_id"].get<std::string>());
                  json j;
                  if (!res)
@@ -1157,10 +1107,9 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
              });
 
     srv.Get("/api/footprints/libraries",
-            [](const httplib::Request& req, httplib::Response& r)
+            [mgr](const httplib::Request& req, httplib::Response& r)
             {
                 const auto pkg_id = req.get_param_value("component_library_id");
-                auto mgr = g_binding_mgr.get();
                 auto libs = mgr->list_footprint_libraries(pkg_id);
                 if (!libs)
                 {
@@ -1173,7 +1122,7 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
             });
 
     srv.Get("/api/footprints/search",
-            [&db](const httplib::Request& req, httplib::Response& r)
+            [mgr](const httplib::Request& req, httplib::Response& r)
             {
                 services::SymbolBindingManager::FootprintSearchFilter filter;
                 filter.query = req.get_param_value("q");
@@ -1207,65 +1156,31 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                     send_json(r, {{"error", "Invalid available_only"}}, 400);
                     return;
                 }
-                filter.limit = available_only ? std::max(limit * 4, 200) : limit;
 
-                auto mgr = g_binding_mgr.get();
-                auto result = mgr->search_footprints(filter);
+                // 复用同版搜索快照按 UUID 核对物理文件状态，删除二次全库加载
+                auto result = mgr->search_footprints_with_status(filter, available_only, limit);
                 if (!result)
                 {
-                    r.status = 500;
-                    json j;
-                    j["error"] = result.error().format_message();
-                    r.set_content(j.dump(), "application/json");
+                    send_json(r, {{"error", result.error().format_message()}}, 500);
                     return;
                 }
-                services::Snapshot snapshot;
-                {
-                    auto session = db.session();
-                    auto loaded = services::load_snapshot_light(session);
-                    if (!loaded)
-                    {
-                        r.status = 500;
-                        json j;
-                        j["error"] = loaded.error().format_message();
-                        r.set_content(j.dump(), "application/json");
-                        return;
-                    }
-                    snapshot = std::move(*loaded);
-                }
-                services::FileCheckContext files;
                 json arr = json::array();
-                for (auto& fp : *result)
+                for (auto& cand : *result)
                 {
-                    if (static_cast<int>(arr.size()) >= limit)
-                        break;
                     json f;
-                    f["id"] = fp.id;
-                    f["name"] = fp.name;
-                    f["library"] = fp.library;
-                    f["score"] = fp.score;
-                    f["pad_count"] = fp.pad_count;
-                    bool is_available = false;
-                    if (const auto* row = snapshot.footprint(fp.id))
-                    {
-                        auto resolved = services::inspect_footprint(*row, snapshot, files, false);
-                        is_available = (resolved.status == services::FootprintStatus::Available);
-                        api::apply_footprint_candidate_status(f, resolved);
-                    }
-                    else
-                    {
-                        f["footprint_status"] = services::to_string(services::FootprintStatus::Stale);
-                        f["footprint_reason"] = services::fp_reason::kMissingFile;
-                    }
-                    if (available_only && !is_available)
-                        continue;
+                    f["id"] = cand.ref.id;
+                    f["name"] = cand.ref.name;
+                    f["library"] = cand.ref.library;
+                    f["score"] = cand.ref.score;
+                    f["pad_count"] = cand.ref.pad_count;
+                    api::apply_footprint_candidate_status(f, cand.status);
                     arr.push_back(std::move(f));
                 }
                 r.set_content(arr.dump(), "application/json");
             });
 
     srv.Get("/api/models/search",
-            [](const httplib::Request& req, httplib::Response& r)
+            [mgr](const httplib::Request& req, httplib::Response& r)
             {
                 services::SymbolBindingManager::ModelSearchFilter filter;
                 filter.query = req.get_param_value("q");
@@ -1281,7 +1196,6 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db)
                 }
                 filter.limit = available_only ? std::max(limit * 4, 200) : limit;
 
-                auto mgr = g_binding_mgr.get();
                 auto result = mgr->search_models(filter);
                 if (!result)
                 {
@@ -2699,31 +2613,57 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                               400);
                     return;
                 }
-                auto session = db.session();
-                sqlite3_stmt* stmt = nullptr;
-                const char* sql =
-                    "SELECT request_digest, result_json FROM import_operations WHERE id = ?1";
-                if (sqlite3_prepare_v2(session.handle(), sql, -1, &stmt, nullptr) != SQLITE_OK)
+                std::string stored_result;
+                bool found = false;
+                auto read_res = db.with_read_snapshot(
+                    [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+                    {
+                        sqlite3* raw_db = snap.handle();
+                        sqlite3_stmt* stmt = nullptr;
+                        const char* sql =
+                            "SELECT request_digest, result_json FROM import_operations WHERE id = ?1";
+                        if (sqlite3_prepare_v2(raw_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+                        {
+                            return std::unexpected(
+                                util::Error::make_with_sqlite_code<util::Error::Kind::DbError>(
+                                    "Cannot read operation log: " +
+                                        std::string(sqlite3_errmsg(raw_db)),
+                                    sqlite3_extended_errcode(raw_db)));
+                        }
+                        const bool bound =
+                            sqlite3_bind_text(stmt, 1, operation_id.c_str(),
+                                              static_cast<int>(operation_id.size()),
+                                              SQLITE_TRANSIENT) == SQLITE_OK;
+                        int step = bound ? sqlite3_step(stmt) : SQLITE_ERROR;
+                        if (bound && step == SQLITE_ROW)
+                        {
+                            const unsigned char* text = sqlite3_column_text(stmt, 1);
+                            stored_result = text != nullptr
+                                                ? std::string(reinterpret_cast<const char*>(text))
+                                                : std::string();
+                            found = true;
+                            step = sqlite3_step(stmt);
+                        }
+                        const int ext =
+                            (bound && step == SQLITE_DONE) ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
+                        const std::string err_msg =
+                            (bound && step == SQLITE_DONE) ? std::string{} : std::string(sqlite3_errmsg(raw_db));
+                        sqlite3_finalize(stmt);
+                        if (!bound || step != SQLITE_DONE)
+                        {
+                            return std::unexpected(
+                                util::Error::make_with_sqlite_code<util::Error::Kind::DbError>(
+                                    "Cannot read operation log: " + err_msg, ext));
+                        }
+                        return {};
+                    });
+                if (!read_res)
                 {
                     send_json(r, {{"ok", false}, {"error_code", "db_error"},
-                                  {"error", "Cannot read operation log: " +
-                                                std::string(sqlite3_errmsg(session.handle()))}},
+                                  {"error", read_res.error().format_message()}},
                               500);
                     return;
                 }
-                sqlite3_bind_text(stmt, 1, operation_id.c_str(), -1, SQLITE_TRANSIENT);
-                std::string stored_result;
-                bool found = false;
-                int step = sqlite3_step(stmt);
-                if (step == SQLITE_ROW)
-                {
-                    const unsigned char* text = sqlite3_column_text(stmt, 1);
-                    stored_result = text != nullptr
-                                        ? std::string(reinterpret_cast<const char*>(text))
-                                        : std::string();
-                    found = true;
-                }
-                sqlite3_finalize(stmt);
                 if (!found)
                 {
                     send_json(r, {{"ok", false}, {"error_code", "operation_not_found"},
@@ -2923,9 +2863,10 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
     srv.Get("/api/component-libraries",
             [&db](const httplib::Request&, httplib::Response& r)
             {
-                auto session = db.session();
-                storage::ComponentLibraryRepository repo(session);
-                auto libs = repo.find_all();
+                auto libs = db.with_read_snapshot(
+                    [](const storage::ReadSnapshot& snap) {
+                        return storage::ComponentLibraryRepository(snap).find_all();
+                    });
                 if (!libs)
                 {
                     send_json(r, {{"ok", false},
@@ -2933,21 +2874,20 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                     return;
                 }
                 json arr = json::array();
-                if (libs)
-                    for (auto& l : *libs)
-                    {
-                        json o;
-                        o["id"] = l.id;
-                        o["name"] = l.name;
-                        o["symbol_path"] = l.symbol_path;
-                        o["footprint_path"] = l.footprint_path;
-                        o["model_3d_path"] = l.model_3d_path;
-                        o["enabled"] = l.enabled;
-                        o["sort_order"] = l.sort_order;
-                        o["locked"] = l.locked;
-                        o["is_protected"] = l.is_protected;
-                        arr.push_back(o);
-                    }
+                for (auto& l : *libs)
+                {
+                    json o;
+                    o["id"] = l.id;
+                    o["name"] = l.name;
+                    o["symbol_path"] = l.symbol_path;
+                    o["footprint_path"] = l.footprint_path;
+                    o["model_3d_path"] = l.model_3d_path;
+                    o["enabled"] = l.enabled;
+                    o["sort_order"] = l.sort_order;
+                    o["locked"] = l.locked;
+                    o["is_protected"] = l.is_protected;
+                    arr.push_back(o);
+                }
                 r.set_content(arr.dump(), "application/json");
             });
 

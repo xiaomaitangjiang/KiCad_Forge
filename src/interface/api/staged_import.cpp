@@ -400,7 +400,8 @@ nlohmann::json component_json(const ComponentLibrary& library)
             {"is_protected", library.is_protected}};
 }
 
-util::Result<ComponentLibrary> writable_component(const storage::DbSession& session,
+template <typename SessionOrSnapshot>
+util::Result<ComponentLibrary> writable_component(const SessionOrSnapshot& session,
                                                   const std::string& id)
 {
     auto libraries = storage::ComponentLibraryRepository(session).find_all();
@@ -838,17 +839,22 @@ util::Result<nlohmann::json> list_component_symbol_libraries(storage::Database& 
     ComponentLibrary component;
     std::unordered_map<std::string, core::LibraryMeta> registered;
     {
-        auto session = db.session();
-        auto group = writable_component(session, component_id);
-        if (!group) return std::unexpected(group.error());
-        component = *group;
-        auto rows = storage::LibraryRepository(session).find_all();
-        if (!rows) return std::unexpected(rows.error());
-        for (const auto& row : *rows)
-        {
-            if (!row.source_key.empty()) registered.emplace(row.source_key, row);
-        }
-    }  // 磁盘遍历期间不占用数据库独占会话。
+        auto read_res = db.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                auto group = writable_component(snap, component_id);
+                if (!group) return std::unexpected(group.error());
+                component = *group;
+                auto rows = storage::LibraryRepository(snap).find_all();
+                if (!rows) return std::unexpected(rows.error());
+                for (const auto& row : *rows)
+                {
+                    if (!row.source_key.empty()) registered.emplace(row.source_key, row);
+                }
+                return {};
+            });
+        if (!read_res) return std::unexpected(read_res.error());
+    }  // 磁盘遍历期间不占用数据库读快照。
     auto root = component_symbol_root(component.symbol_path);
     if (!root) return std::unexpected(root.error());
     if (io::is_official_kicad_source(fs::path(storage::source_key(root->path))))

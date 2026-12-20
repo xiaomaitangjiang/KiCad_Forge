@@ -239,22 +239,25 @@ util::Result<std::optional<ClassificationPlan>> scan_plan(
     SessionTiming locks;
     std::vector<storage::ClassificationRow> detail_rows;
     {
-        auto session = db.session();
-        const auto acquired = SessionTiming::Clock::now();
-        auto rev = session.current_revision();
-        if (!rev) return std::unexpected(rev.error());
-        counts.data_revision = *rev;
-        if (auto valid = scope.validate(session); !valid)
-            return std::unexpected(valid.error());
-        storage::SymbolRepository repo(session);
-        auto totals = repo.classification_counts(scope);
-        if (!totals) return std::unexpected(totals.error());
-        counts.total = totals->total;
-        counts.protected_count = totals->protected_count;
-        auto rows = repo.classification_rows(scope, false, detail_limit);
-        if (!rows) return std::unexpected(rows.error());
-        detail_rows = std::move(*rows);
-        locks.record(acquired);
+        auto init_res = db.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                const auto acquired = SessionTiming::Clock::now();
+                counts.data_revision = snap.revision();
+                if (auto valid = scope.validate(snap); !valid)
+                    return std::unexpected(valid.error());
+                storage::SymbolRepository repo(snap);
+                auto totals = repo.classification_counts(scope);
+                if (!totals) return std::unexpected(totals.error());
+                counts.total = totals->total;
+                counts.protected_count = totals->protected_count;
+                auto rows = repo.classification_rows(scope, false, detail_limit);
+                if (!rows) return std::unexpected(rows.error());
+                detail_rows = std::move(*rows);
+                locks.record(acquired);
+                return {};
+            });
+        if (!init_res) return std::unexpected(init_res.error());
     }
 
     std::unordered_map<std::string, std::size_t> detail_indices;
@@ -285,18 +288,26 @@ util::Result<std::optional<ClassificationPlan>> scan_plan(
     for (;;)
     {
         std::vector<storage::ClassificationRow> rows;
-        {
-            auto session = db.session();
-            const auto acquired = SessionTiming::Clock::now();
-            auto rev = session.current_revision();
-            if (!rev) return std::unexpected(rev.error());
-            if (*rev != counts.data_revision) return std::nullopt;
-            auto page = storage::SymbolRepository(session).classification_rows(
-                scope, true, kReadPageSize, cursor);
-            if (!page) return std::unexpected(page.error());
-            rows = std::move(*page);
-            locks.record(acquired);
-        }
+        bool stale_batch = false;
+        auto page_res = db.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                const auto acquired = SessionTiming::Clock::now();
+                if (snap.revision() != counts.data_revision)
+                {
+                    stale_batch = true;
+                    locks.record(acquired);
+                    return {};
+                }
+                auto page = storage::SymbolRepository(snap).classification_rows(
+                    scope, true, kReadPageSize, cursor);
+                if (!page) return std::unexpected(page.error());
+                rows = std::move(*page);
+                locks.record(acquired);
+                return {};
+            });
+        if (!page_res) return std::unexpected(page_res.error());
+        if (stale_batch) return std::nullopt;
         for (const auto& row : rows)
         {
             const auto& symbol = row.symbol;
@@ -328,12 +339,18 @@ util::Result<std::optional<ClassificationPlan>> scan_plan(
         cursor.emplace(last.name(), last.id());
     }
     {
-        auto session = db.session();
-        const auto acquired = SessionTiming::Clock::now();
-        auto rev = session.current_revision();
-        if (!rev) return std::unexpected(rev.error());
-        if (*rev != counts.data_revision) return std::nullopt;
-        locks.record(acquired);
+        bool stale_end = false;
+        auto end_res = db.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                const auto acquired = SessionTiming::Clock::now();
+                if (snap.revision() != counts.data_revision)
+                    stale_end = true;
+                locks.record(acquired);
+                return {};
+            });
+        if (!end_res) return std::unexpected(end_res.error());
+        if (stale_end) return std::nullopt;
     }
     util::log_debug{}("Classification scan total={} elapsed_ms={} read_lock_total_us={} read_lock_max_us={}",
         counts.total, std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -486,7 +503,13 @@ std::optional<util::Error> apply_updates(storage::Database& db,
                 if (!committed)
                     failure = committed.error();
                 else if (updated > 0)
-                    summary.data_revision = db.data_version();
+                {
+                    // 分类写回按实际提交版本（非内存镜像）
+                    if (auto rev = session.last_committed_revision())
+                        summary.data_revision = *rev;
+                    else
+                        summary.data_revision = db.data_version();
+                }
             }
             locks.record(acquired);
         }   // 未提交事务在这里真实回滚，DB 锁随即释放
@@ -570,8 +593,14 @@ ClassificationService::apply_all(std::optional<std::uint64_t> expected_revision,
     report.error = apply_updates(*db_, report.summary, plan->updates, scope);
     if (report.summary.type_updated == 0)
     {
-        auto session = db_->session();
-        report.summary.data_revision = db_->data_version();
+        // 零更新时重新复核持久化主库版本
+        auto rev = db_->with_read_snapshot(
+            [](const storage::ReadSnapshot& snap) -> util::Result<std::int64_t> {
+                return snap.revision();
+            });
+        if (!rev)
+            return std::unexpected(rev.error());
+        report.summary.data_revision = *rev;
     }
     return report;
 }
@@ -597,10 +626,15 @@ ClassificationService::classify_symbol(const std::string& symbol_id)
 
     storage::ClassificationRow row_data;
     {
-        auto session = db_->session();
-        auto row = storage::SymbolRepository(session).classification_row(symbol_id);
-        if (!row) return std::unexpected(row.error());
-        row_data = std::move(*row);
+        auto read_res = db_->with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                auto row = storage::SymbolRepository(snap).classification_row(symbol_id);
+                if (!row) return std::unexpected(row.error());
+                row_data = std::move(*row);
+                return {};
+            });
+        if (!read_res) return std::unexpected(read_res.error());
     }
 
     // 与批量同一条判定内核：known 先保护、不跑 regex；会话已释放才求值
