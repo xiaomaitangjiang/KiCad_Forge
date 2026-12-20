@@ -7,7 +7,9 @@
 #include "interface/api/graphics_routes.h"
 #include "interface/api/status_counts.h"
 #include "interface/api/type_mutation.h"
+#include "interface/service/classification/service.h"
 #include "interface/service/graphics/service.h"
+#include "interface/service/import/pipeline.h"
 #include "interface/service/library/footprint_resolver.h"
 #include "../support/database_test_access.h"
 #include "../support/test_environment.h"
@@ -760,6 +762,13 @@ TEST_CASE("PHASE2 lock order ReferenceGuard -> writer DbSession -> TypeRegistry 
     auto& db = **opened;
 
     std::string lib_id;
+    const auto import_dir = dir.path() / "lock_race_symbols";
+    std::filesystem::create_directories(import_dir);
+    {
+        std::ofstream sym_out(import_dir / "RaceImport.kicad_sym", std::ios::binary);
+        sym_out << "(kicad_symbol_lib (version 20231120) (symbol \"RaceSym\" "
+                   "(property \"Reference\" \"U\") (property \"Value\" \"RaceSym\")))\n";
+    }
     {
         auto session = db.session();
         core::LibraryMeta lib;
@@ -767,6 +776,13 @@ TEST_CASE("PHASE2 lock order ReferenceGuard -> writer DbSession -> TypeRegistry 
         auto ins = storage::LibraryRepository(session).insert(lib);
         REQUIRE(ins.has_value());
         lib_id = ins->id;
+
+        core::Symbol sym;
+        sym.set_id("sym-classify-race");
+        sym.set_library_id(lib_id);
+        sym.set_name("RaceExisting");
+        sym.set_lib_id("LockLib:RaceExisting");
+        REQUIRE(storage::SymbolRepository(session).insert(sym).has_value());
     }
 
     // 在类型计数 SELECT 完成后、删除 TypeRegistry 前确定性暂停
@@ -815,55 +831,62 @@ TEST_CASE("PHASE2 lock order ReferenceGuard -> writer DbSession -> TypeRegistry 
                                       [&] { return pause_ctx.paused; }));
     }
 
-    // 暂停期间：并发写入引用该类型的符号（经 borrow_writer 验证真实锁竞争阻塞）
-    // 与保存引用该类型的规则（被 ReferenceGuard 阻塞）
-    const auto contentions_before = db.writer_lock_contentions();
-    std::atomic<bool> inserter_started{false};
-    std::atomic<bool> insert_done{false};
-    std::atomic<bool> saver_started{false};
+    // 暂停期间：三个真实生产路径并发竞争（全部须先取得 matching_store 锁，被 ReferenceGuard 确定性阻塞）：
+    // 1. 真实生产导入（ImportPipeline）
+    // 2. 真实生产分类（ClassificationService::classify_all）
+    // 3. 真实生产规则保存（TypeMatchingStore::save，引用正在删除的 type_id）
+    const auto store_contentions_before = matching_store.lock_contentions();
+    std::atomic<bool> import_done{false};
+    std::atomic<bool> classify_done{false};
     std::atomic<bool> save_done{false};
+    services::ImportPipeline::Result import_res;
+    util::Result<services::ClassificationService::Summary> classify_res;
     util::Result<std::uint64_t> save_res;
-    bool inserted_while_type_existed = false;
 
-    std::thread inserter([&] {
-        inserter_started.store(true, std::memory_order_release);
-        auto borrowed = db.borrow_writer();
-        REQUIRE(borrowed.has_value());
-        // 真正拿到写锁时，类型已被删除：业务写入检查注册表不会插入冲突引用
-        inserted_while_type_existed = registry.find_component(type_id).has_value();
-        insert_done.store(true, std::memory_order_release);
+    classifier::MatchingConfig cfg;
+    cfg.schema_version = 1;
+    cfg.revision = 0;
+    classifier::MatchingRule rule;
+    rule.id = "r1";
+    rule.enabled = true;
+    rule.field = classifier::MatchField::Name;
+    rule.pattern = "^Race";
+    rule.type_id = type_id;
+    cfg.rules.push_back(std::move(rule));
+
+    std::thread importer([&] {
+        services::ImportPipeline pipe(db, nullptr, false, &matching_store);
+        pipe | services::symbols_from{.dir = import_dir.string(), .comp_lib_id = ""};
+        import_res = pipe | services::execute;
+        import_done.store(true, std::memory_order_release);
+    });
+
+    std::thread classifier_thread([&] {
+        services::ClassificationService svc(&db, &matching_store);
+        classify_res = svc.classify_all();
+        classify_done.store(true, std::memory_order_release);
     });
 
     std::thread saver([&] {
-        saver_started.store(true, std::memory_order_release);
-        classifier::MatchingConfig cfg;
-        cfg.schema_version = 1;
-        cfg.revision = 0;
-        classifier::MatchingRule rule;
-        rule.id = "r1";
-        rule.enabled = true;
-        rule.field = classifier::MatchField::Name;
-        rule.pattern = "^Race";
-        rule.type_id = type_id;
-        cfg.rules.push_back(std::move(rule));
         save_res = matching_store.save(cfg, 0);
         save_done.store(true, std::memory_order_release);
     });
 
-    // 确定性等待两个线程进入且 inserter 在 borrow_writer 上真实触发写锁竞争计数递增
+    // 确定性等待三条真实生产路径均在 matching_store.mutex_ 上真实触发锁竞争阻塞（+3）
     const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while ((!inserter_started.load(std::memory_order_acquire) ||
-            !saver_started.load(std::memory_order_acquire) ||
-            db.writer_lock_contentions() <= contentions_before) &&
+    while (matching_store.lock_contentions() < store_contentions_before + 3 &&
            std::chrono::steady_clock::now() < wait_end)
     {
         std::this_thread::yield();
     }
-    CHECK(db.writer_lock_contentions() > contentions_before);
-    CHECK_FALSE(insert_done.load(std::memory_order_acquire));
+    CHECK(matching_store.lock_contentions() >= store_contentions_before + 3);
+    CHECK_FALSE(import_done.load(std::memory_order_acquire));
+    CHECK_FALSE(classify_done.load(std::memory_order_acquire));
     CHECK_FALSE(save_done.load(std::memory_order_acquire));
 
-    // 放行删除 -> 删除成功；随后规则保存因类型已不存在被拒绝，并发写也观测不到已删类型
+    // 放行删除 -> 删除成功；随后三条路径放行：
+    // - 规则保存因引用已删除 type_id 被明确拒绝
+    // - 导入与分类完成且绝不插入任何引用已删 type_id 的符号行
     {
         std::lock_guard lock(pause_ctx.mtx);
         pause_ctx.release = true;
@@ -871,7 +894,8 @@ TEST_CASE("PHASE2 lock order ReferenceGuard -> writer DbSession -> TypeRegistry 
     pause_ctx.cv.notify_all();
 
     remover.join();
-    inserter.join();
+    importer.join();
+    classifier_thread.join();
     saver.join();
 
     storage::DatabaseTestAccess::with_write_handle(db, [](sqlite3* handle) {
@@ -881,9 +905,25 @@ TEST_CASE("PHASE2 lock order ReferenceGuard -> writer DbSession -> TypeRegistry 
     CHECK(pause_ctx.hits == 1);
     REQUIRE(remove_res.has_value());
     CHECK(remove_res->removed);
-    CHECK_FALSE(inserted_while_type_existed);
     CHECK_FALSE(registry.find_component(type_id).has_value());
-    CHECK_FALSE(save_res.has_value());
+    CHECK(import_res.ok());
+    CHECK(import_res.symbols == 1);
+    CHECK(classify_res.has_value());
+    REQUIRE_FALSE(save_res.has_value());
+    CHECK(save_res.error().message().find(type_id) != std::string::npos);
+
+    // 验证数据库中不存在任何指向已删 type_id 的冲突引用
+    {
+        auto session = db.session();
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(),
+                                   "SELECT COUNT(*) FROM symbols WHERE component_type = ?1", -1,
+                                   &st, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_bind_text(st, 1, type_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(st, 0) == 0);
+        sqlite3_finalize(st);
+    }
     check_sqlite_clean(db);
 }
 
@@ -991,6 +1031,39 @@ TEST_CASE("PHASE2 P1-5 serial read preserves non-default busy_timeout and noexce
         REQUIRE(opened.has_value());
         REQUIRE(storage::DatabaseTestAccess::switch_to_delete_journal_for_test(**opened).has_value());
         check_preserves_busy(**opened, 1234);
+    }
+
+    SUBCASE("WAL reader opened via short-budget read restores default 5000ms busy_timeout for subsequent unbounded reads")
+    {
+        test_support::TempDirectory temp;
+        auto opened = storage::Database::open(temp.path() / "wal_short_budget_first.db", std::string(""));
+        REQUIRE(opened.has_value());
+        auto& db = **opened;
+        REQUIRE(db.is_wal());
+
+        // 首次对尚未打开的 WAL reader 发起短预算读（80ms）
+        auto first = db.try_with_read_snapshot(
+            std::chrono::milliseconds(80),
+            [](const storage::ReadSnapshot& snap) -> util::Result<int64_t> {
+                return snap.revision();
+            });
+        REQUIRE(first.has_value());
+        REQUIRE(first->has_value());
+
+        // 后续不限时读连接上的 PRAGMA busy_timeout 必须精确为默认 5000ms（绝不被 80ms 污染）
+        int observed_busy = -1;
+        auto second = db.with_read_snapshot([&](const storage::ReadSnapshot& snap) -> util::Result<void> {
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(snap.handle(), "PRAGMA busy_timeout", -1, &st, nullptr) ==
+                    SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            observed_busy = sqlite3_column_int(st, 0);
+            sqlite3_finalize(st);
+            return {};
+        });
+        REQUIRE(second.has_value());
+        CHECK(observed_busy == 5000);
+        check_sqlite_clean(db);
     }
 
     SUBCASE("serial read throwing with leaked statement halts writer safely via noexcept cleanup")

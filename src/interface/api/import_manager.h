@@ -75,6 +75,7 @@ public:
     void request_shutdown_cancel() noexcept;
     [[nodiscard]] bool is_running() const;
     [[nodiscard]] bool is_reset_in_progress() const;
+    [[nodiscard]] bool is_shutting_down() const noexcept;
     [[nodiscard]] int sym_count() const;
     [[nodiscard]] int fp_count() const;
     [[nodiscard]] ImportOrchestrator* orchestrator() const { return orch_.get(); }

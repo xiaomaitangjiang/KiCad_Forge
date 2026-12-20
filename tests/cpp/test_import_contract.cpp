@@ -1020,11 +1020,12 @@ TEST_CASE("PHASE2 P0-3 background start paused after admission cannot write back
             mgr.stop_all_and_close();
         });
         REQUIRE(close_entered.get_future().wait_for(3s) == std::future_status::ready);
-        // 放行前先确保 shutdown 已置位并等待 pending_async_starts 归零
+        // 使用只读握手等待 shutting_down 生效，再单独核验目录导入被拒绝（避免误执行真实导入）
         const auto wait_end = std::chrono::steady_clock::now() + 3s;
-        while (mgr.import_directory(sym_dir.string()).errors.empty() &&
-               std::chrono::steady_clock::now() < wait_end)
+        while (!mgr.is_shutting_down() && std::chrono::steady_clock::now() < wait_end)
             std::this_thread::yield();
+        REQUIRE(mgr.is_shutting_down());
+        CHECK_FALSE(mgr.import_directory(sym_dir.string()).errors.empty());
 
         release_p.set_value();
         auto start_res = starting.get();
@@ -1033,6 +1034,205 @@ TEST_CASE("PHASE2 P0-3 background start paused after admission cannot write back
 
         CHECK_FALSE(start_res.has_value());
         CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+    }
+}
+
+TEST_CASE("PHASE2 P1-2-gate background and manual imports recheck generation under gate lock after join before clearing cancel")
+{
+    using namespace std::chrono_literals;
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "p1_2_gate_recheck.db";
+    const auto sym_dir = temp.path() / "symbols";
+    fs::create_directories(sym_dir);
+    std::ofstream(sym_dir / "Gate.kicad_sym")
+        << "(kicad_symbol_lib (version 20231120) (symbol \"G1\" (property \"Reference\" \"R\") (property \"Value\" \"1k\")))";
+
+    const auto matching_cfg = temp.path() / "matching.json";
+    std::ofstream(matching_cfg) << R"({"schema_version":1,"revision":0,"rules":[],"exceptions":[]})";
+    classifier::TypeMatchingStore matching;
+    REQUIRE(matching.load(matching_cfg.string()).has_value());
+
+    auto opened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository::ComponentLibrary cl;
+        cl.id = "cl-p12-gate";
+        cl.name = "P12Gate";
+        cl.symbol_path = sym_dir.string();
+        cl.enabled = true;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(cl).has_value());
+    }
+
+    SUBCASE("background start paused after join cannot clear cancel_ or write back after reset")
+    {
+        api::ImportManager mgr(db, nullptr, &matching);
+        REQUIRE(mgr.import_all(api::ImportManager::Options{.force = true}).symbols == 1);
+        REQUIRE(query_table_count(db, "symbols") == 1);
+
+        std::promise<void> paused_p, release_p;
+        auto release_f = release_p.get_future().share();
+        std::atomic<bool> hooked_once{false};
+        mgr.orchestrator()->set_before_commit_admitted_hook([&] {
+            if (!hooked_once.exchange(true))
+            {
+                paused_p.set_value();
+                release_f.wait_for(5s);
+            }
+        });
+
+        auto starting = std::async(std::launch::async, [&] { return mgr.start_async_checked(); });
+        REQUIRE(paused_p.get_future().wait_for(3s) == std::future_status::ready);
+
+        auto resetting = std::async(std::launch::async, [&] {
+            return mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        });
+        const auto wait_end = std::chrono::steady_clock::now() + 3s;
+        while (!mgr.is_reset_in_progress() && std::chrono::steady_clock::now() < wait_end)
+            std::this_thread::yield();
+        REQUIRE(mgr.is_reset_in_progress());
+        CHECK(mgr.orchestrator()->cancel_requested());
+
+        release_p.set_value();
+        auto start_res = starting.get();
+        auto reset_res = resetting.get();
+        mgr.orchestrator()->set_before_commit_admitted_hook({});
+
+        CHECK_FALSE(start_res.has_value());
+        CHECK(mgr.orchestrator()->cancel_requested());
+        REQUIRE(reset_res.ok);
+        CHECK(reset_res.cleared);
+        CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+    }
+
+    SUBCASE("manual import_all paused after join cannot clear cancel_ or write back after reset")
+    {
+        api::ImportManager mgr(db, nullptr, &matching);
+        REQUIRE(mgr.import_all(api::ImportManager::Options{.force = true}).symbols == 1);
+        REQUIRE(query_table_count(db, "symbols") == 1);
+
+        std::promise<void> paused_p, release_p;
+        auto release_f = release_p.get_future().share();
+        std::atomic<bool> hooked_once{false};
+        mgr.orchestrator()->set_before_commit_admitted_hook([&] {
+            if (!hooked_once.exchange(true))
+            {
+                paused_p.set_value();
+                release_f.wait_for(5s);
+            }
+        });
+
+        auto manual = std::async(std::launch::async, [&] {
+            return mgr.import_all(api::ImportManager::Options{.force = true});
+        });
+        REQUIRE(paused_p.get_future().wait_for(3s) == std::future_status::ready);
+
+        auto resetting = std::async(std::launch::async, [&] {
+            return mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        });
+        const auto wait_end = std::chrono::steady_clock::now() + 3s;
+        while (!mgr.is_reset_in_progress() && std::chrono::steady_clock::now() < wait_end)
+            std::this_thread::yield();
+        REQUIRE(mgr.is_reset_in_progress());
+        CHECK(mgr.orchestrator()->cancel_requested());
+
+        release_p.set_value();
+        auto manual_res = manual.get();
+        auto reset_res = resetting.get();
+        mgr.orchestrator()->set_before_commit_admitted_hook({});
+
+        CHECK_FALSE(manual_res.ok());
+        CHECK(manual_res.symbols == 0);
+        CHECK(mgr.orchestrator()->cancel_requested());
+        REQUIRE(reset_res.ok);
+        CHECK(reset_res.cleared);
+        CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+    }
+}
+
+TEST_CASE("PHASE2 P1-3 orchestrator active_ RAII recovers from throwing progress observer and shutdown cancel is allocation-safe")
+{
+    using namespace std::chrono_literals;
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "p1_3_raii.db";
+    const auto sym_dir = temp.path() / "symbols";
+    fs::create_directories(sym_dir);
+    std::ofstream(sym_dir / "Raii.kicad_sym")
+        << "(kicad_symbol_lib (version 20231120) (symbol \"R1\" (property \"Reference\" \"R\") (property \"Value\" \"1k\")))";
+
+    const auto matching_cfg = temp.path() / "matching.json";
+    std::ofstream(matching_cfg) << R"({"schema_version":1,"revision":0,"rules":[],"exceptions":[]})";
+    classifier::TypeMatchingStore matching;
+    REQUIRE(matching.load(matching_cfg.string()).has_value());
+
+    auto opened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    SUBCASE("throwing progress observer copy clears active_ in both start_checked and run_now")
+    {
+        struct ThrowingCopyObserver
+        {
+            std::shared_ptr<std::atomic<bool>> arm;
+            ThrowingCopyObserver(std::shared_ptr<std::atomic<bool>> a) : arm(std::move(a)) {}
+            ThrowingCopyObserver(const ThrowingCopyObserver& other) : arm(other.arm)
+            {
+                if (arm && arm->load(std::memory_order_acquire))
+                    throw std::runtime_error("observer copy boom");
+            }
+            ThrowingCopyObserver(ThrowingCopyObserver&&) noexcept = default;
+            void operator()(const api::ImportOrchestrator::ProgressSnapshot&, bool) const {}
+        };
+
+        auto arm = std::make_shared<std::atomic<bool>>(false);
+        api::ImportOrchestrator orch(db, nullptr, &matching);
+        orch.set_progress_observer(ThrowingCopyObserver{arm});
+
+        // 启用拷贝抛异常：start_checked 必须捕获并经 RAII 清除 active_，后续 stop_until 不得卡死
+        arm->store(true, std::memory_order_release);
+        auto start_res = orch.start_checked();
+        CHECK_FALSE(start_res.has_value());
+        CHECK_FALSE(orch.is_running());
+        CHECK(orch.stop_until(std::chrono::steady_clock::now() + 200ms));
+
+        // run_now 路径同样经 RAII 清除 active_，后续 stop_until 不得卡死
+        CHECK_THROWS_AS((void) orch.run_now(false), std::runtime_error);
+        CHECK_FALSE(orch.is_running());
+        CHECK(orch.stop_until(std::chrono::steady_clock::now() + 200ms));
+
+        arm->store(false, std::memory_order_release);
+        orch.set_progress_observer({});
+        check_db_integrity_and_fks(db);
+    }
+
+    SUBCASE("shutdown cancel and destructor drain active directory import without allocation")
+    {
+        std::promise<void> entered_p, release_p;
+        auto release_f = release_p.get_future().share();
+        std::future<services::ImportPipeline::Result> dir_future;
+        {
+            api::ImportManager mgr(db, nullptr, &matching);
+            dir_future = std::async(std::launch::async, [&] {
+                return mgr.import_directory(
+                    sym_dir.string(),
+                    services::progress{[&](const std::string&, int, int) {
+                        try { entered_p.set_value(); } catch (...) {}
+                        release_f.wait_for(5s);
+                    }});
+            });
+            REQUIRE(entered_p.get_future().wait_for(3s) == std::future_status::ready);
+            // noexcept 零分配取消入口
+            mgr.request_shutdown_cancel();
+            CHECK(mgr.is_shutting_down());
+            release_p.set_value();
+            // 析构触发 stop_all_and_close() 零分配收尾
+        }
+        auto dir_res = dir_future.get();
+        CHECK(dir_res.error_count == 0);
         check_db_integrity_and_fks(db);
     }
 }

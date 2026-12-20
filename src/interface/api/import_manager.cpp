@@ -179,13 +179,18 @@ util::Result<void> ImportManager::start_async_checked()
     if (before_start)
         before_start();
 
-    auto still_admitted = [this, admitted_generation]() -> bool
+    auto commit_admitted = [this, admitted_generation](
+                               const std::function<void()>& on_admitted) -> bool
     {
         std::lock_guard lock(gate_->mutex);
-        return !gate_->shutting_down && !gate_->reset_in_progress &&
-               gate_->lifecycle_generation == admitted_generation;
+        if (gate_->shutting_down || gate_->reset_in_progress ||
+            gate_->lifecycle_generation != admitted_generation)
+            return false;
+        if (on_admitted)
+            on_admitted();
+        return true;
     };
-    if (!still_admitted())
+    if (!commit_admitted({}))
         return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
             "Import start cancelled by reset or shutdown"));
     if (db_ && db_->writer_halted())
@@ -193,7 +198,7 @@ util::Result<void> ImportManager::start_async_checked()
             "Database writer is halted: " + db_->writer_halt_reason()));
     if (hook)
         return hook();
-    return orch_->start_checked(still_admitted);
+    return orch_->start_checked(commit_admitted);
 }
 
 void ImportManager::stop_async()
@@ -238,56 +243,36 @@ void ImportManager::request_shutdown_cancel() noexcept
 {
     if (!gate_)
         return;
-    std::vector<std::shared_ptr<std::atomic<bool>>> dir_cancels;
+    // 零堆分配：锁内置位关闭状态、递增代次并直接写原子取消标志，绝不触发 bad_alloc/terminate
     {
         std::lock_guard lock(gate_->mutex);
         gate_->shutting_down = true;
         ++gate_->lifecycle_generation;
-        try
-        {
-            dir_cancels.reserve(gate_->active_dir_imports.size());
-            for (const auto& flag : gate_->active_dir_imports)
-                dir_cancels.push_back(flag);
-        }
-        catch (...)
-        {
-            // 内存分配失败时仍在持锁下就地写原子取消标志（纯 noexcept）
-            for (const auto& flag : gate_->active_dir_imports)
-                if (flag)
-                    flag->store(true, std::memory_order_release);
-            dir_cancels.clear();
-        }
+        if (orch_)
+            orch_->request_cancel();
+        for (const auto& flag : gate_->active_dir_imports)
+            if (flag)
+                flag->store(true, std::memory_order_release);
     }
     gate_->cv.notify_all();
-    for (const auto& flag : dir_cancels)
-    {
-        if (flag)
-            flag->store(true, std::memory_order_release);
-    }
-    if (orch_)
-        orch_->request_cancel();
 }
 
 void ImportManager::stop_all_and_close()
 {
     if (!gate_)
         return;
-    std::vector<std::shared_ptr<std::atomic<bool>>> dir_cancels;
+    // 零堆分配：锁内置位 shutting_down、递增代次并直接写原子取消标志（~ImportManager 析构安全）
     {
         std::lock_guard lock(gate_->mutex);
-        // 先完成容器分配再翻转状态与递增代次，确保异常安全
-        dir_cancels.reserve(gate_->active_dir_imports.size());
-        for (const auto& flag : gate_->active_dir_imports)
-            dir_cancels.push_back(flag);
         gate_->shutting_down = true;
         ++gate_->lifecycle_generation;
+        if (orch_)
+            orch_->request_cancel();
+        for (const auto& flag : gate_->active_dir_imports)
+            if (flag)
+                flag->store(true, std::memory_order_release);
     }
     gate_->cv.notify_all();
-    for (const auto& flag : dir_cancels)
-    {
-        if (flag)
-            flag->store(true, std::memory_order_release);
-    }
     // 先等待在途 start_async_checked 交接退出（其令牌已被 lifecycle_generation 失效），
     // 再停止后台导入线程并等待全部目录/手动/重置退出。
     {
@@ -316,6 +301,14 @@ bool ImportManager::is_reset_in_progress() const
     return gate_->reset_in_progress;
 }
 
+bool ImportManager::is_shutting_down() const noexcept
+{
+    if (!gate_)
+        return false;
+    std::lock_guard lock(gate_->mutex);
+    return gate_->shutting_down;
+}
+
 int ImportManager::sym_count() const
 {
     return orch_ ? orch_->sym_count() : 0;
@@ -332,12 +325,14 @@ services::ImportPipeline::Result ImportManager::import_all(const Options& opts)
 {
     if (!orch_ || !gate_)
         return rejected_import("Import manager is unavailable");
+    std::uint64_t admitted_generation = 0;
     {
         std::lock_guard lock(gate_->mutex);
         if (gate_->shutting_down)
             return rejected_import("Import manager is shutting down");
         if (gate_->reset_in_progress)
             return rejected_import("Database reset in progress; cannot start import");
+        admitted_generation = gate_->lifecycle_generation;
         ++gate_->active_manual_imports;
     }
     struct ManualGuard
@@ -360,7 +355,18 @@ services::ImportPipeline::Result ImportManager::import_all(const Options& opts)
         // mtime，force 语义改为在同一个健康 lease 内忽略本次已缓存 mtime。
         orch_->stop();
     }
-    return orch_->run_now(opts.force);
+    auto commit_admitted = [this, admitted_generation](
+                               const std::function<void()>& on_admitted) -> bool
+    {
+        std::lock_guard lock(gate_->mutex);
+        if (gate_->shutting_down || gate_->reset_in_progress ||
+            gate_->lifecycle_generation != admitted_generation)
+            return false;
+        if (on_admitted)
+            on_admitted();
+        return true;
+    };
+    return orch_->run_now(opts.force, commit_admitted);
 }
 
 services::ImportPipeline::Result ImportManager::import_directory(
@@ -410,9 +416,8 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
         return report;
     }
 
-    // 1. 关准入并拒绝对同一个实例的并发重复重置（先完成容器分配再翻转状态，保证异常安全）
+    // 1. 关准入、递增代次并零堆分配直接置原子取消标志（同锁全序，防止旧启动清除 cancel_）
     plugin::TaskService* tasks = nullptr;
-    std::vector<std::shared_ptr<std::atomic<bool>>> dir_cancels;
     std::chrono::milliseconds effective_drain_timeout = ResetOptions::kDefaultDrainTimeout;
     {
         std::lock_guard lock(gate_->mutex);
@@ -428,13 +433,15 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
             report.error = "Database reset already in progress";
             return report;
         }
-        dir_cancels.reserve(gate_->active_dir_imports.size());
-        for (const auto& flag : gate_->active_dir_imports)
-            dir_cancels.push_back(flag);
         effective_drain_timeout = opts.drain_timeout.value_or(gate_->default_reset_drain_timeout);
         tasks = gate_->tasks;
         gate_->reset_in_progress = true;
         ++gate_->lifecycle_generation;
+        if (orch_)
+            orch_->request_cancel();
+        for (const auto& flag : gate_->active_dir_imports)
+            if (flag)
+                flag->store(true, std::memory_order_release);
     }
 
     bool task_drain_active = false;
@@ -470,14 +477,6 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
     // 2. 排空：不持 writer、文件锁或任务退出所需的锁；全部阶段共享同一个绝对 steady_clock 截止时间。
     const auto deadline = std::optional<std::chrono::steady_clock::time_point>(
         std::chrono::steady_clock::now() + effective_drain_timeout);
-
-    for (const auto& flag : dir_cancels)
-    {
-        if (flag)
-            flag->store(true, std::memory_order_release);
-    }
-    if (orch_)
-        orch_->request_cancel();
 
     // 2a. 等待已通过准入检查、正在交接中的 start_async_checked 全部退出（其旧令牌已失效）
     {

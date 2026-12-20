@@ -4574,6 +4574,107 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 P0-1 staged import rejects concurrent 
         CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='p0-1-deleted'") == 0);
         phase2_lcsc_check_db_healthy(*db);
     }
+
+    SUBCASE("concurrent thread holding SourcePathLockGuard modifies .kicad_mod on noop path without overwrite")
+    {
+        using namespace std::chrono_literals;
+        auto req = lcsc01_request(owner, "C701", "p0-1-locked-noop-mod");
+        req.expected_target = api::StagedImporter::TargetSnapshot{
+            .name = "DriftPkg",
+            .symbol_path = sym_dir.string(),
+            .footprint_path = fp_dir.string(),
+            .enabled = true,
+            .locked = false,
+            .is_protected = false,
+        };
+        const std::string editor_bytes =
+            "(footprint \"LOCKED_THREAD_EDIT\" (layer \"F.Cu\") (pad \"1\" smd rect))\n";
+        const std::string fp_key = storage::source_key(fp_file);
+        const auto contentions_before = io::source_path_lock_contention_count();
+
+        std::promise<void> in_committing, lock_acquired;
+        std::thread editor([&] {
+            REQUIRE(in_committing.get_future().wait_for(5s) == std::future_status::ready);
+            auto lock_guard = io::acquire_source_path_lock(fp_key);
+            lock_acquired.set_value();
+            // 确定性等待 StagedImporter 在同一源锁上发生真实阻塞竞争
+            const auto end = std::chrono::steady_clock::now() + 5s;
+            while (io::source_path_lock_contention_count() <= contentions_before &&
+                   std::chrono::steady_clock::now() < end)
+                std::this_thread::yield();
+            write(fp_file, editor_bytes);
+        });
+
+        api::StagedImporter::RunHooks hooks;
+        hooks.on_phase = [&](const auto& phase) {
+            if (phase == "committing")
+            {
+                in_committing.set_value();
+                REQUIRE(lock_acquired.get_future().wait_for(5s) == std::future_status::ready);
+            }
+        };
+        auto res = importer.run(req, hooks);
+        editor.join();
+
+        CHECK(io::source_path_lock_contention_count() > contentions_before);
+        REQUIRE(res.has_value());
+        CHECK_FALSE(res->value("ok", true));
+        CHECK(res->value("code", std::string()) == "footprint_changed");
+        CHECK(read(fp_file) == editor_bytes);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='p0-1-locked-noop-mod'") == 0);
+        phase2_lcsc_check_db_healthy(*db);
+    }
+
+    SUBCASE("concurrent thread holding SourcePathLockGuard deletes .kicad_mod on non-empty write path without recreation")
+    {
+        using namespace std::chrono_literals;
+        // C702 生成新符号 STUB_C702（非 noop，走第 7 步真实写入），但复用同一目标 STUBFP.kicad_mod 路径
+        auto req = lcsc01_request(owner, "C702", "p0-1-locked-write-del");
+        req.expected_target = api::StagedImporter::TargetSnapshot{
+            .name = "DriftPkg",
+            .symbol_path = sym_dir.string(),
+            .footprint_path = fp_dir.string(),
+            .enabled = true,
+            .locked = false,
+            .is_protected = false,
+        };
+        const std::string fp_key = storage::source_key(fp_file);
+        const auto contentions_before = io::source_path_lock_contention_count();
+
+        std::promise<void> in_committing, lock_acquired;
+        std::thread editor([&] {
+            REQUIRE(in_committing.get_future().wait_for(5s) == std::future_status::ready);
+            auto lock_guard = io::acquire_source_path_lock(fp_key);
+            lock_acquired.set_value();
+            const auto end = std::chrono::steady_clock::now() + 5s;
+            while (io::source_path_lock_contention_count() <= contentions_before &&
+                   std::chrono::steady_clock::now() < end)
+                std::this_thread::yield();
+            fs::remove(fp_file);
+        });
+
+        api::StagedImporter::RunHooks hooks;
+        hooks.on_phase = [&](const auto& phase) {
+            if (phase == "committing")
+            {
+                in_committing.set_value();
+                REQUIRE(lock_acquired.get_future().wait_for(5s) == std::future_status::ready);
+            }
+        };
+        auto res = importer.run(req, hooks);
+        editor.join();
+
+        CHECK(io::source_path_lock_contention_count() > contentions_before);
+        // 第 7 步在源锁内检测到相对首次基线的漂移（文件已被删），拒绝提交且绝不重建文件
+        if (res.has_value())
+            CHECK_FALSE(res->value("ok", true));
+        else
+            CHECK_FALSE(res.error().message().empty());
+        CHECK_FALSE(fs::exists(fp_file));
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name='STUB_C702'") == 0);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='p0-1-locked-write-del'") == 0);
+        phase2_lcsc_check_db_healthy(*db);
+    }
 }
 
 TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 P0-2 legacy /api/plugins/execute and /api/tasks share staged reset drain and post-try_enter_commit protection")
@@ -4814,6 +4915,178 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 P0-2 legacy /api/plugins/execute and /
         CHECK(count_rows(*db, "symbols") == 0);
         CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='p0-2-post-commit-gate'") == 1);
     }
+    phase2_lcsc_check_db_healthy(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 P1-1-evict TaskService keeps unfinished terminal observer record under max_retained=1 until reset drains it")
+{
+    using namespace std::chrono_literals;
+    REQUIRE(audit_python_available());
+    const auto root = temp.path() / "p1_1_evict";
+    const auto sym_dir = root / "sym";
+    const auto fp_dir = root / "fp";
+    fs::create_directories(sym_dir);
+    fs::create_directories(fp_dir);
+    const auto owner = lcsc01_register_package(*db, "EvictPkg", sym_dir.string(), fp_dir.string());
+
+    const auto plugin_scan = root / "plugins";
+    write(plugin_scan / "stub" / "manifest.json", R"JSON({
+  "id": "stub.lcsc",
+  "name": "Stub LCSC",
+  "version": "1.0.0",
+  "actions": [
+    { "id": "import", "name": "Import", "protocol": "staged-import-v1", "cancelable": true },
+    { "id": "ping", "name": "Ping", "cancelable": false }
+  ]
+})JSON");
+    write(plugin_scan / "stub" / "plugin.py", R"PY(
+import json, os, sys
+action = sys.argv[1] if len(sys.argv) > 1 else ""
+args = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+if action == "ping":
+    print(json.dumps({"ok": True, "pong": True}))
+    sys.exit(0)
+staging = args.get("staging_dir", "")
+os.makedirs(staging, exist_ok=True)
+lcsc = args.get("lcsc_id", "C9101")
+sym_path = os.path.join(staging, "p.kicad_sym")
+fp_path = os.path.join(staging, "p.kicad_mod")
+with open(sym_path, "w", encoding="utf-8") as f:
+    f.write('(kicad_symbol_lib (version 20231120) (symbol "' + lcsc + '" (property "Reference" "U") (property "Value" "' + lcsc + '") (property "Footprint" "") (symbol "' + lcsc + '_1_1" (pin passive line (at 0 0 0) (length 2.54) (name "1") (number "1")))))')
+with open(fp_path, "w", encoding="utf-8") as f:
+    f.write('(footprint "FP_' + lcsc + '" (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))')
+with open(os.path.join(staging, "manifest.json"), "w", encoding="utf-8") as f:
+    json.dump({"protocol": "staged-import-v1", "lcsc_id": lcsc, "symbols": [{"name": lcsc, "file": "p.kicad_sym"}], "footprint": {"name": "FP_" + lcsc, "file": "p.kicad_mod"}}, f)
+print(json.dumps({"ok": True}))
+)PY");
+
+    plugin::PluginManager pm({plugin_scan});
+    pm.discover();
+
+    std::promise<void> in_terminal_cb, release_terminal_cb;
+    auto release_cb_f = release_terminal_cb.get_future().share();
+    std::atomic<bool> released_cb{false};
+    auto release_once = [&]() noexcept {
+        if (!released_cb.exchange(true))
+        {
+            try { release_terminal_cb.set_value(); } catch (...) {}
+        }
+    };
+    struct CbReleaseGuard
+    {
+        decltype(release_once)& fn;
+        ~CbReleaseGuard() noexcept { fn(); }
+    } cb_release_guard{release_once};
+
+    std::atomic<bool> blocked_once{false};
+    plugin::TaskLimits limits;
+    limits.max_retained = 1;
+    plugin::TaskService tasks(
+        nullptr, limits,
+        [&](const plugin::TaskUpdate& u) {
+            if (u.state == plugin::TaskState::Succeeded && !blocked_once.exchange(true))
+            {
+                in_terminal_cb.set_value();
+                release_cb_f.wait_for(8s);
+            }
+        });
+
+    api::ImportManager mgr(*db, nullptr, &matching_store);
+    mgr.attach_task_service(&tasks);
+
+    util::ConfigStore cfg_store((temp.path() / "p11_evict_cfg.json").string());
+    httplib::Server srv;
+    api::register_plugin_routes(srv, &pm, *db);
+    api::register_plugin_task_routes(srv, &tasks, &pm, *db, &cfg_store, &matching_store);
+    api::register_settings_routes(srv, *db, &mgr, &cfg_store);
+    const int port = srv.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::thread srv_thread([&] { srv.listen_after_bind(); });
+    srv.wait_until_ready();
+    struct ServerGuard
+    {
+        httplib::Server& s;
+        std::thread& t;
+        plugin::TaskService& ts;
+        api::ImportManager& im;
+        ~ServerGuard() noexcept
+        {
+            s.stop();
+            if (t.joinable())
+                t.join();
+            ts.shutdown_all();
+            im.attach_task_service(nullptr);
+        }
+    } server_guard{srv, srv_thread, tasks, mgr};
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_read_timeout(15, 0);
+
+    // 1. 经真实 HTTP POST /api/tasks 提交暂存导入任务 1，并阻塞在其终态观察者回调内（worker_completed=false）
+    const nlohmann::json import_body = {
+        {"plugin_id", "stub.lcsc"},
+        {"action", "import"},
+        {"args",
+         {{"lcsc_id", "C9101"},
+          {"operation_id", "p1-1-evict-op"},
+          {"target_component_library_id", owner},
+          {"footprint_choice", {{"mode", "new"}}}}},
+    };
+    auto r1 = cli.Post("/api/tasks", import_body.dump(), "application/json");
+    REQUIRE(r1 != nullptr);
+    REQUIRE(r1->status == 200);
+    const std::string task1_id = nlohmann::json::parse(r1->body)["task_id"].get<std::string>();
+    REQUIRE(in_terminal_cb.get_future().wait_for(8s) == std::future_status::ready);
+
+    // 2. 在任务 1 终态回调未返回期间，经真实 HTTP 提交任务 2（ping）并等其完成以触发 max_retained=1 淘汰
+    const nlohmann::json ping_body = {
+        {"plugin_id", "stub.lcsc"},
+        {"action", "ping"},
+        {"args", nlohmann::json::object()},
+    };
+    auto r2 = cli.Post("/api/tasks", ping_body.dump(), "application/json");
+    REQUIRE(r2 != nullptr);
+    REQUIRE(r2->status == 200);
+    const std::string task2_id = nlohmann::json::parse(r2->body)["task_id"].get<std::string>();
+    auto t2_done = tasks.wait_terminal(task2_id);
+    REQUIRE(t2_done.has_value());
+    CHECK(t2_done->state == plugin::TaskState::Succeeded);
+
+    // 任务 1 尚未完成终态观察者回调（worker_completed==false），绝不能被 max_retained=1 挤出 tasks_
+    auto check_t1 = cli.Get(("/api/tasks/" + task1_id).c_str());
+    REQUIRE(check_t1 != nullptr);
+    CHECK(check_t1->status == 200);
+
+    // 3. 此时触发 reset：必须被任务 1 阻塞，不得提前清库
+    std::atomic<bool> reset_done{false};
+    auto reset_future = std::async(std::launch::async, [&] {
+        auto rep = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        reset_done.store(true, std::memory_order_release);
+        return rep;
+    });
+    const auto w_reset = std::chrono::steady_clock::now() + 5s;
+    while (!mgr.is_reset_in_progress() && std::chrono::steady_clock::now() < w_reset)
+        std::this_thread::yield();
+    REQUIRE(mgr.is_reset_in_progress());
+    // 用带短超时的 reset_database 复核确实被阻在排空期，且数据尚未被清
+    CHECK_FALSE(reset_done.load(std::memory_order_acquire));
+    CHECK(count_rows(*db, "symbols") == 1);
+
+    // 4. 放行任务 1 终态观察者回调 -> worker_completed 置真并补跑淘汰清理 -> reset 顺利清库
+    release_once();
+    auto reset_report = reset_future.get();
+    REQUIRE(reset_report.ok);
+    CHECK(reset_report.cleared);
+    CHECK(count_rows(*db, "symbols") == 0);
+
+    // worker_completed 置真后已补执行淘汰清理：较旧的任务 1 已被裁剪，较新的任务 2 保留
+    auto after_t1 = cli.Get(("/api/tasks/" + task1_id).c_str());
+    REQUIRE(after_t1 != nullptr);
+    CHECK(after_t1->status == 404);
+    auto after_t2 = cli.Get(("/api/tasks/" + task2_id).c_str());
+    REQUIRE(after_t2 != nullptr);
+    CHECK(after_t2->status == 200);
+
     phase2_lcsc_check_db_healthy(*db);
 }
 

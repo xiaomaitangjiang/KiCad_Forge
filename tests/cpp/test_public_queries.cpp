@@ -287,8 +287,15 @@ TEST_CASE("SDKQUERY publishes only committed changes before a queued reader can 
     }
     auto committed = first_read.get();
     REQUIRE(committed.has_value());
-    CHECK(committed->at("data_revision") == 1);
-    CHECK(committed->at("total") == 1);
+    const auto observed_rev = committed->at("data_revision").get<std::int64_t>();
+    const auto observed_total = committed->at("total").get<std::int64_t>();
+    // WAL 独立读连接不阻塞于写事务：提交前固定快照见 (0, 0)，提交后固定快照见 (1, 1)，绝不见未提交脏数据
+    CHECK((observed_rev == 0 || observed_rev == 1));
+    CHECK(observed_total == observed_rev);
+    auto post_commit = pages.read({});
+    REQUIRE(post_commit.has_value());
+    CHECK(post_commit->at("data_revision") == 1);
+    CHECK(post_commit->at("total") == 1);
     {
         auto session = db.session();
         REQUIRE(session.begin().has_value());

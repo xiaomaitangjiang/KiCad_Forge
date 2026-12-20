@@ -1516,93 +1516,103 @@ namespace detail
 {
 namespace
 {
-std::vector<const void*>& active_writers_tls() noexcept
+thread_local ActiveTagNode* g_active_writers_head = nullptr;
+thread_local ActiveTagNode* g_active_readers_head = nullptr;
+
+bool list_contains_tag(const ActiveTagNode* head, const void* tag) noexcept
 {
-    static thread_local std::vector<const void*> writers;
-    return writers;
+    if (!tag)
+        return false;
+    for (const ActiveTagNode* cur = head; cur != nullptr; cur = cur->prev)
+        if (cur->tag == tag)
+            return true;
+    return false;
 }
 
-std::vector<const void*>& active_readers_tls() noexcept
+void link_node(ActiveTagNode*& head, ActiveTagNode& node) noexcept
 {
-    static thread_local std::vector<const void*> readers;
-    return readers;
+    if (!node.tag)
+        return;
+    node.prev = head;
+    head = &node;
+}
+
+void unlink_node(ActiveTagNode*& head, ActiveTagNode& node) noexcept
+{
+    if (!node.tag)
+        return;
+    ActiveTagNode** cur = &head;
+    while (*cur)
+    {
+        if (*cur == &node)
+        {
+            *cur = node.prev;
+            node.prev = nullptr;
+            node.tag = nullptr;
+            return;
+        }
+        cur = &((*cur)->prev);
+    }
+    node.prev = nullptr;
+    node.tag = nullptr;
+}
+
+void relink_node(ActiveTagNode*& head, ActiveTagNode& old_node, ActiveTagNode& new_node) noexcept
+{
+    if (!old_node.tag)
+        return;
+    ActiveTagNode** cur = &head;
+    while (*cur)
+    {
+        if (*cur == &old_node)
+        {
+            new_node.tag = old_node.tag;
+            new_node.prev = old_node.prev;
+            *cur = &new_node;
+            old_node.tag = nullptr;
+            old_node.prev = nullptr;
+            return;
+        }
+        cur = &((*cur)->prev);
+    }
+    new_node.tag = nullptr;
+    new_node.prev = nullptr;
 }
 }  // namespace
 
 bool thread_has_active_writer(const void* tag) noexcept
 {
-    if (!tag)
-        return false;
-    for (const void* entry : active_writers_tls())
-        if (entry == tag)
-            return true;
-    return false;
+    return list_contains_tag(g_active_writers_head, tag);
 }
 
 bool thread_has_active_reader(const void* tag) noexcept
 {
-    if (!tag)
-        return false;
-    for (const void* entry : active_readers_tls())
-        if (entry == tag)
-            return true;
-    return false;
+    return list_contains_tag(g_active_readers_head, tag);
 }
 
-void push_active_writer(const void* tag) noexcept
+void link_active_writer(ActiveTagNode& node) noexcept
 {
-    if (!tag)
-        return;
-    try
-    {
-        active_writers_tls().push_back(tag);
-    }
-    catch (...)
-    {
-    }
+    link_node(g_active_writers_head, node);
 }
 
-void pop_active_writer(const void* tag) noexcept
+void unlink_active_writer(ActiveTagNode& node) noexcept
 {
-    if (!tag)
-        return;
-    auto& writers = active_writers_tls();
-    for (auto it = writers.rbegin(); it != writers.rend(); ++it)
-    {
-        if (*it == tag)
-        {
-            writers.erase(std::next(it).base());
-            return;
-        }
-    }
+    unlink_node(g_active_writers_head, node);
 }
 
-void push_active_reader(const void* tag) noexcept
+void relink_active_writer(ActiveTagNode& old_node, ActiveTagNode& new_node) noexcept
 {
-    if (!tag)
-        return;
-    try
-    {
-        active_readers_tls().push_back(tag);
-    }
-    catch (...)
-    {
-    }
+    relink_node(g_active_writers_head, old_node, new_node);
 }
 
-void pop_active_reader(const void* tag) noexcept
+void link_active_reader(ActiveTagNode& node) noexcept
 {
-    if (!tag)
-        return;
-    auto& readers = active_readers_tls();
-    for (auto it = readers.rbegin(); it != readers.rend(); ++it)
-    {
-        if (*it == tag)
-        {
-            readers.erase(std::next(it).base());
-            return;
-        }
-    }
+    link_node(g_active_readers_head, node);
+}
+
+void unlink_active_reader(ActiveTagNode& node) noexcept
+{
+    unlink_node(g_active_readers_head, node);
 }
 }  // namespace detail
 
@@ -1807,13 +1817,14 @@ util::Result<void> Database::open_reader_locked(std::chrono::steady_clock::time_
         return std::unexpected(std::move(err));
     }
 
-    int busy_ms = 5000;
+    constexpr int kDefaultReaderBusyTimeoutMs = 5000;
+    int busy_ms = kDefaultReaderBusyTimeoutMs;
     if (deadline != std::chrono::steady_clock::time_point::max())
     {
         const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
                              deadline - std::chrono::steady_clock::now())
                              .count();
-        busy_ms = static_cast<int>(std::clamp<std::int64_t>(rem, 1, 5000));
+        busy_ms = static_cast<int>(std::clamp<std::int64_t>(rem, 1, kDefaultReaderBusyTimeoutMs));
     }
     if (sqlite3_busy_timeout(conn, busy_ms) != SQLITE_OK)
     {
@@ -1849,6 +1860,15 @@ util::Result<void> Database::open_reader_locked(std::chrono::steady_clock::time_
         close_half_init();
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Independent reader requires WAL journal_mode, got: " + *jm));
+    }
+
+    // 探测完成后统一将 WAL reader 基准 busy_timeout 恢复为默认 5000ms，绝不遗留首次短预算值
+    if (busy_ms != kDefaultReaderBusyTimeoutMs &&
+        sqlite3_busy_timeout(conn, kDefaultReaderBusyTimeoutMs) != SQLITE_OK)
+    {
+        auto err = make_sqlite_error(conn, "Restore reader default busy_timeout");
+        close_half_init();
+        return std::unexpected(std::move(err));
     }
 
     reader_db_ = conn;
@@ -2127,7 +2147,13 @@ Database::ReadSnapOutcome Database::run_read_snapshot_impl(
         ~ReadCleanupGuard() noexcept { finish(); }
     } cleanup{this, conn, use_reader};
 
-    // 先保存原始 busy_timeout，再施加本作用域的临时 busy 策略，确保退出时精确复原非默认配置
+    // WAL 独立 reader 始终以 5000ms 作为基准默认超时，限时读取结束后统一恢复为 5000ms；
+    // 串行主连接读则保存并精确复原连接原有的 busy_timeout（兼容非默认配置）。
+    if (use_reader)
+    {
+        cleanup.saved_busy_timeout = 5000;
+    }
+    else
     {
         auto prev_busy = query_pragma_int(conn, "PRAGMA busy_timeout", "Read prior busy_timeout");
         if (!prev_busy)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -415,11 +416,18 @@ public:
     /// 「0 引用」放行删除。
     util::Result<ReferenceGuard> acquire_reference_guard() const;
 
+    /// 累计配置互斥锁竞争次数（仅在 save / acquire_business_snapshot 进入阻塞等待时递增）。
+    [[nodiscard]] std::uint64_t lock_contentions() const noexcept
+    {
+        return mutex_contentions_.load(std::memory_order_acquire);
+    }
+
 private:
     void register_lease_locked(const std::shared_ptr<const MatchingSnapshot>& snapshot) const;
     std::vector<std::string> referenced_type_ids_locked() const;
 
     mutable std::mutex mutex_;
+    mutable std::atomic<std::uint64_t> mutex_contentions_{0};
     /// 状态发布代次：成功 save、非 stale 的 load（成功或失败结果）都在同一临界区内 +1；
     /// 失败 save 与只读查询不推进。只增不减、不持久化、不透出 API，uint64 上限处直接
     /// 拒绝新的发布而不回绕。load 在锁外读取之前捕获它，回锁后据此判断这次读取是否

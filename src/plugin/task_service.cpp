@@ -372,6 +372,8 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
                 {
                     std::lock_guard lock(mutex_);
                     task->worker_completed.store(true, std::memory_order_release);
+                    evict_terminal_locked();
+                    evict_short_results_locked();
                 }
                 finished_cv_.notify_all();
             };
@@ -541,7 +543,23 @@ void TaskService::evict_terminal_locked()
         auto oldest = tasks_.end();
         for (auto it = tasks_.begin(); it != tasks_.end(); ++it)
         {
-            if (!task_state_is_terminal(it->second->record.state))
+            if (!task_state_is_terminal(it->second->record.state) ||
+                !it->second->worker_completed.load(std::memory_order_acquire))
+                continue;
+            // 最新 max_retained 条终态记录不得因旧任务终态回调未返回而被误淘汰
+            std::size_t newer_terminal = 0;
+            for (const auto& [other_id, other] : tasks_)
+            {
+                if (!task_state_is_terminal(other->record.state))
+                    continue;
+                if (other->record.finished_at_ms > it->second->record.finished_at_ms ||
+                    (other->record.finished_at_ms == it->second->record.finished_at_ms &&
+                     other->sequence > it->second->sequence))
+                {
+                    ++newer_terminal;
+                }
+            }
+            if (newer_terminal < limits_.max_retained)
                 continue;
             if (oldest == tasks_.end() ||
                 it->second->record.finished_at_ms < oldest->second->record.finished_at_ms ||
@@ -552,7 +570,7 @@ void TaskService::evict_terminal_locked()
             }
         }
         if (oldest == tasks_.end())
-            break;  // only running tasks left — never evict them
+            break;  // only running tasks or unfinished terminal callbacks left — never evict them
         short_result_bytes_ -= oldest->second->result_bytes;
         tasks_.erase(oldest);
         --terminal_count_;

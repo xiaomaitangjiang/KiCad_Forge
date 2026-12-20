@@ -183,23 +183,31 @@ private:
 
 namespace detail
 {
+/// 零堆分配侵入式栈链表节点：登记当前线程活跃 reader/writer，彻底杜绝 bad_alloc 绕过嵌套保护。
+struct ActiveTagNode
+{
+    const void* tag{nullptr};
+    ActiveTagNode* prev{nullptr};
+};
+
 bool thread_has_active_writer(const void* tag) noexcept;
 bool thread_has_active_reader(const void* tag) noexcept;
-void push_active_writer(const void* tag) noexcept;
-void pop_active_writer(const void* tag) noexcept;
-void push_active_reader(const void* tag) noexcept;
-void pop_active_reader(const void* tag) noexcept;
+void link_active_writer(ActiveTagNode& node) noexcept;
+void unlink_active_writer(ActiveTagNode& node) noexcept;
+void relink_active_writer(ActiveTagNode& old_node, ActiveTagNode& new_node) noexcept;
+void link_active_reader(ActiveTagNode& node) noexcept;
+void unlink_active_reader(ActiveTagNode& node) noexcept;
 
 struct ScopedActiveReader
 {
-    const void* tag{nullptr};
-    explicit ScopedActiveReader(const void* t) noexcept : tag(t)
+    ActiveTagNode node;
+    explicit ScopedActiveReader(const void* t) noexcept : node{t, nullptr}
     {
-        push_active_reader(tag);
+        link_active_reader(node);
     }
     ~ScopedActiveReader() noexcept
     {
-        pop_active_reader(tag);
+        unlink_active_reader(node);
     }
     ScopedActiveReader(const ScopedActiveReader&) = delete;
     ScopedActiveReader& operator=(const ScopedActiveReader&) = delete;
@@ -214,9 +222,9 @@ class DbSession
 public:
     DbSession(sqlite3* db, std::timed_mutex& mutex, DataRevision& revision, WriterState& state,
               const void* owner_tag = nullptr)
-        : lock_(mutex), db_(db), revision_(&revision), state_(&state), owner_tag_(owner_tag)
+        : lock_(mutex), db_(db), revision_(&revision), state_(&state), writer_node_{owner_tag, nullptr}
     {
-        detail::push_active_writer(owner_tag_);
+        detail::link_active_writer(writer_node_);
     }
 
     /// 已持锁的会话：由 Database::try_session / borrow_writer 在取锁成功后移交
@@ -226,9 +234,9 @@ public:
           db_(db),
           revision_(&revision),
           state_(&state),
-          owner_tag_(owner_tag)
+          writer_node_{owner_tag, nullptr}
     {
-        detail::push_active_writer(owner_tag_);
+        detail::link_active_writer(writer_node_);
     }
 
     DbSession(DbSession&& other) noexcept
@@ -236,7 +244,7 @@ public:
           db_(std::exchange(other.db_, nullptr)),
           revision_(std::exchange(other.revision_, nullptr)),
           state_(std::exchange(other.state_, nullptr)),
-          owner_tag_(std::exchange(other.owner_tag_, nullptr)),
+          writer_node_{nullptr, nullptr},
           in_transaction_(std::exchange(other.in_transaction_, false)),
           tx_start_revision_(other.tx_start_revision_),
           tx_start_temp_marker_(other.tx_start_temp_marker_),
@@ -249,6 +257,7 @@ public:
           notify_revision_(std::exchange(other.notify_revision_, std::nullopt)),
           last_committed_revision_(std::exchange(other.last_committed_revision_, std::nullopt))
     {
+        detail::relink_active_writer(other.writer_node_, writer_node_);
     }
     DbSession(const DbSession&) = delete;
     DbSession& operator=(const DbSession&) = delete;
@@ -276,8 +285,7 @@ public:
         std::shared_ptr<const DataRevision::Observer> obs;
         if (pending_notify && rev && !halted)
             obs = rev->load_observer();
-        if (owner_tag_)
-            detail::pop_active_writer(std::exchange(owner_tag_, nullptr));
+        detail::unlink_active_writer(writer_node_);
         if (lock_.owns_lock())
             lock_.unlock();
         if (obs && pending_notify && rev)
@@ -729,7 +737,7 @@ private:
     sqlite3* db_{nullptr};
     DataRevision* revision_{nullptr};
     WriterState* state_{nullptr};
-    const void* owner_tag_{nullptr};
+    detail::ActiveTagNode writer_node_{};
     bool in_transaction_{false};
     int64_t tx_start_revision_{0};
     int64_t tx_start_temp_marker_{0};
