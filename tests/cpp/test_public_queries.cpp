@@ -2673,3 +2673,192 @@ TEST_CASE("PHASE3 repository statement reuse validates bindings, ignored inserts
         sqlite3_finalize(st);
     }
 }
+
+TEST_CASE("PHASE3 v7 redundant index removal migrates v6 DBs, preserves query plans, ordering and smaller size")
+{
+    test_support::TempDirectory temp;
+    const auto path = temp.path() / "phase3-v7-indexes.db";
+    const auto bloated_copy = temp.path() / "phase3-v7-with-legacy-indexes.db";
+
+    auto has_index = [](sqlite3* h, const char* name) -> bool {
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(
+                    h, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1", -1, &st,
+                    nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        const int cnt = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+        return cnt > 0;
+    };
+    auto explain_text = [](sqlite3* h, const char* sql) -> std::string {
+        sqlite3_stmt* st = nullptr;
+        const std::string q = std::string("EXPLAIN QUERY PLAN ") + sql;
+        REQUIRE(sqlite3_prepare_v2(h, q.c_str(), -1, &st, nullptr) == SQLITE_OK);
+        std::string out;
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char* d = reinterpret_cast<const char*>(sqlite3_column_text(st, 3));
+            if (d) {
+                if (!out.empty()) out += "\n";
+                out += d;
+            }
+        }
+        sqlite3_finalize(st);
+        return out;
+    };
+    const char* removed_indexes[] = {
+        "idx_models_3d_path",
+        "idx_sfl_symbol",
+        "idx_fml_footprint",
+        "idx_symbols_library",
+        "idx_symbols_name",
+    };
+
+    // 1. 先建新库并填充代表性数据（含同名符号、封装、模型、关系与 KF/Pre），再将其降级伪装成 v6 含 5 个旧索引的库
+    {
+        auto opened = storage::Database::open(path, "");
+        REQUIRE(opened.has_value());
+        CHECK((*opened)->schema_version() == 7);
+        auto session = (*opened)->session();
+        sqlite3* h = session.handle();
+        for (const char* idx : removed_indexes)
+            CHECK_FALSE(has_index(h, idx));
+
+        REQUIRE(session.begin().has_value());
+        REQUIRE(sqlite3_exec(h,
+                             "INSERT INTO libraries(id,name,file_path) VALUES('lib-a','LibA','a.kicad_sym');"
+                             "INSERT INTO libraries(id,name,file_path) VALUES('lib-b','LibB','b.kicad_sym');",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        storage::SymbolRepository syms(session);
+        storage::FootprintRepository fps(session);
+        storage::Model3DRepository models(session);
+        storage::RelationshipRepository rels(session);
+
+        for (int i = 0; i < 64; ++i) {
+            core::Footprint fp;
+            fp.set_id("fp-" + std::to_string(i));
+            fp.set_name("FP_" + std::to_string(i));
+            fp.set_source_key("src-fp-" + std::to_string(i));
+            REQUIRE(fps.insert(fp).has_value());
+
+            core::Model3D m;
+            m.set_id("m-" + std::to_string(i));
+            m.set_file_path("models/m_" + std::to_string(i) + ".step");
+            REQUIRE(models.insert(m).has_value());
+            REQUIRE(rels.link_footprint_to_model(fp.id(), m.id(), "explicit").has_value());
+        }
+        // 同名不同库的符号（校验 ORDER BY name ASC, id ASC 的稳定 tie-break 排序）
+        for (int i = 0; i < 64; ++i) {
+            for (const char* lib_id : {"lib-a", "lib-b"}) {
+                core::Symbol s;
+                s.set_id(std::string(lib_id) + "-sym-" + std::to_string(i));
+                s.set_library_id(lib_id);
+                s.set_name("SameName_" + std::to_string(i));
+                s.set_lib_id(std::string(lib_id) + ":SameName_" + std::to_string(i));
+                s.set_Kicad_Forge_ID("KF-" + s.id());
+                s.set_Pre_Kicad_Forge_ID("PRE-" + s.id());
+                REQUIRE(syms.insert(s).has_value());
+                REQUIRE(rels.link_symbol_to_footprint(s.id(), "fp-" + std::to_string(i), "explicit", 1.0)
+                            .has_value());
+            }
+        }
+        REQUIRE(session.commit().has_value());
+
+        // 模拟既有 v6 库：删掉 v7 迁移登记、恢复 5 个历史冗余索引并设 revision=5
+        REQUIRE(sqlite3_exec(h,
+                             "DELETE FROM schema_migrations WHERE version = 7;"
+                             "UPDATE kforge_data_revision SET revision = 5 WHERE id = 1;"
+                             "CREATE INDEX idx_models_3d_path ON models_3d(file_path);"
+                             "CREATE INDEX idx_sfl_symbol ON symbol_footprint_links(symbol_id);"
+                             "CREATE INDEX idx_fml_footprint ON footprint_model_links(footprint_id);"
+                             "CREATE INDEX idx_symbols_library ON symbols(library_id);"
+                             "CREATE INDEX idx_symbols_name ON symbols(name);",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(h, "VACUUM", nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(h, "PRAGMA wal_checkpoint(TRUNCATE)", nullptr, nullptr, nullptr) ==
+                SQLITE_OK);
+    }
+
+    // 保存一份带 5 个冗余索引的副本以客观对比 VACUUM 后库体积
+    std::filesystem::copy_file(path, bloated_copy);
+    const auto bloated_size = std::filesystem::file_size(bloated_copy);
+
+    // 2. 打开 v6 旧库：必须自动升级至 v7、移除全部 5 个冗余索引、保留 revision=5 与全部数据/UUID/KF/关系
+    {
+        auto upgraded = storage::Database::open(path, "");
+        REQUIRE(upgraded.has_value());
+        CHECK((*upgraded)->schema_version() == 7);
+        CHECK((*upgraded)->data_version() == 5);
+        auto session = (*upgraded)->session();
+        sqlite3* h = session.handle();
+        for (const char* idx : removed_indexes)
+            CHECK_FALSE(has_index(h, idx));
+        // 确认自动唯一索引与必要索引均保持
+        CHECK(has_index(h, "idx_symbols_name_id"));
+        CHECK(has_index(h, "idx_symbols_component_type"));
+        CHECK(has_index(h, "idx_sfl_footprint"));
+        CHECK(has_index(h, "idx_fml_model"));
+
+        // 验证执行计划使用剩余唯一/覆盖索引，无退化
+        CHECK(explain_text(h, "SELECT id FROM models_3d WHERE file_path='models/m_0.step'")
+                  .find("sqlite_autoindex_models_3d_2") != std::string::npos);
+        CHECK(explain_text(h, "SELECT id FROM symbols WHERE library_id='lib-a' ORDER BY name")
+                  .find("sqlite_autoindex_symbols_2") != std::string::npos);
+        CHECK(explain_text(h, "SELECT id FROM symbols ORDER BY name ASC, id ASC LIMIT 20")
+                  .find("idx_symbols_name_id") != std::string::npos);
+        CHECK(explain_text(h, "SELECT footprint_id FROM symbol_footprint_links WHERE symbol_id='lib-a-sym-0'")
+                  .find("sqlite_autoindex_symbol_footprint_links_2") != std::string::npos);
+        CHECK(explain_text(h, "SELECT model_id FROM footprint_model_links WHERE footprint_id='fp-0'")
+                  .find("sqlite_autoindex_footprint_model_links_2") != std::string::npos);
+
+        // 验证同名排序、locate_summary、KF/Pre 与手工关系等价
+        storage::SymbolRepository syms(session);
+        storage::SymbolQueryFilter flt;
+        auto page = syms.page_summaries(flt, 0, 10);
+        REQUIRE(page.has_value());
+        REQUIRE(page->size() == 10);
+        CHECK((*page)[0].symbol.name() == "SameName_0");
+        CHECK((*page)[0].symbol.id() == "lib-a-sym-0");
+        CHECK((*page)[1].symbol.name() == "SameName_0");
+        CHECK((*page)[1].symbol.id() == "lib-b-sym-0");
+        auto located = syms.locate_summary(flt, "lib-b-sym-0");
+        REQUIRE(located.has_value());
+        CHECK(*located == std::optional<int64_t>{1});
+
+        auto sym0 = syms.find_by_id("lib-a-sym-0");
+        REQUIRE(sym0.has_value());
+        CHECK(sym0->Kicad_Forge_ID() == "KF-lib-a-sym-0");
+        CHECK(sym0->Pre_Kicad_Forge_ID() == "PRE-lib-a-sym-0");
+        auto sfl = storage::RelationshipRepository(session).find_footprint_for_symbol("lib-a-sym-0");
+        REQUIRE(sfl.has_value());
+        CHECK(*sfl == std::optional<core::Uuid>{"fp-0"});
+
+        REQUIRE(sqlite3_exec(h, "VACUUM", nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(h, "PRAGMA wal_checkpoint(TRUNCATE)", nullptr, nullptr, nullptr) ==
+                SQLITE_OK);
+    }
+
+    const auto slim_size = std::filesystem::file_size(path);
+    CHECK(slim_size < bloated_size);
+
+    // 3. 再次重开 v7 库：绝不重建已移除的 5 个索引，且完整性和外键均干净
+    {
+        auto reopened = storage::Database::open(path, "");
+        REQUIRE(reopened.has_value());
+        CHECK((*reopened)->schema_version() == 7);
+        CHECK((*reopened)->data_version() == 5);
+        auto session = (*reopened)->session();
+        sqlite3* h = session.handle();
+        for (const char* idx : removed_indexes)
+            CHECK_FALSE(has_index(h, idx));
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(h, "PRAGMA integrity_check", -1, &st, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
+        sqlite3_finalize(st);
+        st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(h, "PRAGMA foreign_key_check", -1, &st, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    }
+}

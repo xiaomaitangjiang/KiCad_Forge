@@ -28,7 +28,7 @@ namespace kforge::storage {
 /// 仓储只接受 session 提供的连接，服务不得缓存裸 sqlite3*。
 class Database {
 public:
-    static constexpr int kLatestSchemaVersion = 6;
+    static constexpr int kLatestSchemaVersion = 7;
 
     ~Database();
 

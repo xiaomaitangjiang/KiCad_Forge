@@ -675,6 +675,15 @@ constexpr ExpectedMigration kExpectedMigrations[] = {
     {4, "004_component_libraries.sql"},
     {5, "005_source_key.sql"},
     {6, "006_data_revision_and_fk.sql"},
+    {7, "007_drop_redundant_indexes.sql"},
+};
+
+constexpr const char* kRemovedRedundantIndexes[] = {
+    "idx_models_3d_path",
+    "idx_sfl_symbol",
+    "idx_fml_footprint",
+    "idx_symbols_library",
+    "idx_symbols_name",
 };
 
 bool is_known_kforge_migration_entry(int version, std::string_view name)
@@ -996,18 +1005,8 @@ util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, s
             return r;
     }
 
-    if (require_latest_v6)
+    if (migs.contains(6) || require_latest_v6)
     {
-        // v6 必须完整登记 1..6 全部迁移版本，禁止缺号或静默跳过
-        for (const auto& expected : kExpectedMigrations)
-        {
-            auto it = migs.find(expected.version);
-            if (it == migs.end() || it->second != expected.name)
-                return std::unexpected(util::Error::make<Kind::DbError>(
-                    "Registered v6 schema missing or mismatched migration entry: " +
-                    std::to_string(expected.version) + " (" + expected.name + ")"));
-        }
-
         for (const char* t : {"plugin_registry", "correspondence_issues", "import_sources",
                               "import_operations", "file_mutations", "imported_files",
                               "schema_migrations", "import_link_state", "kforge_data_revision"})
@@ -1028,37 +1027,67 @@ util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, s
             (cl_col->has_default && to_lower_ascii(cl_col->dflt_value) != "null"))
         {
             return std::unexpected(util::Error::make<Kind::DbError>(
-                "Registered v6 schema has invalid libraries.component_library_id default/nullability"));
+                "Registered v6+ schema has invalid libraries.component_library_id default/nullability"));
         }
         auto lib_fks = read_foreign_keys(db, "libraries");
         if (!lib_fks) return std::unexpected(lib_fks.error());
         if (!has_foreign_key(*lib_fks, "component_library_id", "component_libraries", "id",
                              "SET DEFAULT"))
             return std::unexpected(util::Error::make<Kind::DbError>(
-                "Registered v6 schema missing foreign key libraries.component_library_id -> component_libraries(id)"));
+                "Registered v6+ schema missing foreign key libraries.component_library_id -> component_libraries(id)"));
 
         auto sym_fks = read_foreign_keys(db, "symbols");
         if (!sym_fks) return std::unexpected(sym_fks.error());
         if (!has_foreign_key(*sym_fks, "library_id", "libraries", "id", "CASCADE"))
             return std::unexpected(util::Error::make<Kind::DbError>(
-                "Registered v6 schema missing foreign key symbols.library_id -> libraries(id)"));
+                "Registered v6+ schema missing foreign key symbols.library_id -> libraries(id)"));
 
         auto sfl_fks = read_foreign_keys(db, "symbol_footprint_links");
         if (!sfl_fks) return std::unexpected(sfl_fks.error());
         if (!has_foreign_key(*sfl_fks, "symbol_id", "symbols", "id", "CASCADE") ||
             !has_foreign_key(*sfl_fks, "footprint_id", "footprints", "id", "CASCADE"))
             return std::unexpected(util::Error::make<Kind::DbError>(
-                "Registered v6 schema missing foreign keys on symbol_footprint_links"));
+                "Registered v6+ schema missing foreign keys on symbol_footprint_links"));
 
         auto fml_fks = read_foreign_keys(db, "footprint_model_links");
         if (!fml_fks) return std::unexpected(fml_fks.error());
         if (!has_foreign_key(*fml_fks, "footprint_id", "footprints", "id", "CASCADE") ||
             !has_foreign_key(*fml_fks, "model_id", "models_3d", "id", "CASCADE"))
             return std::unexpected(util::Error::make<Kind::DbError>(
-                "Registered v6 schema missing foreign keys on footprint_model_links"));
+                "Registered v6+ schema missing foreign keys on footprint_model_links"));
 
         if (auto rev = read_revision_row_strict(db); !rev)
             return std::unexpected(rev.error());
+    }
+
+    if (require_latest_v6)
+    {
+        // 最新版本（v7）必须完整登记 1..7 全部迁移版本，且确认已移除的 5 个冗余索引未被重建
+        for (const auto& expected : kExpectedMigrations)
+        {
+            auto it = migs.find(expected.version);
+            if (it == migs.end() || it->second != expected.name)
+                return std::unexpected(util::Error::make<Kind::DbError>(
+                    "Registered v7 schema missing or mismatched migration entry: " +
+                    std::to_string(expected.version) + " (" + expected.name + ")"));
+        }
+        auto objects = read_user_objects(db);
+        if (!objects)
+            return std::unexpected(objects.error());
+        for (const auto& obj : *objects)
+        {
+            if (obj.type != "index")
+                continue;
+            for (const char* removed : kRemovedRedundantIndexes)
+            {
+                if (obj.name == removed)
+                {
+                    return std::unexpected(util::Error::make<Kind::DbError>(
+                        std::string("Registered v7 schema unexpectedly contains removed redundant index: ") +
+                        removed));
+                }
+            }
+        }
     }
     return {};
 }
@@ -1248,7 +1277,7 @@ util::Result<void> apply_official_protection_and_default_library(
 fs::path choose_unique_backup_path(const fs::path& db_path)
 {
     fs::path candidate = db_path;
-    candidate += ".pre-upgrade-v6.bak";
+    candidate += ".pre-upgrade-v7.bak";
     std::error_code ec;
     if (!fs::exists(candidate, ec) && !ec)
         return candidate;
@@ -1259,13 +1288,13 @@ fs::path choose_unique_backup_path(const fs::path& db_path)
     for (int n = 1; n < 10000; ++n)
     {
         fs::path alt = db_path;
-        alt += ".pre-upgrade-v6." + std::to_string(stamp) + "." + std::to_string(n) + ".bak";
+        alt += ".pre-upgrade-v7." + std::to_string(stamp) + "." + std::to_string(n) + ".bak";
         ec.clear();
         if (!fs::exists(alt, ec) && !ec)
             return alt;
     }
     fs::path fallback = db_path;
-    fallback += ".pre-upgrade-v6." + std::to_string(stamp) + ".bak";
+    fallback += ".pre-upgrade-v7." + std::to_string(stamp) + ".bak";
     return fallback;
 }
 
@@ -1344,8 +1373,6 @@ constexpr const char* kFinalSchemaStatements[] = {
         created_at TEXT DEFAULT (datetime('now')),
         UNIQUE(library_id, name)
     ))SQL",
-    R"SQL(CREATE INDEX IF NOT EXISTS idx_symbols_library ON symbols(library_id))SQL",
-    R"SQL(CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name))SQL",
     R"SQL(CREATE INDEX IF NOT EXISTS idx_symbols_name_id ON symbols(name,id))SQL",
     R"SQL(CREATE INDEX IF NOT EXISTS idx_symbols_component_type ON symbols(component_type))SQL",
 
@@ -1369,7 +1396,6 @@ constexpr const char* kFinalSchemaStatements[] = {
         width REAL DEFAULT 0, height REAL DEFAULT 0, depth REAL DEFAULT 0,
         source TEXT DEFAULT 'unknown', created_at TEXT DEFAULT (datetime('now'))
     ))SQL",
-    R"SQL(CREATE INDEX IF NOT EXISTS idx_models_3d_path ON models_3d(file_path))SQL",
 
     R"SQL(CREATE TABLE IF NOT EXISTS symbol_footprint_links (
         id TEXT PRIMARY KEY,
@@ -1379,7 +1405,6 @@ constexpr const char* kFinalSchemaStatements[] = {
         created_at TEXT DEFAULT (datetime('now')),
         UNIQUE(symbol_id, footprint_id)
     ))SQL",
-    R"SQL(CREATE INDEX IF NOT EXISTS idx_sfl_symbol ON symbol_footprint_links(symbol_id))SQL",
     R"SQL(CREATE INDEX IF NOT EXISTS idx_sfl_footprint ON symbol_footprint_links(footprint_id))SQL",
 
     R"SQL(CREATE TABLE IF NOT EXISTS footprint_model_links (
@@ -1390,7 +1415,6 @@ constexpr const char* kFinalSchemaStatements[] = {
         created_at TEXT DEFAULT (datetime('now')),
         UNIQUE(footprint_id, model_id)
     ))SQL",
-    R"SQL(CREATE INDEX IF NOT EXISTS idx_fml_footprint ON footprint_model_links(footprint_id))SQL",
     R"SQL(CREATE INDEX IF NOT EXISTS idx_fml_model ON footprint_model_links(model_id))SQL",
 
     R"SQL(CREATE TABLE IF NOT EXISTS plugin_registry (
@@ -3452,7 +3476,7 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
             return rollback_upgrade(r.error());
     }
 
-    // 5. 建齐所有索引，并恢复表重建前挂在 libraries 上的额外索引与触发器
+    // 5. 建齐所有索引，清理已废弃的 5 个冗余左前缀/重复索引，并恢复表重建前挂在 libraries 上的额外索引与触发器
     for (const char* sql : kFinalSchemaStatements)
     {
         if (std::strstr(sql, "CREATE ") != nullptr && std::strstr(sql, "INDEX ") != nullptr)
@@ -3460,6 +3484,14 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
             if (auto r = exec_checked(db_, sql, "Upgrade CREATE INDEX"); !r)
                 return rollback_upgrade(r.error());
         }
+    }
+    for (const char* removed : kRemovedRedundantIndexes)
+    {
+        char* drop_sql = sqlite3_mprintf("DROP INDEX IF EXISTS \"%w\"", removed);
+        auto r = exec_checked(db_, drop_sql, "Upgrade DROP redundant index");
+        sqlite3_free(drop_sql);
+        if (!r)
+            return rollback_upgrade(r.error());
     }
     for (const auto& obj : preserved_library_objects)
     {
