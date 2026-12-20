@@ -2501,6 +2501,48 @@ TEST_CASE("PHASE2 P1-4 legacy /api/symbols and CorrespondenceService::suggest_ma
     }
 }
 
+TEST_CASE("PHASE3 repository writes cannot escape an automatically rolled back outer transaction")
+{
+    test_support::TempDirectory temp;
+    auto db = storage::Database::open(temp.path() / "phase3-auto-rollback.db", "");
+    REQUIRE(db.has_value());
+    auto session = (*db)->session();
+    REQUIRE(sqlite3_exec(session.handle(),
+                         "CREATE TRIGGER p3_stop_model BEFORE INSERT ON models_3d "
+                         "WHEN NEW.id='stop' BEGIN SELECT RAISE(ROLLBACK,'stop batch'); END",
+                         nullptr, nullptr, nullptr) == SQLITE_OK);
+    storage::Model3DRepository models(session);
+    storage::ImportedFilesRepository snapshots(session);
+    core::Model3D model;
+    model.set_file_path("part.step");
+    model.set_id("part");
+    REQUIRE(session.begin().has_value());
+    REQUIRE(models.insert(model).has_value());
+    REQUIRE(snapshots.upsert("part.step", 11).has_value());
+
+    core::Model3D blocked;
+    blocked.set_id("stop");
+    blocked.set_file_path("stop.step");
+    REQUIRE_FALSE(models.insert(blocked).has_value());
+    REQUIRE(sqlite3_get_autocommit(session.handle()) == 1);
+
+    // 外层尚未收尾前，同一会话的后续仓储写不能逃逸为无版本跟踪的隐式自动提交
+    CHECK_FALSE(models.insert(model).has_value());
+    CHECK_FALSE(snapshots.upsert("part.step", 12).has_value());
+    REQUIRE(session.rollback().has_value());
+    CHECK(models.count_checked().value() == 0);
+    CHECK(snapshots.all().value().empty());
+    CHECK((*db)->data_version() == 0);
+
+    REQUIRE(session.begin().has_value());
+    REQUIRE(models.insert(model).has_value());
+    REQUIRE(snapshots.upsert("part.step", 13).has_value());
+    REQUIRE(session.commit().has_value());
+    CHECK((*db)->data_version() == 1);
+    CHECK(models.find_by_id("part")->file_path() == "part.step");
+    CHECK(snapshots.find_mtime("part.step").value() == 13);
+}
+
 TEST_CASE("PHASE3 repository statement reuse validates bindings, ignored inserts, missing updates and recovery")
 {
     test_support::TempDirectory temp;
@@ -2574,6 +2616,20 @@ TEST_CASE("PHASE3 repository statement reuse validates bindings, ignored inserts
         REQUIRE(footprints.insert(fp).has_value());
         REQUIRE(models.insert(model).has_value());
         REQUIRE(snapshots.upsert("file-fp", 101).has_value());
+        REQUIRE(snapshots.upsert(large, 102).has_value());
+        sqlite3_limit(sql, SQLITE_LIMIT_LENGTH, 4096);
+        const auto bad_lookup = snapshots.find_mtime(large);
+        const auto partial_all = snapshots.all();
+        sqlite3_limit(sql, SQLITE_LIMIT_LENGTH, old_limit);
+        CHECK_FALSE(bad_lookup.has_value());
+        if (!bad_lookup)
+            CHECK(bad_lookup.error().sqlite_extended_code() == SQLITE_TOOBIG);
+        CHECK_FALSE(partial_all.has_value());
+        if (!partial_all)
+            CHECK(partial_all.error().sqlite_extended_code() == SQLITE_TOOBIG);
+        CHECK(snapshots.all()->size() == 2);
+        CHECK(snapshots.find_mtime(large).value() == 102);
+        CHECK_FALSE(snapshots.find_mtime("absent").value().has_value());
         REQUIRE(rels.link_symbol_to_footprint("sym-original", "fp-original", "explicit", 1.0).has_value());
         REQUIRE(rels.link_footprint_to_model("fp-original", "model-original", "explicit").has_value());
 
@@ -2617,6 +2673,18 @@ TEST_CASE("PHASE3 repository statement reuse validates bindings, ignored inserts
         dup_sym.set_name("IgnoredPart");
         CHECK_FALSE(symbols.insert(dup_sym).has_value());
         CHECK_FALSE(symbols.find_by_id("sym-ignored").has_value());
+
+        REQUIRE(sqlite3_exec(
+                    sql,
+                    "CREATE TRIGGER p3_skip_sfl BEFORE INSERT ON symbol_footprint_links "
+                    "WHEN NEW.link_type='blocked' BEGIN SELECT RAISE(IGNORE); END;"
+                    "CREATE TRIGGER p3_skip_fml BEFORE INSERT ON footprint_model_links "
+                    "WHEN NEW.link_type='blocked' BEGIN SELECT RAISE(IGNORE); END;",
+                    nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK_FALSE(rels.link_symbol_to_footprint("sym-dup-other", "fp-original", "blocked", 1.0).has_value());
+        CHECK_FALSE(rels.link_footprint_to_model("fp-missing", "model-original", "blocked").has_value());
+        CHECK_FALSE(rels.find_footprint_for_symbol("sym-dup-other").value().has_value());
+        CHECK(rels.find_models_for_footprint("fp-missing")->empty());
 
         REQUIRE(session.commit().has_value());
         CHECK((*opened)->data_version() == 1);

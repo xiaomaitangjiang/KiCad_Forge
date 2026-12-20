@@ -664,7 +664,14 @@ public:
             if (session_->writer_halted())
                 return std::unexpected(session_->writer_halted_error());
             if (session_->in_transaction())
+            {
+                // RAISE(ROLLBACK) 等错误可能让 SQLite 自动结束外层事务；在发起者显式收尾前，
+                // 任何后续仓储写都不能悄然落入无版本跟踪的隐式自动提交。
+                if (!session_->transaction_active())
+                    return std::unexpected(util::Error::make<util::Error::Kind::DbError>(
+                        "Cannot write after SQLite rolled back the outer transaction"));
                 return {};
+            }
             if (auto begun = session_->begin(); !begun)
                 return begun;
             owned_ = true;

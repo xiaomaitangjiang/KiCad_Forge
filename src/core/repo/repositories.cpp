@@ -2168,6 +2168,9 @@ util::Result<void> RelationshipRepository::link_symbol_to_footprint(
         const int rc = sqlite3_step(stmt);
         if (rc != SQLITE_DONE)
             return std::unexpected(make_repo_sqlite_error(db_, "Link symbol-footprint step"));
+        if (sqlite3_changes(db_) != 1)
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Link symbol-footprint ignored"));
     }
     return tx.finish();
 }
@@ -2275,6 +2278,9 @@ util::Result<void> RelationshipRepository::link_footprint_to_model(
         const int rc = sqlite3_step(stmt);
         if (rc != SQLITE_DONE)
             return std::unexpected(make_repo_sqlite_error(db_, "Link footprint-model step"));
+        if (sqlite3_changes(db_) != 1)
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Link footprint-model ignored"));
     }
     return tx.finish();
 }
@@ -2751,12 +2757,15 @@ util::Result<std::optional<int64_t>> ImportedFilesRepository::find_mtime(
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,
         "SELECT mtime FROM imported_files WHERE file_path=?", -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    bind_text(stmt, 1, path);
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-    {
+    if (rc != SQLITE_OK)
+        return std::unexpected(make_repo_sqlite_error(db_, "Find imported mtime prepare"));
+    if (!bind_text(stmt, 1, path))
+        return std::unexpected(make_repo_sqlite_error(db_, "Find imported mtime bind"));
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW)
         return std::optional<int64_t>{sqlite3_column_int64(stmt, 0)};
-    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(make_repo_sqlite_error(db_, "Find imported mtime step"));
     return std::optional<int64_t>{};
 }
 
@@ -2794,11 +2803,14 @@ util::Result<std::unordered_map<std::string, int64_t>> ImportedFilesRepository::
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,
         "SELECT file_path, mtime FROM imported_files", -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    while (sqlite3_step(stmt) == SQLITE_ROW)
+    if (rc != SQLITE_OK)
+        return std::unexpected(make_repo_sqlite_error(db_, "Read imported files prepare"));
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
     {
         map[col_text(stmt, 0)] = sqlite3_column_int64(stmt, 1);
     }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(make_repo_sqlite_error(db_, "Read imported files step"));
     return map;
 }
 
