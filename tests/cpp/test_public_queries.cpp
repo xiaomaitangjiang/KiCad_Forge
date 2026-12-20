@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <thread>
@@ -2236,4 +2237,120 @@ TEST_CASE("PHASE2 R6 SymbolPageReader version consistency, stale build rejection
     CHECK((*reopened_page)["data_revision"].get<std::int64_t>() == rev_before_reopen);
     CHECK((*reopened_page)["total"].get<int64_t>() == 7);
     CHECK(reopened_reader.snapshot_builds() == 1);
+}
+
+TEST_CASE("PHASE2 A full revision counter rejects a change atomically and still permits no-ops")
+{
+    test_support::TempDirectory temp;
+    auto file = temp.path() / "full-revision.db";
+    {
+        auto opened = storage::Database::open(file, std::string(""));
+        REQUIRE(opened.has_value());
+        auto session = (*opened)->session();
+        REQUIRE(sqlite3_exec(session.handle(),
+                             "UPDATE kforge_data_revision SET revision=9223372036854775807",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
+    auto opened = storage::Database::open(file, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    constexpr auto max_revision = std::numeric_limits<int64_t>::max();
+    REQUIRE(db.data_version() == max_revision);
+
+    int notifications = 0;
+    db.set_data_observer([&](int64_t) { ++notifications; });
+    const auto change = db.execute("INSERT INTO footprints(id,name) VALUES('max','Max')");
+    REQUIRE_FALSE(change.has_value());
+    CHECK(change.error().message().find("exhausted") != std::string::npos);
+    CHECK_FALSE(db.writer_halted());
+
+    // 无实际变更的空操作不递增版本，仍正常成功
+    REQUIRE(db.execute("DELETE FROM footprints WHERE id='absent'").has_value());
+    REQUIRE(db.with_read_snapshot([](const storage::ReadSnapshot& snap) -> util::Result<void> {
+        CHECK(snap.revision() == std::numeric_limits<int64_t>::max());
+        auto cnt = storage::FootprintRepository(snap).count_checked();
+        REQUIRE(cnt.has_value());
+        CHECK(*cnt == 0);
+        return {};
+    }).has_value());
+    CHECK(db.data_version() == max_revision);
+    CHECK(notifications == 0);
+
+    {
+        auto session = db.session();
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
+        sqlite3_finalize(st);
+        st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    }
+}
+
+TEST_CASE("PHASE2 Serial readers detect an ignored restoration of query_only before lending the writer")
+{
+    auto opened = storage::Database::open(":memory:", std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    int ignored = 0;
+    {
+        storage::DatabaseTestAccess::ScopedReadAuthorizer guard(
+            db,
+            [](void* ctx, int action, const char* pragma, const char* arg, const char*,
+               const char*) -> int
+            {
+                if (action == SQLITE_PRAGMA && pragma && arg &&
+                    std::string_view(pragma) == "query_only" && std::string_view(arg) == "OFF")
+                {
+                    ++*static_cast<int*>(ctx);
+                    return SQLITE_IGNORE;
+                }
+                return SQLITE_OK;
+            },
+            &ignored);
+        REQUIRE(guard.installed());
+        auto result = db.with_read_snapshot(
+            [](const storage::ReadSnapshot&) -> util::Result<void> { return {}; });
+        CHECK_FALSE(result.has_value());
+    }
+    CHECK(ignored == 1);
+    CHECK(db.writer_halted());
+    CHECK_FALSE(db.borrow_writer().has_value());
+}
+
+TEST_CASE("PHASE2 Status counts distinguish databases reopened with identical revision and instance ID")
+{
+    test_support::TempDirectory temp;
+    api::StatusCountsCache cache;
+    for (int index = 1; index <= 2; ++index)
+    {
+        auto opened = storage::Database::open(temp.path() / (std::to_string(index) + ".db"),
+                                              std::string(""));
+        REQUIRE(opened.has_value());
+        REQUIRE((*opened)->execute(index == 1
+            ? "INSERT INTO footprints(id,name) VALUES('a','A')"
+            : "INSERT INTO footprints(id,name) VALUES('b','B'),('c','C')").has_value());
+        auto counts = cache.read(**opened);
+        REQUIRE(counts.has_value());
+        REQUIRE(*counts);
+        CHECK((*counts)->footprints == index);
+        CHECK((*counts)->data_revision == 1);
+        auto session = (*opened)->session();
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
+        sqlite3_finalize(st);
+        st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    }
 }

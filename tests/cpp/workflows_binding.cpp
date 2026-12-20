@@ -2634,13 +2634,13 @@ struct BindingManagerTestAccess
     static bool has_live_catalog(const SymbolBindingManager& mgr)
     {
         std::lock_guard lock(mgr.catalog_mutex_);
-        return mgr.catalog_ != nullptr;
+        return mgr.footprint_catalog_ != nullptr;
     }
 
     static std::weak_ptr<const void> weak_catalog(const SymbolBindingManager& mgr)
     {
         std::lock_guard lock(mgr.catalog_mutex_);
-        return mgr.catalog_;
+        return mgr.footprint_catalog_;
     }
 };
 }  // namespace kforge::services
@@ -2715,15 +2715,38 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 R6 SymbolBindingManager lazy catalog, 
     REQUIRE(mgr.assign_model(fp_a1_id, mdl.id()).has_value());
     CHECK(mgr.catalog_builds() == 0);
 
-    // 3. 首次 search_footprints_with_status：只构建一次索引（无二次全库加载），
+    // 3. 首次 search_footprints_with_status：只构建一次封装投影（跳过无关 symbols / models_3d 表），
     //    保留严格根路径边界（libs2 不命中 libs）、同名双 UUID 歧义候选、available_only 与 limit
     services::SymbolBindingManager::FootprintSearchFilter filter_a;
     filter_a.component_library_id = pkg_a_id;
     filter_a.query = "Part";
-    auto all_a = mgr.search_footprints_with_status(filter_a, /*available_only=*/false, /*final_limit=*/10);
+    int unrelated_table_hits = 0;
+    auto all_a = [&] {
+        storage::DatabaseTestAccess::ScopedReadAuthorizer block_unrelated(
+            *db,
+            [](void* ctx, int action, const char* table, const char*, const char*,
+               const char*) -> int
+            {
+                if (action == SQLITE_READ && table &&
+                    (std::string_view(table) == "symbols" ||
+                     std::string_view(table) == "models_3d"))
+                {
+                    ++*static_cast<int*>(ctx);
+                    return SQLITE_DENY;
+                }
+                return SQLITE_OK;
+            },
+            &unrelated_table_hits);
+        REQUIRE(block_unrelated.installed());
+        return mgr.search_footprints_with_status(filter_a, /*available_only=*/false,
+                                                 /*final_limit=*/10);
+    }();
+    CHECK(unrelated_table_hits == 0);
     REQUIRE(all_a.has_value());
     CHECK(mgr.catalog_builds() == 1);
     CHECK(all_a->size() == 3);  // fp_a1, fp_a2, fp_a_missing — 绝不含 libs2 下的 fp_b
+    for (const auto& cand : *all_a)
+        CHECK(cand.ref.source != nullptr);
 
     bool saw_a1 = false, saw_a2 = false, saw_missing = false, saw_b = false;
     for (const auto& cand : *all_a)
@@ -2839,6 +2862,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 R6 SymbolBindingManager lazy catalog, 
     REQUIRE(v8_res.has_value());
     CHECK(v8_res->size() == 2);
     CHECK(mgr.cached_revision() == v8);
+    // 仍持有旧 ref.source（all_a）时旧投影保持存活；调用方释放后立即回收
+    CHECK_FALSE(weak_v_old.expired());
+    all_a->clear();
     CHECK(weak_v_old.expired());
 
     {

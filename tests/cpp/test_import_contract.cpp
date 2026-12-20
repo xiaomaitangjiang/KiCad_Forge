@@ -5,6 +5,7 @@
 #include "core/repo/repositories.h"
 #include "interface/api/import_manager.h"
 #include "interface/api/import_orchestrator.h"
+#include "interface/service/editing/history.h"
 #include "interface/service/import/source_path.h"
 #include "plugin/task_service.h"
 #include "../support/test_environment.h"
@@ -852,5 +853,65 @@ TEST_CASE("PHASE2 R4 reset covers undrained timeout, rollback, long WAL reader, 
         CHECK_FALSE(halted_report.cleared);
         CHECK_FALSE(halted_report.restarted);
         CHECK(halted_report.error.find("halted") != std::string::npos);
+    }
+
+    SUBCASE("a manual import wins readmission and the failed restart cannot undo the clear")
+    {
+        using namespace std::chrono_literals;
+        seed_symbols();
+        const int64_t rev_before = db.data_version();
+
+        std::promise<void> cleared, started, resume;
+        auto go = resume.get_future().share();
+        std::atomic<bool> cleared_once{false};
+        std::atomic<bool> paused_once{false};
+        db.set_data_observer([&](int64_t) {
+            if (!cleared_once.exchange(true))
+                cleared.set_value();
+        });
+        mgr.orchestrator()->set_progress_observer([&](const auto&, bool running) {
+            if (running && !paused_once.exchange(true))
+            {
+                started.set_value();
+                go.wait_for(5s);
+            }
+        });
+
+        // 仅持有编辑历史锁：reset 必须在等待历史锁前完成写事务并恢复准入；
+        // 随后并发手动导入抢占执行闸门，reset 的重启尝试失败但不能撤销已提交的清空。
+        std::unique_lock history(services::editing_commit_mutex());
+        auto resetting = std::async(std::launch::async, [&] {
+            return mgr.reset_database(api::ResetOptions{.restart_after_reset = true});
+        });
+        REQUIRE(cleared.get_future().wait_for(3s) == std::future_status::ready);
+        const auto until = std::chrono::steady_clock::now() + 3s;
+        while (mgr.is_reset_in_progress() && std::chrono::steady_clock::now() < until)
+            std::this_thread::yield();
+        REQUIRE_FALSE(mgr.is_reset_in_progress());
+
+        auto manual = std::async(std::launch::async, [&] {
+            return mgr.import_all(api::ImportManager::Options{});
+        });
+        REQUIRE(started.get_future().wait_for(3s) == std::future_status::ready);
+        history.unlock();
+        REQUIRE(resetting.wait_for(3s) == std::future_status::ready);
+        resume.set_value();
+
+        const auto report = resetting.get();
+        CHECK(manual.get().ok());
+        mgr.stop_async();
+        db.set_data_observer({});
+        mgr.orchestrator()->set_progress_observer({});
+
+        CHECK_FALSE(report.ok);
+        CHECK(report.cleared);
+        CHECK(report.vacuum_ok);
+        CHECK_FALSE(report.restarted);
+        CHECK(report.restart_error.find("Data cleared") != std::string::npos);
+        CHECK(report.restart_error.find("restart failed") != std::string::npos);
+        CHECK(db.data_version() >= rev_before + 1);
+        // 后续目录导入入口完全正常
+        CHECK(mgr.import_directory(sym_dir.string()).symbols == 2);
+        check_db_integrity_and_fks(db);
     }
 }

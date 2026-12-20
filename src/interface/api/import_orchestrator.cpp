@@ -173,7 +173,8 @@ util::Result<void> ImportOrchestrator::start_checked()
     }
     std::unique_lock execution(execution_mutex_, std::try_to_lock);
     if (!execution.owns_lock())
-        return {};
+        return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+            "Import execution gate is busy"));
     if (running_.load(std::memory_order_acquire))
     {
         return {};

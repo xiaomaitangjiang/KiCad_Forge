@@ -551,7 +551,18 @@ TEST_CASE("PHASE2 reader handles memory/non-WAL write protection, open retry, ex
             CHECK_FALSE(storage::DatabaseTestAccess::has_open_reader(db));
             CHECK_FALSE(db.reader_disabled());
 
-            // 遗留游标仍由原所有者释放；释放后可按需重开 reader
+            // 遗留游标尚未由原所有者释放前，retiring_reader_ 探针必须阻止按需重开新 reader
+            auto blocked_reopen = db.with_read_snapshot(
+                [](const storage::ReadSnapshot& snap) -> util::Result<int64_t> {
+                    return snap.revision();
+                });
+            CHECK_FALSE(blocked_reopen.has_value());
+            if (!blocked_reopen)
+                CHECK(blocked_reopen.error().message().find("outstanding resources") !=
+                      std::string::npos);
+            CHECK(db.reader_open_count() == 1);
+
+            // 遗留游标仍由原所有者释放；释放后 SQLite 触发 xDestroy，随后可按需重开 reader
             REQUIRE(leaked1 != nullptr);
             sqlite3_finalize(leaked1);
             leaked1 = nullptr;

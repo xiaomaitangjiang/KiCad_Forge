@@ -1661,7 +1661,6 @@ void Database::retire_reader_locked(const std::string& reason, bool leaked_stmts
             "DB: reader cleanup failed ({}); sqlite3_close returned SQLITE_BUSY "
             "(leaked_stmts={}, total_leaks={}); using sqlite3_close_v2 fallback",
             reason, leaked_stmts, leaks);
-        sqlite3_close_v2(doomed);
         if (leaks >= kMaxReaderLeaks)
         {
             reader_disabled_ = true;
@@ -1675,6 +1674,36 @@ void Database::retire_reader_locked(const std::string& reason, bool leaked_stmts
             {
             }
         }
+        else
+        {
+            // 仅在退化为 sqlite3_close_v2 的异常路径绑定生命周期探针：
+            // SQLite 在原所有者释放全部遗留语句/游标真正销毁连接时调用 xDestroy，
+            // 未释放前拒绝按需重开新 reader。
+            try
+            {
+                auto lifetime = std::make_shared<int>(0);
+                retiring_reader_ = lifetime;
+                const int frc = sqlite3_create_function_v2(
+                    doomed, "kforge_retired_reader", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                    new std::shared_ptr<int>(std::move(lifetime)),
+                    [](sqlite3_context* ctx, int, sqlite3_value**) { sqlite3_result_null(ctx); },
+                    nullptr, nullptr,
+                    [](void* p) { delete static_cast<std::shared_ptr<int>*>(p); });
+                if (frc != SQLITE_OK)
+                {
+                    reader_disabled_ = true;
+                    reader_disabled_flag_.store(true, std::memory_order_release);
+                    reader_disable_reason_ =
+                        "Reader disabled: failed to attach retirement lifetime probe";
+                }
+            }
+            catch (...)
+            {
+                reader_disabled_ = true;
+                reader_disabled_flag_.store(true, std::memory_order_release);
+            }
+        }
+        sqlite3_close_v2(doomed);
     }
     else if (rc != SQLITE_OK)
     {
@@ -1697,6 +1726,11 @@ util::Result<void> Database::open_reader_locked(std::chrono::steady_clock::time_
         return std::unexpected(util::Error::make<Kind::DbError>(
             reader_disable_reason_.empty() ? std::string("Database reader connection is disabled")
                                            : reader_disable_reason_));
+    }
+    if (!retiring_reader_.expired())
+    {
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            "Previous read connection still has outstanding resources"));
     }
     if (reader_db_)
         return {};
@@ -1742,9 +1776,12 @@ util::Result<void> Database::open_reader_locked(std::chrono::steady_clock::time_
     // 显式禁用共享缓存（SQLITE_OPEN_PRIVATECACHE），不使用 immutable URI
     const int rc = sqlite3_open_v2(utf8.c_str(), &conn,
                                    SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE, nullptr);
-    if (rc != SQLITE_OK)
+    if (rc != SQLITE_OK || sqlite3_db_readonly(conn, "main") != 1)
     {
-        auto err = make_sqlite_error(conn, "Open independent reader", rc);
+        auto err = rc != SQLITE_OK
+                       ? make_sqlite_error(conn, "Open independent reader", rc)
+                       : util::Error::make<Kind::DbError>(
+                             "Independent reader connection is not read-only");
         close_half_init();
         return std::unexpected(std::move(err));
     }
@@ -1780,7 +1817,7 @@ util::Result<void> Database::open_reader_locked(std::chrono::steady_clock::time_
     }
 
     // 探测 WAL 辅助文件权限与可读性：若 -shm/-wal 权限不足会在此失败并释放半初始化连接
-    auto jm = query_pragma_text(conn, "PRAGMA journal_mode", "Verify reader WAL journal_mode");
+    auto jm = query_pragma_text(conn, "PRAGMA main.journal_mode", "Verify reader WAL journal_mode");
     if (!jm)
     {
         close_half_init();
@@ -2303,8 +2340,8 @@ util::Result<std::unique_ptr<Database>> Database::open(
         }
 
         const std::string abs_utf8 = path_to_utf8(abs_path);
-        const int flags =
-            SQLITE_OPEN_READWRITE | (existed_before_open ? 0 : SQLITE_OPEN_CREATE);
+        const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_PRIVATECACHE |
+                          (existed_before_open ? 0 : SQLITE_OPEN_CREATE);
         const int rc = sqlite3_open_v2(abs_utf8.c_str(), &db->db_, flags, nullptr);
         if (rc != SQLITE_OK)
             return std::unexpected(make_sqlite_error(db->db_, "sqlite3_open_v2", rc));

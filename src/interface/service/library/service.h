@@ -57,9 +57,9 @@ public:
     util::Result<void> delete_symbol(const core::Uuid& sym_id);
     int patch_kf_id_to_file(const std::filesystem::path& sym_file,
                             const std::unordered_map<std::string, std::string>& name_to_kf_id);
-    int symbol_count() const;
-    int footprint_count() const;
-    int model_3d_count() const;
+    util::Result<int> symbol_count() const;
+    util::Result<int> footprint_count() const;
+    util::Result<int> model_3d_count() const;
 
 private:
     storage::Database* db_;

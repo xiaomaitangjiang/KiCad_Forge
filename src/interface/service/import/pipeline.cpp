@@ -366,45 +366,46 @@ ImportPipeline::Result ImportPipeline::execute_steps()
         absorb(import_directory(s.dir, s.comp_lib_id, snapshot.get()));
     }
 
-    // In-memory pools loaded once — replace per-file find_by_name / find_by_path
-    // SQLite queries during the footprint phase
+    // In-memory pools loaded once via isolated read snapshot — replace per-file
+    // find_by_name / find_by_path SQLite queries during the footprint phase
     {
         const auto pool_wait_started = std::chrono::steady_clock::now();
-        auto session = db_->session();
+        std::vector<core::Footprint> footprints;
+        std::vector<core::Model3D> models;
+        auto loaded = db_->with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                auto fps = storage::FootprintRepository(snap).find_all();
+                if (!fps)
+                    return std::unexpected(fps.error());
+                auto rows = storage::Model3DRepository(snap).find_all();
+                if (!rows)
+                    return std::unexpected(rows.error());
+                footprints = std::move(*fps);
+                models = std::move(*rows);
+                return {};
+            });
         const auto pool_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - pool_wait_started);
-        kforge::util::log_debug{}("import: footprint pool session acquired after {} ms",
+        kforge::util::log_debug{}("import: footprint pool snapshot acquired after {} ms",
                                   pool_wait.count());
-        storage::FootprintRepository fr(session);
-        if (auto fps = fr.find_all())
+        if (!loaded)
         {
-            for (auto& f : *fps)
-            {
-                auto key = f.source_key();
-                if (key.empty())
-                    key = storage::existing_source_key(f.library_path());
-                if (key.empty())
-                    continue;  // 无来源的旧行不参与按来源刷新
-                fp_by_source_.emplace(key, std::move(f));
-            }
-        }
-        else
-        {
-            report_error(r, "cannot load footprint pool: " + fps.error().format_message());
+            report_error(r, "cannot load footprint/model pool: " + loaded.error().format_message());
             return r;
         }
-        storage::Model3DRepository mr(session);
-        if (auto models = mr.find_all())
+        for (auto& f : footprints)
         {
-            for (auto& m : *models)
-            {
-                models_by_path_.emplace(m.file_path().string(), std::move(m));
-            }
+            auto key = f.source_key();
+            if (key.empty())
+                key = storage::existing_source_key(storage::path_from_utf8(f.library_path()));
+            if (key.empty())
+                continue;  // 无来源的旧行不参与按来源刷新
+            fp_by_source_.emplace(key, std::move(f));
         }
-        else
+        for (auto& m : models)
         {
-            report_error(r, "cannot load model pool: " + models.error().format_message());
-            return r;
+            models_by_path_.emplace(storage::path_to_utf8(m.file_path()), std::move(m));
         }
     }
 

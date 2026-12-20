@@ -274,6 +274,7 @@ public:
     /// 存在性判定只需要 id + 文件路径。
     util::Result<std::vector<core::Model3D>> find_all_for_index();
     util::Result<std::vector<core::Model3D>> find_orphans();
+    util::Result<int> count_checked() const;
     int count() const;
 
 private:

@@ -756,7 +756,9 @@ std::string content_digest(const std::string& bytes)
 
 util::Result<void> SourceMutationService::apply(
     const std::vector<FileChange>& changes,
-    const std::function<util::Result<void>(storage::DbSession&)>& business)
+    const std::function<util::Result<void>(storage::DbSession&)>& business,
+    const std::function<util::Result<void>(const storage::DbSession&)>& preflight,
+    const std::vector<std::string>& read_source_keys)
 {
     using Kind = util::Error::Kind;
     if (changes.empty())
@@ -764,7 +766,7 @@ util::Result<void> SourceMutationService::apply(
 
     // ---- 1. 按规范路径排序取全部文件锁（RAII unique_lock，shared_ptr 活到解锁后）----
     std::vector<std::string> keys;
-    keys.reserve(changes.size());
+    keys.reserve(changes.size() + read_source_keys.size());
     for (const auto& change : changes)
     {
         auto key = storage::source_key(change.path);
@@ -772,6 +774,11 @@ util::Result<void> SourceMutationService::apply(
             return std::unexpected(util::Error::make<Kind::ValidationError>(
                 "Cannot normalize source path: " + storage::path_to_utf8(change.path)));
         keys.push_back(key);
+    }
+    for (const auto& dep_key : read_source_keys)
+    {
+        if (!dep_key.empty())
+            keys.push_back(dep_key);
     }
     auto lock_guard = acquire_source_path_locks(keys);
 
@@ -783,15 +790,24 @@ util::Result<void> SourceMutationService::apply(
     std::vector<PlannedFile> planned;
     planned.reserve(changes.size());
 
-    // ---- 2. 锁内复核：已登记来源、owner、保护、存在性、摘要与 expected_missing ----
+    // ---- 2. 锁内复核：先执行业务 preflight，再核验来源路径身份、登记、保护、存在性与摘要 ----
     {
         auto session = db_->session();
         if (session.writer_halted())
             return std::unexpected(session.writer_halted_error());
 
+        if (preflight)
+        {
+            if (auto checked = preflight(session); !checked)
+                return checked;
+        }
+
         for (std::size_t i = 0; i < changes.size(); ++i)
         {
             const auto& change = changes[i];
+            if (storage::source_key(change.path) != keys[i])
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Source identity changed before mutation: " + storage::path_to_utf8(change.path)));
             const std::string display_path = storage::path_to_utf8(change.path);
             PlannedFile file;
             file.path = change.path;

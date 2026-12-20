@@ -2033,15 +2033,11 @@ util::Result<std::vector<core::Model3D>> Model3DRepository::find_orphans() {
 }
 
 int Model3DRepository::count() const {
-    const char* sql = "SELECT COUNT(*) FROM models_3d";
+    return count_checked().value_or(0);
+}
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) return 0;
-
-    rc = sqlite3_step(stmt);
-    if (rc == SQLITE_ROW) return sqlite3_column_int(stmt, 0);
-    return 0;
+util::Result<int> Model3DRepository::count_checked() const {
+    return count_rows(db_, "SELECT COUNT(*) FROM models_3d");
 }
 
 // ============================================================

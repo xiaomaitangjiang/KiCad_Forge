@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -421,6 +422,9 @@ public:
         const bool changed = (*cur_temp != tx_start_temp_marker_) || tx_file_change_intent_;
         if (changed)
         {
+            if (tx_start_revision_ == std::numeric_limits<int64_t>::max())
+                return std::unexpected(
+                    util::Error::make<util::Error::Kind::DbError>("Database revision exhausted"));
             const int64_t next_rev = tx_start_revision_ + 1;
             if (auto adv = revision_->advance_main_revision(db_, tx_start_revision_, next_rev); !adv)
                 return std::unexpected(adv.error());

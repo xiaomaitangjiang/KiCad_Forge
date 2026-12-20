@@ -67,6 +67,8 @@ public:
         std::string library;  // .pretty library name (for "Lib:Name" footprint refs)
         double score;         // similarity score (0-1) when anchor is used, else 1.0
         int pad_count;
+        // 指向不可变投影中的同一条封装行（aliasing shared_ptr），缓存换代后仍有效
+        std::shared_ptr<const core::Footprint> source;
     };
     struct FootprintCandidate
     {
@@ -141,22 +143,30 @@ public:
 
 private:
     friend struct BindingManagerTestAccess;
-    struct BindingCatalog;
+    struct FootprintProjection;
+    struct ModelProjection;
+    struct SymbolProjection;
 
     storage::Database* db_;
 
     mutable std::mutex catalog_mutex_;
-    mutable std::shared_ptr<const BindingCatalog> catalog_;
+    mutable std::shared_ptr<const FootprintProjection> footprint_catalog_;
+    mutable std::shared_ptr<const ModelProjection> model_catalog_;
+    mutable std::shared_ptr<const SymbolProjection> symbol_catalog_;
     mutable std::atomic<std::uint64_t> catalog_builds_{0};
     mutable std::atomic<std::uint64_t> redundant_builds_{0};
     mutable std::atomic<std::uint64_t> cache_hits_{0};
     // 测试专用钩子（生产为空）：在释放 reader 后、建索引/发布前触发
     mutable std::function<void(std::int64_t)> before_index_build_hook_;
 
-    util::Result<std::shared_ptr<const BindingCatalog>> acquire_catalog() const;
-    static void build_catalog_indices(BindingCatalog& catalog);
-    static std::vector<FootprintRef> rank_footprints_from_catalog(
-        const BindingCatalog& catalog, const FootprintSearchFilter& filter);
+    util::Result<std::shared_ptr<const FootprintProjection>> acquire_footprints() const;
+    util::Result<std::shared_ptr<const ModelProjection>> acquire_models() const;
+    util::Result<std::shared_ptr<const SymbolProjection>> acquire_symbols() const;
+    static void build_footprint_indices(FootprintProjection& proj);
+    static void build_model_indices(ModelProjection& proj);
+    static std::vector<FootprintRef> rank_footprints_from_projection(
+        const std::shared_ptr<const FootprintProjection>& proj,
+        const FootprintSearchFilter& filter);
 };
 
 }  // namespace kforge::services

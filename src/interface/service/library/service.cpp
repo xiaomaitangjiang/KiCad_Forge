@@ -361,8 +361,8 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
     io::SourceMutationService mutations(*db_);
     auto applied = mutations.apply(
         {io::FileChange{.path = file_path,
-                        .expected_digest = expected_digest,
                         .remove = true,
+                        .expected_digest = expected_digest,
                         .owner = component_library_id}},
         [&](storage::DbSession& session) -> util::Result<void>
         {
@@ -385,28 +385,63 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
 
 util::Result<void> LibraryService::delete_symbol(const core::Uuid& sym_id) {
     std::string sym_name;
-    std::filesystem::path source_file;
+    core::LibraryMeta library;
+    auto check_target = [&](const storage::DbSession& session, bool initial) -> util::Result<void> {
+        auto sym = storage::SymbolRepository(session).find_by_id(sym_id);
+        if (!sym)
+            return std::unexpected(sym.error());
+        auto libs = storage::LibraryRepository(session).find_all();
+        if (!libs)
+            return std::unexpected(libs.error());
+        auto found = std::ranges::find(*libs, sym->library_id(), &core::LibraryMeta::id);
+        if (found == libs->end())
+            return std::unexpected(util::Error::make<Kind::NotFound>("Library not found"));
+        if (!initial && (sym->name() != sym_name || found->id != library.id ||
+                         found->component_library_id != library.component_library_id ||
+                         found->file_path != library.file_path ||
+                         found->source_key != library.source_key))
+        {
+            return std::unexpected(util::Error::make<Kind::ValidationError>("Symbol source changed"));
+        }
+        if (!found->file_path.empty())
+        {
+            auto locked =
+                io::source_write_blocked(session, found->file_path, found->component_library_id);
+            if (!locked)
+                return std::unexpected(locked.error());
+            if (*locked)
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Symbol belongs to a locked library"));
+        }
+        else if (!found->component_library_id.empty())
+        {
+            auto groups = storage::ComponentLibraryRepository(session).find_all();
+            if (!groups)
+                return std::unexpected(groups.error());
+            for (const auto& group : *groups)
+                if (group.id == found->component_library_id && (group.locked || group.is_protected))
+                    return std::unexpected(util::Error::make<Kind::ValidationError>(
+                        "Symbol belongs to a locked library"));
+        }
+        if (initial)
+        {
+            sym_name = sym->name();
+            library = *found;
+        }
+        return {};
+    };
     {
         auto session = db_->session();
-        storage::SymbolRepository sr(session);
-        auto sym = sr.find_by_id(sym_id);
-        if (!sym) return std::unexpected(util::Error::make<Kind::NotFound>("Symbol not found"));
-        sym_name = sym->name();
-        auto libs = storage::LibraryRepository(session).find_all();
-        if (libs)
-            for (auto& l : *libs) {
-                if (l.id != sym->library_id() || l.file_path.empty()) continue;
-                source_file = l.file_path;
-                break;
-            }
+        if (auto checked = check_target(session, true); !checked)
+            return checked;
     }
 
+    const auto& source_file = library.file_path;
     auto remove_row = [&](storage::DbSession& session) -> util::Result<void>
     {
-        storage::SymbolRepository sr(session);
-        if (auto r = sr.remove(sym_id); !r)
-            return std::unexpected(r.error());
-        return {};
+        if (auto checked = check_target(session, false); !checked)
+            return checked;
+        return storage::SymbolRepository(session).remove(sym_id);
     };
 
     // 没有源文件（或节点不在文件里）：只删数据库行
@@ -430,7 +465,13 @@ util::Result<void> LibraryService::delete_symbol(const core::Uuid& sym_id) {
     }
     {
         std::ifstream in(source_file, std::ios::binary);
+        if (!in)
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot read symbol source: " + storage::path_to_utf8(source_file)));
         original.assign(std::istreambuf_iterator<char>(in), {});
+        if (in.bad())
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot read symbol source: " + storage::path_to_utf8(source_file)));
     }
     auto node_start = sexpr::find_node(original, "symbol", sym_name);
     if (!node_start)
@@ -455,7 +496,7 @@ util::Result<void> LibraryService::delete_symbol(const core::Uuid& sym_id) {
     if (node_end == std::string_view::npos)
     {
         return std::unexpected(util::Error::make<Kind::ParseError>(
-            "Malformed symbol node in " + source_file.string()));
+            "Malformed symbol node in " + storage::path_to_utf8(source_file)));
     }
 
     // 文件删除 + 行删除一起提交：失败时文件与库行都回到原状
@@ -644,28 +685,25 @@ int LibraryService::patch_kf_id_to_file(
 // Stats queries
 // ============================================================
 
-int LibraryService::symbol_count() const {
-    auto res = db_->with_read_snapshot(
+util::Result<int> LibraryService::symbol_count() const {
+    return db_->with_read_snapshot(
         [](const storage::ReadSnapshot& snap) -> util::Result<int> {
-            return storage::SymbolRepository(snap).count();
+            return storage::SymbolRepository(snap).count_checked();
         });
-    return res ? *res : 0;
 }
 
-int LibraryService::footprint_count() const {
-    auto res = db_->with_read_snapshot(
+util::Result<int> LibraryService::footprint_count() const {
+    return db_->with_read_snapshot(
         [](const storage::ReadSnapshot& snap) -> util::Result<int> {
-            return storage::FootprintRepository(snap).count();
+            return storage::FootprintRepository(snap).count_checked();
         });
-    return res ? *res : 0;
 }
 
-int LibraryService::model_3d_count() const {
-    auto res = db_->with_read_snapshot(
+util::Result<int> LibraryService::model_3d_count() const {
+    return db_->with_read_snapshot(
         [](const storage::ReadSnapshot& snap) -> util::Result<int> {
-            return storage::Model3DRepository(snap).count();
+            return storage::Model3DRepository(snap).count_checked();
         });
-    return res ? *res : 0;
 }
 
 }  // namespace kforge::services

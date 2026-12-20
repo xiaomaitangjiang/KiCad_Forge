@@ -2613,58 +2613,15 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                               400);
                     return;
                 }
-                std::string stored_result;
-                bool found = false;
-                auto read_res = db.with_read_snapshot(
-                    [&](const storage::ReadSnapshot& snap) -> util::Result<void>
-                    {
-                        sqlite3* raw_db = snap.handle();
-                        sqlite3_stmt* stmt = nullptr;
-                        const char* sql =
-                            "SELECT request_digest, result_json FROM import_operations WHERE id = ?1";
-                        if (sqlite3_prepare_v2(raw_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
-                        {
-                            return std::unexpected(
-                                util::Error::make_with_sqlite_code<util::Error::Kind::DbError>(
-                                    "Cannot read operation log: " +
-                                        std::string(sqlite3_errmsg(raw_db)),
-                                    sqlite3_extended_errcode(raw_db)));
-                        }
-                        const bool bound =
-                            sqlite3_bind_text(stmt, 1, operation_id.c_str(),
-                                              static_cast<int>(operation_id.size()),
-                                              SQLITE_TRANSIENT) == SQLITE_OK;
-                        int step = bound ? sqlite3_step(stmt) : SQLITE_ERROR;
-                        if (bound && step == SQLITE_ROW)
-                        {
-                            const unsigned char* text = sqlite3_column_text(stmt, 1);
-                            stored_result = text != nullptr
-                                                ? std::string(reinterpret_cast<const char*>(text))
-                                                : std::string();
-                            found = true;
-                            step = sqlite3_step(stmt);
-                        }
-                        const int ext =
-                            (bound && step == SQLITE_DONE) ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
-                        const std::string err_msg =
-                            (bound && step == SQLITE_DONE) ? std::string{} : std::string(sqlite3_errmsg(raw_db));
-                        sqlite3_finalize(stmt);
-                        if (!bound || step != SQLITE_DONE)
-                        {
-                            return std::unexpected(
-                                util::Error::make_with_sqlite_code<util::Error::Kind::DbError>(
-                                    "Cannot read operation log: " + err_msg, ext));
-                        }
-                        return {};
-                    });
-                if (!read_res)
+                auto stored_result = get_import_operation(db, operation_id);
+                if (!stored_result)
                 {
                     send_json(r, {{"ok", false}, {"error_code", "db_error"},
-                                  {"error", read_res.error().format_message()}},
+                                  {"error", stored_result.error().format_message()}},
                               500);
                     return;
                 }
-                if (!found)
+                if (!*stored_result)
                 {
                     send_json(r, {{"ok", false}, {"error_code", "operation_not_found"},
                                   {"error", "Operation not found: " + operation_id}},
@@ -2674,7 +2631,7 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                 try
                 {
                     json result =
-                        json::parse(stored_result.empty() ? "{}" : stored_result);
+                        json::parse((*stored_result)->empty() ? "{}" : **stored_result);
                     send_json(r, {{"ok", true},
                                   {"operation_id", operation_id},
                                   {"result", std::move(result)}});

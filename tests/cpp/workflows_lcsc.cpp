@@ -4342,3 +4342,106 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 R5 R13 noop verification, PK conflict 
     }
 }
 
+namespace
+{
+void phase2_lcsc_check_db_healthy(storage::Database& db)
+{
+    auto session = db.session();
+    sqlite3_stmt* st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) ==
+            SQLITE_OK);
+    REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+    const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    CHECK(std::string(text ? text : "") == "ok");
+    sqlite3_finalize(st);
+    st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) ==
+            SQLITE_OK);
+    CHECK(sqlite3_step(st) == SQLITE_DONE);
+    sqlite3_finalize(st);
+}
+}  // namespace
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 Staged import rechecks the operation before creating target directories")
+{
+    REQUIRE(audit_python_available());
+    const auto root = temp.path() / "concurrent_commit";
+    const auto owner = lcsc01_register_package(*db, "Conflict", (root / "sym").string(),
+                                               (root / "fp").string());
+    auto plugins = lcsc01_plugins(temp.path() / "plugins_racing");
+    api::StagedImporter importer(*db, *plugins, &matching_store);
+    auto request = lcsc01_request(owner, "C764", "racing-record");
+    api::StagedImporter::RunHooks hooks;
+    hooks.on_phase = [&](const auto& phase) {
+        if (phase == "committing")
+            REQUIRE(db->execute("INSERT INTO import_operations(id,request_digest,result_json) "
+                                "VALUES('racing-record','different','{}')").has_value());
+    };
+    auto result = importer.run(request, hooks);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().message().find("different request") != std::string::npos);
+    CHECK_FALSE(fs::exists(root / "sym"));
+    CHECK_FALSE(fs::exists(root / "fp"));
+    CHECK(count_rows(*db, "file_mutations") == 0);
+    CHECK(count_rows(*db, "symbols") == 0);
+    CHECK(count_rows(*db, "import_operations") == 1);
+
+    // 验证只读查询辅助函数 get_import_operation 命中刚写入的记录且未命中返回 nullopt
+    auto existing_op = api::get_import_operation(*db, "racing-record");
+    REQUIRE(existing_op.has_value());
+    REQUIRE(existing_op->has_value());
+    CHECK(**existing_op == "{}");
+    auto missing_op = api::get_import_operation(*db, "absent-record");
+    REQUIRE(missing_op.has_value());
+    CHECK_FALSE(missing_op->has_value());
+
+    phase2_lcsc_check_db_healthy(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 Staged noop rejects a package locked at the commit boundary")
+{
+    REQUIRE(audit_python_available());
+    const auto root = temp.path() / "locked_noop";
+    auto owner = lcsc01_register_package(*db, "Noop", (root / "sym").string(),
+                                         (root / "fp").string());
+    auto plugins = lcsc01_plugins(temp.path() / "plugins_noop_lock");
+    api::StagedImporter importer(*db, *plugins, &matching_store);
+    auto request = lcsc01_request(owner, "C762", "seed-before-lock");
+    REQUIRE(importer.run(request).has_value());
+    request.operation_id = "locked-noop";
+    api::StagedImporter::RunHooks hooks;
+    hooks.on_phase = [&](const auto& phase) {
+        if (phase == "committing")
+            REQUIRE(db->execute("UPDATE component_libraries SET locked=1").has_value());
+    };
+    auto result = importer.run(request, hooks);
+    CHECK_FALSE(result.has_value());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='locked-noop'") == 0);
+    phase2_lcsc_check_db_healthy(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 FPSTATUS model assignment rechecks package locks in the writing session")
+{
+    auto fp = footprint_in("User.pretty", "Part", true, true);
+    auto other = footprint_in("User.pretty2", "Other", true, true);
+    auto model = model_file("manual.step");
+    auto next = model_file("other.step");
+    services::SymbolBindingManager manager(*db);
+    REQUIRE(manager.assign_model(fp.id(), model.id()).has_value());
+    auto owner = lcsc01_register_package(*db, "Locked", (temp.path() / "sym").string(),
+                                         (temp.path() / "User.pretty").string());
+    lcsc01_lock_package(*db, owner);
+    auto refused = manager.assign_model(fp.id(), next.id());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message().find("locked") != std::string::npos);
+    REQUIRE(manager.assign_model(other.id(), next.id()).has_value());
+    {
+        auto session = db->session();
+        auto links = storage::RelationshipRepository(session).find_models_for_footprint(fp.id());
+        REQUIRE(links.has_value());
+        REQUIRE(links->size() == 1);
+        CHECK(links->front() == model.id());
+    }
+    phase2_lcsc_check_db_healthy(*db);
+}
+

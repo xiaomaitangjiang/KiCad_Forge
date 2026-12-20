@@ -252,30 +252,27 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
             }
         });
 
-    // port 0 = auto-assign
+    // 先完成端口绑定再拉起监听线程并等待就绪，避免启动后立即 shutdown 漏掉 Server::stop()
     if (port_ == 0)
     {
         port_ = srv_->bind_to_any_port("127.0.0.1");
-        if (port_ < 0)
-        {
-            kforge::util::log_error{}("Failed to bind to any port");
-            return std::unexpected(
-                kforge::util::Error::make<kforge::util::Error::Kind::ServiceError>("bind failed"));
-        }
-        thread_ = std::make_unique<std::thread>(
-            [this]()
-            {
-                srv_->listen_after_bind();
-            });
     }
-    else
+    else if (!srv_->bind_to_port("127.0.0.1", port_))
     {
-        thread_ = std::make_unique<std::thread>(
-            [this]()
-            {
-                srv_->listen("127.0.0.1", port_);
-            });
+        port_ = -1;
     }
+    if (port_ < 0)
+    {
+        kforge::util::log_error{}("Failed to bind server port");
+        return std::unexpected(
+            kforge::util::Error::make<kforge::util::Error::Kind::ServiceError>("bind failed"));
+    }
+    thread_ = std::make_unique<std::thread>(
+        [this]()
+        {
+            srv_->listen_after_bind();
+        });
+    srv_->wait_until_ready();
     kforge::util::log_info{}("Server bound to 127.0.0.1:{}", port_);
 
     // Expose the host API to plugin subprocesses (search APIs etc.)

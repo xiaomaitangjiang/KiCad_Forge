@@ -334,6 +334,7 @@ private:
     std::timed_mutex mutex_;
     sqlite3* reader_db_{nullptr};
     std::timed_mutex reader_mutex_;
+    std::weak_ptr<void> retiring_reader_;
     std::atomic<bool> closing_{false};
     std::atomic<std::uint64_t> reader_open_count_{0};
     std::atomic<std::uint64_t> reader_leak_count_{0};

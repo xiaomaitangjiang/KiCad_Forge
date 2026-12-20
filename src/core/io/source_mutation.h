@@ -154,8 +154,13 @@ public:
     /// 业务事务确定失败：回滚 DB，并按备份通过同目录临时文件安全还原本次实际发布的内容。
     /// 提交结果未知（uncertain）：不补偿、不清理，保留全部日志/文件/备份并暂停后续写入。
     /// 提交后收尾失败：返回业务成功，保留日志供启动恢复重试，并在放锁前暂停后续写入。
-    util::Result<void> apply(const std::vector<FileChange>& changes,
-                             const std::function<util::Result<void>(storage::DbSession&)>& business);
+    /// 只读依赖（如复用的封装）与写目标按同一排序顺序取文件锁；preflight 在持锁与写会话内、
+    /// 任何目录创建或文件副作用之前复核业务前提，不得再次借用会话或取文件锁。
+    util::Result<void> apply(
+        const std::vector<FileChange>& changes,
+        const std::function<util::Result<void>(storage::DbSession&)>& business,
+        const std::function<util::Result<void>(const storage::DbSession&)>& preflight = {},
+        const std::vector<std::string>& read_source_keys = {});
 
     /// @brief 启动恢复，在开放 HTTP 与导入之前调用。
     ///

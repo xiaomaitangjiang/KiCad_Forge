@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "interface/api/import_orchestrator.h"
+#include "interface/service/editing/history.h"
 #include "plugin/task_service.h"
 #include "util/config_store.h"
 #include "util/logger.h"
@@ -512,13 +513,14 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
         }
     }  // 释放写会话（释放写锁并派发 data.changed 通知）
 
-    // 4. 释放写会话后恢复健康入口
+    // 4. 释放写会话后恢复健康入口并刷新编辑历史边界
     bool shutting_down_now = false;
     {
         std::lock_guard lock(gate_->mutex);
         shutting_down_now = gate_->shutting_down;
     }
     restore_admission();
+    services::note_successful_edit();
 
     // 5. 按原流程尝试重启；停机或停写时不重启；清空/维护/重启失败各自报告
     if (!opts.restart_after_reset || shutting_down_now || db_->writer_halted())
