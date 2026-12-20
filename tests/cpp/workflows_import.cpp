@@ -6969,3 +6969,60 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model UTF-8 paths, footprint refs, 
         phase3_check_db_clean(*db);
     }
 }
+
+TEST_CASE("PHASE3 streaming file_content_digest matches recovery digest across block boundaries and rejects size mismatch")
+{
+    test_support::TempDirectory temp;
+    const auto path = temp.path() / u8"封装摘要.step";
+    CHECK_FALSE(io::file_content_digest(path, 0).has_value());
+    CHECK_FALSE(io::file_content_digest(temp.path(), 0).has_value());
+
+    for (std::size_t size : {0u, 1u, 65535u, 65536u, 65537u, 196615u})
+    {
+        CAPTURE(size);
+        std::string bytes(size, '\0');
+        for (std::size_t i = 0; i < size; ++i)
+            bytes[i] = static_cast<char>((i * 31 + i / 257) % 256);
+        std::ofstream out(path, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        REQUIRE(out.good());
+
+        auto digest = io::file_content_digest(path, size);
+        REQUIRE(digest.has_value());
+        CHECK(*digest == io::content_digest(bytes));
+        CHECK_FALSE(io::file_content_digest(path, size + 1).has_value());
+        if (size > 0)
+            CHECK_FALSE(io::file_content_digest(path, size - 1).has_value());
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 same-timestamp and same-length replacement is rejected by streaming source_stamp digest")
+{
+    const auto dir = temp.path() / "Phase3SameStamp.pretty";
+    const auto path = dir / "One.kicad_mod";
+    write(path, "(footprint One)");
+    const auto stamp = fs::last_write_time(path);
+
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int completed, int)
+                              {
+                                  if (phase == "footprints_parse" && completed == 1)
+                                  {
+                                      std::ofstream rep(path, std::ios::binary);
+                                      rep << "(footprint Two)";
+                                      rep.close();
+                                      fs::last_write_time(path, stamp);
+                                  }
+                              }};
+    const auto stale = pipe | services::footprints_from{storage::path_to_utf8(dir)} | services::execute;
+    CHECK_FALSE(stale.ok());
+    CHECK(stale.failed_files == 1);
+    CHECK(u04b1_imported_files(*db) == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+
+    services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+    REQUIRE((retry | services::footprints_from{storage::path_to_utf8(dir)} | services::execute).ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='Two'") == 1);
+    phase3_check_db_clean(*db);
+}

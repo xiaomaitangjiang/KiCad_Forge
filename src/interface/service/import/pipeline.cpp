@@ -774,15 +774,10 @@ util::Result<ImportPipeline::SourceStamp> ImportPipeline::source_stamp(const fs:
     std::string digest;
     if (compute_digest)
     {
-        std::ifstream in(path, std::ios::binary);
-        if (!in)
-            return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
-                "cannot read import source: " + storage::path_to_utf8(path)));
-        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        if (in.bad())
-            return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
-                "cannot read import source: " + storage::path_to_utf8(path)));
-        digest = io::content_digest(bytes);
+        auto hash = io::file_content_digest(path, size);
+        if (!hash)
+            return std::unexpected(hash.error());
+        digest = std::move(*hash);
     }
     return SourceStamp{modified, size, std::move(key), std::move(digest)};
 }

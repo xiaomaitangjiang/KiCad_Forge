@@ -9,6 +9,7 @@
 #include "util/logger.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <fstream>
@@ -746,12 +747,41 @@ util::Result<void> authorize_source_write(const storage::DbSession& session, con
     return {};
 }
 
-std::string content_digest(const std::string& bytes)
+static std::string format_digest(XXH64_hash_t hash)
 {
-    XXH64_hash_t hash = XXH64(bytes.data(), bytes.size(), 0);
     char buffer[17];
     snprintf(buffer, sizeof(buffer), "%016llX", static_cast<unsigned long long>(hash));
     return buffer;
+}
+
+std::string content_digest(const std::string& bytes)
+{
+    return format_digest(XXH64(bytes.data(), bytes.size(), 0));
+}
+
+util::Result<std::string> file_content_digest(const fs::path& path, std::uintmax_t expected_size)
+{
+    auto failed = [&]
+    {
+        return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+            "Cannot read complete import source: " + storage::path_to_utf8(path)));
+    };
+    std::ifstream in(path, std::ios::binary);
+    XXH64_state_t state;
+    if (!in || XXH64_reset(&state, 0) != XXH_OK)
+        return failed();
+    std::array<char, 64 * 1024> block;
+    while (in)
+    {
+        in.read(block.data(), static_cast<std::streamsize>(block.size()));
+        const auto n = static_cast<std::size_t>(in.gcount());
+        if (n > expected_size || XXH64_update(&state, block.data(), n) != XXH_OK)
+            return failed();
+        expected_size -= n;
+    }
+    if (in.bad() || !in.eof() || expected_size != 0)
+        return failed();
+    return format_digest(XXH64_digest(&state));
 }
 
 util::Result<void> SourceMutationService::apply(

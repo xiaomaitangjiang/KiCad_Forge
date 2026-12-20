@@ -5,6 +5,7 @@
 // 每个目标都必须是已登记的可写来源（libraries/footprints 的 source_key）。
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -135,6 +136,11 @@ struct RecoveryReport
 
 /// 文件内容摘要（xxh64，与工程内 KF ID 用同一算法，不引新依赖）
 std::string content_digest(const std::string& bytes);
+
+/// 流式文件内容摘要（64KB 块读，与 content_digest/恢复日志格式完全等价；
+/// 整段读取成功且实际字节数严格等于 expected_size 才返回摘要）。
+util::Result<std::string> file_content_digest(const std::filesystem::path& path,
+                                              std::uintmax_t expected_size);
 
 class SourceMutationService
 {
