@@ -2847,6 +2847,29 @@ TEST_CASE("PHASE3 v7 redundant index removal migrates v6 DBs, preserves query pl
                 SQLITE_OK);
     }
 
+    // 1b. 在升级前直接以只读方式采集 v6（含 5 个冗余索引）的生产 SQL 查询计划，作为迁后 v7 零退化基线
+    const char* kProdKeywordSql =
+        "SELECT s.id FROM symbols s WHERE 1=1 "
+        "AND (s.name LIKE '%SameName%' OR s.description LIKE '%SameName%' OR s.mpn LIKE '%SameName%') "
+        "ORDER BY s.name ASC, s.id ASC LIMIT 20";
+    const char* kDeleteCompLibSql = "DELETE FROM component_libraries WHERE id='cl-0'";
+    std::string v6_keyword_plan;
+    std::string v6_del_comp_lib_plan;
+    std::string v6_del_comp_lib_child_plan;
+    {
+        sqlite3* v6_raw = nullptr;
+        REQUIRE(sqlite3_open_v2(path.string().c_str(), &v6_raw, SQLITE_OPEN_READONLY, nullptr) ==
+                SQLITE_OK);
+        REQUIRE(sqlite3_exec(v6_raw, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr) ==
+                SQLITE_OK);
+        v6_keyword_plan = explain_text(v6_raw, kProdKeywordSql);
+        v6_del_comp_lib_plan = explain_text(v6_raw, kDeleteCompLibSql);
+        // 同步核对 ON DELETE SET DEFAULT 对应子表 libraries.component_library_id 查找路径
+        v6_del_comp_lib_child_plan =
+            explain_text(v6_raw, "SELECT id FROM libraries WHERE component_library_id='cl-0'");
+        sqlite3_close(v6_raw);
+    }
+
     // 保存一份带 5 个冗余索引的副本以客观对比 VACUUM 后库体积
     std::filesystem::copy_file(path, bloated_copy);
     const auto bloated_size = std::filesystem::file_size(bloated_copy);
@@ -2867,7 +2890,7 @@ TEST_CASE("PHASE3 v7 redundant index removal migrates v6 DBs, preserves query pl
         CHECK(has_index(h, "idx_sfl_footprint"));
         CHECK(has_index(h, "idx_fml_model"));
 
-        // 验证执行计划使用剩余唯一/覆盖索引，无退化（含查询、分页、locate、分组、facets、关键词与级联删除）
+        // 验证执行计划使用剩余唯一/覆盖索引，无退化（含查询、分页、locate、分组、facets、生产关键词与级联删除）
         CHECK(explain_text(h, "SELECT id FROM models_3d WHERE file_path='models/m_0.step'")
                   .find("sqlite_autoindex_models_3d_2") != std::string::npos);
         CHECK(explain_text(h, "SELECT id FROM symbols WHERE library_id='lib-a' ORDER BY name")
@@ -2880,13 +2903,15 @@ TEST_CASE("PHASE3 v7 redundant index removal migrates v6 DBs, preserves query pl
                   .find("sqlite_autoindex_symbols_2") != std::string::npos);
         CHECK(explain_text(h, "SELECT component_type, COUNT(*) FROM symbols GROUP BY component_type")
                   .find("idx_symbols_component_type") != std::string::npos);
-        CHECK(explain_text(h, "SELECT id FROM symbols WHERE name LIKE '%SameName%' OR description LIKE '%SameName%' ORDER BY name")
-                  .find("idx_symbols_name_id") != std::string::npos);
+        // 生产关键词 SQL（含 name/description/mpn 与 ORDER BY name, id）：v7 命中 idx_symbols_name_id 且与 v6 零退化
+        const auto v7_keyword_plan = explain_text(h, kProdKeywordSql);
+        CHECK(v7_keyword_plan.find("idx_symbols_name_id") != std::string::npos);
+        CHECK(v7_keyword_plan == v6_keyword_plan);
         CHECK(explain_text(h, "SELECT footprint_id FROM symbol_footprint_links WHERE symbol_id='lib-a-sym-0'")
                   .find("sqlite_autoindex_symbol_footprint_links_2") != std::string::npos);
         CHECK(explain_text(h, "SELECT model_id FROM footprint_model_links WHERE footprint_id='fp-0'")
                   .find("sqlite_autoindex_footprint_model_links_2") != std::string::npos);
-        // 级联删除（ON DELETE CASCADE / SET NULL）执行计划同样命中覆盖/唯一索引
+        // 级联删除（ON DELETE CASCADE / ON DELETE SET DEFAULT）执行计划命中覆盖/唯一索引且与 v6 零退化
         CHECK(explain_text(h, "DELETE FROM libraries WHERE id='lib-a'")
                   .find("sqlite_autoindex_symbols_2") != std::string::npos);
         CHECK(explain_text(h, "DELETE FROM symbols WHERE id='lib-a-sym-0'")
@@ -2896,8 +2921,12 @@ TEST_CASE("PHASE3 v7 redundant index removal migrates v6 DBs, preserves query pl
         CHECK(del_fp_plan.find("sqlite_autoindex_footprint_model_links_2") != std::string::npos);
         CHECK(explain_text(h, "DELETE FROM models_3d WHERE id='m-0'")
                   .find("idx_fml_model") != std::string::npos);
-        CHECK(explain_text(h, "DELETE FROM component_libraries WHERE id='cl-0'")
-                  .find("sqlite_autoindex_component_libraries_1") != std::string::npos);
+        const auto v7_del_comp_lib_plan = explain_text(h, kDeleteCompLibSql);
+        CHECK(v7_del_comp_lib_plan.find("sqlite_autoindex_component_libraries_1") != std::string::npos);
+        CHECK(v7_del_comp_lib_plan == v6_del_comp_lib_plan);
+        const auto v7_del_comp_lib_child_plan =
+            explain_text(h, "SELECT id FROM libraries WHERE component_library_id='cl-0'");
+        CHECK(v7_del_comp_lib_child_plan == v6_del_comp_lib_child_plan);
 
         // 验证同名排序、locate_summary、KF/Pre 与手工关系等价
         storage::SymbolRepository syms(session);
