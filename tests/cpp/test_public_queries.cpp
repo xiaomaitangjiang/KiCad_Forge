@@ -2354,3 +2354,142 @@ TEST_CASE("PHASE2 Status counts distinguish databases reopened with identical re
         sqlite3_finalize(st);
     }
 }
+
+TEST_CASE("PHASE2 P1-4 legacy /api/symbols and CorrespondenceService::suggest_matches_for propagate read errors strictly")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "p1_4_errors.db", std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    // 种子数据
+    {
+        auto session = db.session();
+        REQUIRE(session.begin().has_value());
+        storage::ComponentLibraryRepository::ComponentLibrary pkg;
+        pkg.id = "pkg-p14";
+        pkg.name = "P14Pkg";
+        pkg.locked = true;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(pkg).has_value());
+
+        core::LibraryMeta lib;
+        lib.id = "lib-p14";
+        lib.name = "P14Lib";
+        lib.file_path = temp.path() / "P14Lib.kicad_sym";
+        lib.component_library_id = pkg.id;
+        REQUIRE(storage::LibraryRepository(session).insert(lib).has_value());
+
+        core::Symbol sym;
+        sym.set_id("sym-p14");
+        sym.set_library_id(lib.id);
+        sym.set_name("R_P14");
+        sym.set_lib_id("P14Lib:R_P14");
+        REQUIRE(storage::SymbolRepository(session).insert(sym).has_value());
+        REQUIRE(session.commit().has_value());
+    }
+
+    // 1. GET /api/symbols 拒读 component_libraries -> 必须返回 500，绝不降级为 locked=false 的 200
+    {
+        httplib::Server srv;
+        auto binding = std::make_shared<services::SymbolBindingManager>(db);
+        auto page_reader = std::make_shared<api::SymbolPageReader>(db);
+        api::register_symbol_routes(srv, db, binding, page_reader);
+        const int port = srv.bind_to_any_port("127.0.0.1");
+        REQUIRE(port > 0);
+        std::thread server_thread([&] { srv.listen_after_bind(); });
+        srv.wait_until_ready();
+
+        int deny_hits = 0;
+        httplib::Client client("127.0.0.1", port);
+        {
+            storage::DatabaseTestAccess::ScopedReadAuthorizer deny(
+                db,
+                [](void* ctx, int action, const char* table, const char*, const char*,
+                   const char*) -> int
+                {
+                    if (action == SQLITE_READ && table &&
+                        std::string_view(table) == "component_libraries")
+                    {
+                        ++*static_cast<int*>(ctx);
+                        return SQLITE_DENY;
+                    }
+                    return SQLITE_OK;
+                },
+                &deny_hits);
+            REQUIRE(deny.installed());
+            auto res = client.Get("/api/symbols");
+            REQUIRE(res != nullptr);
+            CHECK(res->status == 500);
+        }
+        CHECK(deny_hits > 0);
+
+        // 恢复后返回 200 且 locked=true
+        auto ok_res = client.Get("/api/symbols");
+        REQUIRE(ok_res != nullptr);
+        CHECK(ok_res->status == 200);
+        auto arr = nlohmann::json::parse(ok_res->body);
+        REQUIRE(arr.size() == 1);
+        CHECK(arr[0]["locked"] == true);
+
+        srv.stop();
+        server_thread.join();
+    }
+
+    // 2. CorrespondenceService::suggest_matches_for 拒读 libraries -> 必须返回 DbError，绝不丢包归属继续打分
+    {
+        correspondence::FootprintMatchingStore fp_store;
+        const auto fp_cfg = temp.path() / "fp_matching.json";
+        {
+            std::ifstream src(std::filesystem::path(KFORGE_TEST_PROJECT_ROOT) /
+                              "config/footprint_matching.json",
+                              std::ios::binary);
+            REQUIRE(src.good());
+            std::ofstream dst(fp_cfg, std::ios::binary);
+            dst << src.rdbuf();
+        }
+        REQUIRE(fp_store.load(fp_cfg.string()).has_value());
+        auto fp_snap = fp_store.current_snapshot();
+        REQUIRE(fp_snap != nullptr);
+        services::CorrespondenceService corr(&db);
+
+        int deny_hits = 0;
+        {
+            storage::DatabaseTestAccess::ScopedReadAuthorizer deny(
+                db,
+                [](void* ctx, int action, const char* table, const char*, const char*,
+                   const char*) -> int
+                {
+                    if (action == SQLITE_READ && table && std::string_view(table) == "libraries")
+                    {
+                        ++*static_cast<int*>(ctx);
+                        return SQLITE_DENY;
+                    }
+                    return SQLITE_OK;
+                },
+                &deny_hits);
+            REQUIRE(deny.installed());
+            auto denied = corr.suggest_matches_for("sym-p14", 5, fp_snap.get());
+            CHECK_FALSE(denied.has_value());
+            if (!denied)
+                CHECK(denied.error().kind() == util::Error::Kind::DbError);
+        }
+        CHECK(deny_hits > 0);
+        auto ok = corr.suggest_matches_for("sym-p14", 5, fp_snap.get());
+        CHECK(ok.has_value());
+    }
+
+    {
+        auto session = db.session();
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
+        sqlite3_finalize(st);
+        st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) ==
+                SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    }
+}

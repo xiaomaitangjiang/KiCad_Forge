@@ -260,6 +260,8 @@ public:
     /// Returns false (and restores admission) if timeout expires before draining.
     [[nodiscard]] bool begin_reset_drain(
         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+    [[nodiscard]] bool begin_reset_drain_until(
+        std::optional<std::chrono::steady_clock::time_point> deadline);
     /// @brief Re-opens admission for database-reset-blocking tasks after reset finishes.
     void end_reset_drain() noexcept;
 

@@ -608,45 +608,8 @@ util::Result<void> SymbolBindingManager::assign_model(const std::string& footpri
 {
     auto session = db_->session();
 
-    // Validate BOTH objects before touching any link — an unknown model id
-    // must not destroy the footprint's existing model relationships.
-    storage::FootprintRepository fr(session);
-    auto footprint = fr.find_by_id(footprint_id);
-    if (!footprint)
-    {
-        // 读失败保留 DbError：不能换成「Footprint not found」把故障说成不存在
-        return std::unexpected(footprint.error());
-    }
-    if (!footprint->library_path().empty())
-    {
-        auto blocked = source_is_locked(session, path_from_utf8(footprint->library_path()));
-        if (!blocked)
-            return std::unexpected(blocked.error());
-        if (*blocked)
-            return std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(
-                "Footprint belongs to a locked library"));
-    }
-    // 失效封装上不允许挂新模型：文件没了/被目录替代/来源身份变了都拒绝，
-    // 否则会写下一条指向死封装的模型关联
-    {
-        FileCheckContext files;
-        auto inspected = inspect_footprint_files(*footprint, files);
-        if (inspected.status != FootprintStatus::Available)
-        {
-            return std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(
-                "Cannot bind a model to an unavailable footprint: " +
-                std::string(to_string(inspected.status)) + " (" + inspected.reason + ")"));
-        }
-    }
-    storage::Model3DRepository mr(session);
-    if (auto model = mr.find_by_id(model_id); !model)
-    {
-        // 同上：NotFound 与 DbError 各自保真
-        return std::unexpected(model.error());
-    }
-
-    // Swap inside a transaction: any failure rolls back to the previous links.
-    storage::RelationshipRepository rr(session);
+    // 先进入 BEGIN IMMEDIATE 写事务，再在事务内重读封装、组件库锁/保护状态与模型，
+    // 防止第二连接在检查后、BEGIN IMMEDIATE 前提交 locked=1 绕过权限门禁。
     if (auto begun = session.begin(); !begun)
     {
         return std::unexpected(begun.error());
@@ -657,6 +620,46 @@ util::Result<void> SymbolBindingManager::assign_model(const std::string& footpri
         (void) session.rollback();
         return std::unexpected(error);
     };
+
+    // Validate BOTH objects before touching any link — an unknown model id
+    // must not destroy the footprint's existing model relationships.
+    storage::FootprintRepository fr(session);
+    auto footprint = fr.find_by_id(footprint_id);
+    if (!footprint)
+    {
+        // 读失败保留 DbError：不能换成「Footprint not found」把故障说成不存在
+        return rollback(footprint.error());
+    }
+    if (!footprint->library_path().empty())
+    {
+        auto blocked = source_is_locked(session, path_from_utf8(footprint->library_path()));
+        if (!blocked)
+            return rollback(blocked.error());
+        if (*blocked)
+            return rollback(util::Error::make<util::Error::Kind::ValidationError>(
+                "Footprint belongs to a locked library"));
+    }
+    // 失效封装上不允许挂新模型：文件没了/被目录替代/来源身份变了都拒绝，
+    // 否则会写下一条指向死封装的模型关联
+    {
+        FileCheckContext files;
+        auto inspected = inspect_footprint_files(*footprint, files);
+        if (inspected.status != FootprintStatus::Available)
+        {
+            return rollback(util::Error::make<util::Error::Kind::ValidationError>(
+                "Cannot bind a model to an unavailable footprint: " +
+                std::string(to_string(inspected.status)) + " (" + inspected.reason + ")"));
+        }
+    }
+    storage::Model3DRepository mr(session);
+    if (auto model = mr.find_by_id(model_id); !model)
+    {
+        // 同上：NotFound 与 DbError 各自保真
+        return rollback(model.error());
+    }
+
+    // Swap inside the same transaction: any failure rolls back to the previous links.
+    storage::RelationshipRepository rr(session);
 
     if (auto existing = rr.find_models_for_footprint(footprint_id))
     {

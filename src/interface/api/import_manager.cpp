@@ -23,11 +23,15 @@ struct ImportManager::GateState
     std::condition_variable cv;
     bool reset_in_progress{false};
     bool shutting_down{false};
+    std::uint64_t lifecycle_generation{0};
+    std::size_t pending_async_starts{0};
     std::size_t active_manual_imports{0};
     std::list<std::shared_ptr<std::atomic<bool>>> active_dir_imports;
     plugin::TaskService* tasks{nullptr};
+    std::chrono::milliseconds default_reset_drain_timeout{ResetOptions::kDefaultDrainTimeout};
     // 测试注入钩子：生产环境为空
     std::function<util::Result<void>()> restart_hook;
+    std::function<void()> before_async_start_hook;
 };
 
 namespace
@@ -143,6 +147,8 @@ util::Result<void> ImportManager::start_async_checked()
         return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
             "Import orchestrator is unavailable"));
     std::function<util::Result<void>()> hook;
+    std::function<void()> before_start;
+    std::uint64_t admitted_generation = 0;
     {
         std::lock_guard lock(gate_->mutex);
         if (gate_->shutting_down)
@@ -152,13 +158,42 @@ util::Result<void> ImportManager::start_async_checked()
             return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
                 "Database reset in progress"));
         hook = gate_->restart_hook;
+        before_start = gate_->before_async_start_hook;
+        admitted_generation = gate_->lifecycle_generation;
+        ++gate_->pending_async_starts;
     }
+    struct PendingStartGuard
+    {
+        GateState* gate;
+        ~PendingStartGuard() noexcept
+        {
+            {
+                std::lock_guard lock(gate->mutex);
+                if (gate->pending_async_starts > 0)
+                    --gate->pending_async_starts;
+            }
+            gate->cv.notify_all();
+        }
+    } pending_guard{gate_.get()};
+
+    if (before_start)
+        before_start();
+
+    auto still_admitted = [this, admitted_generation]() -> bool
+    {
+        std::lock_guard lock(gate_->mutex);
+        return !gate_->shutting_down && !gate_->reset_in_progress &&
+               gate_->lifecycle_generation == admitted_generation;
+    };
+    if (!still_admitted())
+        return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+            "Import start cancelled by reset or shutdown"));
     if (db_ && db_->writer_halted())
         return std::unexpected(util::Error::make<util::Error::Kind::DbError>(
             "Database writer is halted: " + db_->writer_halt_reason()));
     if (hook)
         return hook();
-    return orch_->start_checked();
+    return orch_->start_checked(still_admitted);
 }
 
 void ImportManager::stop_async()
@@ -175,6 +210,30 @@ void ImportManager::set_restart_hook(std::function<util::Result<void>()> hook)
     gate_->restart_hook = std::move(hook);
 }
 
+void ImportManager::set_before_async_start_hook(std::function<void()> hook)
+{
+    if (!gate_)
+        return;
+    std::lock_guard lock(gate_->mutex);
+    gate_->before_async_start_hook = std::move(hook);
+}
+
+void ImportManager::set_default_reset_drain_timeout(std::chrono::milliseconds timeout)
+{
+    if (!gate_)
+        return;
+    std::lock_guard lock(gate_->mutex);
+    gate_->default_reset_drain_timeout = timeout;
+}
+
+std::chrono::milliseconds ImportManager::default_reset_drain_timeout() const noexcept
+{
+    if (!gate_)
+        return ResetOptions::kDefaultDrainTimeout;
+    std::lock_guard lock(gate_->mutex);
+    return gate_->default_reset_drain_timeout;
+}
+
 void ImportManager::request_shutdown_cancel() noexcept
 {
     if (!gate_)
@@ -183,10 +242,23 @@ void ImportManager::request_shutdown_cancel() noexcept
     {
         std::lock_guard lock(gate_->mutex);
         gate_->shutting_down = true;
-        dir_cancels.reserve(gate_->active_dir_imports.size());
-        for (const auto& flag : gate_->active_dir_imports)
-            dir_cancels.push_back(flag);
+        ++gate_->lifecycle_generation;
+        try
+        {
+            dir_cancels.reserve(gate_->active_dir_imports.size());
+            for (const auto& flag : gate_->active_dir_imports)
+                dir_cancels.push_back(flag);
+        }
+        catch (...)
+        {
+            // 内存分配失败时仍在持锁下就地写原子取消标志（纯 noexcept）
+            for (const auto& flag : gate_->active_dir_imports)
+                if (flag)
+                    flag->store(true, std::memory_order_release);
+            dir_cancels.clear();
+        }
     }
+    gate_->cv.notify_all();
     for (const auto& flag : dir_cancels)
     {
         if (flag)
@@ -203,22 +275,31 @@ void ImportManager::stop_all_and_close()
     std::vector<std::shared_ptr<std::atomic<bool>>> dir_cancels;
     {
         std::lock_guard lock(gate_->mutex);
-        gate_->shutting_down = true;
+        // 先完成容器分配再翻转状态与递增代次，确保异常安全
         dir_cancels.reserve(gate_->active_dir_imports.size());
         for (const auto& flag : gate_->active_dir_imports)
             dir_cancels.push_back(flag);
+        gate_->shutting_down = true;
+        ++gate_->lifecycle_generation;
     }
+    gate_->cv.notify_all();
     for (const auto& flag : dir_cancels)
     {
         if (flag)
             flag->store(true, std::memory_order_release);
+    }
+    // 先等待在途 start_async_checked 交接退出（其令牌已被 lifecycle_generation 失效），
+    // 再停止后台导入线程并等待全部目录/手动/重置退出。
+    {
+        std::unique_lock lock(gate_->mutex);
+        gate_->cv.wait(lock, [this] { return gate_->pending_async_starts == 0; });
     }
     if (orch_)
         orch_->stop();
     std::unique_lock lock(gate_->mutex);
     gate_->cv.wait(lock, [this] {
         return gate_->active_dir_imports.empty() && gate_->active_manual_imports == 0 &&
-               !gate_->reset_in_progress;
+               gate_->pending_async_starts == 0 && !gate_->reset_in_progress;
     });
 }
 
@@ -329,9 +410,10 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
         return report;
     }
 
-    // 1. 关准入并拒绝对同一个实例的并发重复重置
+    // 1. 关准入并拒绝对同一个实例的并发重复重置（先完成容器分配再翻转状态，保证异常安全）
     plugin::TaskService* tasks = nullptr;
     std::vector<std::shared_ptr<std::atomic<bool>>> dir_cancels;
+    std::chrono::milliseconds effective_drain_timeout = ResetOptions::kDefaultDrainTimeout;
     {
         std::lock_guard lock(gate_->mutex);
         if (gate_->shutting_down)
@@ -346,11 +428,13 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
             report.error = "Database reset already in progress";
             return report;
         }
-        gate_->reset_in_progress = true;
-        tasks = gate_->tasks;
         dir_cancels.reserve(gate_->active_dir_imports.size());
         for (const auto& flag : gate_->active_dir_imports)
             dir_cancels.push_back(flag);
+        effective_drain_timeout = opts.drain_timeout.value_or(gate_->default_reset_drain_timeout);
+        tasks = gate_->tasks;
+        gate_->reset_in_progress = true;
+        ++gate_->lifecycle_generation;
     }
 
     bool task_drain_active = false;
@@ -383,21 +467,9 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
         ~RestoreGuard() noexcept { fn(); }
     } restore_guard{restore_admission};
 
-    // 2. 排空：不持 writer、文件锁或任务退出所需的锁。
-    //    先向所有可取消任务发出取消信号，再等待后台/手动/目录导入与暂存提交退出到最后一次发布。
-    const auto deadline = opts.drain_timeout
-                              ? std::optional<std::chrono::steady_clock::time_point>(
-                                    std::chrono::steady_clock::now() + *opts.drain_timeout)
-                              : std::nullopt;
-    auto remaining_timeout = [&]() -> std::optional<std::chrono::milliseconds>
-    {
-        if (!deadline)
-            return std::nullopt;
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= *deadline)
-            return std::chrono::milliseconds(0);
-        return std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now);
-    };
+    // 2. 排空：不持 writer、文件锁或任务退出所需的锁；全部阶段共享同一个绝对 steady_clock 截止时间。
+    const auto deadline = std::optional<std::chrono::steady_clock::time_point>(
+        std::chrono::steady_clock::now() + effective_drain_timeout);
 
     for (const auto& flag : dir_cancels)
     {
@@ -407,10 +479,21 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
     if (orch_)
         orch_->request_cancel();
 
-    // 2a. TaskService 暂存任务：取消未进入 commit 的任务，等待已越过 try_enter_commit 的任务到达真实终态
+    // 2a. 等待已通过准入检查、正在交接中的 start_async_checked 全部退出（其旧令牌已失效）
+    {
+        std::unique_lock lock(gate_->mutex);
+        if (!gate_->cv.wait_until(lock, *deadline,
+                                  [this] { return gate_->pending_async_starts == 0; }))
+        {
+            report.error = "Failed to drain pending background import starts before reset";
+            return report;
+        }
+    }
+
+    // 2b. TaskService 暂存任务：取消未进入 commit 的任务，等待已越过 try_enter_commit 的任务到达真实终态
     if (tasks)
     {
-        if (!tasks->begin_reset_drain(remaining_timeout()))
+        if (!tasks->begin_reset_drain_until(deadline))
         {
             report.error = "Failed to drain active staged import tasks before reset";
             return report;
@@ -418,38 +501,32 @@ ResetReport ImportManager::reset_database(const ResetOptions& opts)
         task_drain_active = true;
     }
 
-    // 2b. 直接 StagedImporter::run 排空
-    if (!db_->begin_staged_reset_drain(remaining_timeout()))
+    // 2c. 直接 StagedImporter::run 排空
+    if (!db_->begin_staged_reset_drain_until(deadline))
     {
         report.error = "Failed to drain active direct staged imports before reset";
         return report;
     }
     staged_drain_active = true;
 
-    // 2c. 后台与手动导入排空（ImportOrchestrator）
-    if (orch_ && !orch_->stop_with_timeout(remaining_timeout()))
+    // 2d. 后台与手动导入排空（ImportOrchestrator，共享同一绝对截止时间）
+    if (orch_ && !orch_->stop_until(deadline))
     {
         report.error = "Failed to drain active background or manual import before reset";
         return report;
     }
 
-    // 2d. 直接目录导入与手动导入包装器排空（覆盖从准入到最后一次发布）
+    // 2e. 直接目录导入与手动导入包装器排空（覆盖从准入到最后一次发布）
     {
         std::unique_lock lock(gate_->mutex);
         auto pred = [this] {
-            return gate_->active_dir_imports.empty() && gate_->active_manual_imports == 0;
+            return gate_->active_dir_imports.empty() && gate_->active_manual_imports == 0 &&
+                   gate_->pending_async_starts == 0;
         };
-        if (deadline)
+        if (!gate_->cv.wait_until(lock, *deadline, pred))
         {
-            if (!gate_->cv.wait_until(lock, *deadline, pred))
-            {
-                report.error = "Failed to drain active directory or manual imports before reset";
-                return report;
-            }
-        }
-        else
-        {
-            gate_->cv.wait(lock, pred);
+            report.error = "Failed to drain active directory or manual imports before reset";
+            return report;
         }
     }
     report.drained = true;

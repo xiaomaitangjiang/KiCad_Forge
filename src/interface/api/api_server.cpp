@@ -35,13 +35,6 @@ using json = nlohmann::json;
 namespace kforge::api
 {
 
-// Implemented in routes.cpp. Declared here because routes.h is outside this
-// change's write scope; ApiServer owns the TaskService and hands it to the
-// route group before the HTTP server starts.
-void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* tasks,
-                                 plugin::PluginManager* plugins, storage::Database& db,
-                                 util::ConfigStore* config);
-
 namespace
 {
 // ---- Local-request guard: the server binds 127.0.0.1 and serves the webui

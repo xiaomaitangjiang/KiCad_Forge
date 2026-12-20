@@ -5,10 +5,13 @@
 #include "core/repo/repositories.h"
 #include "interface/api/import_manager.h"
 #include "interface/api/import_orchestrator.h"
+#include "interface/api/routes.h"
 #include "interface/service/editing/history.h"
 #include "interface/service/import/source_path.h"
 #include "plugin/task_service.h"
+#include "util/config_store.h"
 #include "../support/test_environment.h"
+#include <httplib.h>
 
 #include <atomic>
 #include <chrono>
@@ -467,6 +470,15 @@ struct ImportManagerTestAccess
     {
         mgr.set_restart_hook(std::move(hook));
     }
+    static void set_before_async_start_hook(ImportManager& mgr, std::function<void()> hook)
+    {
+        mgr.set_before_async_start_hook(std::move(hook));
+    }
+    static void set_default_reset_drain_timeout(ImportManager& mgr,
+                                                std::chrono::milliseconds timeout)
+    {
+        mgr.set_default_reset_drain_timeout(timeout);
+    }
 };
 }  // namespace kforge::api
 
@@ -913,5 +925,349 @@ TEST_CASE("PHASE2 R4 reset covers undrained timeout, rollback, long WAL reader, 
         // 后续目录导入入口完全正常
         CHECK(mgr.import_directory(sym_dir.string()).symbols == 2);
         check_db_integrity_and_fks(db);
+    }
+}
+
+TEST_CASE("PHASE2 P0-3 background start paused after admission cannot write back after reset or shutdown")
+{
+    using namespace std::chrono_literals;
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "p0_3_start_race.db";
+    const auto sym_dir = temp.path() / "symbols";
+    fs::create_directories(sym_dir);
+    std::ofstream(sym_dir / "Race.kicad_sym") << make_test_symbol_lib("LatePart");
+
+    const auto matching_cfg = temp.path() / "matching.json";
+    std::ofstream(matching_cfg) << R"({"schema_version":1,"revision":0,"rules":[],"exceptions":[]})";
+    classifier::TypeMatchingStore matching;
+    REQUIRE(matching.load(matching_cfg.string()).has_value());
+
+    auto opened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository::ComponentLibrary cl;
+        cl.id = "cl-p03";
+        cl.name = "P03";
+        cl.symbol_path = sym_dir.string();
+        cl.enabled = true;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(cl).has_value());
+    }
+
+    SUBCASE("reset invalidates paused background start so nothing is written back after clear")
+    {
+        api::ImportManager mgr(db, nullptr, &matching);
+        REQUIRE(mgr.import_all(api::ImportManager::Options{.force = true}).symbols == 1);
+        REQUIRE(query_table_count(db, "symbols") == 1);
+
+        std::promise<void> paused_p, release_p;
+        auto release_f = release_p.get_future().share();
+        std::atomic<bool> hooked_once{false};
+        api::ImportManagerTestAccess::set_before_async_start_hook(mgr, [&] {
+            if (!hooked_once.exchange(true))
+            {
+                paused_p.set_value();
+                release_f.wait_for(5s);
+            }
+        });
+
+        auto starting = std::async(std::launch::async, [&] { return mgr.start_async_checked(); });
+        REQUIRE(paused_p.get_future().wait_for(3s) == std::future_status::ready);
+
+        auto resetting = std::async(std::launch::async, [&] {
+            return mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        });
+        const auto wait_end = std::chrono::steady_clock::now() + 3s;
+        while (!mgr.is_reset_in_progress() && std::chrono::steady_clock::now() < wait_end)
+            std::this_thread::yield();
+        REQUIRE(mgr.is_reset_in_progress());
+
+        // 放行暂停在准入之后的旧启动 -> 旧令牌失效，不得清除 cancel_ 或写回
+        release_p.set_value();
+        auto start_res = starting.get();
+        auto reset_res = resetting.get();
+        api::ImportManagerTestAccess::set_before_async_start_hook(mgr, {});
+
+        CHECK_FALSE(start_res.has_value());
+        REQUIRE(reset_res.ok);
+        CHECK(reset_res.cleared);
+        mgr.stop_async();
+        CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+    }
+
+    SUBCASE("shutdown invalidates paused background start so nothing is written back after close")
+    {
+        api::ImportManager mgr(db, nullptr, &matching);
+        std::promise<void> paused_p, release_p;
+        auto release_f = release_p.get_future().share();
+        std::atomic<bool> hooked_once{false};
+        api::ImportManagerTestAccess::set_before_async_start_hook(mgr, [&] {
+            if (!hooked_once.exchange(true))
+            {
+                paused_p.set_value();
+                release_f.wait_for(5s);
+            }
+        });
+
+        auto starting = std::async(std::launch::async, [&] { return mgr.start_async_checked(); });
+        REQUIRE(paused_p.get_future().wait_for(3s) == std::future_status::ready);
+
+        std::promise<void> close_entered;
+        auto closing = std::async(std::launch::async, [&] {
+            close_entered.set_value();
+            mgr.stop_all_and_close();
+        });
+        REQUIRE(close_entered.get_future().wait_for(3s) == std::future_status::ready);
+        // 放行前先确保 shutdown 已置位并等待 pending_async_starts 归零
+        const auto wait_end = std::chrono::steady_clock::now() + 3s;
+        while (mgr.import_directory(sym_dir.string()).errors.empty() &&
+               std::chrono::steady_clock::now() < wait_end)
+            std::this_thread::yield();
+
+        release_p.set_value();
+        auto start_res = starting.get();
+        REQUIRE(closing.wait_for(3s) == std::future_status::ready);
+        closing.get();
+
+        CHECK_FALSE(start_res.has_value());
+        CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+    }
+}
+
+TEST_CASE("PHASE2 P1-1 HTTP reset uses bounded drain timeout during scanning progress callback and restores admission")
+{
+    using namespace std::chrono_literals;
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "p1_1_http_reset.db";
+    const auto sym_dir = temp.path() / "symbols";
+    fs::create_directories(sym_dir);
+    std::ofstream(sym_dir / "Scan.kicad_sym") << make_test_symbol_lib("ScanPart");
+
+    const auto matching_cfg = temp.path() / "matching.json";
+    std::ofstream(matching_cfg) << R"({"schema_version":1,"revision":0,"rules":[],"exceptions":[]})";
+    classifier::TypeMatchingStore matching;
+    REQUIRE(matching.load(matching_cfg.string()).has_value());
+
+    auto opened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    {
+        auto session = db.session();
+        storage::ComponentLibraryRepository::ComponentLibrary cl;
+        cl.id = "cl-p11";
+        cl.name = "P11";
+        cl.symbol_path = sym_dir.string();
+        cl.enabled = true;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(cl).has_value());
+    }
+
+    api::ImportManager mgr(db, nullptr, &matching);
+    REQUIRE(mgr.import_all(api::ImportManager::Options{.force = true}).symbols == 1);
+    REQUIRE(query_table_count(db, "symbols") == 1);
+    // 把默认 HTTP 排空期限缩短到 150ms 以确定性验证默认 HTTP 入口带有限超时
+    api::ImportManagerTestAccess::set_default_reset_drain_timeout(mgr, 150ms);
+
+    util::ConfigStore cfg_store((temp.path() / "config.json").string());
+    httplib::Server srv;
+    api::register_settings_routes(srv, db, &mgr, &cfg_store);
+    const int port = srv.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::thread server_thread([&] { srv.listen_after_bind(); });
+    struct ServerGuard
+    {
+        httplib::Server& s;
+        std::thread& t;
+        ~ServerGuard() noexcept
+        {
+            s.stop();
+            if (t.joinable())
+                t.join();
+        }
+    } server_guard{srv, server_thread};
+    srv.wait_until_ready();
+
+    std::promise<void> in_scanning, release_scanning;
+    auto release_f = release_scanning.get_future().share();
+    std::atomic<bool> released{false};
+    auto release_once = [&]() noexcept
+    {
+        if (!released.exchange(true))
+        {
+            try { release_scanning.set_value(); } catch (...) {}
+        }
+    };
+    struct ReleaseGuard
+    {
+        decltype(release_once)& fn;
+        ~ReleaseGuard() noexcept { fn(); }
+    } release_guard{release_once};
+    std::atomic<bool> paused_once{false};
+    mgr.orchestrator()->set_progress_observer([&](const auto& snap, bool running) {
+        if (running && snap.phase == "scanning" && !paused_once.exchange(true))
+        {
+            in_scanning.set_value();
+            release_f.wait_for(5s);
+        }
+    });
+
+    auto manual = std::async(std::launch::async, [&] {
+        return mgr.import_all(api::ImportManager::Options{.force = true});
+    });
+    REQUIRE(in_scanning.get_future().wait_for(3s) == std::future_status::ready);
+
+    // 默认 HTTP POST /api/db/reset 必须在有限期限内超时失败（不死等、不清空）
+    httplib::Client client("127.0.0.1", port);
+    auto timed_out = client.Post("/api/db/reset", R"({"confirm":true})", "application/json");
+    REQUIRE(timed_out != nullptr);
+    INFO("timed_out status=" << timed_out->status << " body=" << timed_out->body);
+    auto j1 = nlohmann::json::parse(timed_out->body);
+    CHECK_FALSE(j1.value("ok", true));
+    CHECK_FALSE(j1.value("cleared", true));
+    CHECK(query_table_count(db, "symbols") == 1);
+
+    // 放行 scanning 回调后，准入已恢复，再次 POST /api/db/reset 成功清空
+    release_once();
+    (void) manual.get();
+    mgr.orchestrator()->set_progress_observer({});
+
+    api::ImportManagerTestAccess::set_default_reset_drain_timeout(mgr, 5000ms);
+    api::ImportManagerTestAccess::set_restart_hook(mgr, []() -> util::Result<void> { return {}; });
+    auto succeeded = client.Post("/api/db/reset", R"({"confirm":true})", "application/json");
+    REQUIRE(succeeded != nullptr);
+    INFO("succeeded status=" << succeeded->status << " body=" << succeeded->body);
+    auto j2 = nlohmann::json::parse(succeeded->body);
+    CHECK(j2.value("ok", false));
+    CHECK(j2.value("cleared", false));
+    CHECK(query_table_count(db, "symbols") == 0);
+
+    srv.stop();
+    if (server_thread.joinable())
+        server_thread.join();
+    check_db_integrity_and_fks(db);
+}
+
+TEST_CASE("PHASE2 P1-6 exception safety restores TaskService reset drain and releases inflight operation ID")
+{
+    // 1. TaskService::begin_reset_drain 在观察者抛异常时仍恢复 reset_paused_ 且 shutdown_all 不卡死
+    std::atomic<bool> throw_on_cancel{true};
+    plugin::TaskService tasks(nullptr, plugin::TaskLimits{}, [&](const plugin::TaskUpdate& u) {
+        if (u.cancel_requested && throw_on_cancel.exchange(false))
+            throw std::runtime_error("observer boom");
+    });
+
+    std::promise<void> entered, release;
+    auto release_f = release.get_future().share();
+    auto sub = tasks.submit(
+        "p16.plugin", "import", true,
+        [&](plugin::TaskService::Context&) -> util::Result<nlohmann::json> {
+            entered.set_value();
+            release_f.wait_for(std::chrono::seconds(5));
+            return nlohmann::json{{"ok", true}};
+        },
+        std::nullopt, false, /*blocks_db_reset=*/true);
+    REQUIRE(sub.ok);
+    REQUIRE(entered.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+
+    // notify_update 内部吞掉观察者异常或即使未来路径抛出，begin_reset_drain 超时也能恢复准入
+    CHECK_FALSE(tasks.begin_reset_drain(std::chrono::milliseconds(40)));
+    release.set_value();
+    REQUIRE(tasks.wait_terminal(sub.task_id).has_value());
+
+    // 恢复后可重新提交并正常排空与关闭
+    auto retry = tasks.submit(
+        "p16.plugin", "import", true,
+        [](plugin::TaskService::Context&) -> util::Result<nlohmann::json> {
+            return nlohmann::json{{"ok", true}};
+        },
+        std::nullopt, false, /*blocks_db_reset=*/true);
+    REQUIRE(retry.ok);
+    REQUIRE(tasks.wait_terminal(retry.task_id).has_value());
+    CHECK(tasks.begin_reset_drain(std::chrono::seconds(2)));
+    tasks.end_reset_drain();
+    tasks.shutdown_all();
+
+    // 2. Database::try_claim_operation RAII 全出口释放 ID，异常退出后可立即重领
+    auto opened = storage::Database::open(":memory:", std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    try
+    {
+        auto guard = db.try_claim_operation("op-p16");
+        REQUIRE(guard.has_value());
+        CHECK_FALSE(db.try_claim_operation("op-p16").has_value());
+        throw std::runtime_error("abort after claim");
+    }
+    catch (const std::runtime_error&)
+    {
+    }
+    auto reclaimed = db.try_claim_operation("op-p16");
+    CHECK(reclaimed.has_value());
+}
+
+TEST_CASE("PHASE2 P1-7 non-ASCII Chinese 3D model path reimport hits pool without UNIQUE conflict and preserves UUID")
+{
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "p1_7_utf8_models.db";
+    const auto model_dir = temp.path() / fs::path(std::u8string(u8"三维模型库"));
+    const auto model_file = model_dir / fs::path(std::u8string(u8"电阻_0603.step"));
+    fs::create_directories(model_dir);
+    {
+        std::ofstream out(model_file, std::ios::binary);
+        out << "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+    }
+
+    const auto matching_cfg = temp.path() / "matching.json";
+    std::ofstream(matching_cfg) << R"({"schema_version":1,"revision":0,"rules":[],"exceptions":[]})";
+    classifier::TypeMatchingStore matching;
+    REQUIRE(matching.load(matching_cfg.string()).has_value());
+
+    std::string first_uuid;
+    {
+        auto opened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(opened.has_value());
+        services::ImportPipeline pipe(**opened, nullptr, false, &matching);
+        pipe | services::models_from{storage::path_to_utf8(model_dir)};
+        const auto res = pipe | services::execute;
+        CHECK(res.ok());
+        CHECK(res.error_count == 0);
+        CHECK(res.models_3d == 1);
+
+        {
+            auto session = (*opened)->session();
+            auto all = storage::Model3DRepository(session).find_all();
+            REQUIRE(all.has_value());
+            REQUIRE(all->size() == 1);
+            first_uuid = all->front().id();
+            CHECK(storage::path_to_utf8(all->front().file_path()) ==
+                  storage::path_to_utf8(model_file));
+        }
+        check_db_integrity_and_fks(**opened);
+    }
+
+    // 重开数据库并做增量 + 强制重导：UTF-8 键必须命中预载模型池，无 UNIQUE 约束冲突且 UUID 不变
+    {
+        auto reopened = storage::Database::open(db_path, std::string(""));
+        REQUIRE(reopened.has_value());
+        for (bool force : {false, true})
+        {
+            services::ImportPipeline pipe(**reopened, nullptr, force, &matching);
+            pipe | services::models_from{storage::path_to_utf8(model_dir)};
+            const auto res = pipe | services::execute;
+            if (!res.ok() && !res.errors.empty())
+                MESSAGE("reimport error: ", res.errors.front());
+            CHECK(res.ok());
+            CHECK(res.error_count == 0);
+        }
+        {
+            auto session = (*reopened)->session();
+            auto all = storage::Model3DRepository(session).find_all();
+            REQUIRE(all.has_value());
+            REQUIRE(all->size() == 1);
+            CHECK(all->front().id() == first_uuid);
+        }
+        check_db_integrity_and_fks(**reopened);
     }
 }

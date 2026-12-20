@@ -815,23 +815,27 @@ TEST_CASE("PHASE2 lock order ReferenceGuard -> writer DbSession -> TypeRegistry 
                                       [&] { return pause_ctx.paused; }));
     }
 
-    // 暂停期间：并发写入引用该类型的符号（被 writer 锁阻塞）与保存引用该类型的规则（被 ReferenceGuard 阻塞）
+    // 暂停期间：并发写入引用该类型的符号（经 borrow_writer 验证真实锁竞争阻塞）
+    // 与保存引用该类型的规则（被 ReferenceGuard 阻塞）
+    const auto contentions_before = db.writer_lock_contentions();
+    std::atomic<bool> inserter_started{false};
     std::atomic<bool> insert_done{false};
+    std::atomic<bool> saver_started{false};
     std::atomic<bool> save_done{false};
     util::Result<std::uint64_t> save_res;
+    bool inserted_while_type_existed = false;
 
     std::thread inserter([&] {
-        auto session = db.session();
-        core::Symbol sym;
-        sym.set_id("sym-race");
-        sym.set_library_id(lib_id);
-        sym.set_name("RaceSym");
-        sym.component_type_id = type_id;
-        (void) storage::SymbolRepository(session).insert(sym);
+        inserter_started.store(true, std::memory_order_release);
+        auto borrowed = db.borrow_writer();
+        REQUIRE(borrowed.has_value());
+        // 真正拿到写锁时，类型已被删除：业务写入检查注册表不会插入冲突引用
+        inserted_while_type_existed = registry.find_component(type_id).has_value();
         insert_done.store(true, std::memory_order_release);
     });
 
     std::thread saver([&] {
+        saver_started.store(true, std::memory_order_release);
         classifier::MatchingConfig cfg;
         cfg.schema_version = 1;
         cfg.revision = 0;
@@ -846,11 +850,20 @@ TEST_CASE("PHASE2 lock order ReferenceGuard -> writer DbSession -> TypeRegistry 
         save_done.store(true, std::memory_order_release);
     });
 
-    // 两者均无法在删除持锁期间越过门禁
+    // 确定性等待两个线程进入且 inserter 在 borrow_writer 上真实触发写锁竞争计数递增
+    const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!inserter_started.load(std::memory_order_acquire) ||
+            !saver_started.load(std::memory_order_acquire) ||
+            db.writer_lock_contentions() <= contentions_before) &&
+           std::chrono::steady_clock::now() < wait_end)
+    {
+        std::this_thread::yield();
+    }
+    CHECK(db.writer_lock_contentions() > contentions_before);
     CHECK_FALSE(insert_done.load(std::memory_order_acquire));
     CHECK_FALSE(save_done.load(std::memory_order_acquire));
 
-    // 放行删除 -> 删除成功；随后规则保存因类型已不存在被拒绝
+    // 放行删除 -> 删除成功；随后规则保存因类型已不存在被拒绝，并发写也观测不到已删类型
     {
         std::lock_guard lock(pause_ctx.mtx);
         pause_ctx.release = true;
@@ -868,7 +881,136 @@ TEST_CASE("PHASE2 lock order ReferenceGuard -> writer DbSession -> TypeRegistry 
     CHECK(pause_ctx.hits == 1);
     REQUIRE(remove_res.has_value());
     CHECK(remove_res->removed);
+    CHECK_FALSE(inserted_while_type_existed);
     CHECK_FALSE(registry.find_component(type_id).has_value());
     CHECK_FALSE(save_res.has_value());
     check_sqlite_clean(db);
+}
+
+TEST_CASE("PHASE2 P1-2 nesting session, borrow_writer, try_session, or execute inside active read snapshot is rejected without deadlock")
+{
+    auto verify_nesting_rejected = [](storage::Database& db) {
+        auto read_res = db.with_read_snapshot([&](const storage::ReadSnapshot&) -> util::Result<void> {
+            auto bw = db.borrow_writer();
+            CHECK_FALSE(bw.has_value());
+            if (!bw)
+                CHECK(bw.error().message().find("active read snapshot") != std::string::npos);
+
+            auto ex = db.execute("INSERT INTO libraries(id,name,file_path) VALUES('bad','Bad','')");
+            CHECK_FALSE(ex.has_value());
+            if (!ex)
+                CHECK(ex.error().message().find("active read snapshot") != std::string::npos);
+
+            auto ts = db.try_session(std::chrono::milliseconds(50));
+            CHECK_FALSE(ts.has_value());
+
+            CHECK_THROWS_AS((void) db.session(), std::logic_error);
+            return {};
+        });
+        REQUIRE(read_res.has_value());
+        // 验证没有任何写入穿透且连接仍健康可用
+        {
+            auto session = db.session();
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(session.handle(),
+                                       "SELECT COUNT(*) FROM libraries WHERE id='bad'", -1, &st,
+                                       nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            CHECK(sqlite3_column_int(st, 0) == 0);
+            sqlite3_finalize(st);
+        }
+        check_sqlite_clean(db);
+    };
+
+    SUBCASE("WAL file database")
+    {
+        test_support::TempDirectory temp;
+        auto opened = storage::Database::open(temp.path() / "nest_wal.db", std::string(""));
+        REQUIRE(opened.has_value());
+        REQUIRE((*opened)->is_wal());
+        verify_nesting_rejected(**opened);
+    }
+
+    SUBCASE("serial in-memory database")
+    {
+        auto opened = storage::Database::open(":memory:", std::string(""));
+        REQUIRE(opened.has_value());
+        REQUIRE((*opened)->is_memory());
+        verify_nesting_rejected(**opened);
+    }
+
+    SUBCASE("serial non-WAL DELETE journal database")
+    {
+        test_support::TempDirectory temp;
+        auto opened = storage::Database::open(temp.path() / "nest_delete.db", std::string(""));
+        REQUIRE(opened.has_value());
+        REQUIRE(storage::DatabaseTestAccess::switch_to_delete_journal_for_test(**opened).has_value());
+        REQUIRE_FALSE((*opened)->is_wal());
+        verify_nesting_rejected(**opened);
+    }
+}
+
+TEST_CASE("PHASE2 P1-5 serial read preserves non-default busy_timeout and noexcept cleanup halts safely")
+{
+    auto check_preserves_busy = [](storage::Database& db, int custom_ms) {
+        {
+            auto session = db.session();
+            REQUIRE(sqlite3_busy_timeout(session.handle(), custom_ms) == SQLITE_OK);
+        }
+        auto res = db.try_with_read_snapshot(
+            std::chrono::milliseconds(50),
+            [](const storage::ReadSnapshot& snap) -> util::Result<int64_t> {
+                return snap.revision();
+            });
+        REQUIRE(res.has_value());
+        REQUIRE(res->has_value());
+
+        {
+            auto session = db.session();
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA busy_timeout", -1, &st, nullptr) ==
+                    SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            CHECK(sqlite3_column_int(st, 0) == custom_ms);
+            sqlite3_finalize(st);
+        }
+        check_sqlite_clean(db);
+    };
+
+    SUBCASE("in-memory database preserves 1234ms busy_timeout")
+    {
+        auto opened = storage::Database::open(":memory:", std::string(""));
+        REQUIRE(opened.has_value());
+        check_preserves_busy(**opened, 1234);
+    }
+
+    SUBCASE("non-WAL DELETE file database preserves 1234ms busy_timeout")
+    {
+        test_support::TempDirectory temp;
+        auto opened = storage::Database::open(temp.path() / "busy_delete.db", std::string(""));
+        REQUIRE(opened.has_value());
+        REQUIRE(storage::DatabaseTestAccess::switch_to_delete_journal_for_test(**opened).has_value());
+        check_preserves_busy(**opened, 1234);
+    }
+
+    SUBCASE("serial read throwing with leaked statement halts writer safely via noexcept cleanup")
+    {
+        auto opened = storage::Database::open(":memory:", std::string(""));
+        REQUIRE(opened.has_value());
+        auto& db = **opened;
+        sqlite3_stmt* leaked = nullptr;
+        CHECK_THROWS_AS(
+            (void) db.with_read_snapshot([&](const storage::ReadSnapshot& snap) -> util::Result<void> {
+                REQUIRE(sqlite3_prepare_v2(snap.handle(), "SELECT id FROM libraries", -1, &leaked,
+                                           nullptr) == SQLITE_OK);
+                (void) sqlite3_step(leaked);
+                throw std::runtime_error("boom during serial read");
+            }),
+            std::runtime_error);
+        CHECK(db.writer_halted());
+        auto bw = db.borrow_writer();
+        CHECK_FALSE(bw.has_value());
+        if (leaked)
+            sqlite3_finalize(leaked);
+    }
 }

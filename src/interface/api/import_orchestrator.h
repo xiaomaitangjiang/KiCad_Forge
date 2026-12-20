@@ -35,8 +35,9 @@ public:
 
     // Start background import. Safe to call multiple times — skips if already running.
     void start();
-    // Checked start used by reset restart: reports halt/launch failures explicitly.
-    util::Result<void> start_checked();
+    // Checked start used by reset restart and ImportManager: re-validates still_admitted
+    // under execution_mutex_ before clearing cancel_ or launching the thread.
+    util::Result<void> start_checked(std::function<bool()> still_admitted = {});
 
     // Signal cancellation without waiting.
     void request_cancel() noexcept { cancel_.store(true, std::memory_order_release); }
@@ -45,6 +46,9 @@ public:
     void stop();
     // Signal stop and wait up to timeout (nullopt = wait indefinitely). Returns false if still active.
     [[nodiscard]] bool stop_with_timeout(std::optional<std::chrono::milliseconds> timeout);
+    // Signal stop and wait until absolute steady_clock deadline (nullopt = wait indefinitely).
+    [[nodiscard]] bool stop_until(
+        std::optional<std::chrono::steady_clock::time_point> deadline);
 
     [[nodiscard]] bool is_running() const { return running_.load(std::memory_order_acquire); }
     [[nodiscard]] int sym_count() const { return sym_count_.load(std::memory_order_relaxed); }
@@ -68,7 +72,7 @@ private:
     classifier::TypeMatchingStore* matching_store_;
     // Serializes lifecycle changes and manual imports. Progress has its own
     // mutex, so reading the snapshot never waits for an import to finish.
-    std::mutex execution_mutex_;
+    std::timed_mutex execution_mutex_;
     std::thread import_thread_;
     std::mutex run_state_mutex_;
     std::condition_variable run_cv_;

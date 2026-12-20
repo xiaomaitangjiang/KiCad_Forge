@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_set>
@@ -37,15 +38,21 @@ public:
         const std::filesystem::path& path,
         std::optional<std::string> kicad_share_override = std::nullopt);
 
-    /// 取一次独占数据库操作（不可重入：同一线程不可嵌套两个 session）
+    /// 取一次独占数据库操作（不可重入：同一线程不可嵌套两个 session，也不可在活动读快照内嵌套）
     [[nodiscard]] DbSession session()
     {
+        if (detail::thread_has_active_reader(this))
+            throw std::logic_error(
+                "Nesting writer DbSession inside an active read snapshot on the same Database is forbidden");
         return DbSession(db_, mutex_, data_revision_, writer_state_, this);
     }
 
-    /// 借用写会话：停写门禁已触发时拒绝借出。
+    /// 借用写会话：活动读快照内嵌套或停写门禁已触发时拒绝借出（加锁前先检查避免串行自锁）。
     [[nodiscard]] util::Result<DbSession> borrow_writer()
     {
+        if (detail::thread_has_active_reader(this))
+            return std::unexpected(util::Error::make<util::Error::Kind::DbError>(
+                "Nesting writer session inside an active read snapshot on the same Database is forbidden"));
         std::unique_lock lock(mutex_, std::defer_lock);
         if (!lock.try_lock())
         {
@@ -64,10 +71,12 @@ public:
         return writer_lock_contentions_.load(std::memory_order_acquire);
     }
 
-    /// 限时取会话；被长操作占住时返回 nullopt。
+    /// 限时取会话；活动读快照内嵌套或被长操作占住时返回 nullopt。
     /// 心跳/状态这类不能被拖住的调用用它 —— 超时即降级，不排队。
     [[nodiscard]] std::optional<DbSession> try_session(std::chrono::milliseconds timeout)
     {
+        if (detail::thread_has_active_reader(this))
+            return std::nullopt;
         std::unique_lock lock(mutex_, std::defer_lock);
         if (!lock.try_lock_for(timeout))
             return std::nullopt;
@@ -262,6 +271,9 @@ public:
         }
         /// 原子越过提交闸门：若 reset 取消先到则返回 false，否则标记 in_commit 等待真实终态。
         [[nodiscard]] bool try_enter_commit() noexcept;
+        /// 当上层 TaskService::Context::try_enter_commit 已裁决进入不可取消提交期时，
+        /// 无条件标记 in_commit 以避免二次闸门窗口误取消。
+        void enter_commit_forced() noexcept;
         void release() noexcept;
 
     private:
@@ -276,6 +288,8 @@ public:
     /// 排空期间不持 writer、文件锁或任务退出所需的锁。超时未排空时自动恢复准入并返回 false。
     [[nodiscard]] bool begin_staged_reset_drain(
         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+    [[nodiscard]] bool begin_staged_reset_drain_until(
+        std::optional<std::chrono::steady_clock::time_point> deadline);
     void end_staged_reset_drain() noexcept;
 
     [[nodiscard]] bool writer_halted() const noexcept { return writer_state_.halted(); }
@@ -318,7 +332,7 @@ private:
     ReadSnapOutcome run_read_snapshot_impl(
         std::optional<std::chrono::milliseconds> budget,
         const std::function<util::Result<void>(const ReadSnapshot&)>& fn);
-    void retire_reader_locked(const std::string& reason, bool leaked_stmts) noexcept;
+    void retire_reader_locked(const char* reason, bool leaked_stmts) noexcept;
     util::Result<void> backup_to_locked(const std::filesystem::path& dest_path,
                                         std::chrono::steady_clock::time_point deadline,
                                         const std::atomic<bool>* cancel,

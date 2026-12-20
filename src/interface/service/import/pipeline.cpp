@@ -1303,13 +1303,14 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
         }
 
         const fs::path& resolved = cand.resolved_path;
+        const std::string resolved_utf8 = storage::path_to_utf8(resolved);
         std::string model_id;
         const core::Model3D* known_model = nullptr;
-        if (auto mit = local.models.find(resolved.string()); mit != local.models.end())
+        if (auto mit = local.models.find(resolved_utf8); mit != local.models.end())
             known_model = &mit->second;
-        else if (auto mit = batch.models.find(resolved.string()); mit != batch.models.end())
+        else if (auto mit = batch.models.find(resolved_utf8); mit != batch.models.end())
             known_model = &mit->second;
-        else if (auto mit = models_by_path_.find(resolved.string()); mit != models_by_path_.end())
+        else if (auto mit = models_by_path_.find(resolved_utf8); mit != models_by_path_.end())
             known_model = &mit->second;
         if (known_model != nullptr)
         {
@@ -1320,24 +1321,25 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
             core::Model3D nm;
             nm.set_file_path(resolved);
             nm.set_format(sexpr::model_format_of(resolved.extension().string()));
-            nm.set_description(resolved.stem().string());
+            nm.set_description(storage::path_to_utf8(resolved.stem()));
             nm.set_source("footprint_ref");
             auto nins = mrepo.insert(nm);
             if (!nins)
             {
-                return imp_failed("Insert 3D model failed for " + resolved.filename().string()
-                                  + ": " + nins.error().format_message());
+                return imp_failed("Insert 3D model failed for " +
+                                  storage::path_to_utf8(resolved.filename()) + ": " +
+                                  nins.error().format_message());
             }
             model_id = nins->id();
             // 计数挂在局部发布上：只有包含它的 COMMIT 真的成功才算已导入
             local.models_imported++;
             if (auto recorded = record_file(session, resolved, local, &*cand.stamp); !recorded)
             {
-                return imp_failed("Record 3D model snapshot failed for "
-                                  + resolved.filename().string() + ": "
-                                  + recorded.error().format_message());
+                return imp_failed("Record 3D model snapshot failed for " +
+                                  storage::path_to_utf8(resolved.filename()) + ": " +
+                                  recorded.error().format_message());
             }
-            local.models.insert_or_assign(resolved.string(), *nins);  // 扫描阶段据此跳过
+            local.models.insert_or_assign(resolved_utf8, *nins);  // 扫描阶段据此跳过
         }
         if (!model_id.empty())
         {
@@ -1873,7 +1875,8 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
         const std::string model_lock_key = storage::source_key(store_path);
         auto file_lock = io::acquire_source_path_lock(model_lock_key);
 
-        auto it = models_by_path_.find(store_path.string());
+        const std::string store_utf8 = storage::path_to_utf8(store_path);
+        auto it = models_by_path_.find(store_utf8);
         if (it != models_by_path_.end())
         {
             // Unchanged since last import → skip
@@ -2054,7 +2057,7 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             continue;  // publish 丢掉，池与 mtime 都不发布
         }
         publish_pending(std::move(publish));
-        models_by_path_.emplace(store_path.string(), std::move(*ins));
+        models_by_path_.emplace(store_utf8, std::move(*ins));
         report.imported++;
         advance();
     }

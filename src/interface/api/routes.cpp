@@ -202,6 +202,7 @@ struct PluginTaskDeps
     plugin::PluginManager* plugins{nullptr};
     storage::Database* db{nullptr};
     util::ConfigStore* config{nullptr};
+    classifier::TypeMatchingStore* matching_store{nullptr};
 };
 
 PluginTaskDeps& plugin_task_deps()
@@ -366,11 +367,13 @@ std::optional<TaskRequestProblem> prepare_task_request(plugin::PluginManager* pl
 
 plugin::TaskService::Runner make_task_runner(const PreparedTaskRequest& prepared,
                                              plugin::PluginManager* plugins,
-                                             storage::Database* db)
+                                             storage::Database* db,
+                                             classifier::TypeMatchingStore* matching_store)
 {
     if (prepared.staged && prepared.staged_request)
     {
-        return make_staged_import_task_runner(*prepared.staged_request, *plugins, *db);
+        return make_staged_import_task_runner(*prepared.staged_request, *plugins, *db,
+                                              matching_store);
     }
 
     const std::string plugin_id = prepared.plugin_id;
@@ -406,6 +409,15 @@ plugin::TaskService::Runner make_task_runner(const PreparedTaskRequest& prepared
         }
     };
 }
+plugin::SubmitReply submit_prepared_task(
+    const PluginTaskDeps& deps, const PreparedTaskRequest& prepared,
+    std::optional<std::string> client_request_id)
+{
+    return deps.tasks->submit(
+        prepared.plugin_id, prepared.action, prepared.cancelable,
+        make_task_runner(prepared, deps.plugins, deps.db, deps.matching_store),
+        std::move(client_request_id), prepared.short_read_result, prepared.staged);
+}
 }  // namespace
 
 plugin::TaskService::Runner make_staged_import_task_runner(
@@ -415,6 +427,9 @@ plugin::TaskService::Runner make_staged_import_task_runner(
     return [&plugins, &db, matching_store,
             req = std::move(request)](plugin::TaskService::Context& ctx) -> util::Result<json>
     {
+        if (ctx.cancelled())
+            return std::unexpected(
+                util::Error::make<util::Error::Kind::PluginError>("Task cancelled before start"));
         StagedImporter importer(db, plugins, matching_store);
         StagedImporter::RunHooks hooks;
         hooks.cancelled = [&ctx] { return ctx.cancelled(); };
@@ -880,16 +895,20 @@ void register_symbol_routes(httplib::Server& srv, storage::Database& db,
 
                         storage::ComponentLibraryRepository clr(snap);
                         std::unordered_map<std::string, bool> cl_locked;
-                        if (auto cls = clr.find_all())
-                            for (auto& cl : *cls)
-                                cl_locked[cl.id] = cl.locked;
+                        auto cls = clr.find_all();
+                        if (!cls)
+                            return std::unexpected(cls.error());
+                        for (auto& cl : *cls)
+                            cl_locked[cl.id] = cl.locked || cl.is_protected;
                         storage::LibraryRepository lr(snap);
-                        if (auto libs = lr.find_all())
-                            for (auto& l : *libs)
-                            {
-                                auto it = cl_locked.find(l.component_library_id);
-                                lib_locked[l.id] = it != cl_locked.end() && it->second;
-                            }
+                        auto libs = lr.find_all();
+                        if (!libs)
+                            return std::unexpected(libs.error());
+                        for (auto& l : *libs)
+                        {
+                            auto it = cl_locked.find(l.component_library_id);
+                            lib_locked[l.id] = it != cl_locked.end() && it->second;
+                        }
                         if (!page_symbols.empty())
                         {
                             auto loaded = services::load_snapshot_light_data(snap);
@@ -2144,14 +2163,13 @@ void register_plugin_routes(httplib::Server& srv, plugin::PluginManager* plugins
                          }
                          else
                          {
-                             auto submitted = deps.tasks->submit(
-                                 plugin_id, action, prepared.cancelable,
-                                 make_task_runner(prepared, deps.plugins, deps.db), std::nullopt,
-                                 prepared.short_read_result);
+                             auto submitted = submit_prepared_task(deps, prepared, std::nullopt);
                              if (!submitted.ok)
                              {
                                  j["ok"] = false;
                                  j["error"] = submitted.error;
+                                 if (!submitted.code.empty())
+                                     j["error_code"] = submitted.code;
                              }
                              else
                              {
@@ -2288,12 +2306,14 @@ void register_plugin_routes(httplib::Server& srv, plugin::PluginManager* plugins
 // owns the TaskService and publishes it here before the server starts.
 void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* tasks,
                                  plugin::PluginManager* plugins, storage::Database& db,
-                                 util::ConfigStore* config)
+                                 util::ConfigStore* config,
+                                 classifier::TypeMatchingStore* matching_store)
 {
     plugin_task_deps().tasks = tasks;
     plugin_task_deps().plugins = plugins;
     plugin_task_deps().db = &db;
     plugin_task_deps().config = config;
+    plugin_task_deps().matching_store = matching_store;
 
     // POST /api/tasks {plugin_id, action, args?, client_request_id?}
     srv.Post("/api/tasks",
@@ -2383,10 +2403,7 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                                unknown ? 404 : 400);
                      return;
                  }
-                 auto reply = deps.tasks->submit(
-                     plugin_id, action, prepared.cancelable,
-                     make_task_runner(prepared, deps.plugins, deps.db), client_request_id,
-                     prepared.short_read_result, prepared.staged);
+                 auto reply = submit_prepared_task(deps, prepared, client_request_id);
                  if (!reply.ok)
                  {
                      int status = 400;
@@ -3148,12 +3165,18 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                  ResetReport report;
                  if (import_manager)
                  {
-                     report = import_manager->reset_database();
+                     report = import_manager->reset_database(ResetOptions{
+                         .drain_timeout = import_manager->default_reset_drain_timeout(),
+                         .restart_after_reset = true,
+                     });
                  }
                  else
                  {
                      ImportManager fallback(db, nullptr);
-                     report = fallback.reset_database(ResetOptions{.restart_after_reset = false});
+                     report = fallback.reset_database(ResetOptions{
+                         .drain_timeout = fallback.default_reset_drain_timeout(),
+                         .restart_after_reset = false,
+                     });
                  }
 
                  j["ok"] = report.ok;

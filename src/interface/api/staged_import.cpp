@@ -1741,17 +1741,59 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
     // 之后的 cancel 请求返回 not_cancelable。
     if (cancelled())
         return std::unexpected(cancelled_error());
-    if (hooks.try_enter_commit && !hooks.try_enter_commit())
+    if (hooks.try_enter_commit)
+    {
+        if (!hooks.try_enter_commit())
+            return std::unexpected(cancelled_error());
+        // 上层 TaskService 已裁决进入不可取消的 Committing 阶段：同步标记 DB 侧 in_commit，
+        // 消除两道闸门之间的误取消窗口。
+        if (staged_run)
+            staged_run->enter_commit_forced();
+    }
+    else if (staged_run && !staged_run->try_enter_commit())
+    {
         return std::unexpected(cancelled_error());
-    if (staged_run && !staged_run->try_enter_commit())
-        return std::unexpected(cancelled_error());
+    }
+
+    // 在进入 committing 阶段与任何锁内复核前，一次性采样并钉死 .kicad_mod 磁盘基线
+    // （存在性 + 摘要）；后续 noop 锁内复核与第 7 步 FileChange 共用同一基线，
+    // 绝不以漂移后的磁盘状态作为写入前提覆盖或重建文件（IP-025）。
+    bool footprint_baseline_exists = false;
+    std::string footprint_baseline_digest;
+    if (!final_footprint_path.empty())
+    {
+        std::error_code fp_ec;
+        const auto fp_st = fs::symlink_status(final_footprint_path, fp_ec);
+        if (fp_st.type() == fs::file_type::not_found)
+            fp_ec.clear();
+        if (fp_ec)
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot inspect existing footprint: " +
+                services::path_to_utf8(final_footprint_path)));
+        if (fp_st.type() != fs::file_type::not_found)
+        {
+            if (!fs::is_regular_file(fp_st))
+                return std::unexpected(invalid("Existing footprint path is not a regular file: " +
+                                               services::path_to_utf8(final_footprint_path)));
+            std::string existing_fp;
+            if (!read_file(final_footprint_path, existing_fp))
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Cannot read existing footprint: " +
+                    services::path_to_utf8(final_footprint_path)));
+            footprint_baseline_exists = true;
+            footprint_baseline_digest = io::content_digest(existing_fp);
+        }
+    }
+    const std::string staged_footprint_digest =
+        final_footprint_path.empty() ? std::string() : io::content_digest(staged_footprint_content);
+
     if (hooks.on_phase)
         hooks.on_phase("committing");
 
     std::string footprint_id = footprint_mode == "reuse" ? request.footprint_id : "";
 
-    // 先在事务外做磁盘比对：磁盘内容与预期宿主输出完全一致时，才进入 noop 锁内复核路径。
-    auto disk_matches_expected_output = [&]() -> bool
+    // 先在事务外按已钉死的基线做磁盘比对：与预期宿主输出完全一致时进入 noop 锁内复核路径。
+    const bool disk_matches_expected_output = [&]() -> bool
     {
         if (!target_exists)
             return false;
@@ -1763,17 +1805,14 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             return false;
         if (!final_footprint_path.empty())
         {
-            std::string on_disk;
-            if (!read_file(final_footprint_path, on_disk))
-                return false;
-            if (io::content_digest(on_disk) != io::content_digest(staged_footprint_content))
+            if (!footprint_baseline_exists || footprint_baseline_digest != staged_footprint_digest)
                 return false;
         }
         return true;
-    };
+    }();
 
     const bool lookup_sources = !component_mode || !target_library_id.empty();
-    if (lookup_sources && !disk_matches_expected_output())
+    if (lookup_sources && !disk_matches_expected_output)
     {
         // 非磁盘 noop 路径在产生任何目录/临时文件副作用前，先校验 import_sources 可读
         // （读失败绝不能被当成「没有旧来源」继续建目录/写盘）
@@ -1807,7 +1846,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
                 "Cannot read import sources: " + err_msg, ext));
     }
-    else if (lookup_sources && disk_matches_expected_output())
+    else if (lookup_sources && disk_matches_expected_output)
     {
         enum class NoopOutcome
         {
@@ -1818,6 +1857,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             TargetChanged,
             SymbolChanged,
             FootprintUnavailable,
+            FootprintChanged,
             Error,
         };
         NoopOutcome noop_outcome = NoopOutcome::FallthroughWrite;
@@ -1994,19 +2034,20 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
 
                 if (target_ok && !final_footprint_path.empty())
                 {
+                    std::error_code fp_ec;
+                    const auto fp_st = fs::symlink_status(final_footprint_path, fp_ec);
                     std::string on_disk;
-                    if (!read_file(final_footprint_path, on_disk) ||
-                        io::content_digest(on_disk) != io::content_digest(staged_footprint_content))
+                    const bool drifted =
+                        fp_ec || !fs::is_regular_file(fp_st) ||
+                        !read_file(final_footprint_path, on_disk) ||
+                        io::content_digest(on_disk) != footprint_baseline_digest;
+                    if (drifted)
                     {
-                        if (auto rolled = session.rollback(); !rolled)
-                        {
-                            noop_outcome = NoopOutcome::Error;
-                            noop_err = rolled.error();
-                        }
-                        else
-                        {
-                            noop_outcome = NoopOutcome::FallthroughWrite;
-                        }
+                        // 相对首次基线发生改写或删除：严禁降级为普通写覆盖/重建，立即回滚释锁并报冲突
+                        fail_and_rollback(
+                            NoopOutcome::FootprintChanged,
+                            invalid("Target footprint changed or was removed before commit: " +
+                                    services::path_to_utf8(final_footprint_path)));
                         target_ok = false;
                     }
                 }
@@ -2240,6 +2281,8 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             return reject("symbol_changed", std::move(noop_err));
         if (noop_outcome == NoopOutcome::FootprintUnavailable)
             return reject("footprint_unavailable", std::move(noop_err));
+        if (noop_outcome == NoopOutcome::FootprintChanged)
+            return reject("footprint_changed", std::move(noop_err));
         if (noop_outcome == NoopOutcome::Error)
         {
             // 主键冲突安全收尾后重读历史记录：同摘要回放，异摘要拒绝
@@ -2273,20 +2316,13 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                                      .owner = target_owner});
     if (!final_footprint_path.empty())
     {
-        std::error_code footprint_error;
-        bool footprint_exists =
-            fs::is_regular_file(final_footprint_path, footprint_error) && !footprint_error;
-        std::string existing_footprint;
-        if (footprint_exists && !read_file(final_footprint_path, existing_footprint))
-            return std::unexpected(
-                invalid("Cannot read the existing footprint: " + final_footprint_path.string()));
+        // 沿用第 6 步之前采样的基线（存在性 + 摘要），严禁重新采样把并发修改/删除当作新前提
         changes.push_back(io::FileChange{
             .path = final_footprint_path,
             .content = staged_footprint_content,
-            .expected_digest = footprint_exists ? io::content_digest(existing_footprint)
-                                                : std::string(),
-            .allow_missing = !footprint_exists,
-            .expected_missing = !footprint_exists,
+            .expected_digest = footprint_baseline_exists ? footprint_baseline_digest : std::string(),
+            .allow_missing = !footprint_baseline_exists,
+            .expected_missing = !footprint_baseline_exists,
             .owner = target_owner});
     }
 

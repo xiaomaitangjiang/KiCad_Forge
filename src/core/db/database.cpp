@@ -1648,19 +1648,17 @@ void Database::close_reader() noexcept
     }
 }
 
-void Database::retire_reader_locked(const std::string& reason, bool leaked_stmts) noexcept
+void Database::retire_reader_locked(const char* reason, bool leaked_stmts) noexcept
 {
     if (!reader_db_)
         return;
+    const char* safe_reason = reason ? reason : "unknown cleanup failure";
     sqlite3* doomed = std::exchange(reader_db_, nullptr);
     const int rc = sqlite3_close(doomed);
     if (rc == SQLITE_BUSY)
     {
+        // 先以不分配内存的原子/POD 状态记录泄漏并按阈值停用 reader，再在 try/catch 内记录日志
         const auto leaks = reader_leak_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        kforge::util::log_error{}(
-            "DB: reader cleanup failed ({}); sqlite3_close returned SQLITE_BUSY "
-            "(leaked_stmts={}, total_leaks={}); using sqlite3_close_v2 fallback",
-            reason, leaked_stmts, leaks);
         if (leaks >= kMaxReaderLeaks)
         {
             reader_disabled_ = true;
@@ -1668,7 +1666,7 @@ void Database::retire_reader_locked(const std::string& reason, bool leaked_stmts
             try
             {
                 reader_disable_reason_ =
-                    "Reader disabled after repeated resource leaks (" + reason + ")";
+                    std::string("Reader disabled after repeated resource leaks (") + safe_reason + ")";
             }
             catch (...)
             {
@@ -1703,19 +1701,42 @@ void Database::retire_reader_locked(const std::string& reason, bool leaked_stmts
                 reader_disabled_flag_.store(true, std::memory_order_release);
             }
         }
+        try
+        {
+            kforge::util::log_error{}(
+                "DB: reader cleanup failed ({}); sqlite3_close returned SQLITE_BUSY "
+                "(leaked_stmts={}, total_leaks={}); using sqlite3_close_v2 fallback",
+                safe_reason, leaked_stmts, leaks);
+        }
+        catch (...)
+        {
+        }
         sqlite3_close_v2(doomed);
     }
     else if (rc != SQLITE_OK)
     {
-        kforge::util::log_error{}(
-            "DB: reader cleanup failed ({}); sqlite3_close returned rc={}; using sqlite3_close_v2",
-            reason, rc);
+        try
+        {
+            kforge::util::log_error{}(
+                "DB: reader cleanup failed ({}); sqlite3_close returned rc={}; using sqlite3_close_v2",
+                safe_reason, rc);
+        }
+        catch (...)
+        {
+        }
         sqlite3_close_v2(doomed);
     }
     else
     {
-        kforge::util::log_warn{}(
-            "DB: retired and closed reader connection cleanly after cleanup failure: {}", reason);
+        try
+        {
+            kforge::util::log_warn{}(
+                "DB: retired and closed reader connection cleanly after cleanup failure: {}",
+                safe_reason);
+        }
+        catch (...)
+        {
+        }
     }
 }
 
@@ -1921,7 +1942,9 @@ Database::ReadSnapOutcome Database::run_read_snapshot_impl(
         }
     }
 
-    // 首次修改临时配置或开始读事务前建立不抛异常的作用域清理。
+    // 首次修改临时配置或开始读事务前建立不抛异常的作用域清理：
+    // 先以不分配内存的栈 POD 状态完成检测、撤下 reader 或触发主连接停写，
+    // 诊断字符串组装全部放在 try/catch(...) 兜底内，绝不因内存分配触发 std::terminate。
     struct ReadCleanupGuard
     {
         Database* self;
@@ -1929,6 +1952,7 @@ Database::ReadSnapOutcome Database::run_read_snapshot_impl(
         bool is_reader;
         bool own_tx{false};
         bool busy_modified{false};
+        int saved_busy_timeout{5000};
         bool query_only_modified{false};
         int saved_query_only{0};
         bool finished{false};
@@ -1940,20 +1964,7 @@ Database::ReadSnapOutcome Database::run_read_snapshot_impl(
                 return;
             finished = true;
 
-            std::string problems;
-            auto append_problem = [&](const std::string& p) noexcept
-            {
-                try
-                {
-                    if (!problems.empty())
-                        problems += "; ";
-                    problems += p;
-                }
-                catch (...)
-                {
-                }
-            };
-
+            bool failed = false;
             // 1. 统计遗留语句（不替外部所有者 finalize，仅识别 DataRevision 已 reset 的长期语句）
             int stray_stmts = 0;
             int busy_stmts = 0;
@@ -1968,70 +1979,147 @@ Database::ReadSnapOutcome Database::run_read_snapshot_impl(
                     ++busy_stmts;
             }
             if (stray_stmts > 0)
-            {
-                append_problem("leaked prepared statements remaining (total=" +
-                               std::to_string(stray_stmts) + ", busy=" +
-                               std::to_string(busy_stmts) + ")");
-            }
+                failed = true;
 
             // 2. 仅结束本作用域开启的自有读事务（绝不误回滚上层事务）
+            int rollback_rc = SQLITE_OK;
             if (own_tx && sqlite3_get_autocommit(conn) == 0)
             {
-                const int rrc = sqlite3_exec(conn, "ROLLBACK", nullptr, nullptr, nullptr);
-                if (rrc != SQLITE_OK)
-                    append_problem("ROLLBACK failed (rc=" + std::to_string(rrc) + ")");
+                rollback_rc = sqlite3_exec(conn, "ROLLBACK", nullptr, nullptr, nullptr);
+                if (rollback_rc != SQLITE_OK)
+                    failed = true;
             }
 
-            // 3. 复原临时配置（query_only 与 busy_timeout）
+            // 3. 复原临时配置（query_only 与原始 busy_timeout）并核验生效
+            int qo_rc = SQLITE_OK;
+            bool qo_mismatch = false;
             if (query_only_modified)
             {
                 const char* restore_sql =
                     saved_query_only ? "PRAGMA query_only=ON" : "PRAGMA query_only=OFF";
-                const int qrc = sqlite3_exec(conn, restore_sql, nullptr, nullptr, nullptr);
-                if (qrc != SQLITE_OK)
+                qo_rc = sqlite3_exec(conn, restore_sql, nullptr, nullptr, nullptr);
+                if (qo_rc != SQLITE_OK)
                 {
-                    append_problem("restore PRAGMA query_only failed (rc=" + std::to_string(qrc) +
-                                   ")");
+                    failed = true;
                 }
                 else
                 {
-                    auto verify = query_pragma_int(conn, "PRAGMA query_only", "Verify query_only");
-                    if (!verify || *verify != saved_query_only)
-                        append_problem("restored PRAGMA query_only value mismatch");
+                    sqlite3_stmt* verify_stmt = nullptr;
+                    bool verified_ok = false;
+                    if (sqlite3_prepare_v2(conn, "PRAGMA query_only", -1, &verify_stmt, nullptr) ==
+                        SQLITE_OK)
+                    {
+                        if (sqlite3_step(verify_stmt) == SQLITE_ROW &&
+                            sqlite3_column_int(verify_stmt, 0) == saved_query_only)
+                            verified_ok = true;
+                        sqlite3_finalize(verify_stmt);
+                    }
+                    if (!verified_ok)
+                    {
+                        qo_mismatch = true;
+                        failed = true;
+                    }
                 }
             }
+
+            int busy_rc = SQLITE_OK;
+            bool busy_mismatch = false;
             if (busy_modified)
             {
-                if (sqlite3_busy_timeout(conn, 5000) != SQLITE_OK)
-                    append_problem("restore sqlite3_busy_timeout failed");
+                busy_rc = sqlite3_busy_timeout(conn, saved_busy_timeout);
+                if (busy_rc != SQLITE_OK)
+                {
+                    failed = true;
+                }
+                else
+                {
+                    sqlite3_stmt* verify_stmt = nullptr;
+                    bool verified_ok = false;
+                    if (sqlite3_prepare_v2(conn, "PRAGMA busy_timeout", -1, &verify_stmt,
+                                           nullptr) == SQLITE_OK)
+                    {
+                        if (sqlite3_step(verify_stmt) == SQLITE_ROW &&
+                            sqlite3_column_int(verify_stmt, 0) == saved_busy_timeout)
+                            verified_ok = true;
+                        sqlite3_finalize(verify_stmt);
+                    }
+                    if (!verified_ok)
+                    {
+                        busy_mismatch = true;
+                        failed = true;
+                    }
+                }
             }
 
-            // 4. 核对 autocommit、txn_state 与遗留语句
-            if (sqlite3_get_autocommit(conn) == 0)
-                append_problem("connection remained in active transaction (autocommit=0)");
+            // 4. 核对 autocommit 与 txn_state
+            const bool autocommit_zero = (sqlite3_get_autocommit(conn) == 0);
+            if (autocommit_zero)
+                failed = true;
             const int txn = sqlite3_txn_state(conn, "main");
             if (txn != SQLITE_TXN_NONE)
-                append_problem("main txn_state remained non-idle (" + std::to_string(txn) + ")");
+                failed = true;
 
-            if (!problems.empty())
+            if (!failed)
+                return;
+
+            // 先执行不依赖堆分配的安全动作（停写原子标志或撤下 reader）
+            if (!is_reader)
+                self->writer_state_.halt_noalloc();
+
+            std::string problems;
+            try
+            {
+                auto append_problem = [&](const std::string& p) {
+                    if (!problems.empty())
+                        problems += "; ";
+                    problems += p;
+                };
+                if (stray_stmts > 0)
+                    append_problem("leaked prepared statements remaining (total=" +
+                                   std::to_string(stray_stmts) + ", busy=" +
+                                   std::to_string(busy_stmts) + ")");
+                if (rollback_rc != SQLITE_OK)
+                    append_problem("ROLLBACK failed (rc=" + std::to_string(rollback_rc) + ")");
+                if (qo_rc != SQLITE_OK)
+                    append_problem("restore PRAGMA query_only failed (rc=" +
+                                   std::to_string(qo_rc) + ")");
+                if (qo_mismatch)
+                    append_problem("restored PRAGMA query_only value mismatch");
+                if (busy_rc != SQLITE_OK)
+                    append_problem("restore sqlite3_busy_timeout failed (rc=" +
+                                   std::to_string(busy_rc) + ")");
+                if (busy_mismatch)
+                    append_problem("restored PRAGMA busy_timeout value mismatch");
+                if (autocommit_zero)
+                    append_problem("connection remained in active transaction (autocommit=0)");
+                if (txn != SQLITE_TXN_NONE)
+                    append_problem("main txn_state remained non-idle (" + std::to_string(txn) + ")");
+                cleanup_error = util::Error::make<Kind::DbError>(
+                    "Read snapshot cleanup failed: " + problems);
+            }
+            catch (...)
+            {
+                // 诊断字符串分配失败时仍保持已生效的安全状态，绝不 terminate
+            }
+
+            if (is_reader)
+            {
+                self->retire_reader_locked(
+                    problems.empty() ? "read snapshot cleanup failed" : problems.c_str(),
+                    stray_stmts > 0);
+            }
+            else
             {
                 try
                 {
-                    cleanup_error = util::Error::make<Kind::DbError>(
-                        "Read snapshot cleanup failed: " + problems);
+                    self->writer_state_.halt(
+                        problems.empty()
+                            ? std::string("Main connection read snapshot cleanup failed")
+                            : ("Main connection read snapshot cleanup failed: " + problems));
                 }
                 catch (...)
                 {
-                }
-                if (is_reader)
-                {
-                    self->retire_reader_locked(problems, stray_stmts > 0);
-                }
-                else
-                {
-                    // 主连接清理失败按阶段一停写
-                    self->writer_state_.halt("Main connection read snapshot cleanup failed: " +
-                                             problems);
+                    self->writer_state_.halt_noalloc();
                 }
             }
         }
@@ -2039,9 +2127,17 @@ Database::ReadSnapOutcome Database::run_read_snapshot_impl(
         ~ReadCleanupGuard() noexcept { finish(); }
     } cleanup{this, conn, use_reader};
 
+    // 先保存原始 busy_timeout，再施加本作用域的临时 busy 策略，确保退出时精确复原非默认配置
+    {
+        auto prev_busy = query_pragma_int(conn, "PRAGMA busy_timeout", "Read prior busy_timeout");
+        if (!prev_busy)
+            return {ReadSnapStatus::Error, std::move(prev_busy.error())};
+        cleanup.saved_busy_timeout = *prev_busy;
+    }
+
     auto apply_remaining_busy = [&](bool allow_zero_initial) -> util::Result<void>
     {
-        int ms = 5000;
+        int ms = cleanup.saved_busy_timeout;
         if (has_budget)
         {
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2191,11 +2287,13 @@ std::optional<Database::InflightOperationGuard> Database::try_claim_operation(
 {
     if (operation_id.empty())
         return std::nullopt;
+    // 先在锁外完成字符串副本分配，确保插入集合后构造守卫为 noexcept，不因 bad_alloc 永久占住 ID
+    std::string guard_copy = operation_id;
     std::lock_guard lock(inflight_ops_mutex_);
     auto [it, inserted] = inflight_operation_ids_.insert(operation_id);
     if (!inserted)
         return std::nullopt;
-    return InflightOperationGuard(this, operation_id);
+    return InflightOperationGuard(this, std::move(guard_copy));
 }
 
 bool Database::StagedRunGuard::try_enter_commit() noexcept
@@ -2207,6 +2305,14 @@ bool Database::StagedRunGuard::try_enter_commit() noexcept
         return false;
     state_->in_commit = true;
     return true;
+}
+
+void Database::StagedRunGuard::enter_commit_forced() noexcept
+{
+    if (!owner_ || !state_)
+        return;
+    std::lock_guard lock(owner_->staged_gate_mutex_);
+    state_->in_commit = true;
 }
 
 void Database::StagedRunGuard::release() noexcept
@@ -2224,15 +2330,23 @@ void Database::StagedRunGuard::release() noexcept
 
 std::optional<Database::StagedRunGuard> Database::try_enter_staged_run()
 {
+    auto state = std::make_shared<ActiveStagedRun>();
     std::lock_guard lock(staged_gate_mutex_);
     if (staged_reset_blocked_)
         return std::nullopt;
-    auto state = std::make_shared<ActiveStagedRun>();
     auto it = active_staged_runs_.insert(active_staged_runs_.end(), state);
     return StagedRunGuard(this, it, std::move(state));
 }
 
 bool Database::begin_staged_reset_drain(std::optional<std::chrono::milliseconds> timeout)
+{
+    if (!timeout)
+        return begin_staged_reset_drain_until(std::nullopt);
+    return begin_staged_reset_drain_until(std::chrono::steady_clock::now() + *timeout);
+}
+
+bool Database::begin_staged_reset_drain_until(
+    std::optional<std::chrono::steady_clock::time_point> deadline)
 {
     std::unique_lock lock(staged_gate_mutex_);
     staged_reset_blocked_ = true;
@@ -2242,11 +2356,13 @@ bool Database::begin_staged_reset_drain(std::optional<std::chrono::milliseconds>
             run->cancel_requested.store(true, std::memory_order_release);
     }
     auto pred = [this] { return active_staged_runs_.empty(); };
-    if (timeout)
+    if (deadline)
     {
-        if (!staged_gate_cv_.wait_for(lock, *timeout, pred))
+        if (!staged_gate_cv_.wait_until(lock, *deadline, pred))
         {
             staged_reset_blocked_ = false;
+            lock.unlock();
+            staged_gate_cv_.notify_all();
             return false;
         }
         return true;
@@ -2475,6 +2591,9 @@ util::Result<void> Database::configure_connection()
 
 util::Result<void> Database::execute(const std::string& sql)
 {
+    if (detail::thread_has_active_reader(this))
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            "Nesting Database::execute inside an active read snapshot on the same Database is forbidden"));
     auto access = session();
     if (is_maintenance_or_control_sql(sql))
     {

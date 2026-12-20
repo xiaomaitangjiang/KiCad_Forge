@@ -39,8 +39,14 @@ public:
         return halt_reason_;
     }
 
+    void halt_noalloc() noexcept
+    {
+        halted_.store(true, std::memory_order_release);
+    }
+
     void halt(std::string reason) noexcept
     {
+        halted_.store(true, std::memory_order_release);
         try
         {
             std::lock_guard lock(reason_mutex_);
@@ -50,7 +56,6 @@ public:
         catch (...)
         {
         }
-        halted_.store(true, std::memory_order_release);
     }
 
 private:

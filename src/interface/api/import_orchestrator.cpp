@@ -164,7 +164,7 @@ void ImportOrchestrator::start()
     (void) start_checked();
 }
 
-util::Result<void> ImportOrchestrator::start_checked()
+util::Result<void> ImportOrchestrator::start_checked(std::function<bool()> still_admitted)
 {
     if (db_ && db_->writer_halted())
     {
@@ -175,6 +175,9 @@ util::Result<void> ImportOrchestrator::start_checked()
     if (!execution.owns_lock())
         return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
             "Import execution gate is busy"));
+    if (still_admitted && !still_admitted())
+        return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+            "Import start cancelled by reset or shutdown"));
     if (running_.load(std::memory_order_acquire))
     {
         return {};
@@ -185,12 +188,10 @@ util::Result<void> ImportOrchestrator::start_checked()
     cancel_ = false;  // reset after a previous stop()
     sym_count_ = 0;
     fp_count_ = 0;
-    update_progress("scanning", 0, 0);
     {
         std::lock_guard state_lock(run_state_mutex_);
         active_ = true;
     }
-    running_.store(true, std::memory_order_release);
 
     auto mark_inactive = [this]() noexcept
     {
@@ -201,6 +202,8 @@ util::Result<void> ImportOrchestrator::start_checked()
         }
         run_cv_.notify_all();
     };
+    update_progress("scanning", 0, 0);
+    running_.store(true, std::memory_order_release);
 
     try
     {
@@ -279,18 +282,33 @@ void ImportOrchestrator::stop()
 
 bool ImportOrchestrator::stop_with_timeout(std::optional<std::chrono::milliseconds> timeout)
 {
-    cancel_.store(true, std::memory_order_release);
     if (!timeout)
+        return stop_until(std::nullopt);
+    return stop_until(std::chrono::steady_clock::now() + *timeout);
+}
+
+bool ImportOrchestrator::stop_until(std::optional<std::chrono::steady_clock::time_point> deadline)
+{
+    cancel_.store(true, std::memory_order_release);
+    if (!deadline)
     {
         stop();
         return true;
     }
     {
         std::unique_lock state_lock(run_state_mutex_);
-        if (!run_cv_.wait_for(state_lock, *timeout, [this] { return !active_; }))
+        if (!run_cv_.wait_until(state_lock, *deadline, [this] { return !active_; }))
             return false;
     }
-    std::lock_guard execution(execution_mutex_);
+    std::unique_lock execution(execution_mutex_, std::defer_lock);
+    if (!execution.try_lock_until(*deadline))
+        return false;
+    // 取到 execution_mutex_ 后再次确认在等待间隙没有新任务仍处于 active_
+    {
+        std::unique_lock state_lock(run_state_mutex_);
+        if (!run_cv_.wait_until(state_lock, *deadline, [this] { return !active_; }))
+            return false;
+    }
     stop_locked();
     return true;
 }
@@ -320,12 +338,11 @@ services::ImportPipeline::Result ImportOrchestrator::run_now(bool force)
     cancel_ = false;
     sym_count_ = 0;
     fp_count_ = 0;
-    update_progress("scanning", 0, 0);
+    // 取得 execution_mutex_ 后立即登记 active_ 并用 RAII 兜底，覆盖 scanning 进度回调期间的排空与超时
     {
         std::lock_guard state_lock(run_state_mutex_);
         active_ = true;
     }
-    running_.store(true, std::memory_order_release);
     auto mark_inactive = [this]() noexcept
     {
         running_.store(false, std::memory_order_release);
@@ -335,6 +352,13 @@ services::ImportPipeline::Result ImportOrchestrator::run_now(bool force)
         }
         run_cv_.notify_all();
     };
+    struct ActiveGuard
+    {
+        decltype(mark_inactive)& fn;
+        ~ActiveGuard() noexcept { fn(); }
+    } active_guard{mark_inactive};
+    update_progress("scanning", 0, 0);
+    running_.store(true, std::memory_order_release);
     try
     {
         auto result = run_import(*db_, config_, &cancel_, matching_store_, force,

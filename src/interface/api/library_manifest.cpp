@@ -142,71 +142,80 @@ json build_library_manifest(storage::Database& db,
             target = fs::path(target_argument);
     }
 
-    std::vector<std::pair<core::LibraryMeta, std::vector<core::Symbol>>> library_symbols;
+    std::vector<storage::ComponentLibraryRepository::ComponentLibrary> all_components;
+    std::vector<core::LibraryMeta> all_libraries;
+    std::vector<core::Symbol> all_symbols;
     services::Snapshot snapshot;
     json libraries = json::array();
     std::unordered_set<std::string> seen_libraries;
 
+    // 读事务内仅执行纯 SQL 读取自持数据，绝不做 path_related / weakly_canonical 磁盘访问
     auto read_res = db.with_read_snapshot(
         [&](const storage::ReadSnapshot& snap) -> util::Result<void>
         {
-            storage::ComponentLibraryRepository component_libraries(snap);
-            storage::LibraryRepository library_repository(snap);
-            storage::SymbolRepository symbol_repository(snap);
-
-            auto all_components = component_libraries.find_all();
-            if (!all_components)
-                return std::unexpected(all_components.error());
-            std::unordered_set<std::string> selected_components;
-            for (const auto& component : *all_components)
-            {
-                if (path_related(component.symbol_path, root) ||
-                    path_related(component.footprint_path, root) ||
-                    path_related(component.model_3d_path, root) ||
-                    (!target.empty() && (path_related(component.symbol_path, target) ||
-                                         path_related(component.footprint_path, target) ||
-                                         path_related(component.model_3d_path, target))))
-                {
-                    selected_components.insert(component.id);
-                }
-            }
-
-            auto all_libraries = library_repository.find_all();
-            if (!all_libraries)
-                return std::unexpected(all_libraries.error());
-            std::vector<core::LibraryMeta> selected_libraries;
-            for (const auto& library : *all_libraries)
-            {
-                const bool belongs =
-                    selected_components.contains(library.component_library_id) ||
-                    path_related(library.file_path, root) ||
-                    (!target.empty() && path_related(library.file_path, target));
-                if (!belongs)
-                    continue;
-                if (!seen_libraries.insert(library.id).second)
-                    continue;
-                selected_libraries.push_back(library);
-            }
-
+            auto components = storage::ComponentLibraryRepository(snap).find_all();
+            if (!components)
+                return std::unexpected(components.error());
+            auto libs = storage::LibraryRepository(snap).find_all();
+            if (!libs)
+                return std::unexpected(libs.error());
+            auto syms = storage::SymbolRepository(snap).find_all();
+            if (!syms)
+                return std::unexpected(syms.error());
             auto loaded = services::load_snapshot_light_data(snap);
             if (!loaded)
                 return std::unexpected(loaded.error());
-            snapshot = std::move(*loaded);
 
-            library_symbols.reserve(selected_libraries.size());
-            for (auto& library : selected_libraries)
-            {
-                auto rows = symbol_repository.find_by_library(library.id);
-                if (!rows)
-                    return std::unexpected(rows.error());
-                library_symbols.emplace_back(std::move(library), std::move(*rows));
-            }
+            all_components = std::move(*components);
+            all_libraries = std::move(*libs);
+            all_symbols = std::move(*syms);
+            snapshot = std::move(*loaded);
             return {};
         });
     if (!read_res)
         return {{"ok", false}, {"error", read_res.error().format_message()}};
 
-    // 建索引、文件存在性检查、封装逐项解析与响应序列化全部移出读事务
+    // 释放 reader 后在事务外完成路径归属（weakly_canonical）、建索引、文件检查与逐项解析
+    std::unordered_set<std::string> selected_components;
+    for (const auto& component : all_components)
+    {
+        if (path_related(component.symbol_path, root) ||
+            path_related(component.footprint_path, root) ||
+            path_related(component.model_3d_path, root) ||
+            (!target.empty() && (path_related(component.symbol_path, target) ||
+                                 path_related(component.footprint_path, target) ||
+                                 path_related(component.model_3d_path, target))))
+        {
+            selected_components.insert(component.id);
+        }
+    }
+
+    std::vector<core::LibraryMeta> selected_libraries;
+    std::unordered_map<std::string, std::size_t> selected_lib_index;
+    for (auto& library : all_libraries)
+    {
+        const bool belongs =
+            selected_components.contains(library.component_library_id) ||
+            path_related(library.file_path, root) ||
+            (!target.empty() && path_related(library.file_path, target));
+        if (!belongs)
+            continue;
+        if (!seen_libraries.insert(library.id).second)
+            continue;
+        selected_lib_index.emplace(library.id, selected_libraries.size());
+        selected_libraries.push_back(std::move(library));
+    }
+
+    std::vector<std::pair<core::LibraryMeta, std::vector<core::Symbol>>> library_symbols;
+    library_symbols.reserve(selected_libraries.size());
+    for (auto& library : selected_libraries)
+        library_symbols.emplace_back(std::move(library), std::vector<core::Symbol>{});
+    for (auto& sym : all_symbols)
+    {
+        if (auto it = selected_lib_index.find(sym.library_id()); it != selected_lib_index.end())
+            library_symbols[it->second].second.push_back(std::move(sym));
+    }
+
     services::build_snapshot_indices(snapshot);
     services::FileCheckContext files;
     std::vector<SymbolRow> symbols;

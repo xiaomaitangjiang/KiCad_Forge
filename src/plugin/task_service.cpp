@@ -428,15 +428,28 @@ void TaskService::reap_completed_workers()
 void TaskService::run_task(std::shared_ptr<Task> task, Runner runner)
 {
     std::optional<TaskUpdate> update;
+    bool cancelled_before_start = false;
     {
         std::lock_guard lock(mutex_);
         if (!task_state_is_terminal(task->record.state))
         {
-            task->record.state = TaskState::Running;
-            task->record.started_at_ms = now_ms();
-            task->record.phase = TaskPhase::None;
-            update = capture_update(task->record);
+            if (task->record.cancel_requested && task->record.cancelable)
+            {
+                cancelled_before_start = true;
+            }
+            else
+            {
+                task->record.state = TaskState::Running;
+                task->record.started_at_ms = now_ms();
+                task->record.phase = TaskPhase::None;
+                update = capture_update(task->record);
+            }
         }
+    }
+    if (cancelled_before_start)
+    {
+        finish(task, TaskState::Cancelled, std::nullopt, "Task cancelled before start", false);
+        return;
     }
     if (update)
         notify_update(*update);
@@ -790,13 +803,37 @@ PluginStateReply TaskService::set_plugin_enabled(const std::string& plugin_id, b
 
 bool TaskService::begin_reset_drain(std::optional<std::chrono::milliseconds> timeout)
 {
+    if (!timeout)
+        return begin_reset_drain_until(std::nullopt);
+    return begin_reset_drain_until(std::chrono::steady_clock::now() + *timeout);
+}
+
+bool TaskService::begin_reset_drain_until(
+    std::optional<std::chrono::steady_clock::time_point> deadline)
+{
     std::vector<std::shared_ptr<Task>> pending;
     std::vector<TaskUpdate> updates;
+    bool acquired_pause = false;
+    struct PauseRollbackGuard
+    {
+        TaskService* self;
+        bool* active;
+        ~PauseRollbackGuard() noexcept
+        {
+            if (*active)
+                self->end_reset_drain();
+        }
+    } rollback_guard{this, &acquired_pause};
+
     {
         std::lock_guard lock(mutex_);
         if (reset_paused_)
             return false;
+        // 在翻转 reset_paused_ 前完成容器预留，并由 noexcept PauseRollbackGuard 兜底异常恢复
+        pending.reserve(tasks_.size());
+        updates.reserve(tasks_.size());
         reset_paused_ = true;
+        acquired_pause = true;
         for (auto& [task_id, task] : tasks_)
         {
             if (!task->blocks_db_reset)
@@ -832,18 +869,16 @@ bool TaskService::begin_reset_drain(std::optional<std::chrono::milliseconds> tim
     };
 
     std::unique_lock lock(mutex_);
-    if (timeout)
+    if (deadline)
     {
-        if (!finished_cv_.wait_for(lock, *timeout, all_done))
-        {
-            reset_paused_ = false;
-            return false;
-        }
+        if (!finished_cv_.wait_until(lock, *deadline, all_done))
+            return false;  // PauseRollbackGuard 析构恢复 reset_paused_ 并唤醒等待者
     }
     else
     {
         finished_cv_.wait(lock, all_done);
     }
+    acquired_pause = false;  // 排空成功，保持 reset_paused_ 直到 end_reset_drain()
     return true;
 }
 

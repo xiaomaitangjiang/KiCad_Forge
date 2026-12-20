@@ -325,12 +325,12 @@ CorrespondenceService::suggest_matches_for(
             auto loaded_packages = storage::ComponentLibraryRepository(snap).find_all();
             if (!loaded_packages) return std::unexpected(loaded_packages.error());
             auto loaded_libs = storage::LibraryRepository(snap).find_all();
-            if (loaded_libs) {
-                for (const auto& lib : *loaded_libs) {
-                    if (lib.id == loaded_sym->library_id()) {
-                        symbol_pkg_id = lib.component_library_id;
-                        break;
-                    }
+            if (!loaded_libs)
+                return std::unexpected(loaded_libs.error());
+            for (const auto& lib : *loaded_libs) {
+                if (lib.id == loaded_sym->library_id()) {
+                    symbol_pkg_id = lib.component_library_id;
+                    break;
                 }
             }
 

@@ -24,6 +24,10 @@ void register_symbol_routes(
     std::shared_ptr<SymbolPageReader> symbol_page_reader = nullptr);
 void register_library_manifest_routes(httplib::Server&, storage::Database& db);
 void register_plugin_routes(httplib::Server&, plugin::PluginManager*, storage::Database& db);
+void register_plugin_task_routes(httplib::Server&, plugin::TaskService* tasks,
+                                 plugin::PluginManager* plugins, storage::Database& db,
+                                 util::ConfigStore* config,
+                                 classifier::TypeMatchingStore* matching_store = nullptr);
 void register_settings_routes(httplib::Server&, storage::Database& db, class ImportManager* import_manager = nullptr,
                               util::ConfigStore* config = nullptr);
 void register_type_routes(httplib::Server&, storage::Database& db, const TypeMatchingStartup* type_matching = nullptr);

@@ -23,6 +23,8 @@ namespace kforge::api {
 class ImportOrchestrator;
 
 struct ResetOptions {
+    static constexpr std::chrono::milliseconds kDefaultDrainTimeout{15000};
+    // nullopt = 使用 ImportManager 默认有限排空超时（生产默认 15s，杜绝无限等待）
     std::optional<std::chrono::milliseconds> drain_timeout;
     bool restart_after_reset = true;
 };
@@ -89,6 +91,7 @@ public:
     /// 完整协调重置：关准入 → 排空后台/手动/目录导入与暂存任务（不持 writer/文件锁）→
     /// 显式事务清空指定数据与 mtime → 同写会话事务外执行 VACUUM → 释放会话后恢复准入并按需重启。
     ResetReport reset_database(const ResetOptions& opts = {});
+    [[nodiscard]] std::chrono::milliseconds default_reset_drain_timeout() const noexcept;
 
     /// Drop the mtime snapshot table — used by db/reset (整表重建)。
     /// 重导入按钮走 import_all({.force = true})，不再经过这里。
@@ -98,6 +101,8 @@ private:
     friend struct ImportManagerTestAccess;
     struct GateState;
     void set_restart_hook(std::function<util::Result<void>()> hook);
+    void set_before_async_start_hook(std::function<void()> hook);
+    void set_default_reset_drain_timeout(std::chrono::milliseconds timeout);
 
     storage::Database* db_{nullptr};
     util::ConfigStore* config_{nullptr};
