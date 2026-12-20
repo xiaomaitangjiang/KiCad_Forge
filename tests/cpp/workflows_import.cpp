@@ -6612,12 +6612,18 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch boundaries preserve UUI
 TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch cancellation rolls back uncommitted batch and resumes cleanly")
 {
     const auto root = temp.path() / "phase3_cancel_models";
+    int total_models = 257;
     int cancel_at = 1;
     SUBCASE("cancel on first file") { cancel_at = 1; }
     SUBCASE("cancel right before first batch commit") { cancel_at = 256; }
     SUBCASE("cancel right after first batch commit") { cancel_at = 257; }
+    SUBCASE("cancel right after final file release before pre-commit verification")
+    {
+        total_models = 4;
+        cancel_at = 4;
+    }
 
-    for (int i = 0; i < 257; ++i)
+    for (int i = 0; i < total_models; ++i)
         write(root / (std::to_string(i) + ".step"), "solid");
 
     std::atomic<bool> stop{false};
@@ -6639,7 +6645,7 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch cancellation rolls back
     REQUIRE(stop.load());
     CHECK(terminal == "cancelled");
     CHECK(completed == cancel_at);
-    const int expected_committed = cancel_at == 257 ? 256 : 0;
+    const int expected_committed = (total_models == 257 && cancel_at == 257) ? 256 : 0;
     CHECK(res.models_3d == expected_committed);
     CHECK(res.failed_files == 0);
     CHECK(res.error_count == 0);
@@ -6651,9 +6657,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch cancellation rolls back
     const auto resumed =
         resume | services::models_from{storage::path_to_utf8(root)} | services::execute;
     CHECK(resumed.ok());
-    CHECK(resumed.models_3d == 257 - expected_committed);
-    CHECK(count_rows(*db, "models_3d") == 257);
-    CHECK(u04b1_imported_files(*db) == 257);
+    CHECK(resumed.models_3d == total_models - expected_committed);
+    CHECK(count_rows(*db, "models_3d") == total_models);
+    CHECK(u04b1_imported_files(*db) == total_models);
     phase3_check_db_clean(*db);
 }
 
@@ -7024,6 +7030,8 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 a replaced model cannot publish the ol
         fs::path path;
         fs::path backup;
         fs::path incoming;
+        bool in_place = false;
+        fs::file_time_type original_stamp{};
         bool attempted = false;
         std::error_code error;
 
@@ -7032,6 +7040,27 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 a replaced model cannot publish the ol
             if (attempted)
                 return;
             attempted = true;
+            if (in_place)
+            {
+                // 原地等长覆写并恢复精确 mtime，保持同一 FileID / inode
+                std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+                if (!f)
+                {
+                    error = std::make_error_code(std::errc::io_error);
+                    return;
+                }
+                f.seekp(0);
+                f.write("solid B", 7);
+                f.flush();
+                f.close();
+                if (!f)
+                {
+                    error = std::make_error_code(std::errc::io_error);
+                    return;
+                }
+                fs::last_write_time(path, original_stamp, error);
+                return;
+            }
             fs::rename(path, backup, error);
             if (!error)
                 fs::rename(incoming, path, error);
@@ -7041,8 +7070,16 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 a replaced model cannot publish the ol
     write(change.path, "solid A");
     write(change.incoming, "solid B");
     const auto stamp = fs::last_write_time(change.path);
+    change.original_stamp = stamp;
     fs::last_write_time(change.incoming, stamp);
-    enum class Window { BeforeBegin, DuringModelInsert, DuringSnapshotUpsert, AfterFirstRelease };
+    enum class Window
+    {
+        BeforeBegin,
+        DuringModelInsert,
+        DuringSnapshotUpsert,
+        AfterFirstRelease,
+        InPlaceSameFileId
+    };
     Window window = Window::BeforeBegin;
     SUBCASE("same time and size before BEGIN") { window = Window::BeforeBegin; }
     SUBCASE("same time and size during model insert") { window = Window::DuringModelInsert; }
@@ -7054,16 +7091,28 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 a replaced model cannot publish the ol
     {
         window = Window::AfterFirstRelease;
     }
+    SUBCASE("in-place same-length same-mtime overwrite preserving FileID caught by pre-commit digest")
+    {
+        window = Window::InPlaceSameFileId;
+        change.in_place = true;
+    }
+    const auto two_path = root / "Two.step";
     if (window == Window::AfterFirstRelease)
-        write(root / "Two.step", "solid 2");
+    {
+        write(two_path, "solid A");
+        fs::last_write_time(two_path, stamp);
+    }
     const int total_files = (window == Window::AfterFirstRelease) ? 2 : 1;
 
     struct HookCtx
     {
         Replacement* change = nullptr;
         Window window = Window::BeforeBegin;
+        fs::path one_path;
+        fs::path two_path;
+        bool first_target_resolved = false;
         int model_inserts = 0;
-    } hook{&change, window, 0};
+    } hook{&change, window, root / "One.step", two_path, false, 0};
 
     const auto revision = db->data_version();
     {
@@ -7083,6 +7132,39 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 a replaced model cannot publish the ol
         }
         else
         {
+            if (window == Window::AfterFirstRelease)
+            {
+                // 按实际执行顺序捕获首个插入的 3D 模型路径，消除文件系统枚举顺序依赖（P1 ③）
+                sqlite3_trace_v2(
+                    session.handle(), SQLITE_TRACE_STMT,
+                    [](unsigned, void* p, void* stmt_ptr, void*) -> int
+                    {
+                        auto& h = *static_cast<HookCtx*>(p);
+                        if (h.first_target_resolved)
+                            return 0;
+                        char* expanded = sqlite3_expanded_sql(static_cast<sqlite3_stmt*>(stmt_ptr));
+                        if (!expanded)
+                            return 0;
+                        const std::string_view sql(expanded);
+                        if (sql.find("INSERT") != std::string_view::npos &&
+                            sql.find("models_3d") != std::string_view::npos)
+                        {
+                            if (sql.find("Two.step") != std::string_view::npos)
+                            {
+                                h.change->path = h.two_path;
+                                h.first_target_resolved = true;
+                            }
+                            else if (sql.find("One.step") != std::string_view::npos)
+                            {
+                                h.change->path = h.one_path;
+                                h.first_target_resolved = true;
+                            }
+                        }
+                        sqlite3_free(expanded);
+                        return 0;
+                    },
+                    &hook);
+            }
             sqlite3_update_hook(
                 session.handle(),
                 [](void* p, int action, const char*, const char* table, sqlite3_int64)
@@ -7093,7 +7175,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 a replaced model cannot publish the ol
                     const std::string_view tbl(table);
                     if (h.window == Window::DuringModelInsert && tbl == "models_3d")
                         h.change->apply();
-                    else if (h.window == Window::DuringSnapshotUpsert && tbl == "imported_files")
+                    else if ((h.window == Window::DuringSnapshotUpsert ||
+                              h.window == Window::InPlaceSameFileId) &&
+                             tbl == "imported_files")
                         h.change->apply();
                     else if (h.window == Window::AfterFirstRelease && tbl == "models_3d")
                     {
@@ -7113,8 +7197,11 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 a replaced model cannot publish the ol
     {
         auto session = db->session();
         sqlite3_update_hook(session.handle(), nullptr, nullptr);
+        sqlite3_trace_v2(session.handle(), 0, nullptr, nullptr);
         REQUIRE(sqlite3_set_authorizer(session.handle(), nullptr, nullptr) == SQLITE_OK);
     }
+    if (window == Window::AfterFirstRelease)
+        REQUIRE(hook.first_target_resolved);
     REQUIRE(change.attempted);
     REQUIRE_FALSE(change.error);
     REQUIRE(fs::last_write_time(change.path) == stamp);
@@ -7133,6 +7220,245 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 a replaced model cannot publish the ol
     CHECK(count_rows(*db, "models_3d") == total_files);
     CHECK(u04b1_imported_files(*db) == total_files);
     CHECK(db->data_version() == revision + 1);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(
+    LibraryFixture,
+    "PHASE3 footprint batch re-verifies released items before COMMIT against progress-callback edits and higher-priority models")
+{
+    const auto pretty = temp.path() / "P01BatchFp.pretty";
+    const auto high_root = temp.path() / "p01_batch_high";
+    const auto low_root = temp.path() / "p01_batch_low";
+    fs::create_directories(high_root);
+    const auto fp1 = pretty / "Fp1.kicad_mod";
+    const auto fp2 = pretty / "Fp2.kicad_mod";
+    const auto low_model = low_root / "Body.step";
+    const auto high_model = high_root / "Body.step";
+
+    const std::string fp1_v1 =
+        "(footprint \"OrigOne\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+    const std::string fp1_v2 =
+        "(footprint \"NextOne\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+    const std::string fp2_v1 =
+        "(footprint \"OrigTwo\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+    const std::string fp2_v2 =
+        "(footprint \"NextTwo\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+    REQUIRE(fp1_v1.size() == fp1_v2.size());
+    REQUIRE(fp2_v1.size() == fp2_v2.size());
+
+    write(low_model, "solid low");
+    write(fp1, fp1_v1);
+    write(fp2, fp2_v1);
+    const auto stamp1 = fs::last_write_time(fp1);
+    const auto stamp2 = fs::last_write_time(fp2);
+
+    bool inject_higher_priority = false;
+    SUBCASE("same-timestamp same-length overwrite of first footprint at footprints progress==1 rolls back full batch")
+    {
+        inject_higher_priority = false;
+    }
+    SUBCASE("higher-priority 3D model appearing at footprints progress==1 rolls back full batch")
+    {
+        inject_higher_priority = true;
+    }
+
+    bool injected = false;
+    const auto start_rev = db->data_version();
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        const auto res =
+            pipe | services::footprints_from{storage::path_to_utf8(pretty)} |
+            services::models_from{storage::path_to_utf8(high_root)} |
+            services::models_from{storage::path_to_utf8(low_root)} |
+            services::progress{[&](const std::string& phase, int completed, int total)
+                               {
+                                   if (!injected && phase == "footprints" && total == 2 &&
+                                       completed == 1)
+                                   {
+                                       injected = true;
+                                       if (inject_higher_priority)
+                                       {
+                                           write(high_model, "solid high");
+                                       }
+                                       else
+                                       {
+                                           // 同时原地同戳同长改写两文件，无论枚举顺序如何首个已 RELEASE 文件必然漂移
+                                           write(fp1, fp1_v2);
+                                           fs::last_write_time(fp1, stamp1);
+                                           write(fp2, fp2_v2);
+                                           fs::last_write_time(fp2, stamp2);
+                                       }
+                                   }
+                               }} |
+            services::execute;
+        REQUIRE(injected);
+        CHECK_FALSE(res.ok());
+        CHECK(res.footprints == 0);
+        CHECK(count_rows(*db, "footprints") == 0);
+        CHECK(count_rows(*db, "footprint_model_links") == 0);
+        CHECK_FALSE(u04b1_imported_map(*db).contains(storage::path_to_utf8(fp1)));
+        CHECK_FALSE(u04b1_imported_map(*db).contains(storage::path_to_utf8(fp2)));
+        (void)start_rev;
+    }
+
+    services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+    const auto recovered = retry | services::footprints_from{storage::path_to_utf8(pretty)} |
+                           services::models_from{storage::path_to_utf8(high_root)} |
+                           services::models_from{storage::path_to_utf8(low_root)} |
+                           services::execute;
+    REQUIRE(recovered.ok());
+    CHECK(recovered.footprints == 2);
+    CHECK(count_rows(*db, "footprints") == 2);
+    CHECK(count_rows(*db, "footprint_model_links") == 2);
+    if (inject_higher_priority)
+    {
+        auto session = db->session();
+        auto high_rec = storage::Model3DRepository(session).find_by_path(
+            storage::path_to_utf8(fs::weakly_canonical(high_model)));
+        REQUIRE(high_rec.has_value());
+        auto fps = storage::FootprintRepository(session).find_all();
+        REQUIRE(fps.has_value());
+        for (const auto& f : *fps)
+        {
+            auto links = storage::RelationshipRepository(session).find_models_for_footprint(f.id());
+            REQUIRE(links.has_value());
+            REQUIRE(links->size() == 1);
+            CHECK(links->front() == high_rec->id());
+        }
+    }
+    else
+    {
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='NextOne'") == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='NextTwo'") == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='OrigOne'") == 0);
+    }
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(
+    LibraryFixture,
+    "PHASE3 footprint batch refreshes physical index before COMMIT to prevent wrong model links and duplicate UUIDs")
+{
+    const auto pretty = temp.path() / "P03FpAlias.pretty";
+    const auto root_a = temp.path() / "p03_fp_root_a";
+    const auto root_b = temp.path() / "p03_fp_root_b";
+    const auto path_a = root_a / "ModelA.step";
+    const auto path_b = root_b / "ModelB.step";
+    const auto fp_path = pretty / "Part.kicad_mod";
+
+    bool reverse_redirect = false;
+    SUBCASE("registered alias A replaced with unrelated file during link INSERT prevents wrong link")
+    {
+        reverse_redirect = false;
+    }
+    SUBCASE("unrelated A redirected to hardlink B during link INSERT prevents duplicate UUID")
+    {
+        reverse_redirect = true;
+    }
+
+    write(path_a, "solid shared A");
+    fs::create_directories(root_b);
+    if (reverse_redirect)
+        write(path_b, "solid separate B");
+    else
+        fs::create_hard_link(path_a, path_b);
+
+    // 预登记 path_a
+    std::string uuid_a;
+    {
+        services::ImportPipeline seed(*db, nullptr, false, &matching_store);
+        REQUIRE((seed | services::models_from{storage::path_to_utf8(root_a)} | services::execute)
+                    .ok());
+        auto session = db->session();
+        auto all = storage::Model3DRepository(session).find_all();
+        REQUIRE(all.has_value());
+        REQUIRE(all->size() == 1);
+        uuid_a = all->front().id();
+    }
+
+    write(fp_path,
+          "(footprint \"Part\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/ModelB.step\"))");
+
+    struct LinkMutator
+    {
+        fs::path path_a;
+        fs::path path_b;
+        bool reverse_redirect = false;
+        bool fired = false;
+        void run()
+        {
+            if (fired)
+                return;
+            fired = true;
+            fs::remove(path_a);
+            if (reverse_redirect)
+            {
+                fs::create_hard_link(path_b, path_a);
+            }
+            else
+            {
+                std::ofstream out(path_a, std::ios::binary | std::ios::trunc);
+                out << "solid unrelated new A";
+                out.close();
+            }
+        }
+    } mut{path_a, path_b, reverse_redirect, false};
+
+    {
+        auto session = db->session();
+        sqlite3_update_hook(
+            session.handle(),
+            [](void* p, int action, const char*, const char* table, sqlite3_int64)
+            {
+                if (action == SQLITE_INSERT && std::string_view(table) == "footprint_model_links")
+                    static_cast<LinkMutator*>(p)->run();
+            },
+            &mut);
+    }
+
+    auto run_fp = [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::footprints_from{storage::path_to_utf8(pretty)} |
+               services::models_from{storage::path_to_utf8(root_b)} | services::execute;
+    };
+    const auto first = run_fp();
+    {
+        auto session = db->session();
+        sqlite3_update_hook(session.handle(), nullptr, nullptr);
+    }
+    REQUIRE(mut.fired);
+    CHECK_FALSE(first.ok());
+    CHECK(first.footprints == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+    CHECK(count_rows(*db, "footprint_model_links") == 0);
+    // 绝不能产生错链或重复 UUID（注意：未提交的 B 不得残留）
+    if (reverse_redirect)
+    {
+        // root_b 后续扫描可能运行，但因 A 与 B 已为硬链接，无论如何库内仅允许保留唯一的 uuid_a
+        CHECK(count_rows(*db, "models_3d") == 1);
+    }
+
+    const auto retry = run_fp();
+    REQUIRE(retry.ok());
+    CHECK(retry.footprints == 1);
+    CHECK(count_rows(*db, "footprint_model_links") == 1);
+    CHECK(count_rows(*db, "models_3d") == (reverse_redirect ? 1 : 2));
+    {
+        auto session = db->session();
+        auto fps = storage::FootprintRepository(session).find_all();
+        REQUIRE(fps.has_value());
+        REQUIRE(fps->size() == 1);
+        auto links =
+            storage::RelationshipRepository(session).find_models_for_footprint(fps->front().id());
+        REQUIRE(links.has_value());
+        REQUIRE(links->size() == 1);
+        if (reverse_redirect)
+            CHECK(links->front() == uuid_a);
+        else
+            CHECK(links->front() != uuid_a);
+    }
     phase3_check_db_clean(*db);
 }
 
@@ -7489,28 +7815,62 @@ TEST_CASE_FIXTURE(
         return pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
     });
 
-    // 确定性屏障：等待 writer 已插入第 4 条（事务内未 COMMIT），由独立 WAL reader 读取
-    REQUIRE(entered_fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    // RAII 守卫：确保无论任意断言或异常提前退出，必先放行 allow_commit 屏障并回收 writer_fut，避免 future 析构死锁（P1 ②）
+    bool released = false;
+    auto release_barrier = [&]
     {
-        auto before = db->with_read_snapshot([&](const storage::ReadSnapshot& snap)
-                                             -> util::Result<std::pair<int64_t, int>>
+        if (!released)
+        {
+            released = true;
+            allow_commit.set_value();
+        }
+    };
+    struct BarrierGuard
+    {
+        std::function<void()> release;
+        std::future<services::ImportPipeline::Result>* fut;
+        storage::Database* db_ptr;
+        ~BarrierGuard()
+        {
+            release();
+            if (fut->valid())
+                (void)fut->wait_for(std::chrono::seconds(10));
+            if (auto s = db_ptr->try_session(std::chrono::seconds(5)); s)
+                sqlite3_update_hook(s->handle(), nullptr, nullptr);
+        }
+    } guard{release_barrier, &writer_fut, db.get()};
+
+    // 确定性屏障：等待 writer 已插入第 4 条（事务内未 COMMIT），由独立 WAL reader 读取
+    const bool reached =
+        entered_fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    util::Result<std::pair<int64_t, int>> before =
+        std::unexpected(util::Error::make<util::Error::Kind::DbError>("barrier not reached"));
+    if (reached)
+    {
+        before = db->with_read_snapshot([&](const storage::ReadSnapshot& snap)
+                                        -> util::Result<std::pair<int64_t, int>>
         {
             auto models = storage::Model3DRepository(snap).find_all();
             if (!models)
                 return std::unexpected(models.error());
             return std::pair<int64_t, int>{snap.revision(), static_cast<int>(models->size())};
         });
-        REQUIRE(before.has_value());
-        CHECK(before->first == start_rev);
-        CHECK(before->second == 0);  // 未提交批对独立 reader 不可见
     }
 
-    allow_commit.set_value();
+    // 先放行并带超时回收后台 writer，再执行全部断言，杜绝失败路径析构阻塞
+    release_barrier();
+    const bool writer_finished =
+        writer_fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    REQUIRE(reached);
+    REQUIRE(writer_finished);
     const auto import_res = writer_fut.get();
     {
         auto session = db->session();
         sqlite3_update_hook(session.handle(), nullptr, nullptr);
     }
+    REQUIRE(before.has_value());
+    CHECK(before->first == start_rev);
+    CHECK(before->second == 0);  // 未提交批对独立 reader 不可见
     REQUIRE(import_res.ok());
     CHECK(import_res.models_3d == 8);
 
@@ -7896,6 +8256,11 @@ TEST_CASE_FIXTURE(
   )
 ))";
     write(sym_file, sym_v2);
+    // 显式拉开跨秒时间戳，防止同秒 mtime 掩盖漏更新（P1 ④）
+    fs::last_write_time(sym_file, fs::last_write_time(sym_file) + std::chrono::seconds(5));
+    fs::last_write_time(fp_file, fs::last_write_time(fp_file) + std::chrono::seconds(6));
+    fs::last_write_time(model_file_path,
+                        fs::last_write_time(model_file_path) + std::chrono::seconds(7));
 
     const auto forced = run_import(true);
     REQUIRE(forced.ok());
@@ -7921,24 +8286,39 @@ TEST_CASE_FIXTURE(
         CHECK(base_after->pins()[0].number == "3");
         CHECK(base_after->pins()[0].name == "IN+");
         CHECK(base_after->pins()[0].electrical_type == "input");
+        CHECK(base_after->pins()[0].x == doctest::Approx(0.0));
+        CHECK(base_after->pins()[0].y == doctest::Approx(0.0));
         CHECK(base_after->pins()[1].number == "2");
         CHECK(base_after->pins()[1].name == "IN-");
         CHECK(base_after->pins()[1].electrical_type == "input");
+        CHECK(base_after->pins()[1].x == doctest::Approx(0.0));
+        CHECK(base_after->pins()[1].y == doctest::Approx(0.0));
         CHECK(base_after->pins()[2].number == "1");
         CHECK(base_after->pins()[2].name == "OUT");
         CHECK(base_after->pins()[2].electrical_type == "output");
+        CHECK(base_after->pins()[2].x == doctest::Approx(0.0));
+        CHECK(base_after->pins()[2].y == doctest::Approx(0.0));
         CHECK(base_after->pins()[3].number == "8");
         CHECK(base_after->pins()[3].name == "V+");
         CHECK(base_after->pins()[3].electrical_type == "power_in");
+        CHECK(base_after->pins()[3].x == doctest::Approx(0.0));
+        CHECK(base_after->pins()[3].y == doctest::Approx(0.0));
 
         auto derived_after = syms.find_by_id(derived_id);
         REQUIRE(derived_after.has_value());
         CHECK(derived_after->default_value() == "DerivedOpAmp-Rev2");
         CHECK(derived_after->mpn() == "LM358-DR-V2");
         REQUIRE(derived_after->pins().size() == 4);
-        CHECK(derived_after->pins()[3].number == "8");
-        CHECK(derived_after->pins()[3].name == "V+");
-        CHECK(derived_after->pins()[3].electrical_type == "power_in");
+        // 完整核对派生符号继承的全部 4 个引脚（含前三脚与新增第四脚的完整字段与坐标）
+        for (std::size_t pi = 0; pi < 4; ++pi)
+        {
+            CHECK(derived_after->pins()[pi].number == base_after->pins()[pi].number);
+            CHECK(derived_after->pins()[pi].name == base_after->pins()[pi].name);
+            CHECK(derived_after->pins()[pi].electrical_type ==
+                  base_after->pins()[pi].electrical_type);
+            CHECK(derived_after->pins()[pi].x == doctest::Approx(base_after->pins()[pi].x));
+            CHECK(derived_after->pins()[pi].y == doctest::Approx(base_after->pins()[pi].y));
+        }
         CHECK(derived_after->Kicad_Forge_ID() != derived_kf_v1);
         CHECK(derived_after->Pre_Kicad_Forge_ID() == derived_kf_v1);
 
@@ -7991,9 +8371,14 @@ TEST_CASE_FIXTURE(
 
     const auto mtimes_after_forced = u04b1_imported_map(*db);
     REQUIRE(mtimes_after_forced.size() == 3);
-    CHECK(mtimes_after_forced.at(storage::path_to_utf8(sym_file)) == expected_mtime_s(sym_file));
-    CHECK(mtimes_after_forced.at(storage::path_to_utf8(fp_file)) == expected_mtime_s(fp_file));
-    CHECK(mtimes_after_forced.at(storage::path_to_utf8(fs::weakly_canonical(model_file_path))) ==
-          expected_mtime_s(model_file_path));
+    const auto sym_key = storage::path_to_utf8(sym_file);
+    const auto fp_key = storage::path_to_utf8(fp_file);
+    const auto model_key = storage::path_to_utf8(fs::weakly_canonical(model_file_path));
+    CHECK(mtimes_after_forced.at(sym_key) == expected_mtime_s(sym_file));
+    CHECK(mtimes_after_forced.at(fp_key) == expected_mtime_s(fp_file));
+    CHECK(mtimes_after_forced.at(model_key) == expected_mtime_s(model_file_path));
+    CHECK(mtimes_after_forced.at(sym_key) > mtimes_after_cold.at(sym_key));
+    CHECK(mtimes_after_forced.at(fp_key) > mtimes_after_cold.at(fp_key));
+    CHECK(mtimes_after_forced.at(model_key) > mtimes_after_cold.at(model_key));
     phase3_check_db_clean(*db);
 }

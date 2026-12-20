@@ -1356,9 +1356,74 @@ struct ImportPipeline::FootprintWriteRepos
     }
 };
 
+util::Result<void> ImportPipeline::verify_released_footprint(const ReleasedFootprintCheck& check,
+                                                             const PendingPublish* local,
+                                                             const PendingPublish* batch)
+{
+    auto current_fp = source_stamp(check.path, /*compute_digest=*/true);
+    if (!current_fp || !same_source_stamp(*current_fp, check.stamp))
+    {
+        return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+            "footprint source changed before commit: " + check.utf8));
+    }
+    for (const auto& mc : check.models)
+    {
+        const auto now_resolved = resolve_model_path(mc.raw_ref, check.path.parent_path());
+        if (!mc.stamp)
+        {
+            if (!now_resolved.empty())
+            {
+                return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+                    "3D model candidate appeared before commit: " + mc.raw_ref));
+            }
+            continue;
+        }
+        if (now_resolved.empty() || storage::existing_source_key(now_resolved) != mc.stamp->key)
+        {
+            return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+                "3D model candidate changed before commit: " + mc.raw_ref));
+        }
+        auto now_stamp = source_stamp(mc.resolved_path, /*compute_digest=*/true);
+        const auto now_fid = file_identity(mc.resolved_path);
+        if (!now_stamp || !same_source_stamp(*now_stamp, *mc.stamp) || !now_fid ||
+            now_fid != mc.identity)
+        {
+            return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+                "3D model source changed before commit: " +
+                storage::path_to_utf8(mc.resolved_path)));
+        }
+        const std::string resolved_utf8 = storage::path_to_utf8(mc.resolved_path);
+        // 复用已登记路径 A 时，验证 A 仍与引用路径 B 指向同一物理文件（防 A 换成无关文件导致错链）
+        if (mc.expected_stored_utf8 != resolved_utf8)
+        {
+            std::error_code eq_ec;
+            const bool still_eq =
+                fs::equivalent(mc.expected_stored_path, mc.resolved_path, eq_ec);
+            if (eq_ec || !still_eq || file_identity(mc.expected_stored_path) != mc.identity)
+            {
+                return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
+                    "3D model alias target changed before commit: " + resolved_utf8));
+            }
+        }
+        // 在已刷新的全局池 + 批内池上复核唯一 UUID 与存储路径（防反向重定向建双 UUID 或错链）
+        auto recheck = lookup_model(mc.resolved_path, resolved_utf8, now_fid, local, batch);
+        if (!recheck || *recheck == nullptr || (*recheck)->id() != mc.expected_model_id ||
+            storage::path_to_utf8((*recheck)->file_path()) != mc.expected_stored_utf8)
+        {
+            return std::unexpected(
+                recheck ? util::Error::make<util::Error::Kind::ValidationError>(
+                              "3D model alias/UUID drifted before commit: " + resolved_utf8)
+                        : recheck.error());
+        }
+    }
+    return {};
+}
+
 IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs::path& path,
                                            const ParsedFootprint& parsed, PendingPublish& batch,
-                                           PendingPublish& local, FootprintWriteRepos* shared_repos)
+                                           PendingPublish& local, FootprintWriteRepos* shared_repos,
+                                           bool verify_post_dml,
+                                           ReleasedFootprintCheck* check_out)
 {
     std::optional<FootprintWriteRepos> owned_repos;
     if (shared_repos == nullptr)
@@ -1453,17 +1518,20 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
         logger->trace("FP: {} -> {}", path.filename().string(), fp.name());
 
     // Link 3D models: 固定首次解析并已加来源锁的候选；写入前先做轻量预检，
-    // 全部 DML（封装、模型、关联、快照）完成后再统一复核原精度时间戳、流式摘要与候选优先级。
+    // 全部 DML（封装、模型、关联、快照）完成后由 verify_released_footprint 统一复核摘要、优先级与别名唯一性。
     int model_refs = 0;
     int model_linked = 0;
-    std::vector<std::optional<FileIdentity>> cand_fids(parsed.resolved_models.size());
+    ReleasedFootprintCheck fp_check{path, fp_path_utf8, parsed.stamp, {}};
+    fp_check.models.reserve(parsed.resolved_models.size());
     for (std::size_t cand_idx = 0; cand_idx < parsed.resolved_models.size(); ++cand_idx)
     {
         const auto& cand = parsed.resolved_models[cand_idx];
         model_refs++;
         if (!cand.stamp)
         {
-            continue;  // 本地不存在的引用在 DML 后统一复核是否出现新候选
+            fp_check.models.push_back(ReleasedFootprintModelCheck{
+                cand.raw_ref, cand.resolved_path, std::nullopt, std::nullopt, {}, {}, {}});
+            continue;  // 本地不存在的引用在 COMMIT 前统一复核是否出现新候选
         }
         std::error_code pre_ec;
         const auto pre_mtime = fs::last_write_time(cand.resolved_path, pre_ec);
@@ -1477,8 +1545,13 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
         const fs::path& resolved = cand.resolved_path;
         const std::string resolved_utf8 = storage::path_to_utf8(resolved);
         const auto resolved_fid = file_identity(resolved);
-        cand_fids[cand_idx] = resolved_fid;
+        if (!resolved_fid)
+        {
+            return imp_failed("Cannot identify 3D model: " + resolved_utf8);
+        }
         std::string model_id;
+        fs::path stored_path = resolved;
+        std::string stored_utf8 = resolved_utf8;
         auto known_lookup = lookup_model(resolved, resolved_utf8, resolved_fid, &local, &batch);
         if (!known_lookup)
         {
@@ -1490,6 +1563,8 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
         if (known_model != nullptr)
         {
             model_id = known_model->id();
+            stored_path = known_model->file_path();
+            stored_utf8 = storage::path_to_utf8(stored_path);
         }
         else
         {
@@ -1530,6 +1605,8 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
             }
             model_linked++;
         }
+        fp_check.models.push_back(ReleasedFootprintModelCheck{
+            cand.raw_ref, resolved, cand.stamp, resolved_fid, model_id, stored_utf8, stored_path});
     }
     if (model_refs > 0 && logger && logger->should_log(spdlog::level::trace))
     {
@@ -1545,39 +1622,19 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
     }
     local.mtimes.insert_or_assign(fp_path_utf8, seconds);
 
-    // DML 之后、释放保存点/提交之前统一复核封装本体与全部引用模型的原精度时间戳、
-    // 流式摘要及候选优先级，拦截写入期间的外部同戳同长替换或高优先级候选出现。
+    if (verify_post_dml)
     {
-        auto current_fp = source_stamp(path, /*compute_digest=*/true);
-        if (!current_fp || !same_source_stamp(*current_fp, parsed.stamp))
+        if (!fp_check.models.empty())
         {
-            return imp_failed("footprint source changed before commit: " + fp_path_utf8);
+            models_pool_.invalidate_file_id_index();
+            local.models.invalidate_file_id_index();
+            batch.models.invalidate_file_id_index();
         }
+        if (auto verified = verify_released_footprint(fp_check, &local, &batch); !verified)
+            return imp_failed(verified.error().format_message());
     }
-    for (std::size_t cand_idx = 0; cand_idx < parsed.resolved_models.size(); ++cand_idx)
-    {
-        const auto& cand = parsed.resolved_models[cand_idx];
-        const auto now_resolved = resolve_model_path(cand.raw_ref, path.parent_path());
-        if (!cand.stamp)
-        {
-            if (!now_resolved.empty())
-            {
-                return imp_failed("3D model candidate appeared before commit: " + cand.raw_ref);
-            }
-            continue;
-        }
-        if (now_resolved.empty() || storage::existing_source_key(now_resolved) != cand.stamp->key)
-        {
-            return imp_failed("3D model candidate changed before commit: " + cand.raw_ref);
-        }
-        auto now_stamp = source_stamp(cand.resolved_path, /*compute_digest=*/true);
-        if (!now_stamp || !same_source_stamp(*now_stamp, *cand.stamp) ||
-            file_identity(cand.resolved_path) != cand_fids[cand_idx])
-        {
-            return imp_failed("3D model source changed before commit: " +
-                              storage::path_to_utf8(cand.resolved_path));
-        }
-    }
+    if (check_out != nullptr)
+        *check_out = std::move(fp_check);
     return imp_added();
 }
 
@@ -1867,6 +1924,9 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
             models_pool_.invalidate_file_id_index();
             FootprintWriteRepos batch_repos(session);
             PendingPublish publish;
+            std::vector<ReleasedFootprintCheck> released_fp_checks;
+            released_fp_checks.reserve(pending.size());
+            bool any_model_refs = false;
             int failed_files = 0;
             bool abort_batch = false;
             std::string abort_reason;
@@ -1886,8 +1946,9 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
                     break;
                 }
                 PendingPublish file_publish;
-                auto written =
-                    write_footprint(session, p.path, p.fp, publish, file_publish, &batch_repos);
+                ReleasedFootprintCheck fp_check;
+                auto written = write_footprint(session, p.path, p.fp, publish, file_publish,
+                                               &batch_repos, /*verify_post_dml=*/false, &fp_check);
                 if (written.is(ImportStatus::Added))
                 {
                     if (!session.transaction_active())
@@ -1907,6 +1968,9 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
                         break;
                     }
                     merge_publish(publish, std::move(file_publish));
+                    if (!fp_check.models.empty())
+                        any_model_refs = true;
+                    released_fp_checks.push_back(std::move(fp_check));
                     added++;
                     advance();
                     continue;
@@ -1969,6 +2033,52 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
                 if (auto rolled = session.rollback(); !rolled)
                     report_error(local, "footprint import ROLLBACK: " + rolled.error().format_message());
                 return local;
+            }
+            if (added > 0)
+            {
+                // 外层 COMMIT 前统一刷新全局池与批内池物理索引，并逐项重验整批已 RELEASE 的封装与引用模型
+                // （覆盖 DML 期间、进度回调至 COMMIT 之间的同戳同长替换、高优先级候选与硬链接重定向，P0 ①/③）
+                if (any_model_refs)
+                {
+                    models_pool_.invalidate_file_id_index();
+                    publish.models.invalidate_file_id_index();
+                }
+                std::string drift_reason;
+                for (const auto& rel : released_fp_checks)
+                {
+                    if (cancelled())
+                    {
+                        local.failed_files += failed_files;
+                        if (auto rolled = session.rollback(); !rolled)
+                            report_error(local, "footprint import ROLLBACK: " +
+                                                    rolled.error().format_message());
+                        return local;
+                    }
+                    if (auto verified = verify_released_footprint(rel, nullptr, &publish);
+                        !verified)
+                    {
+                        drift_reason = verified.error().format_message();
+                        break;
+                    }
+                }
+                if (!drift_reason.empty())
+                {
+                    local.failed_files += added + static_cast<std::uint64_t>(failed_files);
+                    added = 0;
+                    report_error(local, "footprint import rolled back: " + drift_reason);
+                    if (auto rolled = session.rollback(); !rolled)
+                        report_error(local, "footprint import ROLLBACK: " +
+                                                rolled.error().format_message());
+                    return local;
+                }
+                if (cancelled())
+                {
+                    local.failed_files += failed_files;
+                    if (auto rolled = session.rollback(); !rolled)
+                        report_error(local, "footprint import ROLLBACK: " +
+                                                rolled.error().format_message());
+                    return local;
+                }
             }
             if (auto committed = session.commit(); !committed)
             {
@@ -2326,13 +2436,17 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             stop_scanning = true;
             return;
         }
-        if (cancelled())
+        auto rollback_cancelled = [&]()
         {
             report.counts.failed_files += static_cast<std::uint64_t>(batch_failed);
             if (auto rolled = session.rollback(); !rolled)
                 report_error(report.counts,
                              "3D model batch ROLLBACK: " + rolled.error().format_message());
             stop_scanning = true;
+        };
+        if (cancelled())
+        {
+            rollback_cancelled();
             return;
         }
         if (batch_imported == 0)
@@ -2347,13 +2461,23 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             report.counts.failed_files += static_cast<std::uint64_t>(batch_failed);
             return;
         }
-        // 外层 COMMIT 前复验整批全部已 RELEASE 项的物理身份、原精度元数据与别名一致性（P0 ②/③）
+        // 外层 COMMIT 前复验整批全部已 RELEASE 项的物理身份、原精度元数据、流式摘要与别名一致性（P0 ②/③、P1 ①）
+        if (cancelled())
+        {
+            rollback_cancelled();
+            return;
+        }
         models_pool_.invalidate_file_id_index();
         batch_publish.models.invalidate_file_id_index();
         std::string drift_reason;
         for (const auto& rel : released_checks)
         {
-            auto current = source_stamp(rel.path, /*compute_digest=*/false);
+            if (cancelled())
+            {
+                rollback_cancelled();
+                return;
+            }
+            auto current = source_stamp(rel.path, /*compute_digest=*/true);
             const auto current_fid = file_identity(rel.path);
             if (!current || !same_source_stamp(*current, rel.stamp) ||
                 current_fid != rel.identity ||
@@ -2386,6 +2510,11 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                              "3D model batch ROLLBACK: " + rolled.error().format_message());
                 stop_scanning = true;
             }
+            return;
+        }
+        if (cancelled())
+        {
+            rollback_cancelled();
             return;
         }
         if (auto committed = session.commit(); !committed)
@@ -2483,7 +2612,16 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                 advance();
                 continue;
             }
-            SourceStamp scan_stamp{modified, size, model_lock_key, {}};
+            auto digest = io::file_content_digest(store_path, size);
+            if (!digest)
+            {
+                ++report.counts.failed_files;
+                report_error(report.counts, "cannot hash 3D model: " + store_utf8 + ": " +
+                                                digest.error().format_message());
+                advance();
+                continue;
+            }
+            SourceStamp scan_stamp{modified, size, model_lock_key, std::move(*digest)};
             pending_batch.push_back(PendingModel{std::move(store_path), store_utf8,
                                                  std::move(scan_stamp), *identity,
                                                  std::move(alias_key)});

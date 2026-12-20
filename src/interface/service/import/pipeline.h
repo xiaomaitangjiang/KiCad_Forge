@@ -290,11 +290,36 @@ private:
         const std::optional<FileIdentity>& precomputed_id = std::nullopt,
         const PendingPublish* local = nullptr, const PendingPublish* batch = nullptr);
     struct FootprintWriteRepos;
+    struct ReleasedFootprintModelCheck
+    {
+        std::string raw_ref;
+        std::filesystem::path resolved_path;
+        std::optional<SourceStamp> stamp;
+        std::optional<FileIdentity> identity;
+        std::string expected_model_id;
+        std::string expected_stored_utf8;
+        std::filesystem::path expected_stored_path;
+    };
+    struct ReleasedFootprintCheck
+    {
+        std::filesystem::path path;
+        std::string utf8;
+        SourceStamp stamp;
+        std::vector<ReleasedFootprintModelCheck> models;
+    };
+    /// 校验封装及引用模型的最终来源摘要、候选优先级与物理别名唯一性（用于单文件写后与批外层 COMMIT 前）。
+    util::Result<void> verify_released_footprint(const ReleasedFootprintCheck& check,
+                                                 const PendingPublish* local,
+                                                 const PendingPublish* batch);
     /// batch 是批级（已 RELEASE 的 SAVEPOINT 合并结果），local 是本文件自己的
     /// 暂存：查找按 local → batch → 已提交池的顺序，写入只落在 local。
+    /// verify_post_dml 为 true 时在返回前即刻做完整写后复核（单文件 import_footprint）；
+    /// 批写路径传 false 并接收 check_out，在批外层 COMMIT 前统一刷新物理索引并逐项复验。
     IMP_Result write_footprint(storage::DbSession& session, const std::filesystem::path& path,
                                const ParsedFootprint& parsed, PendingPublish& batch,
-                               PendingPublish& local, FootprintWriteRepos* shared_repos = nullptr);
+                               PendingPublish& local, FootprintWriteRepos* shared_repos = nullptr,
+                               bool verify_post_dml = true,
+                               ReleasedFootprintCheck* check_out = nullptr);
     /// 一个文件的 SAVEPOINT RELEASE 成功后，把它的局部发布合入批级暂存
     static void merge_publish(PendingPublish& target, PendingPublish&& from);
     /// 真正 COMMIT 之后才公开批级暂存（池 / 模型数量 / mtime 快照）
