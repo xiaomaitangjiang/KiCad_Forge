@@ -7026,3 +7026,115 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 same-timestamp and same-length replace
     CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='Two'") == 1);
     phase3_check_db_clean(*db);
 }
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 pre-write stamp recheck catches parent dir retarget, symbol replacement and higher-priority 3D candidate")
+{
+    SUBCASE("symbol library replaced with identical timestamp and length between parse and write")
+    {
+        const auto sym_dir = temp.path() / "phase3_sym_retarget";
+        const auto sym_file = sym_dir / "Parts.kicad_sym";
+        write(sym_file,
+              "(kicad_symbol_lib (version 20231120)\n"
+              "  (symbol \"Alpha\" (property \"Reference\" \"U\") (property \"Value\" \"Alpha\"))\n)\n");
+        const auto stamp = fs::last_write_time(sym_file);
+
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        pipe | services::progress{[&](const std::string& phase, int completed, int)
+                                  {
+                                      if (phase == "symbols_parse" && completed == 1)
+                                      {
+                                          std::ofstream rep(sym_file, std::ios::binary);
+                                          rep << "(kicad_symbol_lib (version 20231120)\n"
+                                                 "  (symbol \"Bravo\" (property \"Reference\" \"U\") (property \"Value\" \"Bravo\"))\n)\n";
+                                          rep.close();
+                                          fs::last_write_time(sym_file, stamp);
+                                      }
+                                  }};
+        const auto stale =
+            pipe | services::symbols_from{storage::path_to_utf8(sym_dir), ""} | services::execute;
+        CHECK_FALSE(stale.ok());
+        CHECK(stale.failed_files == 1);
+        CHECK(count_rows(*db, "symbols") == 0);
+        CHECK(u04b1_imported_files(*db) == 0);
+
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        REQUIRE((retry | services::symbols_from{storage::path_to_utf8(sym_dir), ""} |
+                 services::execute)
+                    .ok());
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name='Bravo'") == 1);
+        phase3_check_db_clean(*db);
+    }
+
+    SUBCASE("parent directory swapped to another directory between footprint parse and write")
+    {
+        const auto dir = temp.path() / "SwapDir.pretty";
+        const auto moved = temp.path() / "SwapDirOld.pretty";
+        const auto fp_file = dir / "Part.kicad_mod";
+        write(fp_file, "(footprint \"OrigName\" (layer \"F.Cu\"))");
+        const auto stamp = fs::last_write_time(fp_file);
+
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        pipe | services::progress{[&](const std::string& phase, int completed, int)
+                                  {
+                                      if (phase == "footprints_parse" && completed == 1)
+                                      {
+                                          fs::rename(dir, moved);
+                                          write(fp_file, "(footprint \"NextName\" (layer \"F.Cu\"))");
+                                          fs::last_write_time(fp_file, stamp);
+                                      }
+                                  }};
+        const auto stale =
+            pipe | services::footprints_from{storage::path_to_utf8(dir)} | services::execute;
+        CHECK_FALSE(stale.ok());
+        CHECK(stale.failed_files == 1);
+        CHECK(count_rows(*db, "footprints") == 0);
+        CHECK(u04b1_imported_files(*db) == 0);
+
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        REQUIRE((retry | services::footprints_from{storage::path_to_utf8(dir)} | services::execute)
+                    .ok());
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='NextName'") == 1);
+        phase3_check_db_clean(*db);
+    }
+
+    SUBCASE("higher-priority 3D model candidate appearing after parse aborts footprint write")
+    {
+        const auto pretty = temp.path() / "PrioPkg.pretty";
+        const auto model_root = temp.path() / "prio_models";
+        const auto low_model = model_root / "Body.step";
+        const auto high_model = pretty / "Body.step";
+        write(low_model, "solid low");
+        write(pretty / "Chip.kicad_mod",
+              "(footprint \"Chip\" (layer \"F.Cu\") (model \"Body.step\"))");
+
+        bool injected = false;
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        const auto stale =
+            pipe | services::footprints_from{storage::path_to_utf8(pretty)} |
+            services::models_from{storage::path_to_utf8(model_root)} |
+            services::progress{[&](const std::string& phase, int completed, int total)
+                               {
+                                   if (!injected && phase == "footprints" && completed == 0 &&
+                                       total > 0)
+                                   {
+                                       injected = true;
+                                       write(high_model, "solid high");
+                                   }
+                               }} |
+            services::execute;
+        REQUIRE(injected);
+        CHECK_FALSE(stale.ok());
+        CHECK(stale.footprints == 0);
+        CHECK(count_rows(*db, "footprints") == 0);
+        CHECK(count_rows(*db, "footprint_model_links") == 0);
+
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        const auto recovered = retry | services::footprints_from{storage::path_to_utf8(pretty)} |
+                               services::models_from{storage::path_to_utf8(model_root)} |
+                               services::execute;
+        REQUIRE(recovered.ok());
+        CHECK(recovered.footprints == 1);
+        CHECK(count_rows(*db, "footprint_model_links") == 1);
+        phase3_check_db_clean(*db);
+    }
+}

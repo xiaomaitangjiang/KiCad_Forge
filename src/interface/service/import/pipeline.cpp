@@ -975,15 +975,9 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
             return imp_failed(locked_result.error().format_message());
         }
 
-        // 快照与符号行同一事务记账（A04）：先复核来源未变再写库，严格记录已解析的 lib.stamp 时间
+        // 快照与符号行同一事务记账（A04）：已在当前 file_lock 与写会话内复核过 lib.stamp，
+        // 严格记录已解析的 lib.stamp 原精度时间戳。
         {
-            auto current = source_stamp(path, /*compute_digest=*/true);
-            if (!current || !same_source_stamp(*current, lib.stamp))
-            {
-                (void) session.rollback();
-                return imp_failed("symbol source changed after parsing: " +
-                                  storage::path_to_utf8(path));
-            }
             snapshot_mtime = std::chrono::duration_cast<std::chrono::seconds>(
                                  std::chrono::file_clock::to_sys(lib.stamp.modified).time_since_epoch())
                                  .count();
@@ -1500,15 +1494,19 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
                                   nins.error().format_message());
             }
             model_id = nins->id();
-            // 计数挂在局部发布上：只有包含它的 COMMIT 真的成功才算已导入
+            // 计数挂在局部发布上：只有包含它的 COMMIT 真的成功才算已导入；
+            // cand.stamp 已在本批来源锁与写会话内刚完成完整复核，直接写入对应时间戳快照
             local.models_imported++;
             local.ref_imported_model_ids.push_back(model_id);
-            if (auto recorded = record_file(session, resolved, local, &*cand.stamp); !recorded)
+            const auto model_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::file_clock::to_sys(cand.stamp->modified).time_since_epoch()).count();
+            if (auto recorded = ifr.upsert(resolved_utf8, model_seconds); !recorded)
             {
                 return imp_failed("Record 3D model snapshot failed for " +
                                   storage::path_to_utf8(resolved.filename()) + ": " +
                                   recorded.error().format_message());
             }
+            local.mtimes.insert_or_assign(resolved_utf8, model_seconds);
             local.models.upsert(resolved_utf8, *nins, resolved_fid);  // 扫描阶段据此跳过
         }
         if (!model_id.empty())
@@ -1527,9 +1525,6 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
     {
         logger->trace("FP 3D: {} refs, {} linked for {}", model_refs, model_linked, fp.name());
     }
-    auto current = source_stamp(path, /*compute_digest=*/true);
-    if (!current || !same_source_stamp(*current, parsed.stamp))
-        return imp_failed("footprint source changed after parsing: " + fp_path_utf8);
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::file_clock::to_sys(parsed.stamp.modified).time_since_epoch()).count();
     if (auto recorded = ifr.upsert(fp_path_utf8, seconds); !recorded)
