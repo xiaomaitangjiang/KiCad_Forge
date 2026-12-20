@@ -7268,3 +7268,216 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 pre-write stamp recheck catches parent
         phase3_check_db_clean(*db);
     }
 }
+
+TEST_CASE_FIXTURE(
+    LibraryFixture,
+    "PHASE3 cold and reimport result equivalence preserves UUIDs, inheritance, properties, pins, types, locks, KF/Pre, manual links, and mtime")
+{
+    const auto sym_dir = temp.path() / "eq_syms";
+    const auto pretty_dir = temp.path() / "EqPkg.pretty";
+    const auto model_dir = temp.path() / "eq_models";
+
+    const auto sym_file = sym_dir / "EqParts.kicad_sym";
+    const auto fp_file = pretty_dir / "SOIC-8.kicad_mod";
+    const auto model_file_path = model_dir / "SOIC-8.step";
+
+    const std::string sym_v1 = R"((kicad_symbol_lib (version 20231120) (generator kicad_symbol_editor)
+  (symbol "BaseOpAmp" (in_bom yes) (on_board yes)
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "BaseOpAmp" (at 0 0 0))
+    (property "Footprint" "EqPkg:SOIC-8" (at 0 0 0))
+    (property "Description" "运放\"基类\"\\双通道" (at 0 0 0))
+    (property "CustomNote" "Line1\nLine2\tΩ" (at 0 0 0))
+    (symbol "BaseOpAmp_1_1"
+      (pin input line (at -5.08 2.54 0) (length 2.54) (name "IN+" (effects (font (size 1.27 1.27)))) (number "3" (effects (font (size 1.27 1.27)))))
+      (pin input line (at -5.08 -2.54 0) (length 2.54) (name "IN-" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))
+      (pin output line (at 5.08 0 180) (length 2.54) (name "OUT" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+    )
+  )
+  (symbol "DerivedOpAmp" (extends "BaseOpAmp")
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "DerivedOpAmp" (at 0 0 0))
+    (property "Footprint" "EqPkg:SOIC-8" (at 0 0 0))
+    (property "MPN" "LM358-DR" (at 0 0 0))
+  )
+))";
+
+    write(sym_file, sym_v1);
+    write(fp_file,
+          "(footprint \"SOIC-8\" (layer \"F.Cu\") (descr \"贴片\\\"8引脚\\\"\") "
+          "(model \"${KICAD10_3DMODEL_DIR}/SOIC-8.step\"))");
+    write(model_file_path, "solid SOIC-8");
+
+    // 1. 注册一个已锁定元件库，确保冷导入与强制重导都不改写只读源文件且归属不变
+    const std::string comp_lib_id = "phase3-locked-comp-lib";
+    {
+        auto session = db->session();
+        storage::ComponentLibraryRepository::ComponentLibrary cl;
+        cl.id = comp_lib_id;
+        cl.name = "LockedEqLib";
+        cl.symbol_path = storage::path_to_utf8(sym_dir);
+        cl.footprint_path = storage::path_to_utf8(pretty_dir);
+        cl.model_3d_path = storage::path_to_utf8(model_dir);
+        cl.locked = true;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(cl).has_value());
+    }
+
+    auto run_import = [&](bool force)
+    {
+        services::ImportPipeline pipe(*db, nullptr, /*write_kf_id=*/true, &matching_store, force);
+        return pipe | services::symbols_from{storage::path_to_utf8(sym_dir), comp_lib_id} |
+               services::footprints_from{storage::path_to_utf8(pretty_dir)} |
+               services::models_from{storage::path_to_utf8(model_dir)} | services::execute;
+    };
+
+    const auto cold = run_import(false);
+    REQUIRE(cold.ok());
+    CHECK(cold.symbols == 1);  // 1 symbol library file containing 2 symbols
+    CHECK(count_rows(*db, "symbols") == 2);
+    CHECK(cold.footprints == 1);
+    CHECK(cold.models_3d == 1);
+    // 锁定库严禁写回 Kicad_Forge_ID 到源文件
+    CHECK(read(sym_file) == sym_v1);
+
+    // 核对继承符号（DerivedOpAmp）继承了基类的 3 个引脚与属性，且手工设置分类与手工关系
+    std::string base_id;
+    std::string derived_id;
+    std::string derived_kf_v1;
+    std::string fp_id;
+    std::string model_id;
+    {
+        auto session = db->session();
+        storage::SymbolRepository syms(session);
+        storage::FootprintRepository fps(session);
+        storage::Model3DRepository models(session);
+        storage::RelationshipRepository rels(session);
+
+        auto all_syms = syms.find_all();
+        REQUIRE(all_syms.has_value());
+        REQUIRE(all_syms->size() == 2);
+        for (const auto& s : *all_syms)
+        {
+            if (s.name() == "BaseOpAmp")
+                base_id = s.id();
+            else if (s.name() == "DerivedOpAmp")
+            {
+                derived_id = s.id();
+                derived_kf_v1 = s.Kicad_Forge_ID();
+                CHECK(s.pins().size() == 3);
+                CHECK(s.mpn() == "LM358-DR");
+                CHECK(s.Pre_Kicad_Forge_ID().empty());
+            }
+        }
+        REQUIRE_FALSE(base_id.empty());
+        REQUIRE_FALSE(derived_id.empty());
+        REQUIRE_FALSE(derived_kf_v1.empty());
+
+        auto all_fps = fps.find_all();
+        REQUIRE(all_fps.has_value());
+        REQUIRE(all_fps->size() == 1);
+        fp_id = all_fps->front().id();
+
+        auto all_models = models.find_all();
+        REQUIRE(all_models.has_value());
+        REQUIRE(all_models->size() == 1);
+        model_id = all_models->front().id();
+
+        // 赋予已知类型与手工关联，验证强制重导后完全保留
+        auto base_opt = syms.find_by_id(base_id);
+        REQUIRE(base_opt.has_value());
+        base_opt->component_type_id = "IC";
+        REQUIRE(syms.update(*base_opt).has_value());
+        REQUIRE(rels.link_symbol_to_footprint(base_id, fp_id, "manual").has_value());
+    }
+
+    const auto mtimes_after_cold = u04b1_imported_map(*db);
+    CHECK(mtimes_after_cold.size() == 3);
+
+    // 2. 无变化增量重导：0 写入、版本不变、mtime 与关系不变
+    const auto rev_after_setup = db->data_version();
+    const auto warm = run_import(false);
+    REQUIRE(warm.ok());
+    CHECK(warm.symbols == 0);
+    CHECK(warm.footprints == 0);
+    CHECK(warm.models_3d == 0);
+    CHECK(db->data_version() == rev_after_setup);
+
+    // 3. 修改 BaseOpAmp 增加第 4 个引脚（验证继承同步与 KF/Pre 版本链推进）后强制重导：
+    //    原 UUID、BaseOpAmp 类型、锁定状态、手工关联保持不变，DerivedOpAmp 继承 4 个引脚且 KF/Pre 链正确推进
+    const std::string sym_v2 = R"((kicad_symbol_lib (version 20231120) (generator kicad_symbol_editor)
+  (symbol "BaseOpAmp" (in_bom yes) (on_board yes)
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "BaseOpAmp" (at 0 0 0))
+    (property "Footprint" "EqPkg:SOIC-8" (at 0 0 0))
+    (property "Description" "运放\"基类\"\\双通道" (at 0 0 0))
+    (property "CustomNote" "Line1\nLine2\tΩ" (at 0 0 0))
+    (symbol "BaseOpAmp_1_1"
+      (pin input line (at -5.08 2.54 0) (length 2.54) (name "IN+" (effects (font (size 1.27 1.27)))) (number "3" (effects (font (size 1.27 1.27)))))
+      (pin input line (at -5.08 -2.54 0) (length 2.54) (name "IN-" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))
+      (pin output line (at 5.08 0 180) (length 2.54) (name "OUT" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      (pin power_in line (at 0 5.08 270) (length 2.54) (name "V+" (effects (font (size 1.27 1.27)))) (number "8" (effects (font (size 1.27 1.27)))))
+    )
+  )
+  (symbol "DerivedOpAmp" (extends "BaseOpAmp")
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "DerivedOpAmp-Rev2" (at 0 0 0))
+    (property "Footprint" "EqPkg:SOIC-8" (at 0 0 0))
+    (property "MPN" "LM358-DR-V2" (at 0 0 0))
+  )
+))";
+    write(sym_file, sym_v2);
+
+    const auto forced = run_import(true);
+    REQUIRE(forced.ok());
+    CHECK(forced.symbols == 1);
+    CHECK(count_rows(*db, "symbols") == 2);
+    CHECK(forced.footprints == 1);
+    CHECK(forced.models_3d == 1);
+    CHECK(read(sym_file) == sym_v2);  // 锁定库依然未被写回
+
+    {
+        auto session = db->session();
+        storage::SymbolRepository syms(session);
+        storage::FootprintRepository fps(session);
+        storage::Model3DRepository models(session);
+        storage::RelationshipRepository rels(session);
+
+        auto base_after = syms.find_by_id(base_id);
+        REQUIRE(base_after.has_value());
+        CHECK(base_after->component_type_id == "IC");
+        CHECK(base_after->description() == R"(运放\"基类\"\\双通道)");
+        CHECK(base_after->properties().at("CustomNote") == R"(Line1\nLine2\tΩ)");
+        CHECK(base_after->pins().size() == 4);
+
+        auto derived_after = syms.find_by_id(derived_id);
+        REQUIRE(derived_after.has_value());
+        CHECK(derived_after->default_value() == "DerivedOpAmp-Rev2");
+        CHECK(derived_after->mpn() == "LM358-DR-V2");
+        CHECK(derived_after->pins().size() == 4);
+        CHECK(derived_after->Kicad_Forge_ID() != derived_kf_v1);
+        CHECK(derived_after->Pre_Kicad_Forge_ID() == derived_kf_v1);
+
+        auto fp_after = fps.find_by_id(fp_id);
+        REQUIRE(fp_after.has_value());
+        auto model_after = models.find_by_id(model_id);
+        REQUIRE(model_after.has_value());
+
+        auto sfl = rels.find_footprint_for_symbol(base_id);
+        REQUIRE(sfl.has_value());
+        CHECK(*sfl == std::optional<core::Uuid>{fp_id});
+        auto fml = rels.find_models_for_footprint(fp_id);
+        REQUIRE(fml.has_value());
+        REQUIRE(fml->size() == 1);
+        CHECK(fml->front() == model_id);
+
+        auto cl_all = storage::ComponentLibraryRepository(session).find_all();
+        REQUIRE(cl_all.has_value());
+        auto cl_it = std::find_if(cl_all->begin(), cl_all->end(),
+                                  [&](const auto& c) { return c.id == comp_lib_id; });
+        REQUIRE(cl_it != cl_all->end());
+        CHECK(cl_it->locked);
+    }
+
+    CHECK(u04b1_imported_map(*db).size() == 3);
+    phase3_check_db_clean(*db);
+}
