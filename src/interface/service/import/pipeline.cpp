@@ -869,10 +869,13 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
         {
             return imp_failed(begun.error().format_message());
         }
-        // 在锁内独立复核物理身份与原精度 source_stamp（含内容摘要），防止并发编辑覆盖后仍写入旧解析结果
+        // 写前先做轻量元数据预检快速拦截已变更文件；完整内容摘要复核在全部 DML 之后、
+        // session.commit() 之前执行，防止 DML 期间发生同戳同长替换且避免写锁内重复读盘。
         {
-            auto current = source_stamp(path, /*compute_digest=*/true);
-            if (!current || !same_source_stamp(*current, lib.stamp))
+            std::error_code ec;
+            const auto pre_mtime = fs::last_write_time(path, ec);
+            const auto pre_size = ec ? std::uintmax_t{0} : fs::file_size(path, ec);
+            if (ec || pre_mtime != lib.stamp.modified || pre_size != lib.stamp.size)
             {
                 (void) session.rollback();
                 return imp_failed("symbol source changed after parsing: " +
@@ -975,8 +978,8 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
             return imp_failed(locked_result.error().format_message());
         }
 
-        // 快照与符号行同一事务记账（A04）：已在当前 file_lock 与写会话内复核过 lib.stamp，
-        // 严格记录已解析的 lib.stamp 原精度时间戳。
+        // 快照与符号行同一事务记账（A04）：全部 DML（库行、符号行、快照）完成后、COMMIT 前
+        // 统一复核物理路径、原精度时间戳与完整流式摘要，拦截 DML 期间同戳同长替换。
         {
             snapshot_mtime = std::chrono::duration_cast<std::chrono::seconds>(
                                  std::chrono::file_clock::to_sys(lib.stamp.modified).time_since_epoch())
@@ -988,6 +991,15 @@ IMP_Result ImportPipeline::write_symbol_library(ParsedSymbolLib& lib,
                 kforge::util::log_error{}("Cannot record import snapshot for {}: {}",
                                           utf8_path, snapshot.error().format_message());
                 return imp_failed(snapshot.error().format_message());
+            }
+        }
+        {
+            auto current = source_stamp(path, /*compute_digest=*/true);
+            if (!current || !same_source_stamp(*current, lib.stamp))
+            {
+                (void) session.rollback();
+                return imp_failed("symbol source changed before commit: " +
+                                  storage::path_to_utf8(path));
             }
         }
 
@@ -1152,12 +1164,12 @@ void ImportPipeline::ModelPool::seed_without_file_id(const std::string& utf8_pat
     file_id_index_ready = false;
 }
 
-void ImportPipeline::ModelPool::ensure_file_id_index()
+void ImportPipeline::ModelPool::ensure_file_id_index() const
 {
     if (file_id_index_ready)
         return;
     by_file_id.clear();
-    for (auto& [utf8_path, entry] : by_path)
+    for (const auto& [utf8_path, entry] : by_path)
     {
         if (!entry.file_id)
             entry.file_id = file_identity(entry.model.file_path());
@@ -1216,6 +1228,8 @@ util::Result<const core::Model3D*> ImportPipeline::lookup_model(
 
     auto collect_from = [&](const ModelPool& pool)
     {
+        if (!pool.by_path.empty())
+            pool.ensure_file_id_index();
         if (auto it = pool.by_path.find(exact_utf8); it != pool.by_path.end())
             add_candidate(it->second.model, true);
         if (fid)
@@ -1357,10 +1371,13 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
     auto& mrepo = shared_repos->models;
     auto& ifr = shared_repos->imported_files;
 
-    // 锁内第一时间复核物理身份与原精度 source_stamp，防止把旧解析结果写给已被并发修改的文件
+    // 写前轻量元数据预检；完整内容摘要与 3D 候选优先级复核在全部 DML（含快照）之后、
+    // 保存点释放/提交之前统一执行，关闭 DML 期间的同戳同长替换窗口。
     {
-        auto current = source_stamp(path, /*compute_digest=*/true);
-        if (!current || !same_source_stamp(*current, parsed.stamp))
+        std::error_code ec;
+        const auto pre_mtime = fs::last_write_time(path, ec);
+        const auto pre_size = ec ? std::uintmax_t{0} : fs::file_size(path, ec);
+        if (ec || pre_mtime != parsed.stamp.modified || pre_size != parsed.stamp.size)
             return imp_failed("footprint source changed after parsing: " +
                               storage::path_to_utf8(path));
     }
@@ -1435,28 +1452,23 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
     if (logger && logger->should_log(spdlog::level::trace))
         logger->trace("FP: {} -> {}", path.filename().string(), fp.name());
 
-    // Link 3D models: 固定首次解析并已加来源锁的候选，写入前在锁内复核物理身份与原精度 source_stamp；
-    // 若候选或文件在解析后发生变化，放弃本次写入并留待重试，绝不写入未持锁的模型路径。
+    // Link 3D models: 固定首次解析并已加来源锁的候选；写入前先做轻量预检，
+    // 全部 DML（封装、模型、关联、快照）完成后再统一复核原精度时间戳、流式摘要与候选优先级。
     int model_refs = 0;
     int model_linked = 0;
-    for (const auto& cand : parsed.resolved_models)
+    std::vector<std::optional<FileIdentity>> cand_fids(parsed.resolved_models.size());
+    for (std::size_t cand_idx = 0; cand_idx < parsed.resolved_models.size(); ++cand_idx)
     {
+        const auto& cand = parsed.resolved_models[cand_idx];
         model_refs++;
-        const auto now_resolved = resolve_model_path(cand.raw_ref, path.parent_path());
         if (!cand.stamp)
         {
-            if (!now_resolved.empty())
-            {
-                return imp_failed("3D model candidate appeared after parsing: " + cand.raw_ref);
-            }
-            continue;  // 本地不存在 / 无法解析的引用保持未分配，不是故障
+            continue;  // 本地不存在的引用在 DML 后统一复核是否出现新候选
         }
-        if (now_resolved.empty() || storage::existing_source_key(now_resolved) != cand.stamp->key)
-        {
-            return imp_failed("3D model candidate changed after parsing: " + cand.raw_ref);
-        }
-        auto now_stamp = source_stamp(cand.resolved_path, /*compute_digest=*/true);
-        if (!now_stamp || !same_source_stamp(*now_stamp, *cand.stamp))
+        std::error_code pre_ec;
+        const auto pre_mtime = fs::last_write_time(cand.resolved_path, pre_ec);
+        const auto pre_size = pre_ec ? std::uintmax_t{0} : fs::file_size(cand.resolved_path, pre_ec);
+        if (pre_ec || pre_mtime != cand.stamp->modified || pre_size != cand.stamp->size)
         {
             return imp_failed("3D model source changed after parsing: " +
                               storage::path_to_utf8(cand.resolved_path));
@@ -1465,6 +1477,7 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
         const fs::path& resolved = cand.resolved_path;
         const std::string resolved_utf8 = storage::path_to_utf8(resolved);
         const auto resolved_fid = file_identity(resolved);
+        cand_fids[cand_idx] = resolved_fid;
         std::string model_id;
         auto known_lookup = lookup_model(resolved, resolved_utf8, resolved_fid, &local, &batch);
         if (!known_lookup)
@@ -1493,8 +1506,7 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
                                   nins.error().format_message());
             }
             model_id = nins->id();
-            // 计数挂在局部发布上：只有包含它的 COMMIT 真的成功才算已导入；
-            // cand.stamp 已在本批来源锁与写会话内刚完成完整复核，直接写入对应时间戳快照
+            // 计数挂在局部发布上：只有包含它的 COMMIT 真的成功才算已导入
             local.models_imported++;
             const auto model_seconds = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::file_clock::to_sys(cand.stamp->modified).time_since_epoch()).count();
@@ -1532,6 +1544,40 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
                           + ": " + recorded.error().format_message());
     }
     local.mtimes.insert_or_assign(fp_path_utf8, seconds);
+
+    // DML 之后、释放保存点/提交之前统一复核封装本体与全部引用模型的原精度时间戳、
+    // 流式摘要及候选优先级，拦截写入期间的外部同戳同长替换或高优先级候选出现。
+    {
+        auto current_fp = source_stamp(path, /*compute_digest=*/true);
+        if (!current_fp || !same_source_stamp(*current_fp, parsed.stamp))
+        {
+            return imp_failed("footprint source changed before commit: " + fp_path_utf8);
+        }
+    }
+    for (std::size_t cand_idx = 0; cand_idx < parsed.resolved_models.size(); ++cand_idx)
+    {
+        const auto& cand = parsed.resolved_models[cand_idx];
+        const auto now_resolved = resolve_model_path(cand.raw_ref, path.parent_path());
+        if (!cand.stamp)
+        {
+            if (!now_resolved.empty())
+            {
+                return imp_failed("3D model candidate appeared before commit: " + cand.raw_ref);
+            }
+            continue;
+        }
+        if (now_resolved.empty() || storage::existing_source_key(now_resolved) != cand.stamp->key)
+        {
+            return imp_failed("3D model candidate changed before commit: " + cand.raw_ref);
+        }
+        auto now_stamp = source_stamp(cand.resolved_path, /*compute_digest=*/true);
+        if (!now_stamp || !same_source_stamp(*now_stamp, *cand.stamp) ||
+            file_identity(cand.resolved_path) != cand_fids[cand_idx])
+        {
+            return imp_failed("3D model source changed before commit: " +
+                              storage::path_to_utf8(cand.resolved_path));
+        }
+    }
     return imp_added();
 }
 
@@ -1818,6 +1864,7 @@ ImportPipeline::ImportDirResult ImportPipeline::import_directory(
             }
             // 批级暂存：只有各文件自己的 SAVEPOINT RELEASE 成功才合进来；外层
             // COMMIT 成功之前不写任何成员池/计数（publish_pending 才公开）。
+            models_pool_.invalidate_file_id_index();
             FootprintWriteRepos batch_repos(session);
             PendingPublish publish;
             int failed_files = 0;
@@ -2040,6 +2087,9 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
         return text;
     };
 
+    // 按根刷新物理身份索引：拦截前一根扫描后、当前根扫描前已登记路径被改为当前根硬链接的场景（P0 ③）
+    models_pool_.invalidate_file_id_index();
+
     // 3D 模型批提交（每批最多 256 个待写文件）：复用封装的 SAVEPOINT + PendingPublish +
     // publish_pending 协议；按 R10 先排序去重取全批来源锁，再借 writer；提交确认后才发布池、计数与 mtime。
     static constexpr std::size_t kModelBatchSize = 256;
@@ -2051,14 +2101,28 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
         FileIdentity identity;
         std::string alias_key;
     };
+    struct ReleasedModelCheck
+    {
+        fs::path path;
+        std::string utf8;
+        fs::path stored_path;
+        std::string stored_utf8;
+        SourceStamp stamp;
+        FileIdentity identity;
+        std::string alias_key;
+    };
 
     auto write_model = [&](const PendingModel& item, storage::Model3DRepository& repo,
                            storage::ImportedFilesRepository& files_repo,
-                           const PendingPublish& batch, PendingPublish& local) -> IMP_Result
+                           const PendingPublish& batch, PendingPublish& local,
+                           std::optional<ReleasedModelCheck>& check_out) -> IMP_Result
     {
-        // 首次取样与批量取锁之间可能发生同名替换（含同大小同秒级 mtime 替换），先复核物理身份与原精度戳
-        auto current = source_stamp(item.path, /*compute_digest=*/false);
-        if (!current || !same_source_stamp(*current, item.stamp) ||
+        // 首次取样与批量取锁之间可能发生同名替换（含同大小同秒级 mtime 替换），先复核物理身份与原精度元数据；
+        // 完整规范路径与全批别名/身份复核在 COMMIT 前统一执行，避免逐文件重复 canonical。
+        std::error_code pre_ec;
+        const auto pre_mtime = fs::last_write_time(item.path, pre_ec);
+        const auto pre_size = pre_ec ? std::uintmax_t{0} : fs::file_size(item.path, pre_ec);
+        if (pre_ec || pre_mtime != item.stamp.modified || pre_size != item.stamp.size ||
             file_identity(item.path) != item.identity)
             return imp_failed("3D model changed after scanning: " + item.utf8);
 
@@ -2095,19 +2159,21 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                                   inserted.error().format_message());
             model = std::move(*inserted);
         }
-        // 写快照前复核物理身份与元数据仍与扫描样本一致，拦截写库期间的外部进程同名替换
+        const auto mtime_s = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::file_clock::to_sys(item.stamp.modified).time_since_epoch()).count();
+        if (auto recorded = files_repo.upsert(stored, mtime_s); !recorded)
+            return imp_failed("record 3D model snapshot " + stored + ": " +
+                              recorded.error().format_message());
+        // 快照写入后、释放保存点前复核物理身份与元数据，拦截 models_3d 与 imported_files DML 期间的替换
         std::error_code check_ec;
         const auto post_mtime = fs::last_write_time(item.path, check_ec);
         const auto post_size = check_ec ? std::uintmax_t{0} : fs::file_size(item.path, check_ec);
         if (check_ec || post_mtime != item.stamp.modified || post_size != item.stamp.size ||
             file_identity(item.path) != item.identity ||
             (stored != item.utf8 && file_identity(model.file_path()) != item.identity))
-            return imp_failed("3D model replaced before snapshot write: " + item.utf8);
-        const auto mtime_s = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::file_clock::to_sys(item.stamp.modified).time_since_epoch()).count();
-        if (auto recorded = files_repo.upsert(stored, mtime_s); !recorded)
-            return imp_failed("record 3D model snapshot " + stored + ": " +
-                              recorded.error().format_message());
+            return imp_failed("3D model replaced during write: " + item.utf8);
+        check_out = ReleasedModelCheck{item.path, item.utf8, model.file_path(), stored,
+                                       item.stamp, item.identity, item.alias_key};
         local.mtimes.insert_or_assign(stored, mtime_s);
         local.models.upsert(stored, std::move(model), item.identity);
         return imp_added();
@@ -2158,6 +2224,8 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
         storage::Model3DRepository repo(session);
         storage::ImportedFilesRepository ifr(session);
         PendingPublish batch_publish;
+        std::vector<ReleasedModelCheck> released_checks;
+        released_checks.reserve(pending_batch.size());
         int batch_imported = 0;
         int batch_skipped = 0;
         int batch_failed = 0;
@@ -2180,7 +2248,9 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             }
 
             PendingPublish file_publish;
-            auto written = write_model(item, repo, ifr, batch_publish, file_publish);
+            std::optional<ReleasedModelCheck> released_check;
+            auto written =
+                write_model(item, repo, ifr, batch_publish, file_publish, released_check);
             if (!written.is(ImportStatus::Failed))
             {
                 if (!session.transaction_active())
@@ -2204,6 +2274,8 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                 else
                 {
                     merge_publish(batch_publish, std::move(file_publish));
+                    if (released_check)
+                        released_checks.push_back(std::move(*released_check));
                     batch_imported++;
                 }
                 advance();
@@ -2273,6 +2345,47 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             }
             report.skipped += batch_skipped;
             report.counts.failed_files += static_cast<std::uint64_t>(batch_failed);
+            return;
+        }
+        // 外层 COMMIT 前复验整批全部已 RELEASE 项的物理身份、原精度元数据与别名一致性（P0 ②/③）
+        models_pool_.invalidate_file_id_index();
+        batch_publish.models.invalidate_file_id_index();
+        std::string drift_reason;
+        for (const auto& rel : released_checks)
+        {
+            auto current = source_stamp(rel.path, /*compute_digest=*/false);
+            const auto current_fid = file_identity(rel.path);
+            if (!current || !same_source_stamp(*current, rel.stamp) ||
+                current_fid != rel.identity ||
+                (rel.stored_utf8 != rel.utf8 &&
+                 (file_identity(rel.stored_path) != rel.identity ||
+                  (!rel.alias_key.empty() &&
+                   storage::source_key(rel.stored_path) != rel.alias_key))))
+            {
+                drift_reason = "3D model changed before batch commit: " + rel.utf8;
+                break;
+            }
+            auto recheck = lookup_model(rel.path, rel.utf8, current_fid, nullptr, &batch_publish);
+            if (!recheck || *recheck == nullptr ||
+                storage::path_to_utf8((*recheck)->file_path()) != rel.stored_utf8)
+            {
+                drift_reason = recheck
+                                   ? ("3D model alias changed before batch commit: " + rel.utf8)
+                                   : recheck.error().format_message();
+                break;
+            }
+        }
+        if (!drift_reason.empty())
+        {
+            report.counts.failed_files +=
+                static_cast<std::uint64_t>(batch_imported + batch_failed);
+            report_error(report.counts, std::move(drift_reason));
+            if (auto rolled = session.rollback(); !rolled)
+            {
+                report_error(report.counts,
+                             "3D model batch ROLLBACK: " + rolled.error().format_message());
+                stop_scanning = true;
+            }
             return;
         }
         if (auto committed = session.commit(); !committed)

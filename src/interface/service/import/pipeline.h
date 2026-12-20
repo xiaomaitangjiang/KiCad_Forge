@@ -243,11 +243,12 @@ private:
         struct Entry
         {
             core::Model3D model;
-            std::optional<FileIdentity> file_id;
+            mutable std::optional<FileIdentity> file_id;
         };
         std::unordered_map<std::string, Entry> by_path;
-        std::unordered_map<FileIdentity, std::vector<std::string>, FileIdentityHash> by_file_id;
-        bool file_id_index_ready = true;
+        mutable std::unordered_map<FileIdentity, std::vector<std::string>, FileIdentityHash>
+            by_file_id;
+        mutable bool file_id_index_ready = true;
 
         void clear()
         {
@@ -255,9 +256,17 @@ private:
             by_file_id.clear();
             file_id_index_ready = true;
         }
+        /// 失效物理身份缓存并强制下次按当前磁盘重新建索引（按根刷新/跨根硬链接重定向防护）
+        void invalidate_file_id_index() const
+        {
+            by_file_id.clear();
+            for (auto& [_, entry] : by_path)
+                entry.file_id.reset();
+            file_id_index_ready = false;
+        }
         /// 延迟建物理身份索引的批量装载（避免热启动/无模型写入时对全库逐行 stat）
         void seed_without_file_id(const std::string& utf8_path, core::Model3D model);
-        void ensure_file_id_index();
+        void ensure_file_id_index() const;
         void upsert(const std::string& utf8_path, core::Model3D model,
                     std::optional<FileIdentity> precomputed_id = std::nullopt);
     };
