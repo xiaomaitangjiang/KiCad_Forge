@@ -1,5 +1,7 @@
 #include "workflows_fixture.h"
 
+#include <map>
+
 namespace
 {
 
@@ -6497,5 +6499,473 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import seriali
         CHECK(second.footprints == 1);
         CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='DriftFP'") == 1);
         CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprint_model_links") == 1);
+    }
+}
+
+namespace
+{
+void phase3_check_db_clean(storage::Database& db)
+{
+    auto session = db.session();
+    sqlite3* h = session.handle();
+    {
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(h, "PRAGMA integrity_check", -1, &st, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        const char* txt = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+        CHECK(std::string(txt ? txt : "") == "ok");
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    }
+    {
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(h, "PRAGMA foreign_key_check", -1, &st, nullptr) == SQLITE_OK);
+        int violations = 0;
+        while (sqlite3_step(st) == SQLITE_ROW)
+            ++violations;
+        sqlite3_finalize(st);
+        CHECK(violations == 0);
+    }
+}
+}  // namespace
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch boundaries preserve UUIDs, revisions and mtimes")
+{
+    int n = 0;
+    SUBCASE("0 models") { n = 0; }
+    SUBCASE("1 model") { n = 1; }
+    SUBCASE("255 models") { n = 255; }
+    SUBCASE("256 models") { n = 256; }
+    SUBCASE("257 models") { n = 257; }
+
+    const auto root = temp.path() / "phase3_models_bounds";
+    fs::create_directories(root);
+    for (int i = 0; i < n; ++i)
+        write(root / ("Part-" + std::to_string(i) + ".step"), "solid part");
+
+    const auto start_rev = db->data_version();
+    std::vector<int64_t> published;
+    db->set_data_observer([&](int64_t rev) { published.push_back(rev); });
+
+    int completed = -1;
+    auto run = [&](bool force)
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store, force);
+        completed = -1;
+        pipe | services::progress{[&](const std::string& phase, int current, int total)
+                                  {
+                                      if (phase != "models")
+                                          return;
+                                      CHECK(total == n);
+                                      CHECK(current == completed + 1);
+                                      completed = current;
+                                  }};
+        return pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    };
+
+    const auto first = run(false);
+    REQUIRE(first.ok());
+    CHECK(first.models_3d == n);
+    CHECK(first.failed_files == 0);
+    CHECK(completed == n);
+    CHECK(count_rows(*db, "models_3d") == n);
+    CHECK(u04b1_imported_files(*db) == n);
+    const int expected_batches = n == 0 ? 0 : (n <= 256 ? 1 : 2);
+    CHECK(db->data_version() == start_rev + expected_batches);
+    CHECK(static_cast<int>(published.size()) == expected_batches);
+    db->set_data_observer(nullptr);
+
+    auto read_identities = [&]
+    {
+        std::map<std::string, std::string> rows;
+        auto session = db->session();
+        auto models = storage::Model3DRepository(session).find_all();
+        REQUIRE(models.has_value());
+        for (const auto& m : *models)
+            rows.emplace(storage::path_to_utf8(m.file_path()), m.id());
+        return rows;
+    };
+    const auto initial_ids = read_identities();
+    CHECK(static_cast<int>(initial_ids.size()) == n);
+
+    const auto warm = run(false);
+    CHECK(warm.ok());
+    CHECK(warm.models_3d == 0);
+    CHECK(warm.skipped == 0);  // IC-022: scan skipped stays internal, does not pollute Result.skipped
+    CHECK(completed == n);
+    CHECK(db->data_version() == start_rev + expected_batches);
+
+    const auto forced = run(true);
+    CHECK(forced.ok());
+    CHECK(forced.models_3d == n);
+    CHECK(completed == n);
+    CHECK(read_identities() == initial_ids);
+    CHECK(db->data_version() == start_rev + expected_batches);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch cancellation rolls back uncommitted batch and resumes cleanly")
+{
+    const auto root = temp.path() / "phase3_cancel_models";
+    int cancel_at = 1;
+    SUBCASE("cancel on first file") { cancel_at = 1; }
+    SUBCASE("cancel right before first batch commit") { cancel_at = 256; }
+    SUBCASE("cancel right after first batch commit") { cancel_at = 257; }
+
+    for (int i = 0; i < 257; ++i)
+        write(root / (std::to_string(i) + ".step"), "solid");
+
+    std::atomic<bool> stop{false};
+    int completed = 0;
+    std::string terminal;
+    const auto start_rev = db->data_version();
+    services::ImportPipeline pipe(*db, &stop, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int current, int)
+                              {
+                                  if (phase == "models")
+                                  {
+                                      completed = current;
+                                      if (current == cancel_at)
+                                          stop.store(true);
+                                  }
+                                  terminal = phase;
+                              }};
+    const auto res = pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    REQUIRE(stop.load());
+    CHECK(terminal == "cancelled");
+    CHECK(completed == cancel_at);
+    const int expected_committed = cancel_at == 257 ? 256 : 0;
+    CHECK(res.models_3d == expected_committed);
+    CHECK(res.failed_files == 0);
+    CHECK(res.error_count == 0);
+    CHECK(count_rows(*db, "models_3d") == expected_committed);
+    CHECK(u04b1_imported_files(*db) == expected_committed);
+    CHECK(db->data_version() == start_rev + (expected_committed > 0 ? 1 : 0));
+
+    services::ImportPipeline resume(*db, nullptr, false, &matching_store);
+    const auto resumed =
+        resume | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    CHECK(resumed.ok());
+    CHECK(resumed.models_3d == 257 - expected_committed);
+    CHECK(count_rows(*db, "models_3d") == 257);
+    CHECK(u04b1_imported_files(*db) == 257);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch isolates first middle last failures and retries same mtime")
+{
+    const auto root = temp.path() / "phase3_fail_models";
+    bool fail_all = false;
+    SUBCASE("first middle and last fail") { fail_all = false; }
+    SUBCASE("more than 100 failures bound error details") { fail_all = true; }
+
+    for (int i = 0; i < 257; ++i)
+        write(root / (std::to_string(i) + ".step"), "solid data");
+
+    int attempts = 0;
+    {
+        auto session = db->session();
+        REQUIRE(sqlite3_create_function(
+                    session.handle(), "p3_attempt", 0, SQLITE_UTF8, &attempts,
+                    [](sqlite3_context* ctx, int, sqlite3_value**)
+                    {
+                        sqlite3_result_int(ctx, ++*static_cast<int*>(sqlite3_user_data(ctx)));
+                    },
+                    nullptr, nullptr) == SQLITE_OK);
+    }
+    const std::string cond = fail_all ? "p3_attempt() > 0" : "p3_attempt() IN (1, 129, 257)";
+    u04b1_raw_exec(*db, "CREATE TRIGGER p3_reject_models BEFORE INSERT ON models_3d WHEN " + cond +
+                            " BEGIN SELECT RAISE(ABORT, 'blocked model'); END");
+
+    auto run = [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    };
+
+    const auto start_rev = db->data_version();
+    const auto first = run();
+    {
+        auto session = db->session();
+        REQUIRE(sqlite3_create_function(session.handle(), "p3_attempt", 0, SQLITE_UTF8, nullptr,
+                                        nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
+    CHECK(attempts == 257);
+    const int expected_failed = fail_all ? 257 : 3;
+    CHECK_FALSE(first.ok());
+    CHECK(first.failed_files == static_cast<std::uint64_t>(expected_failed));
+    CHECK(first.error_count == static_cast<std::uint64_t>(expected_failed));
+    CHECK(static_cast<int>(first.errors.size()) == std::min(100, expected_failed));
+    CHECK(first.models_3d == 257 - expected_failed);
+    CHECK(count_rows(*db, "models_3d") == 257 - expected_failed);
+    CHECK(u04b1_imported_files(*db) == 257 - expected_failed);
+    if (!fail_all)
+        CHECK(db->data_version() > start_rev);  // IC-027: partial success advances revision
+    else
+        CHECK(db->data_version() == start_rev);
+
+    // 保留原文件与同 mtime，移除触发器后仅重试失败项
+    u04b1_raw_exec(*db, "DROP TRIGGER p3_reject_models");
+    const auto retried = run();
+    CHECK(retried.ok());
+    CHECK(retried.models_3d == expected_failed);
+    CHECK(count_rows(*db, "models_3d") == 257);
+    CHECK(u04b1_imported_files(*db) == 257);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch separates savepoint and outer transaction faults")
+{
+    const auto root = temp.path() / "phase3_fault_models";
+    for (int i = 0; i < 4; ++i)
+        write(root / (std::to_string(i) + ".step"), "content");
+
+    struct Fault
+    {
+        int action = SQLITE_SAVEPOINT;
+        std::string_view op = "BEGIN";
+        int deny_at = 2;
+        int hits = 0;
+        int outer_rollbacks = 0;
+        int sp_rollbacks = 0;
+    } fault;
+    bool fail_write = false;
+    bool automatic = false;
+    int expected_attempted = 2;
+
+    SUBCASE("deny second SAVEPOINT BEGIN") {}
+    SUBCASE("deny second SAVEPOINT RELEASE") { fault.op = "RELEASE"; }
+    SUBCASE("deny SAVEPOINT ROLLBACK after single-file write failure")
+    {
+        fault.op = "ROLLBACK";
+        fault.deny_at = 1;
+        fail_write = true;
+    }
+    SUBCASE("deny outer TRANSACTION COMMIT rolls back full batch")
+    {
+        fault.action = SQLITE_TRANSACTION;
+        fault.op = "COMMIT";
+        fault.deny_at = 1;
+        expected_attempted = 4;
+    }
+    SUBCASE("SQLite RAISE(ROLLBACK) stops batch without redundant rollback")
+    {
+        automatic = true;
+        fail_write = true;
+        fault.op = "ROLLBACK";
+    }
+
+    if (fail_write)
+    {
+        u04b1_raw_exec(*db, "CREATE TRIGGER p3_second_bad BEFORE INSERT ON models_3d "
+                            "WHEN (SELECT COUNT(*) FROM models_3d)=1 BEGIN SELECT RAISE(" +
+                                std::string(automatic ? "ROLLBACK" : "ABORT") +
+                                ", 'second model blocked'); END");
+    }
+
+    const auto start_rev = db->data_version();
+    {
+        auto session = db->session();
+        REQUIRE(sqlite3_set_authorizer(
+                    session.handle(),
+                    [](void* state, int action, const char* op, const char*, const char*,
+                       const char*)
+                    {
+                        auto& f = *static_cast<Fault*>(state);
+                        if (!op)
+                            return SQLITE_OK;
+                        const std::string_view cmd(op);
+                        if (action == SQLITE_TRANSACTION && cmd == "ROLLBACK")
+                            ++f.outer_rollbacks;
+                        if (action == SQLITE_SAVEPOINT && cmd == "ROLLBACK")
+                            ++f.sp_rollbacks;
+                        if (action == f.action && cmd == f.op && ++f.hits == f.deny_at)
+                            return SQLITE_DENY;
+                        return SQLITE_OK;
+                    },
+                    &fault) == SQLITE_OK);
+    }
+
+    int processed = 0;
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int current, int)
+                              {
+                                  if (phase == "models")
+                                      processed = current;
+                              }};
+    const auto res = pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+
+    {
+        auto session = db->session();
+        REQUIRE(sqlite3_set_authorizer(session.handle(), nullptr, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_get_autocommit(session.handle()) == 1);
+    }
+
+    CHECK_FALSE(res.ok());
+    CHECK(res.models_3d == 0);
+    CHECK(res.failed_files == static_cast<std::uint64_t>(expected_attempted));
+    CHECK(processed == expected_attempted);
+    CHECK(res.error_count == static_cast<std::uint64_t>(fail_write && !automatic ? 2 : 1));
+    if (fail_write)
+    {
+        REQUIRE_FALSE(res.errors.empty());
+        CHECK(res.errors.front().find("second model blocked") != std::string::npos);
+    }
+    CHECK(fault.hits == (automatic ? 0 : fault.deny_at));
+    CHECK(fault.outer_rollbacks == (automatic ? 0 : 1));
+    CHECK(fault.sp_rollbacks == (fail_write && !automatic ? 1 : 0));
+    CHECK(db->data_version() == start_rev);
+    CHECK(count_rows(*db, "models_3d") == 0);
+    CHECK(u04b1_imported_files(*db) == 0);
+
+    if (fail_write)
+        u04b1_raw_exec(*db, "DROP TRIGGER p3_second_bad");
+
+    services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+    const auto recovered =
+        retry | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    CHECK(recovered.ok());
+    CHECK(recovered.models_3d == 4);
+    CHECK(count_rows(*db, "models_3d") == 4);
+    CHECK(u04b1_imported_files(*db) == 4);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model UTF-8 paths, footprint refs, aliases, hardlinks and ambiguity")
+{
+    SUBCASE("UTF-8 Chinese path, footprint ref before scan, alias reuse, and duplicate UUID ambiguity")
+    {
+        const auto model_root = temp.path() / u8"模型目录";
+        const auto pretty = temp.path() / u8"我的器件.pretty";
+        const auto path = model_root / u8"混合Case.step";
+        const auto fp = pretty / u8"引脚.kicad_mod";
+        write(path, "solid");
+        write(fp, "(footprint \"Part\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/混合Case.step\"))");
+
+        int seeds = 0;
+        SUBCASE("footprint ref precedes scan without double-counting") { seeds = 0; }
+        SUBCASE("single registered non-canonical alias preserves UUID and stored path") { seeds = 1; }
+        SUBCASE("two UUIDs pointing to same file report ambiguity even with exact match") { seeds = 2; }
+
+        const auto alias = model_root / "." / path.filename();
+        std::string original_id;
+        if (seeds >= 1)
+        {
+            auto session = db->session();
+            storage::Model3DRepository models(session);
+            core::Model3D m;
+            m.set_file_path(alias);
+            m.set_format("step");
+            auto ins = models.insert(m);
+            REQUIRE(ins.has_value());
+            original_id = ins->id();
+            if (seeds == 2)
+            {
+                core::Model3D dup;
+                dup.set_file_path(path);
+                dup.set_format("step");
+                REQUIRE(models.insert(dup).has_value());
+            }
+        }
+
+        auto run = [&](bool force)
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store, force);
+            return pipe | services::footprints_from{storage::path_to_utf8(pretty)} |
+                   services::models_from{storage::path_to_utf8(model_root)} | services::execute;
+        };
+
+        const auto first = run(true);
+        if (seeds == 2)
+        {
+            CHECK_FALSE(first.ok());
+            CHECK(first.models_3d == 0);
+            CHECK(first.footprints == 0);
+            CHECK(first.failed_files == 2);
+            CHECK(count_rows(*db, "models_3d") == 2);
+            CHECK(count_rows(*db, "footprint_model_links") == 0);
+            CHECK(u04b1_imported_files(*db) == 0);
+            REQUIRE_FALSE(first.errors.empty());
+            CHECK(first.errors.front().find("ambiguous") != std::string::npos);
+            phase3_check_db_clean(*db);
+            return;
+        }
+
+        if (!first.ok())
+            MESSAGE(first.errors.front());
+        REQUIRE(first.ok());
+        CHECK(first.footprints == 1);
+        CHECK(first.models_3d == 1);
+        CHECK(count_rows(*db, "models_3d") == 1);
+        CHECK(count_rows(*db, "footprint_model_links") == 1);
+        const auto saved_utf8 = storage::path_to_utf8(seeds ? alias : fs::weakly_canonical(path));
+        {
+            auto session = db->session();
+            auto model = storage::Model3DRepository(session).find_by_path(saved_utf8);
+            REQUIRE(model.has_value());
+            if (seeds)
+                CHECK(model->id() == original_id);
+            // Windows 折叠键绝不写回原路径
+            CHECK(storage::path_to_utf8(model->file_path()) == saved_utf8);
+            auto fps = storage::FootprintRepository(session).find_all();
+            REQUIRE(fps.has_value());
+            REQUIRE(fps->size() == 1);
+            CHECK(fps->front().library_path() == storage::path_to_utf8(fp));
+            CHECK(fps->front().footprint_lib_name() == "我的器件");
+            auto links =
+                storage::RelationshipRepository(session).find_models_for_footprint(fps->front().id());
+            REQUIRE(links.has_value());
+            REQUIRE(links->size() == 1);
+            CHECK(links->front() == model->id());
+        }
+        const auto snapshots = u04b1_imported_map(*db);
+        CHECK(snapshots.size() == 2);
+        CHECK(snapshots.contains(saved_utf8));
+        CHECK(snapshots.contains(storage::path_to_utf8(fp)));
+
+        const auto warm = run(false);
+        CHECK(warm.ok());
+        CHECK(warm.models_3d == 0);
+        CHECK(warm.footprints == 0);
+        CHECK(warm.skipped == 1);
+        phase3_check_db_clean(*db);
+    }
+
+    SUBCASE("hard link alias reuses single UUID and rejects duplicate UUIDs for same file")
+    {
+        const auto file = temp.path() / "phase3_hardlinks" / "Actual.step";
+        auto first = model_file("original.step");
+        fs::create_directories(file.parent_path());
+        fs::create_hard_link(first.file_path(), file);
+        REQUIRE(fs::equivalent(first.file_path(), file));
+
+        bool ambiguous = false;
+        SUBCASE("single physical model via hardlink") { ambiguous = false; }
+        SUBCASE("two stored UUIDs on same physical model via hardlink")
+        {
+            ambiguous = true;
+            auto session = db->session();
+            core::Model3D dup;
+            dup.set_file_path(file);
+            dup.set_format("step");
+            REQUIRE(storage::Model3DRepository(session).insert(dup).has_value());
+        }
+
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        const auto res = pipe | services::models_from{storage::path_to_utf8(file.parent_path())} |
+                         services::execute;
+        CHECK(res.ok() == !ambiguous);
+        CHECK(res.models_3d == (ambiguous ? 0 : 1));
+        CHECK(res.failed_files == static_cast<std::uint64_t>(ambiguous ? 1 : 0));
+        CHECK(count_rows(*db, "models_3d") == (ambiguous ? 2 : 1));
+        const auto map = u04b1_imported_map(*db);
+        CHECK(map.size() == static_cast<std::size_t>(ambiguous ? 0 : 1));
+        if (!ambiguous)
+            CHECK(map.contains(storage::path_to_utf8(first.file_path())));
+        auto session = db->session();
+        auto stored = storage::Model3DRepository(session).find_by_id(first.id());
+        REQUIRE(stored.has_value());
+        CHECK(stored->file_path() == first.file_path());
+        phase3_check_db_clean(*db);
     }
 }
