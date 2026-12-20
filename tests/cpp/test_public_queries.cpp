@@ -2930,3 +2930,152 @@ TEST_CASE("PHASE3 v7 redundant index removal migrates v6 DBs, preserves query pl
         sqlite3_finalize(st);
     }
 }
+
+TEST_CASE("PHASE3 direct JSON serialization matches nlohmann reference for properties, escaping, Unicode, pins, empty pins, and non-finite coords")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "phase3-json-equiv.db", "");
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    auto read_raw_json = [&](storage::DbSession& s, const char* table,
+                             const std::string& id) -> std::string
+    {
+        sqlite3_stmt* st = nullptr;
+        const std::string sql = std::string("SELECT properties_json FROM ") + table + " WHERE id=?1";
+        REQUIRE(sqlite3_prepare_v2(s.handle(), sql.c_str(), -1, &st, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_bind_text(st, 1, id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+        std::string out = txt ? txt : "";
+        sqlite3_finalize(st);
+        return out;
+    };
+
+    auto reference_symbol_json = [](const core::Symbol& sym) -> std::string
+    {
+        auto props = sym.properties();
+        if (sym.pins().empty())
+            props.erase("_pins_json");
+        else
+        {
+            nlohmann::json pins_arr = nlohmann::json::array();
+            for (const auto& p : sym.pins())
+            {
+                nlohmann::json pj;
+                pj["name"] = p.name;
+                pj["number"] = p.number;
+                pj["electrical_type"] = p.electrical_type;
+                pj["x"] = p.x;
+                pj["y"] = p.y;
+                pins_arr.push_back(std::move(pj));
+            }
+            props["_pins_json"] = pins_arr.dump();
+        }
+        if (props.empty())
+            return "{}";
+        nlohmann::json j = nlohmann::json::object();
+        for (const auto& [k, v] : props)
+            j[k] = v;
+        return j.dump();
+    };
+
+    auto session = db.session();
+    core::LibraryMeta lib;
+    lib.id = "lib-json";
+    lib.name = "JsonLib";
+    lib.file_path = temp.path() / "json.kicad_sym";
+    REQUIRE(storage::LibraryRepository(session).insert(lib).has_value());
+
+    storage::SymbolRepository syms(session);
+    core::Symbol s;
+    s.set_id("sym-json-1");
+    s.set_library_id(lib.id);
+    s.set_name("EscapedPart");
+    s.set_lib_id("JsonLib:EscapedPart");
+    s.set_property("Quote\\Backslash", std::string("a\"b\\c\b\f\n\r\t") + std::string("\x01\x1f", 2));
+    s.set_property("中文属性", "电阻器 Ω ±1% 🚀");
+    s.set_property("EmptyVal", "");
+    s.set_property("_pins_json", "stale-should-be-replaced");
+    s.add_pin({.number = "1", .name = "VCC/\"电源\"", .electrical_type = "power_in", .x = 0.0, .y = -0.0});
+    s.add_pin({.number = "A1", .name = "LINE\nBREAK\\TAB\t", .electrical_type = "bidirectional", .x = 2.54, .y = -10.0});
+    s.add_pin({.number = "99", .name = "EXTREME", .electrical_type = "passive", .x = 1e-7, .y = 1e20});
+
+    auto inserted = syms.insert(s);
+    REQUIRE(inserted.has_value());
+
+    const std::string actual_raw = read_raw_json(session, "symbols", s.id());
+    const std::string ref_raw = reference_symbol_json(s);
+    CHECK(actual_raw == ref_raw);
+    CHECK(nlohmann::json::parse(actual_raw) == nlohmann::json::parse(ref_raw));
+
+    auto reloaded = syms.find_by_id(s.id());
+    REQUIRE(reloaded.has_value());
+    CHECK(reloaded->properties().at("Quote\\Backslash") == s.properties().at("Quote\\Backslash"));
+    CHECK(reloaded->properties().at("中文属性") == "电阻器 Ω ±1% 🚀");
+    CHECK(reloaded->properties().at("EmptyVal").empty());
+    CHECK_FALSE(reloaded->properties().contains("_pins_json"));
+    REQUIRE(reloaded->pins().size() == 3);
+    CHECK(reloaded->pins()[0].name == "VCC/\"电源\"");
+    CHECK(reloaded->pins()[1].name == "LINE\nBREAK\\TAB\t");
+    CHECK(reloaded->pins()[1].x == doctest::Approx(2.54));
+    CHECK(reloaded->pins()[1].y == doctest::Approx(-10.0));
+    CHECK(reloaded->pins()[2].x == doctest::Approx(1e-7));
+    CHECK(reloaded->pins()[2].y == doctest::Approx(1e20));
+
+    // 非有限浮点坐标（NaN / Inf）与 nlohmann::json::dump() 一致输出为 null
+    {
+        core::Symbol nf;
+        nf.set_id("sym-json-nonfinite");
+        nf.set_library_id(lib.id);
+        nf.set_name("NonFinitePart");
+        nf.set_lib_id("JsonLib:NonFinitePart");
+        nf.add_pin({"NONFINITE", "100", "unspecified",
+                    std::numeric_limits<double>::quiet_NaN(),
+                    std::numeric_limits<double>::infinity()});
+        REQUIRE(syms.insert(nf).has_value());
+        const std::string nf_actual = read_raw_json(session, "symbols", nf.id());
+        const std::string nf_ref = reference_symbol_json(nf);
+        CHECK(nf_actual == nf_ref);
+    }
+
+    // 清空 pins 后 update 必须清除旧 _pins_json（防止幽灵引脚复活）
+    core::Symbol empty_pins;
+    empty_pins.set_id(reloaded->id());
+    empty_pins.set_library_id(reloaded->library_id());
+    empty_pins.set_name(reloaded->name());
+    empty_pins.set_lib_id(reloaded->lib_id());
+    for (const auto& [k, v] : reloaded->properties())
+        empty_pins.set_property(k, v);
+    empty_pins.set_property("_pins_json", "stale-ghost");
+    REQUIRE(syms.update(empty_pins).has_value());
+    const std::string cleared_raw = read_raw_json(session, "symbols", s.id());
+    CHECK(cleared_raw == reference_symbol_json(empty_pins));
+    auto reloaded_empty = syms.find_by_id(s.id());
+    REQUIRE(reloaded_empty.has_value());
+    CHECK(reloaded_empty->pins().empty());
+    CHECK_FALSE(reloaded_empty->properties().contains("_pins_json"));
+
+    // Footprint properties_to_json 等价核对
+    storage::FootprintRepository fps(session);
+    core::Footprint fp;
+    fp.set_id("fp-json-1");
+    fp.set_name("SOIC-8");
+    fp.set_property("Desc", "贴片\"封装\"\\0.65mm\n第二行");
+    fp.set_property("Control", std::string("\x02\x0b", 2));
+    REQUIRE(fps.insert(fp).has_value());
+    nlohmann::json ref_fp = nlohmann::json::object();
+    for (const auto& [k, v] : fp.properties())
+        ref_fp[k] = v;
+    CHECK(read_raw_json(session, "footprints", fp.id()) == ref_fp.dump());
+
+    sqlite3_stmt* st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
+    sqlite3_finalize(st);
+    st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(st) == SQLITE_DONE);
+    sqlite3_finalize(st);
+}

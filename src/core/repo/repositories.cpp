@@ -2,8 +2,12 @@
 #include "core/model/type_registry.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <filesystem>
 #include <random>
+#include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
@@ -181,16 +185,104 @@ static inline bool bind_double(sqlite3_stmt* stmt, int idx, double val) {
 // Enum ↔ string conversions
 // ============================================================
 
+/// RFC 8259 string escaping matching nlohmann::json::dump() verbatim (UTF-8 passthrough).
+static void append_json_string(std::string& out, std::string_view s) {
+    out.push_back('"');
+    const char* data = s.data();
+    const std::size_t n = s.size();
+    std::size_t chunk_start = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(data[i]);
+        if (c >= 0x20 && c != '"' && c != '\\') {
+            continue;
+        }
+        if (i > chunk_start) {
+            out.append(data + chunk_start, i - chunk_start);
+        }
+        switch (c) {
+            case '"':  out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2); break;
+            case '\f': out.append("\\f", 2); break;
+            case '\n': out.append("\\n", 2); break;
+            case '\r': out.append("\\r", 2); break;
+            case '\t': out.append("\\t", 2); break;
+            default: {
+                static constexpr char hex[] = "0123456789abcdef";
+                char esc[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f]};
+                out.append(esc, 6);
+                break;
+            }
+        }
+        chunk_start = i + 1;
+    }
+    if (n > chunk_start) {
+        out.append(data + chunk_start, n - chunk_start);
+    }
+    out.push_back('"');
+}
+
+/// Shortest round-trip double serialization matching nlohmann::json::dump() (NaN/Inf -> null).
+static void append_json_double(std::string& out, double v) {
+    if (!std::isfinite(v)) {
+        out.append("null", 4);
+        return;
+    }
+    if (v == 0.0) {
+        if (std::signbit(v))
+            out.append("-0.0", 4);
+        else
+            out.append("0.0", 3);
+        return;
+    }
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec != std::errc{}) {
+        out.append(nlohmann::json(v).dump());
+        return;
+    }
+    const std::string_view sv(buf, static_cast<std::size_t>(ptr - buf));
+    out.append(sv);
+    if (sv.find('.') == std::string_view::npos &&
+        sv.find('e') == std::string_view::npos &&
+        sv.find('E') == std::string_view::npos) {
+        out.append(".0", 2);
+    }
+}
+
+/// Serialize sorted key→string entries directly to JSON without intermediate DOM trees.
+static std::string serialize_sorted_kv_json(
+    std::vector<std::pair<std::string_view, std::string_view>>& entries)
+{
+    if (entries.empty()) return "{}";
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::size_t approx = 2 + entries.size() * 6;
+    for (const auto& [k, v] : entries) approx += k.size() + v.size();
+    std::string out;
+    out.reserve(approx);
+    out.push_back('{');
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        append_json_string(out, entries[i].first);
+        out.push_back(':');
+        append_json_string(out, entries[i].second);
+    }
+    out.push_back('}');
+    return out;
+}
+
 /// Serialize a string→string properties map to JSON.
 static std::string properties_to_json(
     const std::unordered_map<std::string, std::string>& props)
 {
     if (props.empty()) return "{}";
-    nlohmann::json j = nlohmann::json::object();
+    std::vector<std::pair<std::string_view, std::string_view>> entries;
+    entries.reserve(props.size());
     for (const auto& [key, value] : props) {
-        j[key] = value;
+        entries.emplace_back(key, value);
     }
-    return j.dump();
+    return serialize_sorted_kv_json(entries);
 }
 
 /// Serialize a symbol's properties + pin definitions to the properties_json column.
@@ -199,23 +291,41 @@ static std::string properties_to_json(
 /// pins() 为空时显式清掉 _pins_json：免得不存在的引脚从旧 JSON 里复活。
 static std::string symbol_properties_json(const core::Symbol& sym)
 {
-    auto props = sym.properties();
-    if (sym.pins().empty()) {
-        props.erase("_pins_json");
-    } else {
-        nlohmann::json pins_arr = nlohmann::json::array();
-        for (const auto& p : sym.pins()) {
-            nlohmann::json pj;
-            pj["name"] = p.name;
-            pj["number"] = p.number;
-            pj["electrical_type"] = p.electrical_type;
-            pj["x"] = p.x;
-            pj["y"] = p.y;
-            pins_arr.push_back(pj);
+    const auto& raw_props = sym.properties();
+    const auto& pins = sym.pins();
+
+    std::string pins_str;
+    if (!pins.empty()) {
+        pins_str.reserve(pins.size() * 96 + 2);
+        pins_str.push_back('[');
+        for (std::size_t i = 0; i < pins.size(); ++i) {
+            if (i > 0) pins_str.push_back(',');
+            const auto& p = pins[i];
+            pins_str.append("{\"electrical_type\":");
+            append_json_string(pins_str, p.electrical_type);
+            pins_str.append(",\"name\":");
+            append_json_string(pins_str, p.name);
+            pins_str.append(",\"number\":");
+            append_json_string(pins_str, p.number);
+            pins_str.append(",\"x\":");
+            append_json_double(pins_str, p.x);
+            pins_str.append(",\"y\":");
+            append_json_double(pins_str, p.y);
+            pins_str.push_back('}');
         }
-        props["_pins_json"] = pins_arr.dump();
+        pins_str.push_back(']');
     }
-    return properties_to_json(props);
+
+    std::vector<std::pair<std::string_view, std::string_view>> entries;
+    entries.reserve(raw_props.size() + (pins.empty() ? 0 : 1));
+    for (const auto& [key, value] : raw_props) {
+        if (key == "_pins_json") continue;
+        entries.emplace_back(key, value);
+    }
+    if (!pins.empty()) {
+        entries.emplace_back("_pins_json", pins_str);
+    }
+    return serialize_sorted_kv_json(entries);
 }
 
 /// Deserialize JSON back into a properties map.
