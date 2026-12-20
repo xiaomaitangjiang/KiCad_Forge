@@ -879,39 +879,58 @@ bool SymbolScope::contains(const std::string& package, const std::string& librar
         && (library_id.empty() || library_id == library);
 }
 
-util::Result<void> SymbolScope::validate(const DbSession& session) const
+namespace
 {
-    auto* db = session.handle();
-    if (!component_library_id.empty())
+util::Result<void> validate_symbol_scope_on_handle(sqlite3* db, const SymbolScope& scope)
+{
+    if (!scope.component_library_id.empty())
     {
         ScopedStmt stmt;
         if (sqlite3_prepare_v2(db, "SELECT 1 FROM component_libraries WHERE id = ?1",
                                -1, stmt.ref(), nullptr) != SQLITE_OK)
             return std::unexpected(symbol_query_error(db));
-        bind_text(stmt, 1, component_library_id);
+        if (sqlite3_bind_text(stmt, 1, scope.component_library_id.c_str(),
+                              static_cast<int>(scope.component_library_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK)
+            return std::unexpected(symbol_query_error(db));
         const auto rc = sqlite3_step(stmt);
         if (rc == SQLITE_DONE)
-            return std::unexpected(util::Error::make<Kind::ValidationError>("Unknown component_library_id"));
+            return std::unexpected(
+                util::Error::make<Kind::ValidationError>("Unknown component_library_id"));
         if (rc != SQLITE_ROW)
             return std::unexpected(symbol_query_error(db));
     }
-    if (!library_id.empty())
+    if (!scope.library_id.empty())
     {
         ScopedStmt stmt;
         if (sqlite3_prepare_v2(db, "SELECT component_library_id FROM libraries WHERE id = ?1",
                                -1, stmt.ref(), nullptr) != SQLITE_OK)
             return std::unexpected(symbol_query_error(db));
-        bind_text(stmt, 1, library_id);
+        if (sqlite3_bind_text(stmt, 1, scope.library_id.c_str(),
+                              static_cast<int>(scope.library_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK)
+            return std::unexpected(symbol_query_error(db));
         const auto rc = sqlite3_step(stmt);
         if (rc == SQLITE_DONE)
             return std::unexpected(util::Error::make<Kind::ValidationError>("Unknown library_id"));
         if (rc != SQLITE_ROW)
             return std::unexpected(symbol_query_error(db));
-        if (!contains(col_text(stmt, 0), library_id))
+        if (!scope.contains(col_text(stmt, 0), scope.library_id))
             return std::unexpected(util::Error::make<Kind::ValidationError>(
                 "library_id does not belong to component_library_id"));
     }
     return {};
+}
+}  // namespace
+
+util::Result<void> SymbolScope::validate(const DbSession& session) const
+{
+    return validate_symbol_scope_on_handle(session.handle(), *this);
+}
+
+util::Result<void> SymbolScope::validate(const ReadSnapshot& snapshot) const
+{
+    return validate_symbol_scope_on_handle(snapshot.handle(), *this);
 }
 
 util::Result<ClassificationCounts> SymbolRepository::classification_counts(const SymbolScope& scope)

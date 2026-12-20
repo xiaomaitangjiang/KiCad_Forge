@@ -40,6 +40,7 @@ struct SymbolScope {
     /// @param session Database session used for the checks.
     /// @return Success or the first validation error.
     util::Result<void> validate(const DbSession& session) const;
+    util::Result<void> validate(const ReadSnapshot& snapshot) const;
     /// @brief Tests whether a (package, library) pair belongs to this scope.
     /// @param package Component library id.
     /// @param library Symbol library id.
@@ -104,6 +105,7 @@ public:
     // 借用 session 的连接；仓储不得比 session 活得久
     explicit LibraryRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit LibraryRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit LibraryRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     /// 身份是来源键（同名不同来源是两行）；虚拟库（来源键为空）按 UUID 落行
     util::Result<core::LibraryMeta> insert(const core::LibraryMeta& lib);
@@ -127,6 +129,7 @@ class SymbolRepository {
 public:
     explicit SymbolRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit SymbolRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit SymbolRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     util::Result<core::Symbol> insert(const core::Symbol& sym);
     util::Result<void> update(const core::Symbol& sym);
@@ -219,6 +222,7 @@ class FootprintRepository {
 public:
     explicit FootprintRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit FootprintRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit FootprintRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     util::Result<core::Footprint> insert(const core::Footprint& fp);
     util::Result<void> update(const core::Footprint& fp);
@@ -259,6 +263,7 @@ class Model3DRepository {
 public:
     explicit Model3DRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit Model3DRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit Model3DRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     util::Result<core::Model3D> insert(const core::Model3D& m);
     util::Result<void> update(const core::Model3D& m);
@@ -285,6 +290,7 @@ class RelationshipRepository {
 public:
     explicit RelationshipRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit RelationshipRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit RelationshipRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     // Symbol ↔ Footprint
     util::Result<void> link_symbol_to_footprint(
@@ -350,6 +356,7 @@ class ComponentLibraryRepository {
 public:
     explicit ComponentLibraryRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit ComponentLibraryRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit ComponentLibraryRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     struct ComponentLibrary {
         std::string id;
@@ -384,6 +391,7 @@ class ImportedFilesRepository {
 public:
     explicit ImportedFilesRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit ImportedFilesRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit ImportedFilesRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     // Returns the stored mtime (seconds since epoch) if the file was imported before
     util::Result<std::optional<int64_t>> find_mtime(const std::string& path);

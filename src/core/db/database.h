@@ -5,11 +5,13 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 
 struct sqlite3;
@@ -36,7 +38,10 @@ public:
         std::optional<std::string> kicad_share_override = std::nullopt);
 
     /// 取一次独占数据库操作（不可重入：同一线程不可嵌套两个 session）
-    [[nodiscard]] DbSession session() { return DbSession(db_, mutex_, data_revision_, writer_state_); }
+    [[nodiscard]] DbSession session()
+    {
+        return DbSession(db_, mutex_, data_revision_, writer_state_, this);
+    }
 
     /// 借用写会话：停写门禁已触发时拒绝借出。
     [[nodiscard]] util::Result<DbSession> borrow_writer()
@@ -50,7 +55,7 @@ public:
         if (writer_state_.halted())
             return std::unexpected(util::Error::make<util::Error::Kind::DbError>(
                 "Database writer is halted: " + writer_state_.halt_reason()));
-        return DbSession(db_, std::move(lock), data_revision_, writer_state_);
+        return DbSession(db_, std::move(lock), data_revision_, writer_state_, this);
     }
 
     /// 累计写会话互斥锁竞争次数（仅在 borrow_writer 进入阻塞等待时递增）。
@@ -66,7 +71,97 @@ public:
         std::unique_lock lock(mutex_, std::defer_lock);
         if (!lock.try_lock_for(timeout))
             return std::nullopt;
-        return DbSession(db_, std::move(lock), data_revision_, writer_state_);
+        return DbSession(db_, std::move(lock), data_revision_, writer_state_, this);
+    }
+
+    /// 同步隔离读快照作用域：
+    /// - WAL 文件库按需打开独立 SQLITE_OPEN_READONLY|SQLITE_OPEN_PRIVATECACHE 连接，
+    ///   由独立 reader_mutex_ 保护，一次一个调用；
+    /// - 内存库与非 WAL 库限时/阻塞独占主连接，临时设置并复原 query_only 与 busy 策略；
+    /// - BEGIN DEFERRED 后第一条读主库 SELECT 取得 revision 并固定快照；
+    /// - 回调不可重入，也不允许在同一线程已持 writer 时嵌套调用。
+    template <typename Fn>
+    auto with_read_snapshot(Fn&& fn)
+        -> decltype(fn(std::declval<const ReadSnapshot&>()))
+    {
+        using ResultType = decltype(fn(std::declval<const ReadSnapshot&>()));
+        if constexpr (std::is_same_v<ResultType, util::Result<void>>)
+        {
+            auto outcome = run_read_snapshot_impl(
+                std::nullopt,
+                [&](const ReadSnapshot& snap) -> util::Result<void> { return fn(snap); });
+            if (outcome.status == ReadSnapStatus::Ok)
+                return {};
+            return std::unexpected(std::move(*outcome.error));
+        }
+        else
+        {
+            using ValueType = typename ResultType::value_type;
+            std::optional<ValueType> value;
+            auto outcome = run_read_snapshot_impl(
+                std::nullopt,
+                [&](const ReadSnapshot& snap) -> util::Result<void>
+                {
+                    auto r = fn(snap);
+                    if (!r)
+                        return std::unexpected(std::move(r.error()));
+                    value.emplace(std::move(*r));
+                    return {};
+                });
+            if (outcome.status == ReadSnapStatus::Ok)
+                return std::move(*value);
+            return std::unexpected(std::move(*outcome.error));
+        }
+    }
+
+    /// 带绝对截止预算的同步隔离读快照：锁等待与 SQL BUSY 重试共用同一 deadline。
+    /// 返回 std::nullopt 表示预算耗尽（busy）；真实数据库错误返回 std::unexpected(Error)。
+    template <typename Fn>
+    auto try_with_read_snapshot(std::chrono::milliseconds budget, Fn&& fn)
+        -> util::Result<std::optional<typename decltype(fn(std::declval<const ReadSnapshot&>()))::value_type>>
+    {
+        using ResultType = decltype(fn(std::declval<const ReadSnapshot&>()));
+        using ValueType = typename ResultType::value_type;
+        std::optional<ValueType> value;
+        auto outcome = run_read_snapshot_impl(
+            budget,
+            [&](const ReadSnapshot& snap) -> util::Result<void>
+            {
+                auto r = fn(snap);
+                if (!r)
+                    return std::unexpected(std::move(r.error()));
+                value.emplace(std::move(*r));
+                return {};
+            });
+        if (outcome.status == ReadSnapStatus::Busy)
+            return std::optional<ValueType>{std::nullopt};
+        if (outcome.status == ReadSnapStatus::Error)
+            return std::unexpected(std::move(*outcome.error));
+        return value;
+    }
+
+    /// 宿主停机入口：标记关闭阻止后续读借用与排队重开，等待在途读结束后关闭独立 reader 连接。
+    void close_reader() noexcept;
+    [[nodiscard]] bool is_closing() const noexcept
+    {
+        return closing_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool uses_independent_reader() const noexcept
+    {
+        return !is_memory() && is_wal_;
+    }
+    [[nodiscard]] std::uint64_t reader_open_count() const noexcept
+    {
+        return reader_open_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint64_t reader_leak_count() const noexcept
+    {
+        return reader_leak_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool reader_disabled() const noexcept
+    {
+        return reader_disabled_flag_.load(std::memory_order_acquire);
     }
 
     util::Result<void> execute(const std::string& sql);
@@ -195,7 +290,21 @@ public:
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
 private:
+    friend struct DatabaseTestAccess;
     Database() = default;
+
+    enum class ReadSnapStatus : std::uint8_t
+    {
+        Ok,
+        Busy,
+        Error,
+    };
+
+    struct ReadSnapOutcome
+    {
+        ReadSnapStatus status{ReadSnapStatus::Ok};
+        std::optional<util::Error> error;
+    };
 
     enum class DbOrigin : std::uint8_t
     {
@@ -205,6 +314,11 @@ private:
         KnownApp,
     };
 
+    util::Result<void> open_reader_locked(std::chrono::steady_clock::time_point deadline);
+    ReadSnapOutcome run_read_snapshot_impl(
+        std::optional<std::chrono::milliseconds> budget,
+        const std::function<util::Result<void>(const ReadSnapshot&)>& fn);
+    void retire_reader_locked(const std::string& reason, bool leaked_stmts) noexcept;
     util::Result<void> backup_to_locked(const std::filesystem::path& dest_path,
                                         std::chrono::steady_clock::time_point deadline,
                                         const std::atomic<bool>* cancel,
@@ -214,8 +328,18 @@ private:
                                       const std::optional<std::string>& kicad_share_override);
     util::Result<void> run_startup_maintenance(const std::optional<std::string>& kicad_share_override);
 
+    static constexpr std::uint64_t kMaxReaderLeaks = 2;
+
     sqlite3* db_{nullptr};
     std::timed_mutex mutex_;
+    sqlite3* reader_db_{nullptr};
+    std::timed_mutex reader_mutex_;
+    std::atomic<bool> closing_{false};
+    std::atomic<std::uint64_t> reader_open_count_{0};
+    std::atomic<std::uint64_t> reader_leak_count_{0};
+    std::atomic<bool> reader_disabled_flag_{false};
+    bool reader_disabled_{false};
+    std::string reader_disable_reason_;
     std::atomic<std::uint64_t> writer_lock_contentions_{0};
     std::uint64_t open_epoch_{0};
     DataRevision data_revision_;

@@ -109,41 +109,66 @@ Locator locate(storage::Database& database, const json& source, bool symbol) {
         }
     }
 
-    std::vector<Locator> found;
-    std::vector<std::pair<std::string, std::string>> owners;
-    {
-        auto session = database.try_session(std::chrono::milliseconds(150));
-        if (!session) throw Error(429, "graphics_busy", "The library database is busy");
-        const auto* sql = symbol ? R"SQL(
-            SELECT s.id,s.name,l.id,l.name,COALESCE(l.component_library_id,''),l.file_path
-            FROM symbols s JOIN libraries l ON l.id=s.library_id
-            WHERE ((?1<>'' AND s.id=?1) OR (?1='' AND s.name=?2))
-              AND (?3='' OR l.id=?3) AND (?4='' OR l.name=?4)
-              AND (?5='' OR l.component_library_id=?5) ORDER BY s.id LIMIT 51
-        )SQL" : R"SQL(
-            SELECT id,name,'',COALESCE(footprint_lib_name,''),'',library_path
-            FROM footprints WHERE ((?1<>'' AND id=?1) OR (?1='' AND name=?2))
-            ORDER BY id
-        )SQL";
-        auto statement = symbol ? query(session->handle(), sql, {id, name, lib_id, library, package}) :
-                                  query(session->handle(), sql, {id, name});
-        int status;
-        while ((status = sqlite3_step(statement.get())) == SQLITE_ROW) {
-            found.push_back({column(statement.get(), 0), column(statement.get(), 1),
-                             column(statement.get(), 2), column(statement.get(), 3),
-                             column(statement.get(), 4), column(statement.get(), 5)});
-            if (found.size() > 10'000) over_budget("Too many footprint matches; specify a UUID");
-        }
-        if (status != SQLITE_DONE) throw Error(500, "internal_error", "Reading registered objects failed");
+    struct QueryData {
+        std::vector<Locator> found;
+        std::vector<std::pair<std::string, std::string>> owners;
+    };
+    auto snapshot_res = database.try_with_read_snapshot(
+        std::chrono::milliseconds(150),
+        [&](const storage::ReadSnapshot& snap) -> util::Result<QueryData>
+        {
+            QueryData data;
+            const auto* sql = symbol ? R"SQL(
+                SELECT s.id,s.name,l.id,l.name,COALESCE(l.component_library_id,''),l.file_path
+                FROM symbols s JOIN libraries l ON l.id=s.library_id
+                WHERE ((?1<>'' AND s.id=?1) OR (?1='' AND s.name=?2))
+                  AND (?3='' OR l.id=?3) AND (?4='' OR l.name=?4)
+                  AND (?5='' OR l.component_library_id=?5) ORDER BY s.id LIMIT 51
+            )SQL" : R"SQL(
+                SELECT id,name,'',COALESCE(footprint_lib_name,''),'',library_path
+                FROM footprints WHERE ((?1<>'' AND id=?1) OR (?1='' AND name=?2))
+                ORDER BY id
+            )SQL";
+            auto statement = symbol ? query(snap.handle(), sql, {id, name, lib_id, library, package}) :
+                                      query(snap.handle(), sql, {id, name});
+            int status;
+            while ((status = sqlite3_step(statement.get())) == SQLITE_ROW) {
+                data.found.push_back({column(statement.get(), 0), column(statement.get(), 1),
+                                      column(statement.get(), 2), column(statement.get(), 3),
+                                      column(statement.get(), 4), column(statement.get(), 5)});
+                if (data.found.size() > 10'000)
+                    over_budget("Too many footprint matches; specify a UUID");
+            }
+            if (status != SQLITE_DONE)
+            {
+                const int ext = sqlite3_extended_errcode(snap.handle());
+                return std::unexpected(util::Error::make_with_sqlite_code<util::Error::Kind::DbError>(
+                    std::string("Reading registered objects failed: ") + sqlite3_errmsg(snap.handle()),
+                    ext));
+            }
 
-        if (!symbol && !found.empty()) {
-            auto packages = query(session->handle(),
-                "SELECT id,footprint_path FROM component_libraries WHERE footprint_path<>'' ORDER BY id", {});
-            while ((status = sqlite3_step(packages.get())) == SQLITE_ROW)
-                owners.emplace_back(column(packages.get(), 0), column(packages.get(), 1));
-            if (status != SQLITE_DONE) throw Error(500, "internal_error", "Reading library packages failed");
-        }
-    }
+            if (!symbol && !data.found.empty()) {
+                auto packages = query(snap.handle(),
+                    "SELECT id,footprint_path FROM component_libraries WHERE footprint_path<>'' ORDER BY id", {});
+                while ((status = sqlite3_step(packages.get())) == SQLITE_ROW)
+                    data.owners.emplace_back(column(packages.get(), 0), column(packages.get(), 1));
+                if (status != SQLITE_DONE)
+                {
+                    const int ext = sqlite3_extended_errcode(snap.handle());
+                    return std::unexpected(util::Error::make_with_sqlite_code<util::Error::Kind::DbError>(
+                        std::string("Reading library packages failed: ") + sqlite3_errmsg(snap.handle()),
+                        ext));
+                }
+            }
+            return data;
+        });
+    if (!snapshot_res)
+        throw Error(500, "internal_error", snapshot_res.error().format_message());
+    if (!*snapshot_res)
+        throw Error(429, "graphics_busy", "The library database is busy");
+
+    auto found = std::move((*snapshot_res)->found);
+    auto owners = std::move((*snapshot_res)->owners);
 
     if (!symbol) {
         std::erase_if(found, [&](Locator& row) {

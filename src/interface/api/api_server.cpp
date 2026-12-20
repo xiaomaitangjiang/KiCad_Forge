@@ -285,7 +285,8 @@ void ApiServer::wait()
         thread_->join();
     }
 }
-// 停 HTTP 服务与线程；依赖的导入/插件由各自服务销毁（此处仅作为 ApiServer 依赖的连带停止）
+// 停机顺序：先停接新请求（同时通知 SSE 与导入取消以唤醒在途处理器）→ 等待 HTTP 线程退出 →
+// 停止任务、插件与全部导入并等待退出 → 释放本实例缓存/服务与 reader → 最后由 DbService 释放 writer。
 void ApiServer::shutdown()
 {
     // Claim cleanup once, while Launcher still owns the dependent services.
@@ -298,23 +299,10 @@ void ApiServer::shutdown()
         db_->set_data_observer(nullptr);
     if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
         orchestrator->set_progress_observer(nullptr);
+    if (import_manager_)
+        import_manager_->request_shutdown_cancel();
 
-    // Close admission and converge all tasks while the service is still alive;
-    // HTTP handlers may still be reading task snapshots here.
-    if (tasks_)
-    {
-        try
-        {
-            tasks_->shutdown_all();
-        }
-        catch (const std::exception& e)
-        {
-            kforge::util::log_error{}("Task service shutdown error: {}", e.what());
-        }
-    }
-
-    // Stop HTTP before dropping plugin/task services: no route may observe a
-    // released object through the file-local dependency bridges.
+    // 1. 先停接新 HTTP 请求并等待在途 HTTP 调用退出（不持工作线程所需的锁）
     kforge::util::log_info{}("Shutdown: stopping HTTP server...");
     if (srv_)
     {
@@ -339,6 +327,19 @@ void ApiServer::shutdown()
         thread_.reset();
     }
 
+    // 2. 停止任务、插件与全部导入（后台/手动/目录），等待全部在途及排队调用退出
+    if (tasks_)
+    {
+        try
+        {
+            tasks_->shutdown_all();
+        }
+        catch (const std::exception& e)
+        {
+            kforge::util::log_error{}("Task service shutdown error: {}", e.what());
+        }
+    }
+
     kforge::util::log_info{}("Shutdown: stopping plugins...");
     if (plugins_)
     {
@@ -356,14 +357,17 @@ void ApiServer::shutdown()
         }
     }
 
-    // HTTP workers are gone and no route can acquire the task service now.
-    tasks_.reset();
-
     if (import_manager_)
     {
         import_manager_->attach_task_service(nullptr);
         import_manager_->stop_all_and_close();
     }
+
+    // 3. 释放本实例拥有的服务与缓存，再关闭独立 reader（最后由 DbService 释放 writer 长期语句与连接）
+    tasks_.reset();
+    status_counts_.reset();
+    if (db_)
+        db_->close_reader();
 }
 
 void ApiServer::touch_heartbeat()

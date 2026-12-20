@@ -21,6 +21,7 @@
 #include "interface/service/classification/duplicates.h"
 #include "interface/service/library/binding.h"
 #include "interface/service/library/service.h"
+#include "../support/database_test_access.h"
 #include "../support/test_environment.h"
 
 using namespace kforge;
@@ -548,23 +549,33 @@ TEST_CASE("Status count snapshots distinguish failure, zero, and revision change
         footprint.set_name("After initial counts");
         REQUIRE(storage::FootprintRepository(session).insert(footprint).has_value());
     }
+    // 占用独立 reader 时超过预算应返回 busy（空指针），不伪装为错误
     {
-        auto held = db.session();
+        auto held_reader = storage::DatabaseTestAccess::lock_reader(db);
         auto reader = std::async(std::launch::async, [&] { return cache.read(db, 5ms); });
+        REQUIRE(reader.wait_for(1s) == std::future_status::ready);
         const auto result = reader.get();
         REQUIRE(result.has_value());
         CHECK_FALSE(*result);
-        sqlite3_set_authorizer(held.handle(), [](void*, int op, const char* table,
-                                                const char*, const char*, const char*) {
-            return op == SQLITE_READ && table && std::string_view(table) == "footprints"
-                ? SQLITE_DENY : SQLITE_OK;
-        }, nullptr);
     }
-    const auto failed = cache.read(db);
-    CHECK_FALSE(failed.has_value());
+    // 在实际执行读查询的连接（WAL 独立 reader）上注入 authorizer 拒绝 footprints 读取，核对命中次数
     {
-        auto held = db.session();
-        sqlite3_set_authorizer(held.handle(), nullptr, nullptr);
+        int denied_hits = 0;
+        storage::DatabaseTestAccess::ScopedReadAuthorizer deny(
+            db,
+            [](void* ctx, int op, const char* table, const char*, const char*, const char*) {
+                if (op == SQLITE_READ && table && std::string_view(table) == "footprints")
+                {
+                    ++(*static_cast<int*>(ctx));
+                    return SQLITE_DENY;
+                }
+                return SQLITE_OK;
+            },
+            &denied_hits);
+        REQUIRE(deny.installed());
+        const auto failed = cache.read(db);
+        CHECK_FALSE(failed.has_value());
+        CHECK(denied_hits > 0);
     }
     const auto fresh = cache.read(db);
     REQUIRE(fresh.has_value());

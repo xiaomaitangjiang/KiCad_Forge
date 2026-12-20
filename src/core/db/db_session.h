@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -10,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <sqlite3.h>
 
@@ -66,6 +68,13 @@ public:
     /// 安装连接级 TEMP 表、七张业务表的 TEMP 触发器，并预编译读写主库版本语句。
     util::Result<void> install(sqlite3* db);
     void close() noexcept;
+
+    /// 判断语句是否为 DataRevision 持有的长期预编译语句（用于主连接读清理时区分合法长期语句与遗留语句）。
+    [[nodiscard]] bool owns_statement(const sqlite3_stmt* stmt) const noexcept
+    {
+        return stmt != nullptr &&
+               (stmt == read_pending_ || stmt == read_main_rev_ || stmt == advance_main_rev_);
+    }
 
     /// 从 TEMP 表读取当前变更标记。
     util::Result<int64_t> read_temp_marker(sqlite3* db) noexcept;
@@ -136,22 +145,84 @@ private:
     int64_t last_notified_{-1};
 };
 
+/// 同步隔离读快照作用域句柄：在 BEGIN DEFERRED + 首条读主库 SELECT 固定 revision 后创建。
+/// 不可拷贝、不可移动、不可脱离 with_read_snapshot 回调生命周期；禁止缓存裸句柄或借用列数据。
+class ReadSnapshot
+{
+public:
+    ReadSnapshot(sqlite3* db, std::int64_t revision, std::uint64_t open_epoch,
+                 std::chrono::steady_clock::time_point deadline) noexcept
+        : db_(db), revision_(revision), open_epoch_(open_epoch), deadline_(deadline)
+    {
+    }
+    ReadSnapshot(const ReadSnapshot&) = delete;
+    ReadSnapshot& operator=(const ReadSnapshot&) = delete;
+    ReadSnapshot(ReadSnapshot&&) = delete;
+    ReadSnapshot& operator=(ReadSnapshot&&) = delete;
+
+    [[nodiscard]] sqlite3* handle() const noexcept { return db_; }
+    [[nodiscard]] std::int64_t revision() const noexcept { return revision_; }
+    [[nodiscard]] std::uint64_t open_epoch() const noexcept { return open_epoch_; }
+    [[nodiscard]] std::chrono::steady_clock::time_point deadline() const noexcept
+    {
+        return deadline_;
+    }
+
+private:
+    sqlite3* db_{nullptr};
+    std::int64_t revision_{0};
+    std::uint64_t open_epoch_{0};
+    std::chrono::steady_clock::time_point deadline_{};
+};
+
+namespace detail
+{
+bool thread_has_active_writer(const void* tag) noexcept;
+bool thread_has_active_reader(const void* tag) noexcept;
+void push_active_writer(const void* tag) noexcept;
+void pop_active_writer(const void* tag) noexcept;
+void push_active_reader(const void* tag) noexcept;
+void pop_active_reader(const void* tag) noexcept;
+
+struct ScopedActiveReader
+{
+    const void* tag{nullptr};
+    explicit ScopedActiveReader(const void* t) noexcept : tag(t)
+    {
+        push_active_reader(tag);
+    }
+    ~ScopedActiveReader() noexcept
+    {
+        pop_active_reader(tag);
+    }
+    ScopedActiveReader(const ScopedActiveReader&) = delete;
+    ScopedActiveReader& operator=(const ScopedActiveReader&) = delete;
+};
+}  // namespace detail
+
 /// 一次完整的数据库操作。构造时取得进程内独占锁，析构时释放；
 /// 期间对连接的访问一律经 handle()。事务由 begin()/commit() 显式管理，
 /// 析构时仅作不抛异常的兜底回滚，严禁另开事务或误发成功通知。
 class DbSession
 {
 public:
-    DbSession(sqlite3* db, std::timed_mutex& mutex, DataRevision& revision, WriterState& state)
-        : lock_(mutex), db_(db), revision_(&revision), state_(&state)
+    DbSession(sqlite3* db, std::timed_mutex& mutex, DataRevision& revision, WriterState& state,
+              const void* owner_tag = nullptr)
+        : lock_(mutex), db_(db), revision_(&revision), state_(&state), owner_tag_(owner_tag)
     {
+        detail::push_active_writer(owner_tag_);
     }
 
     /// 已持锁的会话：由 Database::try_session / borrow_writer 在取锁成功后移交
     DbSession(sqlite3* db, std::unique_lock<std::timed_mutex> lock, DataRevision& revision,
-              WriterState& state)
-        : lock_(std::move(lock)), db_(db), revision_(&revision), state_(&state)
+              WriterState& state, const void* owner_tag = nullptr)
+        : lock_(std::move(lock)),
+          db_(db),
+          revision_(&revision),
+          state_(&state),
+          owner_tag_(owner_tag)
     {
+        detail::push_active_writer(owner_tag_);
     }
 
     DbSession(DbSession&& other) noexcept
@@ -159,6 +230,7 @@ public:
           db_(std::exchange(other.db_, nullptr)),
           revision_(std::exchange(other.revision_, nullptr)),
           state_(std::exchange(other.state_, nullptr)),
+          owner_tag_(std::exchange(other.owner_tag_, nullptr)),
           in_transaction_(std::exchange(other.in_transaction_, false)),
           tx_start_revision_(other.tx_start_revision_),
           tx_start_temp_marker_(other.tx_start_temp_marker_),
@@ -197,6 +269,8 @@ public:
         std::shared_ptr<const DataRevision::Observer> obs;
         if (pending_notify && rev && !halted)
             obs = rev->load_observer();
+        if (owner_tag_)
+            detail::pop_active_writer(std::exchange(owner_tag_, nullptr));
         if (lock_.owns_lock())
             lock_.unlock();
         if (obs && pending_notify && rev)
@@ -639,6 +713,7 @@ private:
     sqlite3* db_{nullptr};
     DataRevision* revision_{nullptr};
     WriterState* state_{nullptr};
+    const void* owner_tag_{nullptr};
     bool in_transaction_{false};
     int64_t tx_start_revision_{0};
     int64_t tx_start_temp_marker_{0};
