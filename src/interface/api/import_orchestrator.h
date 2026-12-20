@@ -2,12 +2,16 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
 #include "interface/service/import/pipeline.h"
+#include "util/error.h"
 
 namespace kforge::storage { class Database; }
 namespace kforge::util { class ConfigStore; }
@@ -31,9 +35,16 @@ public:
 
     // Start background import. Safe to call multiple times — skips if already running.
     void start();
+    // Checked start used by reset restart: reports halt/launch failures explicitly.
+    util::Result<void> start_checked();
+
+    // Signal cancellation without waiting.
+    void request_cancel() noexcept { cancel_.store(true, std::memory_order_release); }
 
     // Signal stop and wait for threads to finish
     void stop();
+    // Signal stop and wait up to timeout (nullopt = wait indefinitely). Returns false if still active.
+    [[nodiscard]] bool stop_with_timeout(std::optional<std::chrono::milliseconds> timeout);
 
     [[nodiscard]] bool is_running() const { return running_.load(std::memory_order_acquire); }
     [[nodiscard]] int sym_count() const { return sym_count_.load(std::memory_order_relaxed); }
@@ -59,6 +70,9 @@ private:
     // mutex, so reading the snapshot never waits for an import to finish.
     std::mutex execution_mutex_;
     std::thread import_thread_;
+    std::mutex run_state_mutex_;
+    std::condition_variable run_cv_;
+    bool active_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> cancel_{false};
     std::atomic<int> sym_count_{0};

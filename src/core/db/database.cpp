@@ -1546,10 +1546,101 @@ void Database::set_data_observer(DataRevision::Observer observer)
     data_revision_.set_observer(std::move(observer));
 }
 
+void Database::InflightOperationGuard::release() noexcept
+{
+    if (!owner_)
+        return;
+    Database* db = std::exchange(owner_, nullptr);
+    std::string id = std::move(operation_id_);
+    operation_id_.clear();
+    std::lock_guard lock(db->inflight_ops_mutex_);
+    db->inflight_operation_ids_.erase(id);
+}
+
+std::optional<Database::InflightOperationGuard> Database::try_claim_operation(
+    const std::string& operation_id)
+{
+    if (operation_id.empty())
+        return std::nullopt;
+    std::lock_guard lock(inflight_ops_mutex_);
+    auto [it, inserted] = inflight_operation_ids_.insert(operation_id);
+    if (!inserted)
+        return std::nullopt;
+    return InflightOperationGuard(this, operation_id);
+}
+
+bool Database::StagedRunGuard::try_enter_commit() noexcept
+{
+    if (!owner_ || !state_)
+        return false;
+    std::lock_guard lock(owner_->staged_gate_mutex_);
+    if (state_->cancel_requested.load(std::memory_order_acquire))
+        return false;
+    state_->in_commit = true;
+    return true;
+}
+
+void Database::StagedRunGuard::release() noexcept
+{
+    if (!owner_)
+        return;
+    Database* db = std::exchange(owner_, nullptr);
+    {
+        std::lock_guard lock(db->staged_gate_mutex_);
+        db->active_staged_runs_.erase(it_);
+    }
+    state_.reset();
+    db->staged_gate_cv_.notify_all();
+}
+
+std::optional<Database::StagedRunGuard> Database::try_enter_staged_run()
+{
+    std::lock_guard lock(staged_gate_mutex_);
+    if (staged_reset_blocked_)
+        return std::nullopt;
+    auto state = std::make_shared<ActiveStagedRun>();
+    auto it = active_staged_runs_.insert(active_staged_runs_.end(), state);
+    return StagedRunGuard(this, it, std::move(state));
+}
+
+bool Database::begin_staged_reset_drain(std::optional<std::chrono::milliseconds> timeout)
+{
+    std::unique_lock lock(staged_gate_mutex_);
+    staged_reset_blocked_ = true;
+    for (auto& run : active_staged_runs_)
+    {
+        if (run && !run->in_commit)
+            run->cancel_requested.store(true, std::memory_order_release);
+    }
+    auto pred = [this] { return active_staged_runs_.empty(); };
+    if (timeout)
+    {
+        if (!staged_gate_cv_.wait_for(lock, *timeout, pred))
+        {
+            staged_reset_blocked_ = false;
+            return false;
+        }
+        return true;
+    }
+    staged_gate_cv_.wait(lock, pred);
+    return true;
+}
+
+void Database::end_staged_reset_drain() noexcept
+{
+    {
+        std::lock_guard lock(staged_gate_mutex_);
+        staged_reset_blocked_ = false;
+    }
+    staged_gate_cv_.notify_all();
+}
+
 util::Result<std::unique_ptr<Database>> Database::open(
     const fs::path& path, std::optional<std::string> kicad_share_override)
 {
+    static std::atomic<std::uint64_t> next_open_epoch{1};
     auto db = std::unique_ptr<Database>(new Database());
+    db->open_epoch_ = next_open_epoch.fetch_add(1, std::memory_order_relaxed);
     const std::string raw_utf8 = path_to_utf8(path);
     if (raw_utf8.empty())
         return std::unexpected(util::Error::make<Kind::DbError>("Database path cannot be empty"));

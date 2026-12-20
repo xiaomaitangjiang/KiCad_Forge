@@ -172,6 +172,8 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
             events->publish("data.changed", {{"instance_id", storage::Database::instance_id()},
                                              {"data_revision", revision}}, "data.changed");
     });
+    if (import_manager_)
+        import_manager_->attach_task_service(tasks_.get());
     if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
         orchestrator->set_progress_observer([hub, throttle = std::make_shared<ImportProgressThrottle>()](
                                                 const auto& progress, bool importing)
@@ -359,7 +361,8 @@ void ApiServer::shutdown()
 
     if (import_manager_)
     {
-        import_manager_->stop_async();
+        import_manager_->attach_task_service(nullptr);
+        import_manager_->stop_all_and_close();
     }
 }
 

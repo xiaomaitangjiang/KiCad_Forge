@@ -4,7 +4,10 @@
 // inline (previously duplicated in three POST handlers).
 #pragma once
 
+#include <chrono>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/db/db_service.hpp"
@@ -13,9 +16,30 @@
 #include "util/config_store.h"
 #include "util/error.h"
 
+namespace kforge::plugin { class TaskService; }
+
 namespace kforge::api {
 
 class ImportOrchestrator;
+
+struct ResetOptions {
+    std::optional<std::chrono::milliseconds> drain_timeout;
+    bool restart_after_reset = true;
+};
+
+struct ResetReport {
+    bool ok = false;
+    bool rejected = false;
+    bool drained = false;
+    bool cleared = false;
+    bool vacuum_ok = false;
+    bool restarted = false;
+    bool restart_skipped = false;
+    std::string error;
+    std::string maintenance_error;
+    std::string restart_error;
+    std::int64_t data_revision = 0;
+};
 
 class ImportManager {
 public:
@@ -26,9 +50,8 @@ public:
         bool force = false;
     };
 
-    explicit ImportManager(classifier::TypeMatchingStore* matching_store = nullptr)
-        : matching_store_(matching_store ? matching_store : &classifier::TypeMatchingStore::instance()) {}
-    ImportManager(ImportManager&&) = default;  // 自定义析构抑制隐式移动，显式恢复
+    explicit ImportManager(classifier::TypeMatchingStore* matching_store = nullptr);
+    ImportManager(ImportManager&&) noexcept = default;
     ImportManager(storage::Database& db, util::ConfigStore* config,
                   classifier::TypeMatchingStore* matching_store = nullptr);
     ~ImportManager();
@@ -37,10 +60,19 @@ public:
     util::Result<void> build(storage::DbService& db, util::ConfigStore& cfg);
     util::Result<void> destroy();
 
+    /// 绑定宿主 TaskService，供 reset 期间关闭暂存导入准入并排空在途任务。
+    void attach_task_service(plugin::TaskService* tasks) noexcept;
+
     // Background auto-import (app startup / after db reset) — forwards to orchestrator
     void start_async();
+    util::Result<void> start_async_checked();
     void stop_async();
+    /// 宿主停机入口：关闭所有导入与重置准入，取消并等待全部后台/手动/目录导入退出。
+    void stop_all_and_close();
+    /// 停机前先置位关闭并向在途导入发取消信号（不阻塞等待，供 HTTP 停止前唤醒在途处理器）。
+    void request_shutdown_cancel() noexcept;
     [[nodiscard]] bool is_running() const;
+    [[nodiscard]] bool is_reset_in_progress() const;
     [[nodiscard]] int sym_count() const;
     [[nodiscard]] int fp_count() const;
     [[nodiscard]] ImportOrchestrator* orchestrator() const { return orch_.get(); }
@@ -51,17 +83,27 @@ public:
     /// the complete type, which is unavailable inside the class definition.)
     services::ImportPipeline::Result import_all(const Options& opts);
     /// One directory of symbols (POST /api/import?dir=).
-    services::ImportPipeline::Result import_directory(const std::string& dir);
+    services::ImportPipeline::Result import_directory(
+        const std::string& dir, services::progress progress_cb = {});
+
+    /// 完整协调重置：关准入 → 排空后台/手动/目录导入与暂存任务（不持 writer/文件锁）→
+    /// 显式事务清空指定数据与 mtime → 同写会话事务外执行 VACUUM → 释放会话后恢复准入并按需重启。
+    ResetReport reset_database(const ResetOptions& opts = {});
 
     /// Drop the mtime snapshot table — used by db/reset (整表重建)。
     /// 重导入按钮走 import_all({.force = true})，不再经过这里。
     void clear_imported_files_cache();
 
 private:
+    friend struct ImportManagerTestAccess;
+    struct GateState;
+    void set_restart_hook(std::function<util::Result<void>()> hook);
+
     storage::Database* db_{nullptr};
     util::ConfigStore* config_{nullptr};
     classifier::TypeMatchingStore* matching_store_;
     std::unique_ptr<ImportOrchestrator> orch_;
+    std::unique_ptr<GateState> gate_;
 };
 
 }  // namespace kforge::api

@@ -69,6 +69,7 @@ struct TaskService::Task
     std::atomic<int> revision{0};
     std::atomic<bool> worker_completed{false};
     bool initial_cancelable{false};
+    bool blocks_db_reset{false};
     std::uint64_t sequence{0};
 };
 
@@ -259,7 +260,8 @@ bool TaskService::persist_enabled(const std::string& plugin_id, bool enabled)
 
 SubmitReply TaskService::submit(const std::string& plugin_id, const std::string& action,
                                 bool cancelable, Runner runner,
-                                std::optional<std::string> client_request_id, bool short_read_result)
+                                std::optional<std::string> client_request_id, bool short_read_result,
+                                bool blocks_db_reset)
 {
     SubmitReply reply;
     if (!runner)
@@ -289,6 +291,12 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
         {
             reply.code = "stopped";
             reply.error = "Task service is stopped";
+            return reply;
+        }
+        if (blocks_db_reset && reset_paused_)
+        {
+            reply.code = "reset_in_progress";
+            reply.error = "Database reset in progress";
             return reply;
         }
         const auto& state = plugin_state_locked(plugin_id);
@@ -325,6 +333,7 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
         task->record.created_at_ms = now_ms();
         task->record.client_request_id = std::move(client_request_id);
         task->initial_cancelable = cancelable;
+        task->blocks_db_reset = blocks_db_reset;
         task->sequence = next_sequence_++;
 
         // Allocate the ownership slot before starting a thread. No vector growth
@@ -777,6 +786,71 @@ PluginStateReply TaskService::set_plugin_enabled(const std::string& plugin_id, b
     for (const auto& update : updates)
         notify_update(update);
     return reply;
+}
+
+bool TaskService::begin_reset_drain(std::optional<std::chrono::milliseconds> timeout)
+{
+    std::vector<std::shared_ptr<Task>> pending;
+    std::vector<TaskUpdate> updates;
+    {
+        std::lock_guard lock(mutex_);
+        if (reset_paused_)
+            return false;
+        reset_paused_ = true;
+        for (auto& [task_id, task] : tasks_)
+        {
+            if (!task->blocks_db_reset)
+                continue;
+            const bool done = task_state_is_terminal(task->record.state) &&
+                              task->worker_completed.load(std::memory_order_acquire);
+            if (done)
+                continue;
+            pending.push_back(task);
+            if (!task_state_is_terminal(task->record.state) &&
+                task->record.cancelable &&
+                task->record.phase != TaskPhase::Committing &&
+                !task->record.cancel_requested)
+            {
+                task->record.cancel_requested = true;
+                task->cancel_flag.store(true, std::memory_order_release);
+                updates.push_back(capture_update(task->record));
+            }
+        }
+    }
+    for (const auto& update : updates)
+        notify_update(update);
+
+    auto all_done = [&pending]()
+    {
+        for (const auto& task : pending)
+        {
+            if (!task_state_is_terminal(task->record.state) ||
+                !task->worker_completed.load(std::memory_order_acquire))
+                return false;
+        }
+        return true;
+    };
+
+    std::unique_lock lock(mutex_);
+    if (timeout)
+    {
+        if (!finished_cv_.wait_for(lock, *timeout, all_done))
+        {
+            reset_paused_ = false;
+            return false;
+        }
+    }
+    else
+    {
+        finished_cv_.wait(lock, all_done);
+    }
+    return true;
+}
+
+void TaskService::end_reset_drain() noexcept
+{
+    std::lock_guard lock(mutex_);
+    reset_paused_ = false;
 }
 
 void TaskService::shutdown_all()

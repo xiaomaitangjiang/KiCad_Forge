@@ -2,12 +2,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 
 struct sqlite3;
 
@@ -79,6 +82,106 @@ public:
     [[nodiscard]] int64_t data_version() const { return data_revision_.value(); }
     void set_data_observer(DataRevision::Observer observer);
     [[nodiscard]] static const std::string& instance_id();
+    /// 本次数据库打开周期的唯一标识（每次 Database::open 单调递增，用于缓存与在途隔离）。
+    [[nodiscard]] std::uint64_t open_epoch() const noexcept { return open_epoch_; }
+
+    /// 本次数据库打开周期内共享的在途暂存导入 operation_id 登记守卫（短锁、RAII 释放）。
+    class InflightOperationGuard
+    {
+    public:
+        InflightOperationGuard() = default;
+        InflightOperationGuard(Database* owner, std::string id) noexcept
+            : owner_(owner), operation_id_(std::move(id))
+        {
+        }
+        InflightOperationGuard(InflightOperationGuard&& other) noexcept
+            : owner_(std::exchange(other.owner_, nullptr)),
+              operation_id_(std::move(other.operation_id_))
+        {
+        }
+        InflightOperationGuard& operator=(InflightOperationGuard&& other) noexcept
+        {
+            if (this != &other)
+            {
+                release();
+                owner_ = std::exchange(other.owner_, nullptr);
+                operation_id_ = std::move(other.operation_id_);
+            }
+            return *this;
+        }
+        InflightOperationGuard(const InflightOperationGuard&) = delete;
+        InflightOperationGuard& operator=(const InflightOperationGuard&) = delete;
+        ~InflightOperationGuard() noexcept { release(); }
+
+        void release() noexcept;
+
+    private:
+        Database* owner_{nullptr};
+        std::string operation_id_;
+    };
+
+    /// 在短锁保护的 unordered_set 中抢占在途 operation_id；已存在时立即返回 nullopt 不排队。
+    [[nodiscard]] std::optional<InflightOperationGuard> try_claim_operation(
+        const std::string& operation_id);
+
+    /// 暂存导入与 reset 排空的轻量活动登记（覆盖直接调用 StagedImporter::run 的场景）。
+    struct ActiveStagedRun
+    {
+        std::atomic<bool> cancel_requested{false};
+        bool in_commit{false};
+    };
+
+    class StagedRunGuard
+    {
+    public:
+        StagedRunGuard() = default;
+        StagedRunGuard(Database* owner, std::list<std::shared_ptr<ActiveStagedRun>>::iterator it,
+                       std::shared_ptr<ActiveStagedRun> state) noexcept
+            : owner_(owner), it_(it), state_(std::move(state))
+        {
+        }
+        StagedRunGuard(StagedRunGuard&& other) noexcept
+            : owner_(std::exchange(other.owner_, nullptr)),
+              it_(other.it_),
+              state_(std::move(other.state_))
+        {
+        }
+        StagedRunGuard& operator=(StagedRunGuard&& other) noexcept
+        {
+            if (this != &other)
+            {
+                release();
+                owner_ = std::exchange(other.owner_, nullptr);
+                it_ = other.it_;
+                state_ = std::move(other.state_);
+            }
+            return *this;
+        }
+        StagedRunGuard(const StagedRunGuard&) = delete;
+        StagedRunGuard& operator=(const StagedRunGuard&) = delete;
+        ~StagedRunGuard() noexcept { release(); }
+
+        [[nodiscard]] bool cancel_requested() const noexcept
+        {
+            return state_ && state_->cancel_requested.load(std::memory_order_acquire);
+        }
+        /// 原子越过提交闸门：若 reset 取消先到则返回 false，否则标记 in_commit 等待真实终态。
+        [[nodiscard]] bool try_enter_commit() noexcept;
+        void release() noexcept;
+
+    private:
+        Database* owner_{nullptr};
+        std::list<std::shared_ptr<ActiveStagedRun>>::iterator it_;
+        std::shared_ptr<ActiveStagedRun> state_;
+    };
+
+    /// 准入一次暂存导入执行；若当前处于 reset 排空/清空窗口则返回 nullopt。
+    [[nodiscard]] std::optional<StagedRunGuard> try_enter_staged_run();
+    /// reset 期间关闭新暂存导入准入，取消未越过提交闸门的在途项，并等待全部在途项退出。
+    /// 排空期间不持 writer、文件锁或任务退出所需的锁。超时未排空时自动恢复准入并返回 false。
+    [[nodiscard]] bool begin_staged_reset_drain(
+        std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+    void end_staged_reset_drain() noexcept;
 
     [[nodiscard]] bool writer_halted() const noexcept { return writer_state_.halted(); }
     [[nodiscard]] std::string writer_halt_reason() const { return writer_state_.halt_reason(); }
@@ -114,6 +217,7 @@ private:
     sqlite3* db_{nullptr};
     std::timed_mutex mutex_;
     std::atomic<std::uint64_t> writer_lock_contentions_{0};
+    std::uint64_t open_epoch_{0};
     DataRevision data_revision_;
     WriterState writer_state_;
     std::filesystem::path path_;
@@ -121,6 +225,16 @@ private:
     int synchronous_mode_{-1};
     bool is_wal_{false};
     int schema_version_{0};
+
+    // 本次打开周期共享的在途 operation_id 集合（短锁保护，锁内不做 SQL/插件/文件操作）
+    std::mutex inflight_ops_mutex_;
+    std::unordered_set<std::string> inflight_operation_ids_;
+
+    // 直接 StagedImporter::run 与 reset 的排空协调
+    std::mutex staged_gate_mutex_;
+    std::condition_variable staged_gate_cv_;
+    bool staged_reset_blocked_{false};
+    std::list<std::shared_ptr<ActiveStagedRun>> active_staged_runs_;
 };
 
 }  // namespace kforge::storage

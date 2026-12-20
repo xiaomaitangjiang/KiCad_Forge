@@ -8,6 +8,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -249,7 +250,18 @@ public:
     SubmitReply submit(const std::string& plugin_id, const std::string& action,
                        bool cancelable, Runner runner,
                        std::optional<std::string> client_request_id = std::nullopt,
-                       bool short_read_result = false);
+                       bool short_read_result = false,
+                       bool blocks_db_reset = false);
+
+    /// @brief Closes admission for database-reset-blocking tasks (e.g. staged imports),
+    /// requests cancellation on cancellable pre-commit tasks, and waits for all
+    /// in-flight/committing reset-blocking tasks to finish through final publish.
+    /// Does not hold writer, file, or task-exit locks while waiting.
+    /// Returns false (and restores admission) if timeout expires before draining.
+    [[nodiscard]] bool begin_reset_drain(
+        std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+    /// @brief Re-opens admission for database-reset-blocking tasks after reset finishes.
+    void end_reset_drain() noexcept;
 
     /// @brief Returns one task record, if it still exists.
     /// @param task_id The task id.
@@ -324,6 +336,7 @@ private:
     std::condition_variable finished_cv_;  // task completion and shutdown convergence
     bool shutdown_joining_{false};  // protected by mutex_
     bool shutdown_finished_{false};
+    bool reset_paused_{false};      // protected by mutex_: blocks new reset-blocking tasks
     std::atomic<bool> stopped_{false};
     util::ConfigStore* config_{nullptr};
     TaskLimits limits_;

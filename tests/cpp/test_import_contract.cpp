@@ -3,15 +3,21 @@
 #include "classifier/type_matching.h"
 #include "core/db/database.h"
 #include "core/repo/repositories.h"
+#include "interface/api/import_manager.h"
 #include "interface/api/import_orchestrator.h"
 #include "interface/service/import/source_path.h"
+#include "plugin/task_service.h"
 #include "../support/test_environment.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <spdlog/sinks/ostream_sink.h>
+#include <sqlite3.h>
 #include <sstream>
 #include <thread>
 
@@ -449,5 +455,402 @@ TEST_CASE("Default component library initialization handles missing KiCad, legac
         REQUIRE(libs->size() == 1);
         CHECK(libs->front().source_key == storage::existing_source_key(sym_dir / "Device.kicad_sym"));
         CHECK_FALSE(libs->front().source_key.empty());
+    }
+}
+
+namespace kforge::api
+{
+struct ImportManagerTestAccess
+{
+    static void set_restart_hook(ImportManager& mgr, std::function<util::Result<void>()> hook)
+    {
+        mgr.set_restart_hook(std::move(hook));
+    }
+};
+}  // namespace kforge::api
+
+namespace
+{
+void check_db_integrity_and_fks(storage::Database& db)
+{
+    auto session = db.session();
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &stmt, nullptr) ==
+            SQLITE_OK);
+    REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+    const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    CHECK(txt != nullptr);
+    if (txt)
+        CHECK(std::string(txt) == "ok");
+    CHECK(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &stmt, nullptr) ==
+            SQLITE_OK);
+    CHECK(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+}
+
+int query_table_count(storage::Database& db, const char* table)
+{
+    auto session = db.session();
+    sqlite3_stmt* stmt = nullptr;
+    const std::string sql = std::string("SELECT COUNT(*) FROM ") + table;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+    const int n = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return n;
+}
+
+std::string make_test_symbol_lib(const std::string& sym_name)
+{
+    return "(kicad_symbol_lib (version 20231120) (generator test)\n"
+           "  (symbol \"" + sym_name + "\"\n"
+           "    (property \"Reference\" \"U\")\n"
+           "    (property \"Value\" \"" + sym_name + "\")\n"
+           "    (property \"Footprint\" \"\")\n"
+           "    (symbol \"" + sym_name + "_1_1\"\n"
+           "      (pin passive line (at 0 0 0) (length 2.54)\n"
+           "        (name \"1\") (number \"1\"))\n"
+           "    )\n"
+           "  )\n"
+           ")\n";
+}
+}  // namespace
+
+TEST_CASE("PHASE2 R4 reset pauses directory import between batches, rejects duplicate reset and new imports, and leaves no stale writeback")
+{
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "phase2_r4_pause.db";
+    const auto sym_dir = temp.path() / "dir_symbols";
+    fs::create_directories(sym_dir);
+    std::ofstream(sym_dir / "A_First.kicad_sym") << make_test_symbol_lib("SymFirst");
+    std::ofstream(sym_dir / "B_Second.kicad_sym") << make_test_symbol_lib("SymSecond");
+
+    const auto matching_cfg = temp.path() / "matching.json";
+    std::ofstream(matching_cfg) << R"({"schema_version":1,"revision":0,"rules":[],"exceptions":[]})";
+    classifier::TypeMatchingStore matching;
+    REQUIRE(matching.load(matching_cfg.string()).has_value());
+
+    auto opened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+
+    // 预置一条操作日志与配置行，验证 reset 保留配置、版本表与操作记录
+    REQUIRE(db.execute(
+        "INSERT INTO import_operations(id,request_digest,result_json) "
+        "VALUES('keep-op-1','digest-1','{\"ok\":true}')").has_value());
+
+    api::ImportManager mgr(db, nullptr, &matching);
+    std::mutex barrier_mtx;
+    std::condition_variable barrier_cv;
+    bool paused_between_batches = false;
+    bool release_import = false;
+
+    services::ImportPipeline::Result dir_result;
+    std::thread dir_thread([&] {
+        dir_result = mgr.import_directory(
+            sym_dir.string(),
+            services::progress{[&](const std::string& phase, int completed, int total) {
+                if (phase == "symbols_import" && completed == 1 && total == 2)
+                {
+                    std::unique_lock lock(barrier_mtx);
+                    paused_between_batches = true;
+                    barrier_cv.notify_all();
+                    barrier_cv.wait(lock, [&] { return release_import; });
+                }
+            }});
+    });
+
+    {
+        std::unique_lock lock(barrier_mtx);
+        REQUIRE(barrier_cv.wait_for(lock, std::chrono::seconds(5),
+                                    [&] { return paused_between_batches; }));
+    }
+    REQUIRE(query_table_count(db, "symbols") == 1);
+
+    // 发起 reset（将在排空阶段等待暂停的目录导入退出）
+    api::ResetReport reset_report;
+    std::thread reset_thread([&] {
+        reset_report = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+    });
+
+    // 确定性等待 reset_thread 进入 reset_in_progress，再发起第二次重复重置与新导入
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!mgr.is_reset_in_progress() && std::chrono::steady_clock::now() < wait_deadline)
+        std::this_thread::yield();
+    REQUIRE(mgr.is_reset_in_progress());
+
+    const auto dup_report = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+    REQUIRE(dup_report.rejected);
+    CHECK_FALSE(dup_report.cleared);
+
+    // reset 期间新目录导入与手动导入均被拒
+    const auto rejected_dir = mgr.import_directory(sym_dir.string());
+    CHECK_FALSE(rejected_dir.ok());
+    CHECK(rejected_dir.errors.front().find("reset") != std::string::npos);
+
+    const auto rejected_manual = mgr.import_all(api::ImportManager::Options{.force = false});
+    CHECK_FALSE(rejected_manual.ok());
+    CHECK(rejected_manual.errors.front().find("reset") != std::string::npos);
+
+    // 放行被暂停的目录导入：它观测取消信号退出，不再写回第二批
+    {
+        std::lock_guard lock(barrier_mtx);
+        release_import = true;
+    }
+    barrier_cv.notify_all();
+
+    dir_thread.join();
+    reset_thread.join();
+
+    REQUIRE(reset_report.ok);
+    CHECK(reset_report.drained);
+    CHECK(reset_report.cleared);
+    CHECK(reset_report.vacuum_ok);
+    CHECK(reset_report.restart_skipped);
+
+    // 清空后无旧任务回写；配置、版本表与操作记录完好
+    CHECK(query_table_count(db, "symbols") == 0);
+    CHECK(query_table_count(db, "libraries") == 0);
+    CHECK(query_table_count(db, "footprints") == 0);
+    CHECK(query_table_count(db, "imported_files") == 0);
+    CHECK(query_table_count(db, "component_libraries") == 1);
+    CHECK(query_table_count(db, "import_operations") == 1);
+    CHECK(query_table_count(db, "kforge_data_revision") == 1);
+    CHECK(db.data_version() >= 2);
+    check_db_integrity_and_fks(db);
+
+    // 准入恢复：reset 后可再次正常导入
+    const auto after_reset = mgr.import_directory(sym_dir.string());
+    CHECK(after_reset.ok());
+    CHECK(after_reset.symbols == 2);
+    CHECK(query_table_count(db, "symbols") == 2);
+    check_db_integrity_and_fks(db);
+}
+
+TEST_CASE("PHASE2 R4 reset covers undrained timeout, rollback, long WAL reader, active statement, external writer, restart failure, and writer halt")
+{
+    test_support::TempDirectory temp;
+    const auto db_path = temp.path() / "phase2_r4_matrix.db";
+    const auto sym_dir = temp.path() / "symbols";
+    fs::create_directories(sym_dir);
+    std::ofstream(sym_dir / "A.kicad_sym") << make_test_symbol_lib("Alpha");
+    std::ofstream(sym_dir / "B.kicad_sym") << make_test_symbol_lib("Beta");
+
+    const auto matching_cfg = temp.path() / "matching.json";
+    std::ofstream(matching_cfg) << R"({"schema_version":1,"revision":0,"rules":[],"exceptions":[]})";
+    classifier::TypeMatchingStore matching;
+    REQUIRE(matching.load(matching_cfg.string()).has_value());
+
+    auto opened = storage::Database::open(db_path, std::string(""));
+    REQUIRE(opened.has_value());
+    auto& db = **opened;
+    api::ImportManager mgr(db, nullptr, &matching);
+
+    auto seed_symbols = [&] {
+        const auto res = mgr.import_directory(sym_dir.string());
+        REQUIRE(res.ok());
+        REQUIRE(query_table_count(db, "symbols") == 2);
+    };
+
+    SUBCASE("undrained timeout fails reset without clearing data and restores admission")
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool paused = false;
+        bool release = false;
+        std::thread dir_thread([&] {
+            (void) mgr.import_directory(
+                sym_dir.string(),
+                services::progress{[&](const std::string& phase, int completed, int total) {
+                    if (phase == "symbols_import" && completed == 1 && total == 2)
+                    {
+                        std::unique_lock lock(mtx);
+                        paused = true;
+                        cv.notify_all();
+                        cv.wait(lock, [&] { return release; });
+                    }
+                }});
+        });
+        {
+            std::unique_lock lock(mtx);
+            REQUIRE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return paused; }));
+        }
+        const auto report = mgr.reset_database(api::ResetOptions{
+            .drain_timeout = std::chrono::milliseconds(40),
+            .restart_after_reset = false,
+        });
+        CHECK_FALSE(report.ok);
+        CHECK_FALSE(report.drained);
+        CHECK_FALSE(report.cleared);
+        CHECK(query_table_count(db, "symbols") == 1);
+
+        {
+            std::lock_guard lock(mtx);
+            release = true;
+        }
+        cv.notify_all();
+        dir_thread.join();
+
+        // 准入恢复
+        const auto ok_reset = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        CHECK(ok_reset.ok);
+        CHECK(ok_reset.cleared);
+        CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+    }
+
+    SUBCASE("DELETE failure rolls back cleanly without partial clear or restart")
+    {
+        seed_symbols();
+        bool restart_called = false;
+        api::ImportManagerTestAccess::set_restart_hook(mgr, [&]() -> util::Result<void> {
+            restart_called = true;
+            return {};
+        });
+        {
+            auto session = db.session();
+            REQUIRE(sqlite3_set_authorizer(
+                        session.handle(),
+                        [](void*, int op, const char* tbl, const char*, const char*, const char*) {
+                            if (op == SQLITE_DELETE && tbl && std::string_view(tbl) == "libraries")
+                                return SQLITE_DENY;
+                            return SQLITE_OK;
+                        },
+                        nullptr) == SQLITE_OK);
+        }
+        const auto report = mgr.reset_database(api::ResetOptions{.restart_after_reset = true});
+        {
+            auto session = db.session();
+            sqlite3_set_authorizer(session.handle(), nullptr, nullptr);
+        }
+        CHECK_FALSE(report.ok);
+        CHECK(report.drained);
+        CHECK_FALSE(report.cleared);
+        CHECK_FALSE(restart_called);
+        // 回滚完整：symbols 与 libraries 都未丢失
+        CHECK(query_table_count(db, "symbols") == 2);
+        CHECK(query_table_count(db, "libraries") == 2);
+        check_db_integrity_and_fks(db);
+
+        // 准入恢复
+        api::ImportManagerTestAccess::set_restart_hook(mgr, {});
+        const auto after = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        CHECK(after.ok);
+        CHECK(after.cleared);
+    }
+
+    SUBCASE("long WAL reader does not block reset clear or VACUUM")
+    {
+        seed_symbols();
+        sqlite3* wal_reader = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(db_path).c_str(), &wal_reader,
+                                SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(wal_reader, "BEGIN DEFERRED", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_stmt* rstmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(wal_reader, "SELECT COUNT(*) FROM symbols", -1, &rstmt,
+                                   nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(rstmt) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(rstmt, 0) == 2);
+        sqlite3_finalize(rstmt);
+
+        const auto report = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        CHECK(report.ok);
+        CHECK(report.cleared);
+        CHECK(report.vacuum_ok);
+
+        // 长 WAL 读者仍看到旧快照，直到结束读事务
+        rstmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(wal_reader, "SELECT COUNT(*) FROM symbols", -1, &rstmt,
+                                   nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(rstmt) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(rstmt, 0) == 2);
+        sqlite3_finalize(rstmt);
+        REQUIRE(sqlite3_exec(wal_reader, "END", nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_close(wal_reader) == SQLITE_OK);
+
+        CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+    }
+
+    SUBCASE("active statement on writer causes VACUUM maintenance failure while reporting cleared")
+    {
+        seed_symbols();
+        sqlite3_stmt* active_stmt = nullptr;
+        {
+            auto session = db.session();
+            REQUIRE(sqlite3_prepare_v2(session.handle(), "SELECT id FROM component_libraries", -1,
+                                       &active_stmt, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(active_stmt) == SQLITE_ROW);
+        }
+        const auto report = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        {
+            auto session = db.session();
+            sqlite3_finalize(active_stmt);
+            active_stmt = nullptr;
+        }
+        CHECK_FALSE(report.ok);
+        CHECK(report.cleared);
+        CHECK_FALSE(report.vacuum_ok);
+        CHECK(report.maintenance_error.find("cleared") != std::string::npos);
+        CHECK(report.maintenance_error.find("VACUUM") != std::string::npos);
+        CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+    }
+
+    SUBCASE("external writer contention rejects reset cleanly without clearing data")
+    {
+        seed_symbols();
+        {
+            auto session = db.session();
+            sqlite3_busy_timeout(session.handle(), 50);
+        }
+        sqlite3* ext = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(db_path).c_str(), &ext,
+                                SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(ext, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        const auto report = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        REQUIRE(sqlite3_exec(ext, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_close(ext) == SQLITE_OK);
+        {
+            auto session = db.session();
+            sqlite3_busy_timeout(session.handle(), 5000);
+        }
+
+        CHECK_FALSE(report.ok);
+        CHECK_FALSE(report.cleared);
+        CHECK(query_table_count(db, "symbols") == 2);
+        check_db_integrity_and_fks(db);
+    }
+
+    SUBCASE("restart failure reports cleared separately, and halted writer skips restart")
+    {
+        seed_symbols();
+        api::ImportManagerTestAccess::set_restart_hook(mgr, []() -> util::Result<void> {
+            return std::unexpected(
+                util::Error::make<util::Error::Kind::ServiceError>("injected restart failure"));
+        });
+        const auto report = mgr.reset_database(api::ResetOptions{.restart_after_reset = true});
+        CHECK_FALSE(report.ok);
+        CHECK(report.cleared);
+        CHECK(report.vacuum_ok);
+        CHECK_FALSE(report.restarted);
+        CHECK_FALSE(report.restart_skipped);
+        CHECK(report.restart_error.find("injected restart failure") != std::string::npos);
+        CHECK(query_table_count(db, "symbols") == 0);
+        check_db_integrity_and_fks(db);
+
+        // 停写状态下拒绝清空且不重启
+        api::ImportManagerTestAccess::set_restart_hook(mgr, {});
+        db.halt_writer("injected writer halt");
+        const auto halted_report = mgr.reset_database(api::ResetOptions{.restart_after_reset = true});
+        CHECK_FALSE(halted_report.ok);
+        CHECK_FALSE(halted_report.cleared);
+        CHECK_FALSE(halted_report.restarted);
+        CHECK(halted_report.error.find("halted") != std::string::npos);
     }
 }

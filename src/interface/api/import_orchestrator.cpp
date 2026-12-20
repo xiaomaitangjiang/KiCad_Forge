@@ -161,11 +161,22 @@ void ImportOrchestrator::finish_progress(const services::ImportPipeline::Result&
 
 void ImportOrchestrator::start()
 {
+    (void) start_checked();
+}
+
+util::Result<void> ImportOrchestrator::start_checked()
+{
+    if (db_ && db_->writer_halted())
+    {
+        return std::unexpected(util::Error::make<util::Error::Kind::DbError>(
+            "Cannot start import while database writer is halted: " + db_->writer_halt_reason()));
+    }
     std::unique_lock execution(execution_mutex_, std::try_to_lock);
-    if (!execution.owns_lock()) return;
+    if (!execution.owns_lock())
+        return {};
     if (running_.load(std::memory_order_acquire))
     {
-        return;
+        return {};
     }
 
     if (import_thread_.joinable()) import_thread_.join();
@@ -174,12 +185,26 @@ void ImportOrchestrator::start()
     sym_count_ = 0;
     fp_count_ = 0;
     update_progress("scanning", 0, 0);
+    {
+        std::lock_guard state_lock(run_state_mutex_);
+        active_ = true;
+    }
     running_.store(true, std::memory_order_release);
+
+    auto mark_inactive = [this]() noexcept
+    {
+        running_.store(false, std::memory_order_release);
+        {
+            std::lock_guard state_lock(run_state_mutex_);
+            active_ = false;
+        }
+        run_cv_.notify_all();
+    };
 
     try
     {
         import_thread_ = std::thread(
-            [this]()
+            [this, mark_inactive]()
             {
 #ifndef _WIN32
                 util::install_thread_altstack();
@@ -212,26 +237,35 @@ void ImportOrchestrator::start()
                         services::note_successful_edit();
                     }
                     finish_progress(result);
-                    running_.store(false, std::memory_order_release);
+                    mark_inactive();
                 }, [&](const std::exception& e) {
                     util::report_current_exception();
                     update_progress("failed", 0, 0);
-                    running_.store(false, std::memory_order_release);
+                    mark_inactive();
                     kforge::util::log_error{}("Auto-import exception: {}", e.what());
                 }, [&] {
                     util::report_current_exception();
                     update_progress("failed", 0, 0);
-                    running_.store(false, std::memory_order_release);
+                    mark_inactive();
                     kforge::util::log_error{}("Auto-import unknown exception");
                 });
             });
     }
+    catch (const std::exception& e)
+    {
+        update_progress("failed", 0, 0);
+        mark_inactive();
+        return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+            std::string("Cannot start auto-import thread: ") + e.what()));
+    }
     catch (...)
     {
         update_progress("failed", 0, 0);
-        running_.store(false, std::memory_order_release);
-        throw;
+        mark_inactive();
+        return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+            "Cannot start auto-import thread: unknown exception"));
     }
+    return {};
 }
 
 void ImportOrchestrator::stop()
@@ -240,6 +274,24 @@ void ImportOrchestrator::stop()
     cancel_ = true;
     std::lock_guard execution(execution_mutex_);
     stop_locked();
+}
+
+bool ImportOrchestrator::stop_with_timeout(std::optional<std::chrono::milliseconds> timeout)
+{
+    cancel_.store(true, std::memory_order_release);
+    if (!timeout)
+    {
+        stop();
+        return true;
+    }
+    {
+        std::unique_lock state_lock(run_state_mutex_);
+        if (!run_cv_.wait_for(state_lock, *timeout, [this] { return !active_; }))
+            return false;
+    }
+    std::lock_guard execution(execution_mutex_);
+    stop_locked();
+    return true;
 }
 
 void ImportOrchestrator::stop_locked()
@@ -268,7 +320,20 @@ services::ImportPipeline::Result ImportOrchestrator::run_now(bool force)
     sym_count_ = 0;
     fp_count_ = 0;
     update_progress("scanning", 0, 0);
+    {
+        std::lock_guard state_lock(run_state_mutex_);
+        active_ = true;
+    }
     running_.store(true, std::memory_order_release);
+    auto mark_inactive = [this]() noexcept
+    {
+        running_.store(false, std::memory_order_release);
+        {
+            std::lock_guard state_lock(run_state_mutex_);
+            active_ = false;
+        }
+        run_cv_.notify_all();
+    };
     try
     {
         auto result = run_import(*db_, config_, &cancel_, matching_store_, force,
@@ -287,13 +352,13 @@ services::ImportPipeline::Result ImportOrchestrator::run_now(bool force)
                 services::note_successful_edit();
         }
         finish_progress(result);
-        running_.store(false, std::memory_order_release);
+        mark_inactive();
         return result;
     }
     catch (...)
     {
         update_progress("failed", 0, 0);
-        running_.store(false, std::memory_order_release);
+        mark_inactive();
         throw;
     }
 }

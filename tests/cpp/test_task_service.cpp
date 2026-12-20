@@ -1042,3 +1042,112 @@ TEST_CASE_FIXTURE(Fixture, "shutdown releases worker ownership while a runner is
     CHECK(nested_finished.load());
     CHECK(nested_rejected.load());
 }
+
+TEST_CASE_FIXTURE(Fixture, "PHASE2 R4 TaskService reset drain cancels pre-commit tasks and waits for committing tasks")
+{
+    std::mutex obs_mtx;
+    std::vector<kforge::plugin::TaskUpdate> updates;
+    TaskService tasks(nullptr, kforge::plugin::TaskLimits{}, [&](const kforge::plugin::TaskUpdate& u) {
+        std::lock_guard lock(obs_mtx);
+        updates.push_back(u);
+    });
+
+    std::mutex barrier_mtx;
+    std::condition_variable barrier_cv;
+    bool commit_entered = false;
+    bool release_commit = false;
+    bool staging_entered = false;
+
+    auto committing_task = tasks.submit(
+        "lcsc", "import", true,
+        [&](TaskService::Context& ctx) -> kforge::util::Result<nlohmann::json> {
+            ctx.set_phase(kforge::plugin::TaskPhase::Staging);
+            REQUIRE(ctx.try_enter_commit());
+            {
+                std::lock_guard lock(barrier_mtx);
+                commit_entered = true;
+            }
+            barrier_cv.notify_all();
+            {
+                std::unique_lock lock(barrier_mtx);
+                barrier_cv.wait(lock, [&] { return release_commit; });
+            }
+            return nlohmann::json{{"ok", true}, {"committed", true}};
+        },
+        std::nullopt, false, /*blocks_db_reset=*/true);
+    REQUIRE(committing_task.ok);
+
+    auto staging_task = tasks.submit(
+        "lcsc", "import", true,
+        [&](TaskService::Context& ctx) -> kforge::util::Result<nlohmann::json> {
+            ctx.set_phase(kforge::plugin::TaskPhase::Staging);
+            {
+                std::lock_guard lock(barrier_mtx);
+                staging_entered = true;
+            }
+            barrier_cv.notify_all();
+            while (!ctx.cancelled())
+                std::this_thread::yield();
+            return std::unexpected(cancelled_error());
+        },
+        std::nullopt, false, /*blocks_db_reset=*/true);
+    REQUIRE(staging_task.ok);
+
+    {
+        std::unique_lock lock(barrier_mtx);
+        REQUIRE(barrier_cv.wait_for(lock, 5s, [&] { return commit_entered && staging_entered; }));
+    }
+
+    std::atomic<bool> drain_done{false};
+    bool drain_ok = false;
+    std::thread drainer([&] {
+        drain_ok = tasks.begin_reset_drain();
+        drain_done.store(true, std::memory_order_release);
+    });
+
+    // 确定性等待 reset 关门生效
+    kforge::plugin::SubmitReply blocked_submit;
+    REQUIRE(wait_until([&] {
+        blocked_submit = tasks.submit(
+            "lcsc", "import", true,
+            [](TaskService::Context&) -> kforge::util::Result<nlohmann::json> {
+                return nlohmann::json{{"ok", true}};
+            },
+            std::nullopt, false, /*blocks_db_reset=*/true);
+        return !blocked_submit.ok && blocked_submit.code == "reset_in_progress";
+    }));
+
+    // 取消前移阶段任务先被取消；已越过 try_enter_commit 的任务未完成，排空尚未结束
+    auto staging_final = tasks.wait_terminal(staging_task.task_id);
+    REQUIRE(staging_final.has_value());
+    CHECK(staging_final->state == TaskState::Cancelled);
+    CHECK_FALSE(drain_done.load(std::memory_order_acquire));
+
+    // 放行已进入 commit 的任务 -> 必须等到其到达真实终态才完成排空
+    {
+        std::lock_guard lock(barrier_mtx);
+        release_commit = true;
+    }
+    barrier_cv.notify_all();
+
+    drainer.join();
+    CHECK(drain_ok);
+    auto commit_final = tasks.get(committing_task.task_id);
+    REQUIRE(commit_final.has_value());
+    CHECK(commit_final->state == TaskState::Succeeded);
+    CHECK_FALSE(commit_final->cancel_requested);
+
+    // 恢复准入后可继续提交
+    tasks.end_reset_drain();
+    auto after = tasks.submit(
+        "lcsc", "import", true,
+        [](TaskService::Context&) -> kforge::util::Result<nlohmann::json> {
+            return nlohmann::json{{"ok", true}};
+        },
+        std::nullopt, false, /*blocks_db_reset=*/true);
+    REQUIRE(after.ok);
+    auto after_rec = tasks.wait_terminal(after.task_id);
+    REQUIRE(after_rec.has_value());
+    CHECK(after_rec->state == TaskState::Succeeded);
+    tasks.shutdown_all();
+}

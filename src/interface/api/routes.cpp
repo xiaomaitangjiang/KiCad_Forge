@@ -2472,7 +2472,7 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                  auto reply = deps.tasks->submit(
                      plugin_id, action, prepared.cancelable,
                      make_task_runner(prepared, deps.plugins, deps.db), client_request_id,
-                     prepared.short_read_result);
+                     prepared.short_read_result, prepared.staged);
                  if (!reply.ok)
                  {
                      int status = 400;
@@ -2481,6 +2481,10 @@ void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* task
                      {
                          status = 409;
                          error_code = "plugin_disabled";
+                     }
+                     else if (reply.code == "reset_in_progress")
+                     {
+                         status = 409;
                      }
                      else if (reply.code == "busy")
                      {
@@ -3243,63 +3247,40 @@ void register_settings_routes(httplib::Server& srv, storage::Database& db, Impor
                      r.set_content(j.dump(), "application/json");
                      return;
                  }
-                 // Stop import thread before clearing to avoid race
+
+                 ResetReport report;
                  if (import_manager)
-                     import_manager->stop_async();
-                 auto session = db.session();
-                 auto exec = [&](const char* sql) -> bool
                  {
-                     char* errmsg = nullptr;
-                     if (sqlite3_exec(session.handle(), sql, nullptr, nullptr, &errmsg) != SQLITE_OK)
-                     {
-                         j["error"] = errmsg != nullptr ? errmsg : "SQL error";
-                         sqlite3_free(errmsg);
-                         return false;
-                     }
-                     return true;
-                 };
-                 // Reset clears imported data only 鈥?component_libraries
-                 // (library config + lock flags) and settings are preserved.
-                 // imported_files (mtime snapshots) is cleared too, otherwise
-                 // the next import would skip everything as "unchanged".
-                 const char* clears[] = {"DELETE FROM symbols",
-                                         "DELETE FROM footprints",
-                                         "DELETE FROM models_3d",
-                                         "DELETE FROM libraries",
-                                         "DELETE FROM symbol_footprint_links",
-                                         "DELETE FROM footprint_model_links",
-                                         "DELETE FROM imported_files"};
-                 if (auto begun = session.begin(); !begun)
-                 {
-                     send_json(r, {{"ok", false}, {"error", begun.error().format_message()}});
-                     return;
+                     report = import_manager->reset_database();
                  }
-                 for (const char* sql : clears)
+                 else
                  {
-                     if (!exec(sql))
-                     {
-                         j["ok"] = false;
-                         r.set_content(j.dump(), "application/json");
-                         return;
-                     }
+                     ImportManager fallback(db, nullptr);
+                     report = fallback.reset_database(ResetOptions{.restart_after_reset = false});
                  }
-                 if (auto committed = session.commit(); !committed)
+
+                 j["ok"] = report.ok;
+                 j["cleared"] = report.cleared;
+                 j["vacuum_ok"] = report.vacuum_ok;
+                 j["restarted"] = report.restarted;
+                 j["restart_skipped"] = report.restart_skipped;
+                 if (report.cleared)
+                     j["data_revision"] = report.data_revision;
+                 if (report.rejected)
+                     j["code"] = "reset_in_progress";
+                 if (!report.maintenance_error.empty())
+                     j["maintenance_error"] = report.maintenance_error;
+                 if (!report.restart_error.empty())
+                     j["restart_error"] = report.restart_error;
+                 if (report.ok)
                  {
-                     send_json(r, {{"ok", false}, {"error", committed.error().format_message()}});
-                     return;
+                     j["message"] = "All data cleared. Reimport or restart.";
                  }
-                 if (!exec("VACUUM"))
+                 else
                  {
-                     j["ok"] = false;
-                     r.set_content(j.dump(), "application/json");
-                     return;
+                     j["error"] = report.error.empty() ? "Reset failed" : report.error;
                  }
-                 j["ok"] = true;
-                 j["message"] = "All data cleared. Reimport or restart.";
                  r.set_content(j.dump(), "application/json");
-                 // Restart import
-                 if (import_manager)
-                     import_manager->start_async();
              });
 }
 
