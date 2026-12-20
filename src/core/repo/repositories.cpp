@@ -2,8 +2,6 @@
 #include "core/model/type_registry.h"
 
 #include <algorithm>
-#include <charconv>
-#include <cmath>
 #include <filesystem>
 #include <random>
 #include <string_view>
@@ -185,76 +183,108 @@ static inline bool bind_double(sqlite3_stmt* stmt, int idx, double val) {
 // Enum ↔ string conversions
 // ============================================================
 
-/// RFC 8259 string escaping matching nlohmann::json::dump() verbatim (UTF-8 passthrough).
-static void append_json_string(std::string& out, std::string_view s) {
+/// Strict RFC 3629 UTF-8 validation + RFC 8259 JSON string escaping matching nlohmann::json::dump().
+/// Returns false on any ill-formed UTF-8 byte sequence (lone continuation, overlong, surrogate,
+/// >U+10FFFF, or truncated sequence) so invalid JSON can never be written to the database.
+static bool append_json_string(std::string& out, std::string_view s) {
     out.push_back('"');
     const char* data = s.data();
     const std::size_t n = s.size();
     std::size_t chunk_start = 0;
-    for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t i = 0; i < n;) {
         const unsigned char c = static_cast<unsigned char>(data[i]);
-        if (c >= 0x20 && c != '"' && c != '\\') {
+        if (c < 0x80) {
+            if (c >= 0x20 && c != '"' && c != '\\') {
+                ++i;
+                continue;
+            }
+            if (i > chunk_start) {
+                out.append(data + chunk_start, i - chunk_start);
+            }
+            switch (c) {
+                case '"':  out.append("\\\"", 2); break;
+                case '\\': out.append("\\\\", 2); break;
+                case '\b': out.append("\\b", 2); break;
+                case '\f': out.append("\\f", 2); break;
+                case '\n': out.append("\\n", 2); break;
+                case '\r': out.append("\\r", 2); break;
+                case '\t': out.append("\\t", 2); break;
+                default: {
+                    static constexpr char hex[] = "0123456789abcdef";
+                    char esc[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f]};
+                    out.append(esc, 6);
+                    break;
+                }
+            }
+            ++i;
+            chunk_start = i;
             continue;
         }
-        if (i > chunk_start) {
-            out.append(data + chunk_start, i - chunk_start);
+        // Multi-byte UTF-8 strict RFC 3629 check
+        auto is_cont = [](unsigned char b) noexcept { return (b & 0xC0u) == 0x80u; };
+        if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 1 >= n || !is_cont(static_cast<unsigned char>(data[i + 1])))
+                return false;
+            i += 2;
+        } else if (c == 0xE0) {
+            if (i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(data[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(data[i + 2]);
+            if (b1 < 0xA0 || b1 > 0xBF || !is_cont(b2)) return false;
+            i += 3;
+        } else if ((c >= 0xE1 && c <= 0xEC) || (c >= 0xEE && c <= 0xEF)) {
+            if (i + 2 >= n || !is_cont(static_cast<unsigned char>(data[i + 1])) ||
+                !is_cont(static_cast<unsigned char>(data[i + 2])))
+                return false;
+            i += 3;
+        } else if (c == 0xED) {
+            if (i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(data[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(data[i + 2]);
+            if (b1 < 0x80 || b1 > 0x9F || !is_cont(b2)) return false;  // reject UTF-16 surrogates
+            i += 3;
+        } else if (c == 0xF0) {
+            if (i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(data[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(data[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(data[i + 3]);
+            if (b1 < 0x90 || b1 > 0xBF || !is_cont(b2) || !is_cont(b3)) return false;
+            i += 4;
+        } else if (c >= 0xF1 && c <= 0xF3) {
+            if (i + 3 >= n || !is_cont(static_cast<unsigned char>(data[i + 1])) ||
+                !is_cont(static_cast<unsigned char>(data[i + 2])) ||
+                !is_cont(static_cast<unsigned char>(data[i + 3])))
+                return false;
+            i += 4;
+        } else if (c == 0xF4) {
+            if (i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(data[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(data[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(data[i + 3]);
+            if (b1 < 0x80 || b1 > 0x8F || !is_cont(b2) || !is_cont(b3)) return false;
+            i += 4;
+        } else {
+            return false;  // lone continuation (0x80..0xBF), overlong 0xC0/0xC1, or >0xF4
         }
-        switch (c) {
-            case '"':  out.append("\\\"", 2); break;
-            case '\\': out.append("\\\\", 2); break;
-            case '\b': out.append("\\b", 2); break;
-            case '\f': out.append("\\f", 2); break;
-            case '\n': out.append("\\n", 2); break;
-            case '\r': out.append("\\r", 2); break;
-            case '\t': out.append("\\t", 2); break;
-            default: {
-                static constexpr char hex[] = "0123456789abcdef";
-                char esc[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f]};
-                out.append(esc, 6);
-                break;
-            }
-        }
-        chunk_start = i + 1;
     }
     if (n > chunk_start) {
         out.append(data + chunk_start, n - chunk_start);
     }
     out.push_back('"');
+    return true;
 }
 
-/// Shortest round-trip double serialization matching nlohmann::json::dump() (NaN/Inf -> null).
+/// Reuse nlohmann::json(v).dump() directly so coordinate formatting is 100% byte-for-byte
+/// identical to the locked nlohmann::json 3.12.0 representation (including 0.0001, -0.0, NaN/Inf).
 static void append_json_double(std::string& out, double v) {
-    if (!std::isfinite(v)) {
-        out.append("null", 4);
-        return;
-    }
-    if (v == 0.0) {
-        if (std::signbit(v))
-            out.append("-0.0", 4);
-        else
-            out.append("0.0", 3);
-        return;
-    }
-    char buf[32];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-    if (ec != std::errc{}) {
-        out.append(nlohmann::json(v).dump());
-        return;
-    }
-    const std::string_view sv(buf, static_cast<std::size_t>(ptr - buf));
-    out.append(sv);
-    if (sv.find('.') == std::string_view::npos &&
-        sv.find('e') == std::string_view::npos &&
-        sv.find('E') == std::string_view::npos) {
-        out.append(".0", 2);
-    }
+    out.append(nlohmann::json(v).dump());
 }
 
 /// Serialize sorted key→string entries directly to JSON without intermediate DOM trees.
-static std::string serialize_sorted_kv_json(
+static util::Result<std::string> serialize_sorted_kv_json(
     std::vector<std::pair<std::string_view, std::string_view>>& entries)
 {
-    if (entries.empty()) return "{}";
+    if (entries.empty()) return std::string("{}");
     std::sort(entries.begin(), entries.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
     std::size_t approx = 2 + entries.size() * 6;
@@ -264,19 +294,25 @@ static std::string serialize_sorted_kv_json(
     out.push_back('{');
     for (std::size_t i = 0; i < entries.size(); ++i) {
         if (i > 0) out.push_back(',');
-        append_json_string(out, entries[i].first);
+        if (!append_json_string(out, entries[i].first)) {
+            return std::unexpected(util::Error::make<Kind::ValidationError>(
+                "Invalid UTF-8 in property key"));
+        }
         out.push_back(':');
-        append_json_string(out, entries[i].second);
+        if (!append_json_string(out, entries[i].second)) {
+            return std::unexpected(util::Error::make<Kind::ValidationError>(
+                "Invalid UTF-8 in property value"));
+        }
     }
     out.push_back('}');
     return out;
 }
 
 /// Serialize a string→string properties map to JSON.
-static std::string properties_to_json(
+static util::Result<std::string> properties_to_json(
     const std::unordered_map<std::string, std::string>& props)
 {
-    if (props.empty()) return "{}";
+    if (props.empty()) return std::string("{}");
     std::vector<std::pair<std::string_view, std::string_view>> entries;
     entries.reserve(props.size());
     for (const auto& [key, value] : props) {
@@ -289,7 +325,7 @@ static std::string properties_to_json(
 /// insert 与 update 共用同一份序列化：只有一处写 _pins_json，更新之后回读的
 /// pins() 才不会凭空变空（update 曾只写 properties，pin 定义被丢在库里）。
 /// pins() 为空时显式清掉 _pins_json：免得不存在的引脚从旧 JSON 里复活。
-static std::string symbol_properties_json(const core::Symbol& sym)
+static util::Result<std::string> symbol_properties_json(const core::Symbol& sym)
 {
     const auto& raw_props = sym.properties();
     const auto& pins = sym.pins();
@@ -302,11 +338,20 @@ static std::string symbol_properties_json(const core::Symbol& sym)
             if (i > 0) pins_str.push_back(',');
             const auto& p = pins[i];
             pins_str.append("{\"electrical_type\":");
-            append_json_string(pins_str, p.electrical_type);
+            if (!append_json_string(pins_str, p.electrical_type)) {
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Invalid UTF-8 in pin electrical_type"));
+            }
             pins_str.append(",\"name\":");
-            append_json_string(pins_str, p.name);
+            if (!append_json_string(pins_str, p.name)) {
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Invalid UTF-8 in pin name"));
+            }
             pins_str.append(",\"number\":");
-            append_json_string(pins_str, p.number);
+            if (!append_json_string(pins_str, p.number)) {
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Invalid UTF-8 in pin number"));
+            }
             pins_str.append(",\"x\":");
             append_json_double(pins_str, p.x);
             pins_str.append(",\"y\":");
@@ -589,7 +634,8 @@ core::Symbol SymbolRepository::row_to_symbol(sqlite3_stmt* stmt) const {
 }
 
 bool SymbolRepository::bind_symbol_params(sqlite3_stmt* stmt,
-                                          const core::Symbol& sym) const {
+                                          const core::Symbol& sym,
+                                          const std::string& properties_json) const {
     // Params: id(1), library_id(2), name(3), lib_id(4), default_value(5),
     // footprint_ref(6), datasheet(7), description(8), mpn(9),
     // reference_prefix(10), is_power(11), pin_count(12),
@@ -609,12 +655,16 @@ bool SymbolRepository::bind_symbol_params(sqlite3_stmt* stmt,
            bind_int(stmt, 12, sym.pin_count()) &&
            bind_text(stmt, 13, sym.component_type_id) &&
            bind_text(stmt, 14, sym.package_type_id) &&
-           bind_text(stmt, 15, symbol_properties_json(sym)) &&
+           bind_text(stmt, 15, properties_json) &&
            bind_text(stmt, 16, sym.Kicad_Forge_ID()) &&
            bind_text(stmt, 17, sym.Pre_Kicad_Forge_ID());
 }
 
 util::Result<core::Symbol> SymbolRepository::insert(const core::Symbol& sym) {
+    auto props_json = symbol_properties_json(sym);
+    if (!props_json)
+        return std::unexpected(props_json.error());
+
     const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
     DbSession::ScopedWriteTransaction tx(session_);
     if (auto started = tx.start(); !started)
@@ -642,7 +692,7 @@ util::Result<core::Symbol> SymbolRepository::insert(const core::Symbol& sym) {
         StmtLease stmt(db_, session_, insert_stmt_, kSql, reuse_in_outer_tx);
         if (!stmt)
             return std::unexpected(make_repo_sqlite_error(db_, "Insert symbol prepare"));
-        if (!bind_symbol_params(stmt, s))
+        if (!bind_symbol_params(stmt, s, *props_json))
             return std::unexpected(make_repo_sqlite_error(db_, "Insert symbol bind"));
         const int rc = sqlite3_step(stmt);
         if (rc != SQLITE_DONE)
@@ -658,6 +708,10 @@ util::Result<core::Symbol> SymbolRepository::insert(const core::Symbol& sym) {
 }
 
 util::Result<void> SymbolRepository::update(const core::Symbol& sym) {
+    auto props_json = symbol_properties_json(sym);
+    if (!props_json)
+        return std::unexpected(props_json.error());
+
     const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
     DbSession::ScopedWriteTransaction tx(session_);
     if (auto started = tx.start(); !started)
@@ -686,7 +740,7 @@ util::Result<void> SymbolRepository::update(const core::Symbol& sym) {
             bind_int(stmt, 9,  sym.pin_count()) &&
             bind_text(stmt, 10, sym.component_type_id) &&
             bind_text(stmt, 11, sym.package_type_id) &&
-            bind_text(stmt, 12, symbol_properties_json(sym)) &&
+            bind_text(stmt, 12, *props_json) &&
             bind_text(stmt, 13, sym.Kicad_Forge_ID()) &&
             bind_text(stmt, 14, sym.Pre_Kicad_Forge_ID()) &&
             bind_text(stmt, 15, sym.id());
@@ -1644,6 +1698,10 @@ core::Footprint FootprintRepository::row_to_footprint(sqlite3_stmt* stmt) const 
 
 util::Result<core::Footprint> FootprintRepository::insert(
     const core::Footprint& fp) {
+    auto props_json = properties_to_json(fp.properties());
+    if (!props_json)
+        return std::unexpected(props_json.error());
+
     const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
     DbSession::ScopedWriteTransaction tx(session_);
     if (auto started = tx.start(); !started)
@@ -1672,7 +1730,7 @@ util::Result<core::Footprint> FootprintRepository::insert(
             bind_double(stmt, 7, f.courtyard_width) &&
             bind_double(stmt, 8, f.courtyard_height) &&
             bind_text(stmt, 9, f.package_type_id) &&
-            bind_text(stmt, 10, properties_to_json(f.properties())) &&
+            bind_text(stmt, 10, *props_json) &&
             bind_text_nullable(stmt, 11, f.source_key()) &&
             bind_text(stmt, 12, f.footprint_lib_name());
         if (!bound)
@@ -1748,6 +1806,10 @@ util::Result<core::Footprint> FootprintRepository::resolve_legacy_reference(
 }
 
 util::Result<void> FootprintRepository::update(const core::Footprint& fp) {
+    auto props_json = properties_to_json(fp.properties());
+    if (!props_json)
+        return std::unexpected(props_json.error());
+
     const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
     DbSession::ScopedWriteTransaction tx(session_);
     if (auto started = tx.start(); !started)
@@ -1768,7 +1830,7 @@ util::Result<void> FootprintRepository::update(const core::Footprint& fp) {
             bind_text(stmt, 3, fp.tags()) &&
             bind_int(stmt, 4, fp.pad_count()) &&
             bind_text(stmt, 5, fp.package_type_id) &&
-            bind_text(stmt, 6, properties_to_json(fp.properties())) &&
+            bind_text(stmt, 6, *props_json) &&
             bind_text(stmt, 7, fp.id()) &&
             bind_text(stmt, 8, fp.library_path()) &&
             bind_text_nullable(stmt, 9, fp.source_key()) &&

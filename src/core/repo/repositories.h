@@ -242,7 +242,8 @@ public:
 
 private:
     core::Symbol row_to_symbol(sqlite3_stmt* stmt) const;
-    bool bind_symbol_params(sqlite3_stmt* stmt, const core::Symbol& sym) const;
+    bool bind_symbol_params(sqlite3_stmt* stmt, const core::Symbol& sym,
+                            const std::string& properties_json) const;
     sqlite3* db_;
     DbSession* session_{nullptr};
     detail::ReusableStmt insert_stmt_;

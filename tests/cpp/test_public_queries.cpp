@@ -2867,17 +2867,37 @@ TEST_CASE("PHASE3 v7 redundant index removal migrates v6 DBs, preserves query pl
         CHECK(has_index(h, "idx_sfl_footprint"));
         CHECK(has_index(h, "idx_fml_model"));
 
-        // 验证执行计划使用剩余唯一/覆盖索引，无退化
+        // 验证执行计划使用剩余唯一/覆盖索引，无退化（含查询、分页、locate、分组、facets、关键词与级联删除）
         CHECK(explain_text(h, "SELECT id FROM models_3d WHERE file_path='models/m_0.step'")
                   .find("sqlite_autoindex_models_3d_2") != std::string::npos);
         CHECK(explain_text(h, "SELECT id FROM symbols WHERE library_id='lib-a' ORDER BY name")
                   .find("sqlite_autoindex_symbols_2") != std::string::npos);
         CHECK(explain_text(h, "SELECT id FROM symbols ORDER BY name ASC, id ASC LIMIT 20")
                   .find("idx_symbols_name_id") != std::string::npos);
+        CHECK(explain_text(h, "SELECT COUNT(*) FROM symbols WHERE name < 'SameName_5'")
+                  .find("idx_symbols_name_id") != std::string::npos);
+        CHECK(explain_text(h, "SELECT library_id, COUNT(*) FROM symbols GROUP BY library_id")
+                  .find("sqlite_autoindex_symbols_2") != std::string::npos);
+        CHECK(explain_text(h, "SELECT component_type, COUNT(*) FROM symbols GROUP BY component_type")
+                  .find("idx_symbols_component_type") != std::string::npos);
+        CHECK(explain_text(h, "SELECT id FROM symbols WHERE name LIKE '%SameName%' OR description LIKE '%SameName%' ORDER BY name")
+                  .find("idx_symbols_name_id") != std::string::npos);
         CHECK(explain_text(h, "SELECT footprint_id FROM symbol_footprint_links WHERE symbol_id='lib-a-sym-0'")
                   .find("sqlite_autoindex_symbol_footprint_links_2") != std::string::npos);
         CHECK(explain_text(h, "SELECT model_id FROM footprint_model_links WHERE footprint_id='fp-0'")
                   .find("sqlite_autoindex_footprint_model_links_2") != std::string::npos);
+        // 级联删除（ON DELETE CASCADE / SET NULL）执行计划同样命中覆盖/唯一索引
+        CHECK(explain_text(h, "DELETE FROM libraries WHERE id='lib-a'")
+                  .find("sqlite_autoindex_symbols_2") != std::string::npos);
+        CHECK(explain_text(h, "DELETE FROM symbols WHERE id='lib-a-sym-0'")
+                  .find("sqlite_autoindex_symbol_footprint_links_2") != std::string::npos);
+        const auto del_fp_plan = explain_text(h, "DELETE FROM footprints WHERE id='fp-0'");
+        CHECK(del_fp_plan.find("idx_sfl_footprint") != std::string::npos);
+        CHECK(del_fp_plan.find("sqlite_autoindex_footprint_model_links_2") != std::string::npos);
+        CHECK(explain_text(h, "DELETE FROM models_3d WHERE id='m-0'")
+                  .find("idx_fml_model") != std::string::npos);
+        CHECK(explain_text(h, "DELETE FROM component_libraries WHERE id='cl-0'")
+                  .find("sqlite_autoindex_component_libraries_1") != std::string::npos);
 
         // 验证同名排序、locate_summary、KF/Pre 与手工关系等价
         storage::SymbolRepository syms(session);
@@ -2999,6 +3019,7 @@ TEST_CASE("PHASE3 direct JSON serialization matches nlohmann reference for prope
     s.set_property("_pins_json", "stale-should-be-replaced");
     s.add_pin({.number = "1", .name = "VCC/\"电源\"", .electrical_type = "power_in", .x = 0.0, .y = -0.0});
     s.add_pin({.number = "A1", .name = "LINE\nBREAK\\TAB\t", .electrical_type = "bidirectional", .x = 2.54, .y = -10.0});
+    s.add_pin({.number = "98", .name = "DECIMAL", .electrical_type = "input", .x = 0.0001, .y = 1000000.0});
     s.add_pin({.number = "99", .name = "EXTREME", .electrical_type = "passive", .x = 1e-7, .y = 1e20});
 
     auto inserted = syms.insert(s);
@@ -3007,6 +3028,7 @@ TEST_CASE("PHASE3 direct JSON serialization matches nlohmann reference for prope
     const std::string actual_raw = read_raw_json(session, "symbols", s.id());
     const std::string ref_raw = reference_symbol_json(s);
     CHECK(actual_raw == ref_raw);
+    CHECK(actual_raw.find("0.0001") != std::string::npos);
     CHECK(nlohmann::json::parse(actual_raw) == nlohmann::json::parse(ref_raw));
 
     auto reloaded = syms.find_by_id(s.id());
@@ -3015,13 +3037,15 @@ TEST_CASE("PHASE3 direct JSON serialization matches nlohmann reference for prope
     CHECK(reloaded->properties().at("中文属性") == "电阻器 Ω ±1% 🚀");
     CHECK(reloaded->properties().at("EmptyVal").empty());
     CHECK_FALSE(reloaded->properties().contains("_pins_json"));
-    REQUIRE(reloaded->pins().size() == 3);
+    REQUIRE(reloaded->pins().size() == 4);
     CHECK(reloaded->pins()[0].name == "VCC/\"电源\"");
     CHECK(reloaded->pins()[1].name == "LINE\nBREAK\\TAB\t");
     CHECK(reloaded->pins()[1].x == doctest::Approx(2.54));
     CHECK(reloaded->pins()[1].y == doctest::Approx(-10.0));
-    CHECK(reloaded->pins()[2].x == doctest::Approx(1e-7));
-    CHECK(reloaded->pins()[2].y == doctest::Approx(1e20));
+    CHECK(reloaded->pins()[2].x == doctest::Approx(0.0001));
+    CHECK(reloaded->pins()[2].y == doctest::Approx(1000000.0));
+    CHECK(reloaded->pins()[3].x == doctest::Approx(1e-7));
+    CHECK(reloaded->pins()[3].y == doctest::Approx(1e20));
 
     // 非有限浮点坐标（NaN / Inf）与 nlohmann::json::dump() 一致输出为 null
     {
@@ -3067,7 +3091,77 @@ TEST_CASE("PHASE3 direct JSON serialization matches nlohmann reference for prope
     nlohmann::json ref_fp = nlohmann::json::object();
     for (const auto& [k, v] : fp.properties())
         ref_fp[k] = v;
-    CHECK(read_raw_json(session, "footprints", fp.id()) == ref_fp.dump());
+    const std::string fp_before_invalid = read_raw_json(session, "footprints", fp.id());
+    CHECK(fp_before_invalid == ref_fp.dump());
+
+    // 严格 RFC 3629 UTF-8 校验：非法字节序列（孤立续字节/过长编码/代理项/超 U+10FFFF/截断序列）
+    // 必须拒绝整行写入且不破坏原有行
+    const std::array<std::string, 5> bad_utf8 = {
+        std::string("\x80", 1),
+        std::string("\xC0\xAF", 2),
+        std::string("\xED\xA0\x80", 3),
+        std::string("\xF4\x90\x80\x80", 4),
+        std::string("\xE2\x82", 2),
+    };
+    const std::string sym_before_invalid = read_raw_json(session, "symbols", s.id());
+    for (std::size_t idx = 0; idx < bad_utf8.size(); ++idx)
+    {
+        const auto& bad = bad_utf8[idx];
+        // Symbol property key
+        {
+            core::Symbol bad_sym;
+            bad_sym.set_id("sym-bad-key-" + std::to_string(idx));
+            bad_sym.set_library_id(lib.id);
+            bad_sym.set_name("BadKey_" + std::to_string(idx));
+            bad_sym.set_lib_id("JsonLib:BadKey_" + std::to_string(idx));
+            bad_sym.set_property(bad, "ok");
+            auto r = syms.insert(bad_sym);
+            CHECK_FALSE(r.has_value());
+            CHECK(r.error().kind() == util::Error::Kind::ValidationError);
+            CHECK_FALSE(syms.find_by_id(bad_sym.id()).has_value());
+        }
+        // Symbol property value on update must preserve existing row
+        {
+            core::Symbol bad_upd = empty_pins;
+            bad_upd.set_property("Note", bad);
+            auto r = syms.update(bad_upd);
+            CHECK_FALSE(r.has_value());
+            CHECK(r.error().kind() == util::Error::Kind::ValidationError);
+            CHECK(read_raw_json(session, "symbols", s.id()) == sym_before_invalid);
+        }
+        // Pin name / number / electrical_type
+        for (int field = 0; field < 3; ++field)
+        {
+            core::Symbol bad_pin = empty_pins;
+            core::PinDefinition p{.number = "1", .name = "P1", .electrical_type = "passive", .x = 0.0, .y = 0.0};
+            if (field == 0) p.name = bad;
+            else if (field == 1) p.number = bad;
+            else p.electrical_type = bad;
+            bad_pin.add_pin(std::move(p));
+            auto r = syms.update(bad_pin);
+            CHECK_FALSE(r.has_value());
+            CHECK(r.error().kind() == util::Error::Kind::ValidationError);
+            CHECK(read_raw_json(session, "symbols", s.id()) == sym_before_invalid);
+        }
+        // Footprint property key & value
+        {
+            core::Footprint bad_fp = fp;
+            bad_fp.set_property("BadVal", bad);
+            auto r = fps.update(bad_fp);
+            CHECK_FALSE(r.has_value());
+            CHECK(r.error().kind() == util::Error::Kind::ValidationError);
+            CHECK(read_raw_json(session, "footprints", fp.id()) == fp_before_invalid);
+
+            core::Footprint bad_fp_ins;
+            bad_fp_ins.set_id("fp-bad-key-" + std::to_string(idx));
+            bad_fp_ins.set_name("BadFp_" + std::to_string(idx));
+            bad_fp_ins.set_property(bad, "ok");
+            auto ri = fps.insert(bad_fp_ins);
+            CHECK_FALSE(ri.has_value());
+            CHECK(ri.error().kind() == util::Error::Kind::ValidationError);
+            CHECK_FALSE(fps.find_by_id(bad_fp_ins.id()).has_value());
+        }
+    }
 
     sqlite3_stmt* st = nullptr;
     REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA main.synchronous", -1, &st, nullptr) == SQLITE_OK);
