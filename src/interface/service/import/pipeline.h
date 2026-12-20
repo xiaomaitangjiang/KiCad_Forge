@@ -162,7 +162,8 @@ private:
 
     // Models imported from explicit footprint refs (counted into Result::models_3d)
     int model_ref_imported_ = 0;
-    std::unordered_set<std::string> ref_imported_model_ids_;
+    // 本次 execute 已提交的模型 UUID（涵盖封装引用、先前扫描批与其他模型根），防 force 重导重复计数
+    std::unordered_set<std::string> imported_model_ids_;
 
     // Patch Kicad_Forge_ID property back into .kicad_sym on successful write.
     // Default false; locked and official libraries remain read-only even when enabled.
@@ -269,10 +270,9 @@ private:
         std::unordered_map<std::string, core::Footprint> footprints;  // 按来源键
         ModelPool models;                                             // 按 UTF-8 路径 + 物理别名索引
         std::unordered_map<std::string, int64_t> mtimes;              // 按 UTF-8 路径
-        /// 本批内新建的「由封装引用导入」的 3D 模型条数与 UUID：只有包含它的那次 COMMIT
-        /// 真的成功才计入 Result（事务回滚时模型行并不存在），且供阶段 3 汇合去重（force 重导不重复计数）。
+        /// 本批内新建的「由封装引用导入」的 3D 模型条数：只有包含它的那次 COMMIT
+        /// 真的成功才计入 Result（事务回滚时模型行并不存在），扫描计数独立汇合。
         int models_imported = 0;
-        std::vector<std::string> ref_imported_model_ids;
     };
     /// 按精确 UTF-8 路径与物理别名（含相对规范化、Windows 大小写折叠与硬链接）查找唯一已注册模型；
     /// 多个不同 UUID 指向同一物理文件时返回 ValidationError 歧义错误，绝不静默挑选或写回折叠键。

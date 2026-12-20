@@ -345,7 +345,7 @@ ImportPipeline::Result ImportPipeline::execute_steps()
         model_roots_.push_back(m.dir);
     }
     model_ref_imported_ = 0;
-    ref_imported_model_ids_.clear();
+    imported_model_ids_.clear();
 
     /// 一条来源的局部计数并进聚合结果：完整计数先并入，明细只保留前 100 条
     auto absorb_counts = [&r](const ImportCounts& info)
@@ -1257,8 +1257,6 @@ void ImportPipeline::merge_publish(PendingPublish& target, PendingPublish&& from
     for (auto& [key, mtime] : from.mtimes)
         target.mtimes.insert_or_assign(key, mtime);
     target.models_imported += from.models_imported;
-    for (auto& id : from.ref_imported_model_ids)
-        target.ref_imported_model_ids.push_back(std::move(id));
 }
 
 /// 提交成功之后才把批内的内存状态写进成员池：失败/回滚过的文件与 mtime
@@ -1268,11 +1266,12 @@ void ImportPipeline::publish_pending(PendingPublish&& pending)
     for (auto& [key, fp] : pending.footprints)
         fp_by_source_.insert_or_assign(key, std::move(fp));
     for (auto& [key, entry] : pending.models.by_path)
+    {
+        imported_model_ids_.insert(entry.model.id());
         models_pool_.upsert(key, std::move(entry.model), entry.file_id);
+    }
     // 由封装引用新建的模型条数只在这里计入：COMMIT 之前它不属于任何真实行
     model_ref_imported_ += pending.models_imported;
-    for (auto& id : pending.ref_imported_model_ids)
-        ref_imported_model_ids_.insert(std::move(id));
     if (!pending.mtimes.empty())
     {
         std::lock_guard lock(mtimes_mtx_);
@@ -1483,7 +1482,7 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
         {
             core::Model3D nm;
             nm.set_file_path(resolved);
-            nm.set_format(sexpr::model_format_of(resolved.extension().string()));
+            nm.set_format(sexpr::model_format_of(storage::path_to_utf8(resolved.extension())));
             nm.set_description(storage::path_to_utf8(resolved.stem()));
             nm.set_source("footprint_ref");
             auto nins = mrepo.insert(nm);
@@ -1497,7 +1496,6 @@ IMP_Result ImportPipeline::write_footprint(storage::DbSession& session, const fs
             // 计数挂在局部发布上：只有包含它的 COMMIT 真的成功才算已导入；
             // cand.stamp 已在本批来源锁与写会话内刚完成完整复核，直接写入对应时间戳快照
             local.models_imported++;
-            local.ref_imported_model_ids.push_back(model_id);
             const auto model_seconds = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::file_clock::to_sys(cand.stamp->modified).time_since_epoch()).count();
             if (auto recorded = ifr.upsert(resolved_utf8, model_seconds); !recorded)
@@ -2013,7 +2011,7 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
         }
         if (fs::is_regular_file(status))
         {
-            if (!sexpr::model_format_of(entry.path().extension().string()).empty())
+            if (!sexpr::model_format_of(storage::path_to_utf8(entry.path().extension())).empty())
                 files.push_back(entry.path());
             report_progress("scanning", ++scanned, 0);
         }
@@ -2048,12 +2046,73 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
     struct PendingModel
     {
         fs::path path;
-        fs::path store_path;
-        std::string store_utf8;
-        std::string format;
-        std::string lock_key;
-        std::string extra_lock_key;
+        std::string utf8;
+        SourceStamp stamp;
+        FileIdentity identity;
+        std::string alias_key;
     };
+
+    auto write_model = [&](const PendingModel& item, storage::Model3DRepository& repo,
+                           storage::ImportedFilesRepository& files_repo,
+                           const PendingPublish& batch, PendingPublish& local) -> IMP_Result
+    {
+        // 首次取样与批量取锁之间可能发生同名替换（含同大小同秒级 mtime 替换），先复核物理身份与原精度戳
+        auto current = source_stamp(item.path, /*compute_digest=*/false);
+        if (!current || !same_source_stamp(*current, item.stamp) ||
+            file_identity(item.path) != item.identity)
+            return imp_failed("3D model changed after scanning: " + item.utf8);
+
+        auto found = lookup_model(item.path, item.utf8, item.identity, nullptr, &batch);
+        if (!found)
+            return imp_failed(found.error().format_message());
+        const auto* existing = *found;
+        const auto stored = existing ? storage::path_to_utf8(existing->file_path()) : item.utf8;
+        // force 只绕过上次执行的快照，同一批已成功 RELEASE 的同一模型（含硬链接别名）无需再写
+        if (batch.models.by_path.contains(stored))
+            return imp_skipped();
+        if ((!item.alias_key.empty() &&
+             (!existing || storage::source_key(existing->file_path()) != item.alias_key)) ||
+            (stored != item.utf8 && item.alias_key.empty()))
+            return imp_failed("3D model alias changed after scanning: " + item.utf8);
+
+        core::Model3D model;
+        if (existing)
+        {
+            if (auto updated = repo.update(*existing); !updated)
+                return imp_failed("update 3D model " + stored + ": " +
+                                  updated.error().format_message());
+            model = *existing;
+        }
+        else
+        {
+            model.set_file_path(item.path);
+            model.set_format(sexpr::model_format_of(storage::path_to_utf8(item.path.extension())));
+            model.set_description(storage::path_to_utf8(item.path.stem()));
+            model.set_source("filesystem");
+            auto inserted = repo.insert(model);
+            if (!inserted)
+                return imp_failed("insert 3D model " + stored + ": " +
+                                  inserted.error().format_message());
+            model = std::move(*inserted);
+        }
+        // 写快照前复核物理身份与元数据仍与扫描样本一致，拦截写库期间的外部进程同名替换
+        std::error_code check_ec;
+        const auto post_mtime = fs::last_write_time(item.path, check_ec);
+        const auto post_size = check_ec ? std::uintmax_t{0} : fs::file_size(item.path, check_ec);
+        if (check_ec || post_mtime != item.stamp.modified || post_size != item.stamp.size ||
+            file_identity(item.path) != item.identity ||
+            (stored != item.utf8 && file_identity(model.file_path()) != item.identity))
+            return imp_failed("3D model replaced before snapshot write: " + item.utf8);
+        const auto mtime_s = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::file_clock::to_sys(item.stamp.modified).time_since_epoch()).count();
+        if (auto recorded = files_repo.upsert(stored, mtime_s); !recorded)
+            return imp_failed("record 3D model snapshot " + stored + ": " +
+                              recorded.error().format_message());
+        local.mtimes.insert_or_assign(stored, mtime_s);
+        local.models.upsert(stored, std::move(model), item.identity);
+        return imp_added();
+    };
+
     std::vector<PendingModel> pending_batch;
     pending_batch.reserve(std::min(files.size(), kModelBatchSize));
     bool stop_scanning = false;
@@ -2069,35 +2128,32 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
         batch_keys.reserve(pending_batch.size());
         for (const auto& item : pending_batch)
         {
-            if (!item.lock_key.empty())
-                batch_keys.push_back(item.lock_key);
-            if (!item.extra_lock_key.empty())
-                batch_keys.push_back(item.extra_lock_key);
+            batch_keys.push_back(item.stamp.key);
+            if (!item.alias_key.empty())
+                batch_keys.push_back(item.alias_key);
         }
         auto batch_locks = io::acquire_source_path_locks(batch_keys);
+        if (cancelled())
+        {
+            pending_batch.clear();
+            return;
+        }
 
+        auto fail_start = [&](const util::Error& error)
+        {
+            // 延续逐文件导入的口径：只尝试了首个来源，其余待写项尚未开始（IC-027）
+            ++report.counts.failed_files;
+            report_error(report.counts, "3D model scan: " + error.format_message());
+            advance();
+            pending_batch.clear();
+            stop_scanning = true;
+        };
         auto borrowed = db_->borrow_writer();
         if (!borrowed)
-        {
-            report.counts.failed_files += static_cast<std::uint64_t>(pending_batch.size());
-            report_error(report.counts, "3D model scan: " + borrowed.error().format_message());
-            for (std::size_t i = 0; i < pending_batch.size(); ++i)
-                advance();
-            pending_batch.clear();
-            stop_scanning = true;
-            return;
-        }
+            return fail_start(borrowed.error());
         auto& session = *borrowed;
         if (auto begun = session.begin(); !begun)
-        {
-            report.counts.failed_files += static_cast<std::uint64_t>(pending_batch.size());
-            report_error(report.counts, "3D model scan: " + begun.error().format_message());
-            for (std::size_t i = 0; i < pending_batch.size(); ++i)
-                advance();
-            pending_batch.clear();
-            stop_scanning = true;
-            return;
-        }
+            return fail_start(begun.error());
 
         storage::Model3DRepository repo(session);
         storage::ImportedFilesRepository ifr(session);
@@ -2124,102 +2180,8 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             }
 
             PendingPublish file_publish;
-            bool file_ok = true;
-            bool file_skipped = false;
-            std::string file_err;
-
-            // 在全批来源锁 + writer 内独立复核物理身份与原精度时间戳（R10）
-            auto current_fid = file_identity(item.store_path);
-            auto existing_lookup =
-                lookup_model(item.store_path, item.store_utf8, current_fid, nullptr, &batch_publish);
-            if (!existing_lookup)
-            {
-                file_ok = false;
-                file_err = "3D model " + storage::path_to_utf8(item.store_path.filename()) + ": " +
-                           existing_lookup.error().format_message();
-            }
-            else
-            {
-                auto stamp = source_stamp(item.store_path, /*compute_digest=*/false);
-                if (!stamp)
-                {
-                    file_ok = false;
-                    file_err = "3D model stamp " + storage::path_to_utf8(item.store_path.filename()) +
-                               ": " + stamp.error().format_message();
-                }
-                else
-                {
-                    const auto mtime_s = std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::file_clock::to_sys(stamp->modified).time_since_epoch()).count();
-                    if (*existing_lookup != nullptr)
-                    {
-                        const core::Model3D& existing = **existing_lookup;
-                        const std::string existing_utf8 =
-                            storage::path_to_utf8(existing.file_path());
-                        if (!force_reimport_)
-                        {
-                            if (auto bit = batch_publish.mtimes.find(existing_utf8);
-                                bit != batch_publish.mtimes.end() && bit->second == mtime_s)
-                            {
-                                file_skipped = true;
-                            }
-                        }
-                        if (!file_skipped)
-                        {
-                            if (auto updated = repo.update(existing); !updated)
-                            {
-                                file_ok = false;
-                                file_err = "update 3D model " +
-                                           storage::path_to_utf8(item.store_path.filename()) + ": " +
-                                           updated.error().format_message();
-                            }
-                            else if (auto stored = ifr.upsert(existing_utf8, mtime_s); !stored)
-                            {
-                                file_ok = false;
-                                file_err = "record 3D model snapshot " +
-                                           storage::path_to_utf8(item.store_path.filename()) + ": " +
-                                           stored.error().format_message();
-                            }
-                            else
-                            {
-                                file_publish.mtimes.insert_or_assign(existing_utf8, mtime_s);
-                                file_publish.models.upsert(existing_utf8, existing, current_fid);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        core::Model3D m;
-                        m.set_file_path(item.store_path);
-                        m.set_format(item.format);
-                        m.set_description(storage::path_to_utf8(item.path.stem()));
-                        m.set_source("filesystem");
-                        auto ins = repo.insert(m);
-                        if (!ins)
-                        {
-                            file_ok = false;
-                            file_err = "insert 3D model " +
-                                       storage::path_to_utf8(item.store_path.filename()) + ": " +
-                                       ins.error().format_message();
-                        }
-                        else if (auto stored = ifr.upsert(item.store_utf8, mtime_s); !stored)
-                        {
-                            file_ok = false;
-                            file_err = "record 3D model snapshot " +
-                                       storage::path_to_utf8(item.store_path.filename()) + ": " +
-                                       stored.error().format_message();
-                        }
-                        else
-                        {
-                            file_publish.mtimes.insert_or_assign(item.store_utf8, mtime_s);
-                            file_publish.models.upsert(item.store_utf8, std::move(*ins),
-                                                       current_fid);
-                        }
-                    }
-                }
-            }
-
-            if (file_ok)
+            auto written = write_model(item, repo, ifr, batch_publish, file_publish);
+            if (!written.is(ImportStatus::Failed))
             {
                 if (!session.transaction_active())
                 {
@@ -2235,7 +2197,7 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
                     abort_reason = released.error().format_message();
                     break;
                 }
-                if (file_skipped)
+                if (written.is(ImportStatus::Skipped))
                 {
                     batch_skipped++;
                 }
@@ -2250,7 +2212,7 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
 
             // 单文件失败：先保留首因，再按 D6 核对事务仍活动后局部回滚保存点
             batch_failed++;
-            report_error(report.counts, std::move(file_err));
+            report_error(report.counts, std::move(written.info));
             advance();
             if (!session.transaction_active())
             {
@@ -2304,8 +2266,11 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
         if (batch_imported == 0)
         {
             if (auto rolled = session.rollback(); !rolled)
+            {
                 report_error(report.counts,
                              "3D model batch ROLLBACK: " + rolled.error().format_message());
+                stop_scanning = true;
+            }
             report.skipped += batch_skipped;
             report.counts.failed_files += static_cast<std::uint64_t>(batch_failed);
             return;
@@ -2332,7 +2297,6 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
     {
         if (cancelled() || stop_scanning)
             break;
-        const std::string format = sexpr::model_format_of(path.extension().string());
 
         // root 已规范化且仅收集常规非链接文件，常规路径无需重复 weakly_canonical
         fs::path store_path = path;
@@ -2361,45 +2325,56 @@ ImportPipeline::ModelScanReport ImportPipeline::scan_3d_models(const std::string
             continue;
         }
 
-        std::string extra_lock_key;
-        if (!models_pool_.by_path.empty())
         {
-            auto existing_lookup = lookup_model(store_path, store_utf8);
-            if (!existing_lookup)
+            auto lock = io::acquire_source_path_lock(model_lock_key);
+            const auto identity = file_identity(store_path);
+            if (!identity)
             {
-                report.counts.failed_files++;
-                report_error(report.counts,
-                             "3D model " + storage::path_to_utf8(store_path.filename()) + ": " +
-                                 existing_lookup.error().format_message());
+                ++report.counts.failed_files;
+                report_error(report.counts, "cannot identify 3D model: " + store_utf8);
                 advance();
                 continue;
             }
-            if (*existing_lookup != nullptr)
+            std::string alias_key;
+            if (!models_pool_.by_path.empty())
             {
-                if (ref_imported_model_ids_.contains((*existing_lookup)->id()))
+                auto found = lookup_model(store_path, store_utf8, identity);
+                if (!found)
                 {
-                    // 本次 execute 阶段 2 已由封装引用新建并提交，汇合处不重复计数或重复改写
-                    report.skipped++;
+                    ++report.counts.failed_files;
+                    report_error(report.counts, found.error().format_message());
                     advance();
                     continue;
                 }
-                const std::string existing_utf8 =
-                    storage::path_to_utf8((*existing_lookup)->file_path());
-                if (file_unchanged(store_path, existing_utf8))
+                if (const auto* existing = *found)
                 {
-                    report.skipped++;
-                    advance();
-                    continue;
+                    const auto stored = storage::path_to_utf8(existing->file_path());
+                    if (imported_model_ids_.contains(existing->id()) ||
+                        file_unchanged(store_path, stored))
+                    {
+                        ++report.skipped;
+                        advance();
+                        continue;
+                    }
+                    if (stored != store_utf8)
+                        alias_key = storage::source_key(existing->file_path());
                 }
-                const std::string existing_key =
-                    storage::source_key((*existing_lookup)->file_path());
-                if (!existing_key.empty() && existing_key != model_lock_key)
-                    extra_lock_key = existing_key;
             }
+            std::error_code stat_ec;
+            const auto modified = fs::last_write_time(store_path, stat_ec);
+            const auto size = stat_ec ? std::uintmax_t{0} : fs::file_size(store_path, stat_ec);
+            if (stat_ec)
+            {
+                ++report.counts.failed_files;
+                report_error(report.counts, "cannot stat 3D model: " + store_utf8);
+                advance();
+                continue;
+            }
+            SourceStamp scan_stamp{modified, size, model_lock_key, {}};
+            pending_batch.push_back(PendingModel{std::move(store_path), store_utf8,
+                                                 std::move(scan_stamp), *identity,
+                                                 std::move(alias_key)});
         }
-
-        pending_batch.push_back(PendingModel{path, std::move(store_path), store_utf8, format,
-                                             model_lock_key, std::move(extra_lock_key)});
         if (pending_batch.size() >= kModelBatchSize)
             flush_batch();
     }
