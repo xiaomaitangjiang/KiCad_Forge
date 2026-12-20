@@ -678,13 +678,58 @@ constexpr ExpectedMigration kExpectedMigrations[] = {
     {7, "007_drop_redundant_indexes.sql"},
 };
 
-constexpr const char* kRemovedRedundantIndexes[] = {
-    "idx_models_3d_path",
-    "idx_sfl_symbol",
-    "idx_fml_footprint",
-    "idx_symbols_library",
-    "idx_symbols_name",
-};
+// 旧库可能含同名自定义索引。只移除定义完全相符（非唯一、非部分、单列 ASC BINARY）
+// 且确有同前导列替代索引的历史冗余索引，绝不误删同名自定义索引。
+util::Result<void> drop_redundant_indexes(sqlite3* db)
+{
+    constexpr const char* candidates = R"SQL(
+        WITH legacy(idx, tbl, col) AS (VALUES
+            ('idx_models_3d_path', 'models_3d', 'file_path'),
+            ('idx_sfl_symbol', 'symbol_footprint_links', 'symbol_id'),
+            ('idx_fml_footprint', 'footprint_model_links', 'footprint_id'),
+            ('idx_symbols_library', 'symbols', 'library_id'),
+            ('idx_symbols_name', 'symbols', 'name')
+        )
+        SELECT l.idx FROM legacy AS l
+        JOIN pragma_index_list(l.tbl) AS i ON i.name = l.idx
+        JOIN pragma_index_xinfo(l.idx) AS x ON x.seqno = 0 AND x.name = l.col
+        WHERE i."unique" = 0 AND i.partial = 0 AND x."desc" = 0 AND x.coll = 'BINARY'
+          AND NOT EXISTS (SELECT 1 FROM pragma_index_xinfo(l.idx) WHERE key = 1 AND seqno > 0)
+          AND EXISTS (
+              SELECT 1 FROM pragma_index_list(l.tbl) AS alt
+              JOIN pragma_index_xinfo(alt.name) AS a ON a.seqno = 0 AND a.name = l.col
+              WHERE alt.name <> l.idx AND alt.partial = 0 AND a."desc" = 0 AND a.coll = 'BINARY'
+          )
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, candidates, -1, &stmt, nullptr) != SQLITE_OK)
+        return std::unexpected(make_sqlite_error(db, "Inspect legacy indexes"));
+
+    std::vector<std::string> names;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+    {
+        const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        if (!name)
+        {
+            auto err = make_sqlite_error(db, "Read legacy index name");
+            sqlite3_finalize(stmt);
+            return std::unexpected(std::move(err));
+        }
+        names.emplace_back(name);
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE)
+        return std::unexpected(make_sqlite_error(db, "Read legacy indexes"));
+
+    for (const auto& name : names)
+    {
+        const std::string sql = "DROP INDEX main." + name;
+        if (auto r = exec_checked(db, sql.c_str(), "Drop redundant index"); !r)
+            return r;
+    }
+    return {};
+}
 
 bool is_known_kforge_migration_entry(int version, std::string_view name)
 {
@@ -943,9 +988,8 @@ util::Result<int64_t> read_revision_row_strict(sqlite3* db)
     return rev;
 }
 
-/// 校验库结构是否满足指定历史迁移版本或最终 v6 约定，禁止静默跳过缺表/缺列/约束或定义不符的旧库。
-util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, std::string>& migs,
-                                              bool require_latest_v6)
+/// 按已登记的历史迁移版本校验表、列、约束与版本登记完整性（禁止静默跳过缺失登记或结构损坏）。
+util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, std::string>& migs)
 {
     auto tables = read_user_tables(db);
     if (!tables)
@@ -978,7 +1022,19 @@ util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, s
                 " name=" + name));
     }
 
-    if (migs.contains(1) || require_latest_v6)
+    // v6 起已有持久化业务版本，禁止缺号登记被当作合法旧库升级或放行
+    if (!migs.empty() && migs.rbegin()->first >= 6)
+    {
+        const int max_ver = migs.rbegin()->first;
+        for (const auto& expected : kExpectedMigrations)
+        {
+            if (expected.version <= max_ver && !migs.contains(expected.version))
+                return std::unexpected(util::Error::make<Kind::DbError>(
+                    "Missing schema_migrations entry: " + std::to_string(expected.version)));
+        }
+    }
+
+    if (migs.contains(1))
     {
         for (const char* t : {"libraries", "symbols", "footprints", "models_3d",
                               "symbol_footprint_links", "footprint_model_links"})
@@ -986,11 +1042,11 @@ util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, s
             if (auto r = require_table(t); !r) return r;
         }
     }
-    if (migs.contains(4) || require_latest_v6)
+    if (migs.contains(4))
     {
         if (auto r = require_table("component_libraries"); !r) return r;
     }
-    if (migs.contains(5) || require_latest_v6)
+    if (migs.contains(5))
     {
         if (auto r = require_column("libraries", "source_key"); !r) return r;
         if (auto r = require_column("footprints", "source_key"); !r) return r;
@@ -1005,7 +1061,7 @@ util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, s
             return r;
     }
 
-    if (migs.contains(6) || require_latest_v6)
+    if (migs.contains(6))
     {
         for (const char* t : {"plugin_registry", "correspondence_issues", "import_sources",
                               "import_operations", "file_mutations", "imported_files",
@@ -1058,36 +1114,6 @@ util::Result<void> validate_registered_schema(sqlite3* db, const std::map<int, s
 
         if (auto rev = read_revision_row_strict(db); !rev)
             return std::unexpected(rev.error());
-    }
-
-    if (require_latest_v6)
-    {
-        // 最新版本（v7）必须完整登记 1..7 全部迁移版本，且确认已移除的 5 个冗余索引未被重建
-        for (const auto& expected : kExpectedMigrations)
-        {
-            auto it = migs.find(expected.version);
-            if (it == migs.end() || it->second != expected.name)
-                return std::unexpected(util::Error::make<Kind::DbError>(
-                    "Registered v7 schema missing or mismatched migration entry: " +
-                    std::to_string(expected.version) + " (" + expected.name + ")"));
-        }
-        auto objects = read_user_objects(db);
-        if (!objects)
-            return std::unexpected(objects.error());
-        for (const auto& obj : *objects)
-        {
-            if (obj.type != "index")
-                continue;
-            for (const char* removed : kRemovedRedundantIndexes)
-            {
-                if (obj.name == removed)
-                {
-                    return std::unexpected(util::Error::make<Kind::DbError>(
-                        std::string("Registered v7 schema unexpectedly contains removed redundant index: ") +
-                        removed));
-                }
-            }
-        }
     }
     return {};
 }
@@ -1469,7 +1495,7 @@ constexpr const char* kFinalSchemaStatements[] = {
     ))SQL",
 };
 
-util::Result<void> register_all_migrations(sqlite3* db)
+util::Result<void> register_and_verify_schema(sqlite3* db)
 {
     auto existing = read_schema_migrations(db);
     if (!existing)
@@ -1519,19 +1545,16 @@ util::Result<void> register_all_migrations(sqlite3* db)
     }
     sqlite3_finalize(stmt);
 
-    // 登记结束后重读核验 1..6 全部到位，禁止 RAISE(IGNORE) 或静默漏登
-    auto verified = read_schema_migrations(db);
-    if (!verified)
-        return std::unexpected(verified.error());
-    for (const auto& entry : kExpectedMigrations)
-    {
-        auto it = verified->find(entry.version);
-        if (it == verified->end() || it->second != entry.name)
-            return std::unexpected(util::Error::make<Kind::DbError>(
-                "schema_migrations verification failed for version " +
-                std::to_string(entry.version)));
-    }
-    return {};
+    // 最终校验同时覆盖登记完整性、结构与外键，防止触发器静默漏登
+    auto final_migs = read_schema_migrations(db);
+    if (!final_migs)
+        return std::unexpected(final_migs.error());
+    if (!final_migs->contains(Database::kLatestSchemaVersion))
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            "schema_migrations verification failed for the current version"));
+    if (auto valid = validate_registered_schema(db, *final_migs); !valid)
+        return valid;
+    return check_foreign_keys_clean(db);
 }
 
 }  // namespace
@@ -2540,11 +2563,10 @@ util::Result<std::unique_ptr<Database>> Database::open(
                     return std::unexpected(r.error());
                 migs = std::move(*r);
             }
-            const bool already_v6 = migs.contains(kLatestSchemaVersion);
-            if (auto valid = validate_registered_schema(db->db_, migs, already_v6); !valid)
+            if (auto valid = validate_registered_schema(db->db_, migs); !valid)
                 return std::unexpected(valid.error());
 
-            if (!already_v6)
+            if (!migs.contains(kLatestSchemaVersion))
             {
                 const fs::path backup_path = choose_unique_backup_path(abs_path);
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -3152,14 +3174,32 @@ util::Result<void> Database::run_startup_maintenance(
     auto sess = session();
     if (auto begun = sess.begin(); !begun)
         return begun;
+    const bool upgrading = schema_version_ < kLatestSchemaVersion;
+    if (upgrading)
+    {
+        if (auto r = drop_redundant_indexes(db_); !r)
+        {
+            (void) sess.rollback();
+            return r;
+        }
+    }
     if (auto applied = apply_official_protection_and_default_library(db_, kicad_share_override);
         !applied)
     {
         (void) sess.rollback();
         return applied;
     }
+    if (upgrading)
+    {
+        if (auto r = register_and_verify_schema(db_); !r)
+        {
+            (void) sess.rollback();
+            return r;
+        }
+    }
     if (auto committed = sess.commit(); !committed)
         return committed;
+    schema_version_ = kLatestSchemaVersion;
     // 启动修正完成且开放服务前同步已通知水位，确保启动期不发 SSE
     data_revision_.init_mirror(data_revision_.value());
     return {};
@@ -3193,10 +3233,8 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
             return rollback_fail(r.error());
         if (auto r = apply_official_protection_and_default_library(db_, kicad_share_override); !r)
             return rollback_fail(r.error());
-        if (auto r = register_all_migrations(db_); !r)
+        if (auto r = register_and_verify_schema(db_); !r)
             return rollback_fail(r.error());
-        if (auto fk = check_foreign_keys_clean(db_); !fk)
-            return rollback_fail(fk.error());
         if (auto committed = exec_checked(db_, "COMMIT", "Schema init COMMIT"); !committed)
             return rollback_fail(committed.error());
 
@@ -3208,7 +3246,7 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
         return {};
     }
 
-    // 情况 2：已有应用库 —— 区分已是 v6 与需原子升级的旧库
+    // 情况 2：已有应用库 —— 先校验已登记历史版本，再区分已有持久化业务版本（v6+）与早期旧库
     auto tables = read_user_tables(db_);
     if (!tables)
         return std::unexpected(tables.error());
@@ -3221,14 +3259,15 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
         migs = std::move(*r);
     }
 
-    if (migs.contains(kLatestSchemaVersion))
+    if (auto valid = validate_registered_schema(db_, migs); !valid)
+        return valid;
+
+    if (migs.contains(6))
     {
-        if (auto valid = validate_registered_schema(db_, migs, /*require_latest_v6=*/true); !valid)
-            return valid;
         auto rev = read_revision_row_strict(db_);
         if (!rev)
             return std::unexpected(rev.error());
-        schema_version_ = kLatestSchemaVersion;
+        schema_version_ = migs.rbegin()->first;
         data_revision_.init_mirror(*rev);
         if (auto tracking = data_revision_.install(db_); !tracking)
             return tracking;
@@ -3237,10 +3276,6 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
         kforge::util::log_info{}("DB: opened v{} at revision {}", schema_version_, data_version());
         return {};
     }
-
-    // 需升级到 v6：先核对已登记的历史迁移没有缺表/缺列
-    if (auto valid = validate_registered_schema(db_, migs, /*require_latest_v6=*/false); !valid)
-        return valid;
 
     const bool had_source_key_col = [&]
     {
@@ -3476,7 +3511,7 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
             return rollback_upgrade(r.error());
     }
 
-    // 5. 建齐所有索引，清理已废弃的 5 个冗余左前缀/重复索引，并恢复表重建前挂在 libraries 上的额外索引与触发器
+    // 5. 建齐所有索引，清理定义相符的 5 个历史冗余左前缀/重复索引，并恢复表重建前挂在 libraries 上的额外索引与触发器
     for (const char* sql : kFinalSchemaStatements)
     {
         if (std::strstr(sql, "CREATE ") != nullptr && std::strstr(sql, "INDEX ") != nullptr)
@@ -3485,14 +3520,8 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
                 return rollback_upgrade(r.error());
         }
     }
-    for (const char* removed : kRemovedRedundantIndexes)
-    {
-        char* drop_sql = sqlite3_mprintf("DROP INDEX IF EXISTS \"%w\"", removed);
-        auto r = exec_checked(db_, drop_sql, "Upgrade DROP redundant index");
-        sqlite3_free(drop_sql);
-        if (!r)
-            return rollback_upgrade(r.error());
-    }
+    if (auto r = drop_redundant_indexes(db_); !r)
+        return rollback_upgrade(r.error());
     for (const auto& obj : preserved_library_objects)
     {
         if (auto r = exec_checked(db_, obj.sql.c_str(),
@@ -3563,20 +3592,8 @@ util::Result<void> Database::run_migrations(DbOrigin origin,
         return rollback_upgrade(r.error());
     if (auto r = apply_official_protection_and_default_library(db_, kicad_share_override); !r)
         return rollback_upgrade(r.error());
-    if (auto r = register_all_migrations(db_); !r)
+    if (auto r = register_and_verify_schema(db_); !r)
         return rollback_upgrade(r.error());
-
-    // 9. 提交前验证最终 schema 约束与 PRAGMA foreign_key_check（必须成功且 0 行）
-    {
-        auto final_migs = read_schema_migrations(db_);
-        if (!final_migs)
-            return rollback_upgrade(final_migs.error());
-        if (auto valid = validate_registered_schema(db_, *final_migs, /*require_latest_v6=*/true);
-            !valid)
-            return rollback_upgrade(valid.error());
-    }
-    if (auto fk = check_foreign_keys_clean(db_); !fk)
-        return rollback_upgrade(fk.error());
 
     if (auto committed = exec_checked(db_, "COMMIT", "Upgrade COMMIT"); !committed)
         return rollback_upgrade(committed.error());

@@ -2302,6 +2302,109 @@ TEST_CASE("PHASE1 R7/R9/R12 backup exits within deadline when target or source i
     CHECK(audit_scalar_int(**reopened, "SELECT COUNT(*) FROM libraries WHERE id='bak-lib'") == 1);
 }
 
+TEST_CASE("PHASE3 v6-to-v7 upgrade preserves business revision, rejects missing registrations, rolls back revision overflow and keeps custom indexes")
+{
+    test_support::TempDirectory temp;
+    const fs::path path = temp.path() / "v6-upgrade.db";
+    const fs::path share = temp.path() / "kicad-share";
+    fs::create_directories(share / "symbols");
+
+    {
+        auto opened = storage::Database::open(path, std::string(""));
+        REQUIRE(opened.has_value());
+        auto session = (*opened)->session();
+        REQUIRE(sqlite3_exec(session.handle(),
+                             "DELETE FROM schema_migrations WHERE version=7;"
+                             "UPDATE kforge_data_revision SET revision=5 WHERE id=1;"
+                             "CREATE INDEX idx_models_3d_path ON models_3d(file_path);",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
+
+    auto alter_fixture = [&](const char* sql)
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(path).c_str(), &raw, SQLITE_OPEN_READWRITE,
+                                nullptr) == SQLITE_OK);
+        const int rc = sqlite3_exec(raw, sql, nullptr, nullptr, nullptr);
+        REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        REQUIRE(rc == SQLITE_OK);
+    };
+
+    SUBCASE("default library change during v6-to-v7 upgrade advances revision exactly once")
+    {
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            auto db = storage::Database::open(path, storage::path_to_utf8(share));
+            REQUIRE(db.has_value());
+            CHECK((*db)->schema_version() == 7);
+            CHECK((*db)->data_version() == 6);
+            CHECK(audit_scalar_int(**db, "SELECT revision FROM kforge_data_revision") == 6);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM component_libraries "
+                                         "WHERE id='default' AND locked=1 AND protected=1 "
+                                         "AND symbol_path LIKE '%/symbols'") == 1);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM pragma_index_list('models_3d') "
+                                         "WHERE name='idx_models_3d_path'") == 0);
+            phase1_check_db_healthy(**db);
+        }
+        CHECK(phase1_count_bak_files(temp.path()) == 1);
+    }
+
+    SUBCASE("missing historical migration registration is rejected before taking backup")
+    {
+        alter_fixture("DELETE FROM schema_migrations WHERE version=2");
+        CHECK_FALSE(storage::Database::open(path, std::string("")).has_value());
+        CHECK(phase1_count_bak_files(temp.path()) == 0);
+    }
+
+    SUBCASE("revision overflow rolls back index drop, default library edit and v7 registration")
+    {
+        alter_fixture("UPDATE kforge_data_revision SET revision=9223372036854775807");
+        CHECK_FALSE(storage::Database::open(path, storage::path_to_utf8(share)).has_value());
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(path).c_str(), &raw, SQLITE_OPEN_READONLY,
+                                nullptr) == SQLITE_OK);
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(
+                    raw, "SELECT (SELECT MAX(version) FROM schema_migrations),"
+                         "(SELECT COUNT(*) FROM sqlite_master WHERE name='idx_models_3d_path'),"
+                         "(SELECT COUNT(*) FROM component_libraries WHERE id='default' "
+                         "AND symbol_path='' AND protected=0 AND locked=0)",
+                    -1, &st, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(st, 0) == 6);
+        CHECK(sqlite3_column_int(st, 1) == 1);
+        CHECK(sqlite3_column_int(st, 2) == 1);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+        REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        CHECK(phase1_count_bak_files(temp.path()) == 1);
+    }
+
+    SUBCASE("custom user indexes reusing legacy names are preserved across upgrade and reopen")
+    {
+        alter_fixture("CREATE UNIQUE INDEX idx_symbols_name ON symbols(name);"
+                      "CREATE INDEX idx_symbols_library ON symbols(library_id DESC);"
+                      "CREATE INDEX idx_sfl_symbol ON symbol_footprint_links(symbol_id) "
+                      "WHERE link_type='manual';"
+                      "CREATE INDEX idx_fml_footprint ON footprints(name COLLATE NOCASE);");
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            auto db = storage::Database::open(path, std::string(""));
+            REQUIRE(db.has_value());
+            CHECK((*db)->schema_version() == 7);
+            CHECK((*db)->data_version() == 5);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                                         "AND name IN ('idx_symbols_name','idx_symbols_library',"
+                                         "'idx_sfl_symbol','idx_fml_footprint')") == 4);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM pragma_index_list('symbols') "
+                                         "WHERE name='idx_symbols_name' AND \"unique\"=1") == 1);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM pragma_index_list('models_3d') "
+                                         "WHERE name='idx_models_3d_path'") == 0);
+            phase1_check_db_healthy(**db);
+        }
+    }
+}
+
 TEST_CASE("PHASE1 R7/R9/R12 legacy upgrade repairs FKs, converts empty owner to NULL, rejects dangling refs and fake upgrades")
 {
     test_support::TempDirectory temp;
