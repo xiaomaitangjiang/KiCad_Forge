@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "util/error.h"
+
 struct sqlite3;
 
 namespace kforge::storage
@@ -20,7 +22,8 @@ struct SourceKeyBackfill
     std::vector<std::string> conflicts;  // 冲突明细，供报告文件
 };
 
-/// 回填 source_key 与 footprint_lib_name（不删除、不合并任何旧行）
-SourceKeyBackfill backfill_source_keys(sqlite3* db);
+/// 回填 source_key 与 footprint_lib_name（不删除、不合并任何旧行）。
+/// SQL 错误一律向上传播，不得静默计作 unresolved 或空表。
+util::Result<SourceKeyBackfill> backfill_source_keys(sqlite3* db);
 
 }  // namespace kforge::storage

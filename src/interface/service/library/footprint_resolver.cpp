@@ -390,9 +390,10 @@ std::string Snapshot::library_of(const core::Footprint& fp) const
 
 namespace
 {
-util::Result<void> load_links(const storage::DbSession& session, Snapshot& snapshot)
+template <typename Handle>
+util::Result<void> load_links_impl(const Handle& handle, Snapshot& snapshot)
 {
-    storage::RelationshipRepository relationships(session);
+    storage::RelationshipRepository relationships(handle);
     auto link_rows = relationships.find_all_symbol_link_rows();
     if (!link_rows)
     {
@@ -408,8 +409,41 @@ util::Result<void> load_links(const storage::DbSession& session, Snapshot& snaps
     return {};
 }
 
-void build_indices(Snapshot& snapshot)
+template <typename Handle>
+util::Result<Snapshot> load_snapshot_data_impl(const Handle& handle, bool light)
 {
+    Snapshot snapshot;
+    auto footprints = light ? storage::FootprintRepository(handle).find_all_for_index()
+                            : storage::FootprintRepository(handle).find_all();
+    if (!footprints)
+    {
+        return std::unexpected(footprints.error());
+    }
+    snapshot.footprints = std::move(*footprints);
+    auto models = light ? storage::Model3DRepository(handle).find_all_for_index()
+                        : storage::Model3DRepository(handle).find_all();
+    if (!models)
+    {
+        return std::unexpected(models.error());
+    }
+    snapshot.models = std::move(*models);
+
+    if (auto loaded = load_links_impl(handle, snapshot); !loaded)
+    {
+        return std::unexpected(loaded.error());
+    }
+    return snapshot;
+}
+}  // namespace
+
+void build_snapshot_indices(Snapshot& snapshot)
+{
+    snapshot.footprint_index.clear();
+    snapshot.by_name.clear();
+    snapshot.by_lib_name.clear();
+    snapshot.model_index.clear();
+    snapshot.links_by_symbol.clear();
+
     snapshot.footprint_index.reserve(snapshot.footprints.size());
     for (std::size_t i = 0; i < snapshot.footprints.size(); ++i)
     {
@@ -433,53 +467,50 @@ void build_indices(Snapshot& snapshot)
         snapshot.links_by_symbol[snapshot.symbol_links[i].symbol_id].push_back(i);
     }
 }
-}  // namespace
+
+util::Result<Snapshot> load_snapshot_data(const storage::ReadSnapshot& snapshot)
+{
+    return load_snapshot_data_impl(snapshot, /*light=*/false);
+}
+
+util::Result<Snapshot> load_snapshot_light_data(const storage::ReadSnapshot& snapshot)
+{
+    return load_snapshot_data_impl(snapshot, /*light=*/true);
+}
 
 util::Result<Snapshot> load_snapshot(const storage::DbSession& session)
 {
-    Snapshot snapshot;
-    auto footprints = storage::FootprintRepository(session).find_all();
-    if (!footprints)
-    {
-        return std::unexpected(footprints.error());
-    }
-    snapshot.footprints = std::move(*footprints);
-    auto models = storage::Model3DRepository(session).find_all();
-    if (!models)
-    {
-        return std::unexpected(models.error());
-    }
-    snapshot.models = std::move(*models);
+    auto snapshot = load_snapshot_data_impl(session, /*light=*/false);
+    if (!snapshot)
+        return std::unexpected(snapshot.error());
+    build_snapshot_indices(*snapshot);
+    return snapshot;
+}
 
-    if (auto loaded = load_links(session, snapshot); !loaded)
-    {
-        return std::unexpected(loaded.error());
-    }
-    build_indices(snapshot);
+util::Result<Snapshot> load_snapshot(const storage::ReadSnapshot& snap)
+{
+    auto snapshot = load_snapshot_data_impl(snap, /*light=*/false);
+    if (!snapshot)
+        return std::unexpected(snapshot.error());
+    build_snapshot_indices(*snapshot);
     return snapshot;
 }
 
 util::Result<Snapshot> load_snapshot_light(const storage::DbSession& session)
 {
-    Snapshot snapshot;
-    auto footprints = storage::FootprintRepository(session).find_all_for_index();
-    if (!footprints)
-    {
-        return std::unexpected(footprints.error());
-    }
-    snapshot.footprints = std::move(*footprints);
-    auto models = storage::Model3DRepository(session).find_all_for_index();
-    if (!models)
-    {
-        return std::unexpected(models.error());
-    }
-    snapshot.models = std::move(*models);
+    auto snapshot = load_snapshot_data_impl(session, /*light=*/true);
+    if (!snapshot)
+        return std::unexpected(snapshot.error());
+    build_snapshot_indices(*snapshot);
+    return snapshot;
+}
 
-    if (auto loaded = load_links(session, snapshot); !loaded)
-    {
-        return std::unexpected(loaded.error());
-    }
-    build_indices(snapshot);
+util::Result<Snapshot> load_snapshot_light(const storage::ReadSnapshot& snap)
+{
+    auto snapshot = load_snapshot_data_impl(snap, /*light=*/true);
+    if (!snapshot)
+        return std::unexpected(snapshot.error());
+    build_snapshot_indices(*snapshot);
     return snapshot;
 }
 

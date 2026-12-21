@@ -508,7 +508,8 @@ export function createLcscModel(initialOptions: ModelOptions) {
         if (!isCurrent(ownEpoch)) return
         outcome = pluginOutcome(wrapper)
         if (!outcome.ok) {
-          if (resultUnknown || wrapper?.uncertain === true) {
+          if (resultUnknown || wrapper?.uncertain === true ||
+            wrapper?.plugin_result?.code === 'operation_in_progress') {
             patch({ resultUnknown: true, canRetryIntent: false,
               importError: `${t('lcsc.importResultUnknown')} ${outcome.error}` })
           } else {

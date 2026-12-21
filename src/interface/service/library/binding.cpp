@@ -64,65 +64,315 @@ std::string to_lower(std::string s)
 }
 }  // namespace
 
-util::Result<void> SymbolBindingManager::load_index_locked() const
+struct SymbolBindingManager::FootprintProjection
 {
-    // 三类对象在同一快照里读完：任一表读失败都原样上报，不改动现有索引 ——
-    // 「读失败」绝不能变成「库里一个对象都没有」。
-    auto session = db_->session();
-    auto fps = storage::FootprintRepository(session).find_all();
-    if (!fps) return std::unexpected(fps.error());
-    auto models = storage::Model3DRepository(session).find_all();
-    if (!models) return std::unexpected(models.error());
-    auto syms = storage::SymbolRepository(session).find_all();
-    if (!syms) return std::unexpected(syms.error());
+    std::uint64_t open_epoch{0};
+    std::int64_t revision{-1};
+    std::vector<core::Footprint> footprints;
+    std::vector<storage::ComponentLibraryRepository::ComponentLibrary> packages;
 
-    // 全部读成功之后才整份替换：搜索线程不会看到半截索引
-    footprints_ = std::move(*fps);
-    models_ = std::move(*models);
-    symbols_ = std::move(*syms);
-    fp_by_name_.clear();
-    for (size_t i = 0; i < footprints_.size(); ++i)
-    {
-        fp_by_name_[footprints_[i].name()] = i;
-    }
-    model_by_stem_.clear();
-    for (size_t i = 0; i < models_.size(); ++i)
-    {
-        model_by_stem_[path_to_utf8(models_[i].file_path().stem())] = i;
-    }
-    index_error_.reset();
-    kforge::util::log_info{}("BindingManager: {} footprints loaded", footprints_.size());
-    kforge::util::log_info{}("BindingManager: {} models loaded", models_.size());
-    kforge::util::log_info{}("BindingManager: {} symbols loaded", symbols_.size());
-    return {};
-}
+    // 锁外构建的不可变索引
+    std::unordered_map<std::string, std::size_t> footprint_by_id;
+    std::unordered_map<std::string, std::filesystem::path> pkg_footprint_root;
+    std::unordered_map<std::string, std::string> pkg_footprint_prefix;
+};
 
-util::Result<void> SymbolBindingManager::ensure_index() const
+struct SymbolBindingManager::ModelProjection
 {
+    std::uint64_t open_epoch{0};
+    std::int64_t revision{-1};
+    std::vector<core::Model3D> models;
+    std::vector<storage::ComponentLibraryRepository::ComponentLibrary> packages;
+
+    std::unordered_map<std::string, std::filesystem::path> pkg_model_root;
+    std::unordered_map<std::string, std::string> pkg_model_prefix;
+};
+
+struct SymbolBindingManager::SymbolProjection
+{
+    std::uint64_t open_epoch{0};
+    std::int64_t revision{-1};
+    std::vector<core::Symbol> symbols;
+};
+
+void SymbolBindingManager::build_footprint_indices(FootprintProjection& proj)
+{
+    proj.footprint_by_id.reserve(proj.footprints.size());
+    for (std::size_t i = 0; i < proj.footprints.size(); ++i)
+        proj.footprint_by_id.emplace(proj.footprints[i].id(), i);
+
+    for (const auto& pkg : proj.packages)
     {
-        std::shared_lock lock(index_mutex_);
-        if (!index_error_)
+        if (!pkg.footprint_path.empty())
         {
-            return {};  // 健康索引照常复用
+            auto root = path_from_utf8(pkg.footprint_path);
+            auto prefix = storage::source_key(root);
+            if (!prefix.empty() && prefix.back() != '/')
+                prefix.push_back('/');
+            proj.pkg_footprint_root.emplace(pkg.id, std::move(root));
+            proj.pkg_footprint_prefix.emplace(pkg.id, std::move(prefix));
         }
     }
-    std::unique_lock lock(index_mutex_);
-    if (!index_error_)
-    {
-        return {};  // 别的线程刚重建成功
-    }
-    // 失败只对「这一次」有效：同一个 manager 在故障解除后必须能重新读成功
-    return load_index_locked();
 }
+
+void SymbolBindingManager::build_model_indices(ModelProjection& proj)
+{
+    for (const auto& pkg : proj.packages)
+    {
+        if (!pkg.model_3d_path.empty())
+        {
+            auto root = path_from_utf8(pkg.model_3d_path);
+            auto prefix = storage::source_key(root);
+            if (!prefix.empty() && prefix.back() != '/')
+                prefix.push_back('/');
+            proj.pkg_model_root.emplace(pkg.id, std::move(root));
+            proj.pkg_model_prefix.emplace(pkg.id, std::move(prefix));
+        }
+    }
+}
+
+namespace
+{
+
+bool path_in_package_root(const std::string& raw_path, const std::string& stored_key,
+                          const std::filesystem::path& pkg_root, const std::string& pkg_prefix)
+{
+    if (pkg_prefix.empty())
+        return false;
+    if (!raw_path.empty())
+    {
+        const auto fp_path = path_from_utf8(raw_path);
+        if (storage::path_belongs_to(fp_path, pkg_root))
+            return true;
+    }
+    const auto key = !stored_key.empty()
+                         ? stored_key
+                         : (!raw_path.empty() ? storage::source_key(path_from_utf8(raw_path))
+                                              : std::string());
+    if (key.empty())
+        return false;
+    // 严格根路径边界：pkg_prefix 以 '/' 结尾，libs2 不会匹配 libs/
+    return key.starts_with(pkg_prefix);
+}
+
+std::string footprint_library_of(const core::Footprint& fp)
+{
+    auto library = fp.footprint_lib_name();
+    if (!library.empty())
+        return library;
+    return path_to_utf8(path_from_utf8(fp.library_path()).parent_path().stem());
+}
+}  // namespace
 
 SymbolBindingManager::SymbolBindingManager(storage::Database& db) : db_(&db)
 {
-    std::unique_lock lock(index_mutex_);
-    if (auto loaded = load_index_locked(); !loaded)
+    // 延迟构建：构造、详情与指派不加载搜索索引，首次搜索才建索引。
+}
+
+std::int64_t SymbolBindingManager::cached_revision() const noexcept
+{
+    std::lock_guard lock(catalog_mutex_);
+    return footprint_catalog_ ? footprint_catalog_->revision : -1;
+}
+
+util::Result<std::shared_ptr<const SymbolBindingManager::FootprintProjection>>
+SymbolBindingManager::acquire_footprints() const
+{
+    std::shared_ptr<const FootprintProjection> hit;
+    std::unique_ptr<FootprintProjection> raw;
+
+    auto read_res = db_->with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+        {
+            const auto epoch = snap.open_epoch();
+            const auto rev = snap.revision();
+            {
+                std::lock_guard lock(catalog_mutex_);
+                if (footprint_catalog_ && footprint_catalog_->open_epoch == epoch &&
+                    footprint_catalog_->revision == rev)
+                {
+                    hit = footprint_catalog_;
+                    cache_hits_.fetch_add(1, std::memory_order_relaxed);
+                    return {};
+                }
+            }
+
+            // 仅加载封装索引列与包配置（跳过无关 symbols / models_3d 表）
+            auto fps = storage::FootprintRepository(snap).find_all_for_index();
+            if (!fps)
+                return std::unexpected(fps.error());
+            auto pkgs = storage::ComponentLibraryRepository(snap).find_all();
+            if (!pkgs)
+                return std::unexpected(pkgs.error());
+
+            raw = std::make_unique<FootprintProjection>();
+            raw->open_epoch = epoch;
+            raw->revision = rev;
+            raw->footprints = std::move(*fps);
+            raw->packages = std::move(*pkgs);
+            return {};
+        });
+    if (!read_res)
+        return std::unexpected(read_res.error());
+    if (hit)
+        return hit;
+
+    if (before_index_build_hook_)
+        before_index_build_hook_(raw->revision);
+    build_footprint_indices(*raw);
+    const std::uint64_t built_epoch = raw->open_epoch;
+    const std::int64_t built_rev = raw->revision;
+    std::shared_ptr<const FootprintProjection> built(std::move(raw));
+    catalog_builds_.fetch_add(1, std::memory_order_relaxed);
+
+    std::shared_ptr<const FootprintProjection> dropped;
     {
-        // 读失败不能当成「库里一个封装都没有」：记下来，搜索时如实上报
-        index_error_ = loaded.error();
+        std::lock_guard lock(catalog_mutex_);
+        if (built_epoch == db_->open_epoch())
+        {
+            const bool same_epoch =
+                footprint_catalog_ && footprint_catalog_->open_epoch == built_epoch;
+            if (!footprint_catalog_ || !same_epoch || footprint_catalog_->revision < built_rev)
+            {
+                dropped = std::exchange(footprint_catalog_, built);
+            }
+            else if (same_epoch && footprint_catalog_->revision == built_rev)
+            {
+                redundant_builds_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
+    dropped.reset();
+    return built;
+}
+
+util::Result<std::shared_ptr<const SymbolBindingManager::ModelProjection>>
+SymbolBindingManager::acquire_models() const
+{
+    std::shared_ptr<const ModelProjection> hit;
+    std::unique_ptr<ModelProjection> raw;
+
+    auto read_res = db_->with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+        {
+            const auto epoch = snap.open_epoch();
+            const auto rev = snap.revision();
+            {
+                std::lock_guard lock(catalog_mutex_);
+                if (model_catalog_ && model_catalog_->open_epoch == epoch &&
+                    model_catalog_->revision == rev)
+                {
+                    hit = model_catalog_;
+                    cache_hits_.fetch_add(1, std::memory_order_relaxed);
+                    return {};
+                }
+            }
+
+            auto models = storage::Model3DRepository(snap).find_all();
+            if (!models)
+                return std::unexpected(models.error());
+            auto pkgs = storage::ComponentLibraryRepository(snap).find_all();
+            if (!pkgs)
+                return std::unexpected(pkgs.error());
+
+            raw = std::make_unique<ModelProjection>();
+            raw->open_epoch = epoch;
+            raw->revision = rev;
+            raw->models = std::move(*models);
+            raw->packages = std::move(*pkgs);
+            return {};
+        });
+    if (!read_res)
+        return std::unexpected(read_res.error());
+    if (hit)
+        return hit;
+
+    build_model_indices(*raw);
+    const std::uint64_t built_epoch = raw->open_epoch;
+    const std::int64_t built_rev = raw->revision;
+    std::shared_ptr<const ModelProjection> built(std::move(raw));
+    catalog_builds_.fetch_add(1, std::memory_order_relaxed);
+
+    std::shared_ptr<const ModelProjection> dropped;
+    {
+        std::lock_guard lock(catalog_mutex_);
+        if (built_epoch == db_->open_epoch())
+        {
+            const bool same_epoch = model_catalog_ && model_catalog_->open_epoch == built_epoch;
+            if (!model_catalog_ || !same_epoch || model_catalog_->revision < built_rev)
+            {
+                dropped = std::exchange(model_catalog_, built);
+            }
+            else if (same_epoch && model_catalog_->revision == built_rev)
+            {
+                redundant_builds_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    dropped.reset();
+    return built;
+}
+
+util::Result<std::shared_ptr<const SymbolBindingManager::SymbolProjection>>
+SymbolBindingManager::acquire_symbols() const
+{
+    std::shared_ptr<const SymbolProjection> hit;
+    std::unique_ptr<SymbolProjection> raw;
+
+    auto read_res = db_->with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+        {
+            const auto epoch = snap.open_epoch();
+            const auto rev = snap.revision();
+            {
+                std::lock_guard lock(catalog_mutex_);
+                if (symbol_catalog_ && symbol_catalog_->open_epoch == epoch &&
+                    symbol_catalog_->revision == rev)
+                {
+                    hit = symbol_catalog_;
+                    cache_hits_.fetch_add(1, std::memory_order_relaxed);
+                    return {};
+                }
+            }
+
+            auto syms = storage::SymbolRepository(snap).find_all();
+            if (!syms)
+                return std::unexpected(syms.error());
+
+            raw = std::make_unique<SymbolProjection>();
+            raw->open_epoch = epoch;
+            raw->revision = rev;
+            raw->symbols = std::move(*syms);
+            return {};
+        });
+    if (!read_res)
+        return std::unexpected(read_res.error());
+    if (hit)
+        return hit;
+
+    const std::uint64_t built_epoch = raw->open_epoch;
+    const std::int64_t built_rev = raw->revision;
+    std::shared_ptr<const SymbolProjection> built(std::move(raw));
+    catalog_builds_.fetch_add(1, std::memory_order_relaxed);
+
+    std::shared_ptr<const SymbolProjection> dropped;
+    {
+        std::lock_guard lock(catalog_mutex_);
+        if (built_epoch == db_->open_epoch())
+        {
+            const bool same_epoch = symbol_catalog_ && symbol_catalog_->open_epoch == built_epoch;
+            if (!symbol_catalog_ || !same_epoch || symbol_catalog_->revision < built_rev)
+            {
+                dropped = std::exchange(symbol_catalog_, built);
+            }
+            else if (same_epoch && symbol_catalog_->revision == built_rev)
+            {
+                redundant_builds_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    dropped.reset();
+    return built;
 }
 
 util::Result<SymbolBindingManager::Binding> SymbolBindingManager::get(
@@ -130,23 +380,29 @@ util::Result<SymbolBindingManager::Binding> SymbolBindingManager::get(
 {
     core::Symbol symbol;
     Snapshot snapshot;
-    {
-        auto session = db_->session();
-        auto found = storage::SymbolRepository(session).find_by_id(symbol_id);
-        if (!found)
+    auto read_res = db_->with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
         {
-            // 符号不存在 / 读失败都是错误：空绑定会被前端当成「没绑封装」
-            return std::unexpected(found.error());
-        }
-        symbol = std::move(*found);
-        auto loaded = load_snapshot(session);
-        if (!loaded)
-        {
-            return std::unexpected(loaded.error());
-        }
-        snapshot = std::move(*loaded);
-    }
-    // 会话已释放：磁盘检查不占库锁
+            auto found = storage::SymbolRepository(snap).find_by_id(symbol_id);
+            if (!found)
+            {
+                // 符号不存在 / 读失败都是错误：空绑定会被前端当成「没绑封装」
+                return std::unexpected(found.error());
+            }
+            symbol = std::move(*found);
+            auto loaded = load_snapshot_data(snap);
+            if (!loaded)
+            {
+                return std::unexpected(loaded.error());
+            }
+            snapshot = std::move(*loaded);
+            return {};
+        });
+    if (!read_res)
+        return std::unexpected(read_res.error());
+
+    // 释放 reader 后在锁外建索引并做磁盘检查，且不触发搜索索引构建
+    build_snapshot_indices(snapshot);
     FileCheckContext files;
     return resolve_symbol(symbol, snapshot, files);
 }
@@ -352,36 +608,8 @@ util::Result<void> SymbolBindingManager::assign_model(const std::string& footpri
 {
     auto session = db_->session();
 
-    // Validate BOTH objects before touching any link — an unknown model id
-    // must not destroy the footprint's existing model relationships.
-    storage::FootprintRepository fr(session);
-    auto footprint = fr.find_by_id(footprint_id);
-    if (!footprint)
-    {
-        // 读失败保留 DbError：不能换成「Footprint not found」把故障说成不存在
-        return std::unexpected(footprint.error());
-    }
-    // 失效封装上不允许挂新模型：文件没了/被目录替代/来源身份变了都拒绝，
-    // 否则会写下一条指向死封装的模型关联
-    {
-        FileCheckContext files;
-        auto inspected = inspect_footprint_files(*footprint, files);
-        if (inspected.status != FootprintStatus::Available)
-        {
-            return std::unexpected(util::Error::make<util::Error::Kind::ValidationError>(
-                "Cannot bind a model to an unavailable footprint: " +
-                std::string(to_string(inspected.status)) + " (" + inspected.reason + ")"));
-        }
-    }
-    storage::Model3DRepository mr(session);
-    if (auto model = mr.find_by_id(model_id); !model)
-    {
-        // 同上：NotFound 与 DbError 各自保真
-        return std::unexpected(model.error());
-    }
-
-    // Swap inside a transaction: any failure rolls back to the previous links.
-    storage::RelationshipRepository rr(session);
+    // 先进入 BEGIN IMMEDIATE 写事务，再在事务内重读封装、组件库锁/保护状态与模型，
+    // 防止第二连接在检查后、BEGIN IMMEDIATE 前提交 locked=1 绕过权限门禁。
     if (auto begun = session.begin(); !begun)
     {
         return std::unexpected(begun.error());
@@ -392,6 +620,46 @@ util::Result<void> SymbolBindingManager::assign_model(const std::string& footpri
         (void) session.rollback();
         return std::unexpected(error);
     };
+
+    // Validate BOTH objects before touching any link — an unknown model id
+    // must not destroy the footprint's existing model relationships.
+    storage::FootprintRepository fr(session);
+    auto footprint = fr.find_by_id(footprint_id);
+    if (!footprint)
+    {
+        // 读失败保留 DbError：不能换成「Footprint not found」把故障说成不存在
+        return rollback(footprint.error());
+    }
+    if (!footprint->library_path().empty())
+    {
+        auto blocked = source_is_locked(session, path_from_utf8(footprint->library_path()));
+        if (!blocked)
+            return rollback(blocked.error());
+        if (*blocked)
+            return rollback(util::Error::make<util::Error::Kind::ValidationError>(
+                "Footprint belongs to a locked library"));
+    }
+    // 失效封装上不允许挂新模型：文件没了/被目录替代/来源身份变了都拒绝，
+    // 否则会写下一条指向死封装的模型关联
+    {
+        FileCheckContext files;
+        auto inspected = inspect_footprint_files(*footprint, files);
+        if (inspected.status != FootprintStatus::Available)
+        {
+            return rollback(util::Error::make<util::Error::Kind::ValidationError>(
+                "Cannot bind a model to an unavailable footprint: " +
+                std::string(to_string(inspected.status)) + " (" + inspected.reason + ")"));
+        }
+    }
+    storage::Model3DRepository mr(session);
+    if (auto model = mr.find_by_id(model_id); !model)
+    {
+        // 同上：NotFound 与 DbError 各自保真
+        return rollback(model.error());
+    }
+
+    // Swap inside the same transaction: any failure rolls back to the previous links.
+    storage::RelationshipRepository rr(session);
 
     if (auto existing = rr.find_models_for_footprint(footprint_id))
     {
@@ -423,64 +691,36 @@ util::Result<void> SymbolBindingManager::assign_model(const std::string& footpri
     return {};
 }
 
-util::Result<std::vector<SymbolBindingManager::FootprintRef>>
-SymbolBindingManager::search_footprints(const std::string& query, int limit,
-                                        const std::string& anchor) const
+std::vector<SymbolBindingManager::FootprintRef>
+SymbolBindingManager::rank_footprints_from_projection(
+    const std::shared_ptr<const FootprintProjection>& proj, const FootprintSearchFilter& filter)
 {
-    return search_footprints(FootprintSearchFilter{
-        .query = query,
-        .anchor = anchor,
-        .limit = limit,
-    });
-}
-
-util::Result<std::vector<SymbolBindingManager::FootprintRef>>
-SymbolBindingManager::search_footprints(const FootprintSearchFilter& filter) const
-{
-    if (auto ready = ensure_index(); !ready)
-    {
-        return std::unexpected(ready.error());
-    }
-
+    const auto& catalog = *proj;
+    std::filesystem::path pkg_root;
     std::string pkg_prefix;
     if (!filter.component_library_id.empty())
     {
-        auto session = db_->session();
-        auto pkgs = storage::ComponentLibraryRepository(session).find_all();
-        if (!pkgs) return std::unexpected(pkgs.error());
-        bool found_pkg = false;
-        for (const auto& pkg : *pkgs)
-        {
-            if (pkg.id == filter.component_library_id)
-            {
-                found_pkg = true;
-                if (!pkg.footprint_path.empty())
-                {
-                    pkg_prefix = storage::source_key(path_from_utf8(pkg.footprint_path));
-                    if (!pkg_prefix.empty() && pkg_prefix.back() != '/') pkg_prefix.push_back('/');
-                }
-                break;
-            }
-        }
-        if (!found_pkg || pkg_prefix.empty())
-            return std::vector<FootprintRef>{};
+        auto it = catalog.pkg_footprint_prefix.find(filter.component_library_id);
+        if (it == catalog.pkg_footprint_prefix.end() || it->second.empty())
+            return {};
+        pkg_prefix = it->second;
+        if (auto rit = catalog.pkg_footprint_root.find(filter.component_library_id);
+            rit != catalog.pkg_footprint_root.end())
+            pkg_root = rit->second;
     }
 
-    std::shared_lock index_lock(index_mutex_);  // 与索引重建互斥，健康索引共享
-    std::vector<FootprintRef> result;
+    std::vector<SymbolBindingManager::FootprintRef> result;
     const size_t cap = static_cast<size_t>(std::max(1, filter.limit));
     const int pad_tol = std::max(0, filter.pad_tolerance);
 
-    // .pretty library name (parent dir of the .kicad_mod) — callers build "Lib:Name" refs。
-    // 库名进的是引用身份，必须按 UTF-8 还原（窄串会把中文库名变成乱码）
-    auto library_of = [](const core::Footprint& fp) -> std::string
+    auto make_ref = [&](const core::Footprint& fp, std::string lib_name, double score)
     {
-        auto library = fp.footprint_lib_name();
-        if (!library.empty())
-        {
-            return library;
-        }
-        return path_to_utf8(path_from_utf8(fp.library_path()).parent_path().stem());
+        return FootprintRef{.id = fp.id(),
+                            .name = fp.name(),
+                            .library = std::move(lib_name),
+                            .score = score,
+                            .pad_count = fp.pad_count(),
+                            .source = std::shared_ptr<const core::Footprint>(proj, &fp)};
     };
 
     auto passes_filters = [&](const core::Footprint& fp, const std::string& lib_name) -> bool
@@ -495,12 +735,7 @@ SymbolBindingManager::search_footprints(const FootprintSearchFilter& filter) con
         }
         if (!pkg_prefix.empty())
         {
-            if (fp.library_path().empty() && fp.source_key().empty())
-                return false;
-            const auto key = !fp.source_key().empty()
-                                 ? fp.source_key()
-                                 : storage::source_key(path_from_utf8(fp.library_path()));
-            if (!key.starts_with(pkg_prefix))
+            if (!path_in_package_root(fp.library_path(), fp.source_key(), pkg_root, pkg_prefix))
                 return false;
         }
         return true;
@@ -509,19 +744,17 @@ SymbolBindingManager::search_footprints(const FootprintSearchFilter& filter) con
     if (!filter.query.empty())
     {
         auto q = to_lower(filter.query);
-        for (const auto& fp : footprints_)
+        for (const auto& fp : catalog.footprints)
         {
             if (result.size() >= cap)
                 break;
-            auto lib_name = library_of(fp);
+            auto lib_name = footprint_library_of(fp);
             if (!passes_filters(fp, lib_name))
                 continue;
             const auto full_ref = lib_name.empty() ? fp.name() : (lib_name + ":" + fp.name());
             if (to_lower(fp.name()).contains(q) || to_lower(full_ref).contains(q))
             {
-                result.push_back({.id = fp.id(), .name = fp.name(),
-                                  .library = std::move(lib_name), .score = 1.0,
-                                  .pad_count = fp.pad_count()});
+                result.push_back(make_ref(fp, std::move(lib_name), 1.0));
             }
         }
         return result;
@@ -529,16 +762,14 @@ SymbolBindingManager::search_footprints(const FootprintSearchFilter& filter) con
 
     if (filter.anchor.empty())
     {
-        for (const auto& fp : footprints_)
+        for (const auto& fp : catalog.footprints)
         {
             if (result.size() >= cap)
                 break;
-            auto lib_name = library_of(fp);
+            auto lib_name = footprint_library_of(fp);
             if (!passes_filters(fp, lib_name))
                 continue;
-            result.push_back({.id = fp.id(), .name = fp.name(),
-                              .library = std::move(lib_name), .score = 1.0,
-                              .pad_count = fp.pad_count()});
+            result.push_back(make_ref(fp, std::move(lib_name), 1.0));
         }
         return result;
     }
@@ -552,9 +783,9 @@ SymbolBindingManager::search_footprints(const FootprintSearchFilter& filter) con
         std::string library;
     };
     std::vector<Scored> scored;
-    for (const auto& fp : footprints_)
+    for (const auto& fp : catalog.footprints)
     {
-        auto lib_name = library_of(fp);
+        auto lib_name = footprint_library_of(fp);
         if (!passes_filters(fp, lib_name))
             continue;
         auto lower = to_lower(fp.name());
@@ -568,87 +799,119 @@ SymbolBindingManager::search_footprints(const FootprintSearchFilter& filter) con
             }
         }
         if (!hit && !filter.library.empty())
-        {
-            // 当用户显式选择了封装库或按焊盘筛选时，即使名称 token 不同也允许展示候选
             hit = true;
-        }
         if (!hit)
-        {
             continue;
-        }
         double s = correspondence::CorrespondenceChecker::name_similarity(filter.anchor, fp.name());
         if (s >= 0.3 || !filter.library.empty() || filter.pad_count.has_value())
-        {
             scored.push_back({s, &fp, std::move(lib_name)});
-        }
     }
     std::sort(scored.begin(), scored.end(),
               [](const Scored& a, const Scored& b)
               {
                   if (a.score != b.score)
-                  {
                       return a.score > b.score;
-                  }
-                  return a.fp->name() < b.fp->name();
+                  if (a.fp->name() != b.fp->name())
+                      return a.fp->name() < b.fp->name();
+                  return a.fp->id() < b.fp->id();
               });
     for (auto& s : scored)
     {
         if (result.size() >= cap)
             break;
-        result.push_back({.id = s.fp->id(), .name = s.fp->name(),
-                          .library = std::move(s.library), .score = s.score,
-                          .pad_count = s.fp->pad_count()});
+        result.push_back(make_ref(*s.fp, std::move(s.library), s.score));
     }
     return result;
+}
+
+util::Result<std::vector<SymbolBindingManager::FootprintRef>>
+SymbolBindingManager::search_footprints(const std::string& query, int limit,
+                                        const std::string& anchor) const
+{
+    return search_footprints(FootprintSearchFilter{
+        .query = query,
+        .anchor = anchor,
+        .limit = limit,
+    });
+}
+
+util::Result<std::vector<SymbolBindingManager::FootprintRef>>
+SymbolBindingManager::search_footprints(const FootprintSearchFilter& filter) const
+{
+    auto catalog = acquire_footprints();
+    if (!catalog)
+        return std::unexpected(catalog.error());
+    return rank_footprints_from_projection(*catalog, filter);
+}
+
+util::Result<std::vector<SymbolBindingManager::FootprintCandidate>>
+SymbolBindingManager::search_footprints_with_status(const FootprintSearchFilter& filter,
+                                                    bool available_only, int final_limit) const
+{
+    auto catalog = acquire_footprints();
+    if (!catalog)
+        return std::unexpected(catalog.error());
+
+    FootprintSearchFilter effective = filter;
+    const int capped_limit = std::max(1, final_limit);
+    effective.limit = available_only ? std::max(capped_limit * 4, 200) : capped_limit;
+    auto ranked = rank_footprints_from_projection(*catalog, effective);
+
+    // 复用本次同版快照（via ref.source）按 UUID 核对文件状态，删除二次全库加载
+    FileCheckContext files;
+    std::vector<FootprintCandidate> out;
+    out.reserve(static_cast<size_t>(std::min<int>(capped_limit, static_cast<int>(ranked.size()))));
+    for (auto& ref : ranked)
+    {
+        if (static_cast<int>(out.size()) >= capped_limit)
+            break;
+        Resolution resolved;
+        if (ref.source)
+        {
+            resolved = inspect_footprint_files(*ref.source, files);
+        }
+        else
+        {
+            resolved.reference = ref.name;
+            resolved.footprint_id = ref.id;
+            resolved.footprint_name = ref.name;
+            resolved.status = FootprintStatus::Stale;
+            resolved.reason = fp_reason::kMissingFile;
+        }
+        if (available_only && resolved.status != FootprintStatus::Available)
+            continue;
+        out.push_back(FootprintCandidate{std::move(ref), std::move(resolved)});
+    }
+    return out;
 }
 
 util::Result<std::vector<std::string>> SymbolBindingManager::list_footprint_libraries(
     const std::string& component_library_id) const
 {
-    if (auto ready = ensure_index(); !ready)
-        return std::unexpected(ready.error());
+    auto catalog = acquire_footprints();
+    if (!catalog)
+        return std::unexpected(catalog.error());
 
+    std::filesystem::path pkg_root;
     std::string pkg_prefix;
     if (!component_library_id.empty())
     {
-        auto session = db_->session();
-        auto pkgs = storage::ComponentLibraryRepository(session).find_all();
-        if (!pkgs) return std::unexpected(pkgs.error());
-        bool found_pkg = false;
-        for (const auto& pkg : *pkgs)
-        {
-            if (pkg.id == component_library_id)
-            {
-                found_pkg = true;
-                if (!pkg.footprint_path.empty())
-                {
-                    pkg_prefix = storage::source_key(path_from_utf8(pkg.footprint_path));
-                    if (!pkg_prefix.empty() && pkg_prefix.back() != '/') pkg_prefix.push_back('/');
-                }
-                break;
-            }
-        }
-        if (!found_pkg || pkg_prefix.empty())
+        auto it = (*catalog)->pkg_footprint_prefix.find(component_library_id);
+        if (it == (*catalog)->pkg_footprint_prefix.end() || it->second.empty())
             return std::vector<std::string>{};
+        pkg_prefix = it->second;
+        if (auto rit = (*catalog)->pkg_footprint_root.find(component_library_id);
+            rit != (*catalog)->pkg_footprint_root.end())
+            pkg_root = rit->second;
     }
 
-    std::shared_lock index_lock(index_mutex_);
     std::set<std::string> unique_libs;
-    for (const auto& fp : footprints_)
+    for (const auto& fp : (*catalog)->footprints)
     {
-        if (!pkg_prefix.empty())
-        {
-            if (fp.library_path().empty() && fp.source_key().empty())
-                continue;
-            const auto key = !fp.source_key().empty()
-                                 ? fp.source_key()
-                                 : storage::source_key(path_from_utf8(fp.library_path()));
-            if (!key.starts_with(pkg_prefix))
-                continue;
-        }
-        auto lib_name = fp.footprint_lib_name();
-        if (lib_name.empty() && !fp.library_path().empty())
-            lib_name = path_to_utf8(path_from_utf8(fp.library_path()).parent_path().stem());
+        if (!pkg_prefix.empty() &&
+            !path_in_package_root(fp.library_path(), fp.source_key(), pkg_root, pkg_prefix))
+            continue;
+        auto lib_name = footprint_library_of(fp);
         if (!lib_name.empty())
             unique_libs.insert(std::move(lib_name));
     }
@@ -668,36 +931,23 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
 util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::search_models(
     const ModelSearchFilter& filter) const
 {
-    if (auto ready = ensure_index(); !ready)
-    {
-        return std::unexpected(ready.error());
-    }
+    auto catalog = acquire_models();
+    if (!catalog)
+        return std::unexpected(catalog.error());
 
+    std::filesystem::path pkg_root;
     std::string pkg_prefix;
     if (!filter.component_library_id.empty())
     {
-        auto session = db_->session();
-        auto pkgs = storage::ComponentLibraryRepository(session).find_all();
-        if (!pkgs) return std::unexpected(pkgs.error());
-        bool found_pkg = false;
-        for (const auto& pkg : *pkgs)
-        {
-            if (pkg.id == filter.component_library_id)
-            {
-                found_pkg = true;
-                if (!pkg.model_3d_path.empty())
-                {
-                    pkg_prefix = storage::source_key(path_from_utf8(pkg.model_3d_path));
-                    if (!pkg_prefix.empty() && pkg_prefix.back() != '/') pkg_prefix.push_back('/');
-                }
-                break;
-            }
-        }
-        if (!found_pkg || pkg_prefix.empty())
+        auto it = (*catalog)->pkg_model_prefix.find(filter.component_library_id);
+        if (it == (*catalog)->pkg_model_prefix.end() || it->second.empty())
             return std::vector<ModelRef>{};
+        pkg_prefix = it->second;
+        if (auto rit = (*catalog)->pkg_model_root.find(filter.component_library_id);
+            rit != (*catalog)->pkg_model_root.end())
+            pkg_root = rit->second;
     }
 
-    std::shared_lock index_lock(index_mutex_);
     std::vector<ModelRef> result;
     const size_t cap = static_cast<size_t>(std::max(1, filter.limit));
     const std::string want_fmt = to_lower(filter.format);
@@ -721,8 +971,8 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
         if (!pkg_prefix.empty())
         {
             if (m.file_path().empty()) return false;
-            const auto key = storage::source_key(m.file_path());
-            if (!key.starts_with(pkg_prefix)) return false;
+            if (!path_in_package_root(path_to_utf8(m.file_path()), std::string(), pkg_root, pkg_prefix))
+                return false;
         }
         return true;
     };
@@ -730,7 +980,7 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
     if (!filter.query.empty())
     {
         auto q = to_lower(filter.query);
-        for (const auto& m : models_)
+        for (const auto& m : (*catalog)->models)
         {
             if (result.size() >= cap)
                 break;
@@ -748,7 +998,7 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
 
     if (filter.anchor.empty())
     {
-        for (const auto& m : models_)
+        for (const auto& m : (*catalog)->models)
         {
             if (result.size() >= cap)
                 break;
@@ -768,7 +1018,7 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
         const core::Model3D* m;
     };
     std::vector<Scored> scored;
-    for (const auto& m : models_)
+    for (const auto& m : (*catalog)->models)
     {
         if (!passes_filters(m))
             continue;
@@ -795,9 +1045,7 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
               [](const Scored& a, const Scored& b)
               {
                   if (a.score != b.score)
-                  {
                       return a.score > b.score;
-                  }
                   return path_to_utf8(a.m->file_path().stem()) <
                          path_to_utf8(b.m->file_path().stem());
               });
@@ -815,33 +1063,30 @@ util::Result<std::vector<SymbolBindingManager::ModelRef>> SymbolBindingManager::
 util::Result<std::vector<SymbolBindingManager::SymbolRef>> SymbolBindingManager::search_symbols(
     const std::string& query, int limit, const std::string& anchor) const
 {
-    if (auto ready = ensure_index(); !ready)
-    {
-        return std::unexpected(ready.error());
-    }
-    std::shared_lock index_lock(index_mutex_);
+    auto catalog = acquire_symbols();
+    if (!catalog)
+        return std::unexpected(catalog.error());
     std::vector<SymbolRef> result;
+    const size_t cap = static_cast<size_t>(std::max(1, limit));
 
     if (!query.empty())
     {
         auto q = to_lower(query);
-        for (const auto& sym : symbols_)
+        for (const auto& sym : (*catalog)->symbols)
         {
-            if (result.size() >= static_cast<size_t>(limit))
+            if (result.size() >= cap)
                 break;
             if (to_lower(sym.name()).contains(q))
-            {
                 result.push_back({.id = sym.id(), .name = sym.name(), .score = 1.0});
-            }
         }
         return result;
     }
 
     if (anchor.empty())
     {
-        for (const auto& sym : symbols_)
+        for (const auto& sym : (*catalog)->symbols)
         {
-            if (result.size() >= static_cast<size_t>(limit))
+            if (result.size() >= cap)
                 break;
             result.push_back({.id = sym.id(), .name = sym.name(), .score = 1.0});
         }
@@ -856,7 +1101,7 @@ util::Result<std::vector<SymbolBindingManager::SymbolRef>> SymbolBindingManager:
         const core::Symbol* sym;
     };
     std::vector<Scored> scored;
-    for (const auto& sym : symbols_)
+    for (const auto& sym : (*catalog)->symbols)
     {
         auto lower = to_lower(sym.name());
         bool hit = tokens.empty();
@@ -869,27 +1114,21 @@ util::Result<std::vector<SymbolBindingManager::SymbolRef>> SymbolBindingManager:
             }
         }
         if (!hit)
-        {
             continue;
-        }
         double s = correspondence::CorrespondenceChecker::name_similarity(anchor, sym.name());
         if (s >= 0.3)
-        {
             scored.push_back({s, &sym});
-        }
     }
     std::sort(scored.begin(), scored.end(),
               [](const Scored& a, const Scored& b)
               {
                   if (a.score != b.score)
-                  {
                       return a.score > b.score;
-                  }
                   return a.sym->name() < b.sym->name();
               });
     for (auto& s : scored)
     {
-        if (result.size() >= static_cast<size_t>(limit))
+        if (result.size() >= cap)
             break;
         result.push_back({.id = s.sym->id(), .name = s.sym->name(), .score = s.score});
     }

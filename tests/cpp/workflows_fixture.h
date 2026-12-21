@@ -1,5 +1,6 @@
 #pragma once
 #include <doctest/doctest.h>
+#include "../support/database_test_access.h"
 #include "../support/test_environment.h"
 #include "classifier/type_matching.h"
 #include "core/db/database.h"
@@ -1229,12 +1230,27 @@ struct U04B1SourceRace
                     TracePoint trace_point = TracePoint::BeforeWrite)
         : db(database), point(trace_point), db_path(path), worker_sql(std::move(sql))
     {
+        const auto trace =
+            point == TracePoint::AfterReadPage ? SQLITE_TRACE_PROFILE : SQLITE_TRACE_STMT;
+        if (point == TracePoint::AfterReadPage)
         {
-            auto session = db.session();   // 只借连接装 trace，随即释放（不跨线程用）
-            main_handle = session.handle();
-            const auto trace = point == TracePoint::AfterReadPage ? SQLITE_TRACE_PROFILE : SQLITE_TRACE_STMT;
-            REQUIRE(sqlite3_trace_v2(main_handle, trace, &U04B1SourceRace::on_trace,
-                                     this) == SQLITE_OK);
+            // AfterReadPage 绑定实际执行读快照的 reader 连接
+            auto installed = storage::DatabaseTestAccess::with_read_handle(
+                db, [&](sqlite3* handle) {
+                    main_handle = handle;
+                    REQUIRE(sqlite3_trace_v2(main_handle, trace, &U04B1SourceRace::on_trace,
+                                             this) == SQLITE_OK);
+                });
+            REQUIRE(installed.has_value());
+        }
+        else
+        {
+            // BeforeWrite 绑定实际执行写事务的 writer 连接
+            storage::DatabaseTestAccess::with_write_handle(db, [&](sqlite3* handle) {
+                main_handle = handle;
+                REQUIRE(sqlite3_trace_v2(main_handle, trace, &U04B1SourceRace::on_trace,
+                                         this) == SQLITE_OK);
+            });
         }
         try
         {
@@ -1243,10 +1259,28 @@ struct U04B1SourceRace
         catch (...)
         {
             // 线程没建起来也不能留着带 this 的 trace context
-            sqlite3_trace_v2(main_handle, 0, nullptr, nullptr);
-            main_handle = nullptr;
+            clear_trace_hook();
             throw;
         }
+    }
+
+    void clear_trace_hook() noexcept
+    {
+        if (main_handle == nullptr)
+            return;
+        if (point == TracePoint::AfterReadPage)
+        {
+            (void) storage::DatabaseTestAccess::with_read_handle(db, [](sqlite3* handle) {
+                sqlite3_trace_v2(handle, 0, nullptr, nullptr);
+            });
+        }
+        else
+        {
+            storage::DatabaseTestAccess::with_write_handle(db, [](sqlite3* handle) {
+                sqlite3_trace_v2(handle, 0, nullptr, nullptr);
+            });
+        }
+        main_handle = nullptr;
     }
 
     /// 显式完成本轮握手：放行等待中的 worker 并 join。只能在 service 返回之后调用 ——
@@ -1266,9 +1300,8 @@ struct U04B1SourceRace
 
     ~U04B1SourceRace()
     {
-        if (main_handle != nullptr)
-            sqlite3_trace_v2(main_handle, 0, nullptr, nullptr);   // 先摘 trace
-        finish_join();                                            // 断言失败也放行/回收
+        clear_trace_hook();   // 先摘 trace
+        finish_join();        // 断言失败也放行/回收
     }
 
     U04B1SourceRace(const U04B1SourceRace&) = delete;
@@ -1295,8 +1328,8 @@ struct U04B1SourceRace
         {
             sqlite3* conn = nullptr;
             std::unique_ptr<sqlite3, decltype(&sqlite3_close)> conn_guard(nullptr, &sqlite3_close);
-            if (sqlite3_open_v2(db_path.string().c_str(), &conn, SQLITE_OPEN_READWRITE, nullptr) !=
-                SQLITE_OK)
+            if (sqlite3_open_v2(storage::path_to_utf8(db_path).c_str(), &conn,
+                                SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK)
             {
                 error = conn ? sqlite3_errmsg(conn) : std::string("open failed");
                 if (conn != nullptr)
@@ -1313,11 +1346,22 @@ struct U04B1SourceRace
                 ok = rc == SQLITE_OK;
                 if (!ok)
                     error = raw_error ? std::string(raw_error) : sqlite3_errmsg(conn);
+                else if (point == TracePoint::AfterReadPage)
+                {
+                    // 第二连接真实推进主库持久化版本 kforge_data_revision
+                    char* rev_err = nullptr;
+                    const int rrc = sqlite3_exec(
+                        conn, "UPDATE kforge_data_revision SET revision = revision + 1 WHERE id = 1",
+                        nullptr, nullptr, &rev_err);
+                    if (rrc != SQLITE_OK)
+                    {
+                        ok = false;
+                        error = rev_err ? std::string(rev_err) : sqlite3_errmsg(conn);
+                    }
+                    sqlite3_free(rev_err);
+                }
             }
         }
-        // The second connection bypasses the primary connection's temporary
-        // revision triggers. Publish its commit as a host-visible test revision.
-        if (ok && point == TracePoint::AfterReadPage) db.bump_data_version();
         {
             std::lock_guard lock(mutex);
             worker_ok = ok;

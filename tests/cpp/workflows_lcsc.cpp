@@ -1,4 +1,8 @@
 #include "workflows_fixture.h"
+#include "interface/api/routes.h"
+#include "plugin/task_service.h"
+#include <future>
+#include <httplib.h>
 
 // ============================================================
 // LCSC01 —— Import LCSC 重写：元件库包（符号库 + 封装库）作为导入目标
@@ -2692,21 +2696,29 @@ TEST_CASE_FIXTURE(LibraryFixture, "FPSTATUS a manager recovers from an index fai
     const auto version_before = db->data_version();
 
     g_denied_table = "footprints";
+    int deny_hits = 0;
+    services::SymbolBindingManager manager(*db);  // 懒加载：构造期不读库
     {
-        auto session = db->session();
-        REQUIRE(sqlite3_set_authorizer(session.handle(), deny_table_read, nullptr) == SQLITE_OK);
+        storage::DatabaseTestAccess::ScopedReadAuthorizer guard(
+            *db,
+            [](void* data, int action, const char* arg1, const char* arg2, const char* arg3,
+               const char* arg4) -> int
+            {
+                const int decision = deny_table_read(nullptr, action, arg1, arg2, arg3, arg4);
+                if (decision == SQLITE_DENY)
+                    ++*static_cast<int*>(data);
+                return decision;
+            },
+            &deny_hits);
+        REQUIRE(guard.installed());
+        auto denied = manager.search_footprints("");
+        CHECK_FALSE(denied.has_value());
+        if (!denied)
+        {
+            CHECK(denied.error().kind() == util::Error::Kind::DbError);
+        }
     }
-    services::SymbolBindingManager manager(*db);  // 构造期读索引就被拒
-    auto denied = manager.search_footprints("");
-    CHECK_FALSE(denied.has_value());
-    if (!denied)
-    {
-        CHECK(denied.error().kind() == util::Error::Kind::DbError);
-    }
-    {
-        auto session = db->session();
-        sqlite3_set_authorizer(session.handle(), nullptr, nullptr);
-    }
+    CHECK(deny_hits > 0);
     g_denied_table.clear();
 
     // 同一个 manager：故障期间的失败不能变成永久 sticky（不写库、不换版本也要能恢复）
@@ -3902,5 +3914,1205 @@ TEST_CASE_FIXTURE(LibraryFixture, "U04-0 staged import refills an unknown type a
         REQUIRE(*reference == "R?");                      // 来源属性确实更新了
         CHECK(row->component_type_id == "Resistor");      // 红：当前保留 Unknown
     }
+}
+
+namespace
+{
+void lcsc_check_integrity_and_fks(storage::Database& db)
+{
+    auto session = db.session();
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &stmt, nullptr) ==
+            SQLITE_OK);
+    REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+    const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    REQUIRE(txt != nullptr);
+    CHECK(std::string(txt) == "ok");
+    CHECK(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &stmt, nullptr) ==
+            SQLITE_OK);
+    CHECK(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+}
+
+std::string make_barrier_lcsc_plugin(const fs::path& entered_file, const fs::path& release_file,
+                                     const fs::path& count_file, const fs::path& fail_file,
+                                     const std::string& gate_lcsc_id)
+{
+    auto esc = [](const fs::path& p) {
+        std::string s = storage::path_to_utf8(p);
+        std::string out;
+        for (char c : s)
+        {
+            if (c == '\\') out += "\\\\";
+            else if (c == '"') out += "\\\"";
+            else out.push_back(c);
+        }
+        return out;
+    };
+    return std::string(R"(import json, os, sys, time
+from pathlib import Path
+
+ENTERED = Path(")") + esc(entered_file) + R"(")
+RELEASE = Path(")" + esc(release_file) + R"(")
+COUNT_FILE = Path(")" + esc(count_file) + R"(")
+FAIL_FILE = Path(")" + esc(fail_file) + R"(")
+GATE_ID = ")" + gate_lcsc_id + R"("
+
+action = sys.argv[1]
+args = json.loads(sys.argv[2])
+lcsc_id = args["lcsc_id"]
+
+with open(COUNT_FILE, "a", encoding="utf-8") as cf:
+    cf.write(lcsc_id + "\n")
+
+if lcsc_id == GATE_ID:
+    ENTERED.write_text("entered", encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while not RELEASE.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+if FAIL_FILE.exists():
+    print(json.dumps({"ok": False, "error": "injected plugin failure"}))
+    sys.exit(0)
+
+staging = Path(args["staging_dir"])
+sym_name = f"Part_{lcsc_id}"
+fp_name = f"FP_{lcsc_id}"
+(staging / "part.kicad_sym").write_text(f"""(kicad_symbol_lib (version 20231120)
+  (symbol "{sym_name}"
+    (property "Reference" "U")
+    (property "Value" "{sym_name}")
+    (property "Footprint" "")
+    (symbol "{sym_name}_1_1"
+      (pin passive line (at 0 0 0) (length 2.54) (name "1") (number "1"))
+    )
+  )
+)
+""", encoding="utf-8")
+
+manifest = {
+    "protocol": "staged-import-v1",
+    "lcsc_id": lcsc_id,
+    "symbols": [{"name": sym_name, "file": "part.kicad_sym"}],
+}
+if args.get("footprint_choice", {}).get("mode") != "reuse":
+    (staging / "part.kicad_mod").write_text(
+        f'(footprint "{fp_name}" (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))\n',
+        encoding="utf-8")
+    manifest["footprint"] = {"name": fp_name, "file": "part.kicad_mod"}
+(staging / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+print(json.dumps({"ok": True}))
+)";
+}
+
+int count_plugin_calls(const fs::path& count_file, const std::string& lcsc_id)
+{
+    std::ifstream in(count_file);
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line))
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line == lcsc_id)
+            ++n;
+    }
+    return n;
+}
+}  // namespace
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 R5 concurrent same operation_id returns in-progress without queueing or double conversion, different IDs run concurrently, failure releases ID, and reopen replays")
+{
+    if (!audit_python_available())
+    {
+        WARN("python not available — staged import test skipped");
+        return;
+    }
+
+    const auto root = temp.path() / "phase2_r5_concurrent";
+    const auto sym_dir = root / "symbols";
+    const auto fp_dir = root / "footprints";
+    fs::create_directories(sym_dir);
+    fs::create_directories(fp_dir);
+    const auto package_id = lcsc01_register_package(*db, "Phase2R5Pkg", sym_dir.string(), fp_dir.string());
+
+    const auto entered = root / "entered.flag";
+    const auto release = root / "release.flag";
+    const auto count_file = root / "calls.log";
+    const auto fail_file = root / "fail.flag";
+
+    const auto scan = root / "plugins";
+    write(scan / "stub" / "manifest.json", STUB_PLUGIN_MANIFEST);
+    write(scan / "stub" / "plugin.py",
+          make_barrier_lcsc_plugin(entered, release, count_file, fail_file, "C5001"));
+    plugin::PluginManager manager({scan});
+    manager.discover();
+
+    plugin::TaskService tasks;
+    auto req1 = lcsc01_request(package_id, "C5001", "phase2-op-same");
+    req1.expected_target = api::StagedImporter::TargetSnapshot{
+        .name = "Phase2R5Pkg",
+        .symbol_path = sym_dir.string(),
+        .footprint_path = fp_dir.string(),
+        .enabled = true,
+        .locked = false,
+        .is_protected = false,
+    };
+
+    auto t1 = tasks.submit(
+        req1.plugin_id, req1.action, true,
+        api::make_staged_import_task_runner(req1, manager, *db, &matching_store),
+        std::nullopt, false, true);
+    REQUIRE(t1.ok);
+
+    // 等待首个任务真正进入慢插件 staging 阶段
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!fs::exists(entered) && std::chrono::steady_clock::now() < wait_deadline)
+        std::this_thread::yield();
+    REQUIRE(fs::exists(entered));
+
+    // 同一 operation_id 的第二个并发提交：已接收任务走任务结果（非 HTTP 429），立即失败返回进行中、不排队、不执行插件
+    auto t2 = tasks.submit(
+        req1.plugin_id, req1.action, true,
+        api::make_staged_import_task_runner(req1, manager, *db, &matching_store),
+        std::nullopt, false, true);
+    REQUIRE(t2.ok);
+    auto r2 = tasks.wait_terminal(t2.task_id);
+    REQUIRE(r2.has_value());
+    CHECK(r2->state == plugin::TaskState::Failed);
+    REQUIRE(r2->result.has_value());
+    CHECK(r2->result->value("code", std::string()) == "operation_in_progress");
+    CHECK(r2->result->value("operation_id", std::string()) == "phase2-op-same");
+    CHECK(count_plugin_calls(count_file, "C5001") == 1);
+
+    // 不同 operation_id 仍可并发执行并完成（此时 t1 仍在 staging 暂停）
+    auto req_other = lcsc01_request(package_id, "C5002", "phase2-op-other");
+    req_other.symbol_library_mode = "new";
+    req_other.symbol_library_name = "OtherSub";
+    auto t_other = tasks.submit(
+        req_other.plugin_id, req_other.action, true,
+        api::make_staged_import_task_runner(req_other, manager, *db, &matching_store),
+        std::nullopt, false, true);
+    REQUIRE(t_other.ok);
+    auto r_other = tasks.wait_terminal(t_other.task_id);
+    REQUIRE(r_other.has_value());
+    CHECK(r_other->state == plugin::TaskState::Succeeded);
+    CHECK(count_plugin_calls(count_file, "C5002") == 1);
+
+    // 放行首个任务 -> 成功且仅转换一次
+    write(release, "go");
+    auto r1 = tasks.wait_terminal(t1.task_id);
+    REQUIRE(r1.has_value());
+    REQUIRE(r1->state == plugin::TaskState::Succeeded);
+    REQUIRE(r1->result.has_value());
+    CHECK(count_plugin_calls(count_file, "C5001") == 1);
+    const auto committed_rev = r1->result->value("data_revision", int64_t(-1));
+    CHECK(committed_rev > 0);
+
+    // 已提交同摘要回放：返回 replayed=true 且不再跑插件；异摘要拒绝
+    api::StagedImporter importer(*db, manager, &matching_store);
+    auto replay = importer.run(req1);
+    REQUIRE(replay.has_value());
+    CHECK(replay->value("replayed", false));
+    CHECK(replay->value("data_revision", int64_t(-1)) == committed_rev);
+    CHECK(count_plugin_calls(count_file, "C5001") == 1);
+
+    auto diff_digest = req1;
+    diff_digest.external_id = "C5099";
+    auto conflict = importer.run(diff_digest);
+    REQUIRE(conflict.has_value());
+    CHECK_FALSE(conflict->value("ok", true));
+    CHECK(conflict->value("code", std::string()) == "operation_conflict");
+
+    // 首次失败释放登记：同 operation_id 修复后重试成功
+    write(fail_file, "fail");
+    auto req_retry = lcsc01_request(package_id, "C5003", "phase2-op-fail-then-retry");
+    req_retry.symbol_library_mode = "new";
+    req_retry.symbol_library_name = "RetrySub";
+    auto first_fail = importer.run(req_retry);
+    CHECK_FALSE(first_fail.has_value());
+    fs::remove(fail_file);
+    auto second_ok = importer.run(req_retry);
+    REQUIRE(second_ok.has_value());
+    CHECK(second_ok->value("ok", false));
+    CHECK_FALSE(second_ok->value("replayed", false));
+
+    lcsc_check_integrity_and_fks(*db);
+    tasks.shutdown_all();
+
+    // 失联/重启回放：重开同一文件库，旧 operation_id 仍能回放原结果
+    const fs::path db_file = db->path();
+    db.reset();
+    auto reopened = storage::Database::open(db_file, std::string(""));
+    REQUIRE(reopened.has_value());
+    db = std::move(*reopened);
+    api::StagedImporter reopened_importer(*db, manager, &matching_store);
+    auto after_reopen = reopened_importer.run(req1);
+    REQUIRE(after_reopen.has_value());
+    CHECK(after_reopen->value("replayed", false));
+    CHECK(after_reopen->value("data_revision", int64_t(-1)) == committed_rev);
+    CHECK(count_plugin_calls(count_file, "C5001") == 1);
+    lcsc_check_integrity_and_fks(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 R5 R13 noop verification, PK conflict safe recovery, and uncertain via production task runner")
+{
+    if (!audit_python_available())
+    {
+        WARN("python not available — staged import test skipped");
+        return;
+    }
+
+    const auto root = temp.path() / "phase2_r5_r13";
+    const auto sym_dir = root / "symbols";
+    const auto fp_dir = root / "footprints";
+    fs::create_directories(sym_dir);
+    fs::create_directories(fp_dir);
+    const auto package_id = lcsc01_register_package(*db, "Phase2R13Pkg", sym_dir.string(), fp_dir.string());
+
+    const auto scan = root / "plugins";
+    write(scan / "stub" / "manifest.json", STUB_PLUGIN_MANIFEST);
+    write(scan / "stub" / "plugin.py", LCSC01_STUB_PLUGIN_PY);
+    plugin::PluginManager manager({scan});
+    manager.discover();
+
+    api::StagedImporter importer(*db, manager, &matching_store);
+
+    // 1. 首次提交成功 + 同源新 operation_id 走 noop（不增版）
+    auto req_initial = lcsc01_request(package_id, "C6001", "phase2-noop-1");
+    auto first = importer.run(req_initial);
+    REQUIRE(first.has_value());
+    const int64_t rev_after_first = db->data_version();
+
+    auto req_noop = lcsc01_request(package_id, "C6001", "phase2-noop-2");
+    auto noop = importer.run(req_noop);
+    REQUIRE(noop.has_value());
+    CHECK(noop->value("noop", false));
+    CHECK(noop->value("data_revision", int64_t(-1)) == rev_after_first);
+    CHECK(db->data_version() == rev_after_first);
+
+    // 2. 主键冲突安全收尾再读记录（P1 ⑧）：
+    //    让 preflight 与 file_mutations(prepared) 事务正常提交、目标文件完成磁盘发布后，
+    //    在业务事务 BEGIN IMMEDIATE 执行前由独立第二连接抢插同主键 import_operations，
+    //    真正触发 SQLite SQLITE_CONSTRAINT_PRIMARYKEY -> 触发文件安全补偿还原 -> 重读返回 conflict。
+    auto req_pk = lcsc01_request(package_id, "C6002", "phase2-pk-conflict");
+    {
+        const auto pk_scan = root / "pk_plugins";
+        write(pk_scan / "stub" / "manifest.json", STUB_PLUGIN_MANIFEST);
+        const std::string pk_script =
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = json.loads(sys.argv[2])\n"
+            "staging = Path(args['staging_dir'])\n"
+            "(staging / 'p.kicad_sym').write_text("
+            "'(kicad_symbol_lib (version 20231120) (symbol \"PKPart\" "
+            "(property \"Reference\" \"U\") (property \"Value\" \"PKPart\") "
+            "(property \"Footprint\" \"\") (symbol \"PKPart_1_1\" "
+            "(pin passive line (at 0 0 0) (length 2.54) (name \"1\") (number \"1\")))))')\n"
+            "(staging / 'p.kicad_mod').write_text('(footprint \"PKFP\" (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\")))')\n"
+            "(staging / 'manifest.json').write_text(json.dumps({"
+            "'protocol':'staged-import-v1','lcsc_id':args['lcsc_id'],"
+            "'symbols':[{'name':'PKPart','file':'p.kicad_sym'}],"
+            "'footprint':{'name':'PKFP','file':'p.kicad_mod'}}))\n"
+            "print(json.dumps({'ok':True}))\n";
+        write(pk_scan / "stub" / "plugin.py", pk_script);
+        plugin::PluginManager pk_mgr({pk_scan});
+        pk_mgr.discover();
+
+        const fs::path sym_file = sym_dir / "LCSC.kicad_sym";
+        const std::string sym_before = read(sym_file);
+        const int symbols_before = count_rows(*db, "symbols");
+
+        struct RealPkRace
+        {
+            fs::path db_path;
+            std::atomic<bool> prepared_seen{false};
+            std::atomic<bool> injected{false};
+            std::atomic<bool> insert_ok{false};
+            std::atomic<int> pk_insert_attempts{0};
+
+            static int on_trace(unsigned mask, void* ctx, void* stmt_ptr, void* expanded)
+            {
+                if ((mask & SQLITE_TRACE_STMT) == 0 || !ctx)
+                    return 0;
+                auto* self = static_cast<RealPkRace*>(ctx);
+                const char* text = stmt_ptr ? sqlite3_sql(static_cast<sqlite3_stmt*>(stmt_ptr))
+                                            : static_cast<const char*>(expanded);
+                if (!text)
+                    return 0;
+                const std::string_view sql(text);
+                if (sql.find("INSERT INTO file_mutations") != std::string_view::npos)
+                {
+                    self->prepared_seen.store(true, std::memory_order_release);
+                    return 0;
+                }
+                if (self->prepared_seen.load(std::memory_order_acquire) &&
+                    sql.find("BEGIN IMMEDIATE") != std::string_view::npos &&
+                    !self->injected.exchange(true, std::memory_order_acq_rel))
+                {
+                    // 此时 prepared 已提交且新文件已发布到目标路径，业务事务尚未取得 SQLite 写锁：
+                    // 由独立第二连接抢先插入同 operation_id，迫使业务事务真正命中主键冲突。
+                    sqlite3* ext = nullptr;
+                    if (sqlite3_open_v2(storage::path_to_utf8(self->db_path).c_str(), &ext,
+                                        SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK)
+                    {
+                        sqlite3_busy_timeout(ext, 3000);
+                        const int rc = sqlite3_exec(
+                            ext,
+                            "INSERT INTO import_operations(id,request_digest,result_json) "
+                            "VALUES('phase2-pk-conflict','different-digest','{\"ok\":true}')",
+                            nullptr, nullptr, nullptr);
+                        self->insert_ok.store(rc == SQLITE_OK, std::memory_order_release);
+                        sqlite3_close(ext);
+                    }
+                    return 0;
+                }
+                if (self->injected.load(std::memory_order_acquire) &&
+                    sql.find("INSERT INTO import_operations") != std::string_view::npos)
+                {
+                    self->pk_insert_attempts.fetch_add(1, std::memory_order_relaxed);
+                }
+                return 0;
+            }
+        } pk_race{db->path()};
+
+        storage::DatabaseTestAccess::with_write_handle(*db, [&](sqlite3* h) {
+            REQUIRE(sqlite3_trace_v2(h, SQLITE_TRACE_STMT, &RealPkRace::on_trace, &pk_race) ==
+                    SQLITE_OK);
+        });
+        struct ClearTrace
+        {
+            storage::Database* db;
+            ~ClearTrace()
+            {
+                storage::DatabaseTestAccess::with_write_handle(*db, [](sqlite3* h) {
+                    sqlite3_trace_v2(h, 0, nullptr, nullptr);
+                });
+            }
+        } clear_trace{db.get()};
+
+        api::StagedImporter pk_importer(*db, pk_mgr, &matching_store);
+        req_pk.expected_target = api::StagedImporter::TargetSnapshot{
+            .name = "Phase2R13Pkg",
+            .symbol_path = sym_dir.string(),
+            .footprint_path = fp_dir.string(),
+            .enabled = true,
+            .locked = false,
+            .is_protected = false,
+        };
+        auto pk_res = pk_importer.run(req_pk);
+        CHECK(pk_race.prepared_seen.load());
+        CHECK(pk_race.injected.load());
+        CHECK(pk_race.insert_ok.load());
+        CHECK(pk_race.pk_insert_attempts.load() == 1);  // 证明业务事务确实执行到 INSERT 并撞上 PK 冲突
+
+        REQUIRE(pk_res.has_value());
+        CHECK_FALSE(pk_res->value("ok", true));
+        CHECK(pk_res->value("code", std::string()) == "operation_conflict");
+        // 文件安全补偿还原与数据库回滚完整，无残留 file_mutations
+        CHECK(read(sym_file) == sym_before);
+        CHECK(count_rows(*db, "symbols") == symbols_before);
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        CHECK_FALSE(fs::exists(fp_dir / "LCSC.pretty" / "PKFP.kicad_mod"));
+        lcsc_check_integrity_and_fks(*db);
+    }
+
+    // 3. R13: 经生产链路 make_staged_import_task_runner + TaskService 注入 WAL hook 提交后报错，
+    //    验证任务仅发布一次终态：Failed 且 uncertain=true，且写连接停写。
+    {
+        struct WalFailCtx
+        {
+            std::atomic<int> calls{0};
+            std::atomic<bool> armed{false};
+        } wal_ctx;
+
+        {
+            auto session = db->session();
+            sqlite3_wal_hook(
+                session.handle(),
+                [](void* ctx, sqlite3*, const char*, int) -> int {
+                    auto* c = static_cast<WalFailCtx*>(ctx);
+                    const int n = c->calls.fetch_add(1) + 1;
+                    // 第 1 次是 prepared 日志提交，第 2 次是业务 + applied 事务提交 -> 注入提交后 IOERR
+                    if (c->armed.load() && n >= 2)
+                        return SQLITE_IOERR;
+                    return SQLITE_OK;
+                },
+                &wal_ctx);
+        }
+        wal_ctx.armed.store(true);
+
+        std::mutex obs_mtx;
+        int terminal_events = 0;
+        plugin::TaskService tasks(nullptr, plugin::TaskLimits{}, [&](const plugin::TaskUpdate& u) {
+            if (plugin::task_state_is_terminal(u.state))
+            {
+                std::lock_guard lock(obs_mtx);
+                ++terminal_events;
+            }
+        });
+
+        auto req_unc = lcsc01_request(package_id, "C6003", "phase2-uncertain-op");
+        auto submitted = tasks.submit(
+            req_unc.plugin_id, req_unc.action, true,
+            api::make_staged_import_task_runner(req_unc, manager, *db, &matching_store),
+            std::nullopt, false, true);
+        REQUIRE(submitted.ok);
+        auto record = tasks.wait_terminal(submitted.task_id);
+
+        {
+            auto session = db->session();
+            sqlite3_wal_hook(session.handle(), nullptr, nullptr);
+        }
+
+        REQUIRE(record.has_value());
+        CHECK(record->state == plugin::TaskState::Failed);
+        CHECK(record->uncertain);
+        CHECK(db->writer_halted());
+        {
+            std::lock_guard lock(obs_mtx);
+            CHECK(terminal_events == 1);
+        }
+        tasks.shutdown_all();
+    }
+}
+
+namespace
+{
+void phase2_lcsc_check_db_healthy(storage::Database& db)
+{
+    auto session = db.session();
+    sqlite3_stmt* st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) ==
+            SQLITE_OK);
+    REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+    const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    CHECK(std::string(text ? text : "") == "ok");
+    sqlite3_finalize(st);
+    st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) ==
+            SQLITE_OK);
+    CHECK(sqlite3_step(st) == SQLITE_DONE);
+    sqlite3_finalize(st);
+}
+}  // namespace
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 Staged import rechecks the operation before creating target directories")
+{
+    REQUIRE(audit_python_available());
+    const auto root = temp.path() / "concurrent_commit";
+    const auto owner = lcsc01_register_package(*db, "Conflict", (root / "sym").string(),
+                                               (root / "fp").string());
+    auto plugins = lcsc01_plugins(temp.path() / "plugins_racing");
+    api::StagedImporter importer(*db, *plugins, &matching_store);
+    auto request = lcsc01_request(owner, "C764", "racing-record");
+    api::StagedImporter::RunHooks hooks;
+    hooks.on_phase = [&](const auto& phase) {
+        if (phase == "committing")
+            REQUIRE(db->execute("INSERT INTO import_operations(id,request_digest,result_json) "
+                                "VALUES('racing-record','different','{}')").has_value());
+    };
+    auto result = importer.run(request, hooks);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().message().find("different request") != std::string::npos);
+    CHECK_FALSE(fs::exists(root / "sym"));
+    CHECK_FALSE(fs::exists(root / "fp"));
+    CHECK(count_rows(*db, "file_mutations") == 0);
+    CHECK(count_rows(*db, "symbols") == 0);
+    CHECK(count_rows(*db, "import_operations") == 1);
+
+    // 验证只读查询辅助函数 get_import_operation 命中刚写入的记录且未命中返回 nullopt
+    auto existing_op = api::get_import_operation(*db, "racing-record");
+    REQUIRE(existing_op.has_value());
+    REQUIRE(existing_op->has_value());
+    CHECK(**existing_op == "{}");
+    auto missing_op = api::get_import_operation(*db, "absent-record");
+    REQUIRE(missing_op.has_value());
+    CHECK_FALSE(missing_op->has_value());
+
+    phase2_lcsc_check_db_healthy(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 Staged noop rejects a package locked at the commit boundary")
+{
+    REQUIRE(audit_python_available());
+    const auto root = temp.path() / "locked_noop";
+    auto owner = lcsc01_register_package(*db, "Noop", (root / "sym").string(),
+                                         (root / "fp").string());
+    auto plugins = lcsc01_plugins(temp.path() / "plugins_noop_lock");
+    api::StagedImporter importer(*db, *plugins, &matching_store);
+    auto request = lcsc01_request(owner, "C762", "seed-before-lock");
+    REQUIRE(importer.run(request).has_value());
+    request.operation_id = "locked-noop";
+    api::StagedImporter::RunHooks hooks;
+    hooks.on_phase = [&](const auto& phase) {
+        if (phase == "committing")
+            REQUIRE(db->execute("UPDATE component_libraries SET locked=1").has_value());
+    };
+    auto result = importer.run(request, hooks);
+    CHECK_FALSE(result.has_value());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='locked-noop'") == 0);
+    phase2_lcsc_check_db_healthy(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 FPSTATUS model assignment rechecks package locks in the writing session")
+{
+    auto fp = footprint_in("User.pretty", "Part", true, true);
+    auto other = footprint_in("User.pretty2", "Other", true, true);
+    auto model = model_file("manual.step");
+    auto next = model_file("other.step");
+    services::SymbolBindingManager manager(*db);
+    REQUIRE(manager.assign_model(fp.id(), model.id()).has_value());
+    auto owner = lcsc01_register_package(*db, "Locked", (temp.path() / "sym").string(),
+                                         (temp.path() / "User.pretty").string());
+
+    // P1 ③ 确定性交错：第二连接在 assign_model 进入 BEGIN IMMEDIATE 之前瞬间提交 locked=1，
+    // 事务内重读权限必须拒绝替换链接并保留原链接。
+    {
+        U04B1SourceRace race(*db, db->path(),
+                             "UPDATE component_libraries SET locked = 1 WHERE id = '" + owner + "'",
+                             U04B1SourceRace::TracePoint::BeforeWrite);
+        auto refused = manager.assign_model(fp.id(), next.id());
+        race.finish_join();
+        REQUIRE_FALSE(race.handshake_timeout);
+        REQUIRE(race.worker_ok);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().message().find("locked") != std::string::npos);
+    }
+
+    REQUIRE(manager.assign_model(other.id(), next.id()).has_value());
+    {
+        auto session = db->session();
+        auto links = storage::RelationshipRepository(session).find_models_for_footprint(fp.id());
+        REQUIRE(links.has_value());
+        REQUIRE(links->size() == 1);
+        CHECK(links->front() == model.id());
+    }
+    phase2_lcsc_check_db_healthy(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 P0-1 staged import rejects concurrent modification or deletion of .kicad_mod after initial noop baseline")
+{
+    REQUIRE(audit_python_available());
+    const auto root = temp.path() / "p0_1_fp_drift";
+    const auto sym_dir = root / "sym";
+    const auto fp_dir = root / "fp";
+    const auto owner = lcsc01_register_package(*db, "DriftPkg", sym_dir.string(), fp_dir.string());
+    auto plugins = lcsc01_plugins(temp.path() / "plugins_p0_1");
+    api::StagedImporter importer(*db, *plugins, &matching_store);
+
+    // 1. 先正常导入一次，生成 LCSC.kicad_sym 与 LCSC.pretty/*.kicad_mod
+    auto seed_req = lcsc01_request(owner, "C701", "p0-1-seed");
+    auto seeded = importer.run(seed_req);
+    REQUIRE(seeded.has_value());
+
+    // 找到生成的 .kicad_mod 文件路径
+    fs::path fp_file;
+    {
+        auto session = db->session();
+        auto fp_row = storage::FootprintRepository(session).find_by_id(
+            seeded->value("footprint_id", std::string()));
+        REQUIRE(fp_row.has_value());
+        fp_file = services::path_from_utf8(fp_row->library_path());
+    }
+    REQUIRE(fs::is_regular_file(fp_file));
+
+    SUBCASE("concurrent modification after noop baseline is rejected without overwriting editor changes")
+    {
+        auto req = lcsc01_request(owner, "C701", "p0-1-modified");
+        req.expected_target = api::StagedImporter::TargetSnapshot{
+            .name = "DriftPkg",
+            .symbol_path = sym_dir.string(),
+            .footprint_path = fp_dir.string(),
+            .enabled = true,
+            .locked = false,
+            .is_protected = false,
+        };
+        const std::string editor_bytes =
+            "(footprint \"EDITED_BY_USER\" (layer \"F.Cu\") (pad \"1\" smd rect))\n";
+        api::StagedImporter::RunHooks hooks;
+        hooks.on_phase = [&](const auto& phase) {
+            if (phase == "committing")
+                write(fp_file, editor_bytes);
+        };
+        auto res = importer.run(req, hooks);
+        REQUIRE(res.has_value());
+        CHECK_FALSE(res->value("ok", true));
+        CHECK(res->value("code", std::string()) == "footprint_changed");
+        // 绝不覆盖并发编辑者的修改
+        CHECK(read(fp_file) == editor_bytes);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='p0-1-modified'") == 0);
+        phase2_lcsc_check_db_healthy(*db);
+    }
+
+    SUBCASE("concurrent deletion after noop baseline is rejected without recreating deleted file")
+    {
+        auto req = lcsc01_request(owner, "C701", "p0-1-deleted");
+        req.expected_target = api::StagedImporter::TargetSnapshot{
+            .name = "DriftPkg",
+            .symbol_path = sym_dir.string(),
+            .footprint_path = fp_dir.string(),
+            .enabled = true,
+            .locked = false,
+            .is_protected = false,
+        };
+        api::StagedImporter::RunHooks hooks;
+        hooks.on_phase = [&](const auto& phase) {
+            if (phase == "committing")
+                fs::remove(fp_file);
+        };
+        auto res = importer.run(req, hooks);
+        REQUIRE(res.has_value());
+        CHECK_FALSE(res->value("ok", true));
+        CHECK(res->value("code", std::string()) == "footprint_changed");
+        // 绝不重建已删除文件
+        CHECK_FALSE(fs::exists(fp_file));
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='p0-1-deleted'") == 0);
+        phase2_lcsc_check_db_healthy(*db);
+    }
+
+    SUBCASE("concurrent thread holding SourcePathLockGuard modifies .kicad_mod on noop path without overwrite")
+    {
+        using namespace std::chrono_literals;
+        auto req = lcsc01_request(owner, "C701", "p0-1-locked-noop-mod");
+        req.expected_target = api::StagedImporter::TargetSnapshot{
+            .name = "DriftPkg",
+            .symbol_path = sym_dir.string(),
+            .footprint_path = fp_dir.string(),
+            .enabled = true,
+            .locked = false,
+            .is_protected = false,
+        };
+        const std::string editor_bytes =
+            "(footprint \"LOCKED_THREAD_EDIT\" (layer \"F.Cu\") (pad \"1\" smd rect))\n";
+        const std::string fp_key = storage::source_key(fp_file);
+        const auto contentions_before = io::source_path_lock_contention_count();
+
+        std::promise<void> in_committing, lock_acquired;
+        std::thread editor([&] {
+            REQUIRE(in_committing.get_future().wait_for(5s) == std::future_status::ready);
+            auto lock_guard = io::acquire_source_path_lock(fp_key);
+            lock_acquired.set_value();
+            // 确定性等待 StagedImporter 在同一源锁上发生真实阻塞竞争
+            const auto end = std::chrono::steady_clock::now() + 5s;
+            while (io::source_path_lock_contention_count() <= contentions_before &&
+                   std::chrono::steady_clock::now() < end)
+                std::this_thread::yield();
+            write(fp_file, editor_bytes);
+        });
+
+        api::StagedImporter::RunHooks hooks;
+        hooks.on_phase = [&](const auto& phase) {
+            if (phase == "committing")
+            {
+                in_committing.set_value();
+                REQUIRE(lock_acquired.get_future().wait_for(5s) == std::future_status::ready);
+            }
+        };
+        auto res = importer.run(req, hooks);
+        editor.join();
+
+        CHECK(io::source_path_lock_contention_count() > contentions_before);
+        REQUIRE(res.has_value());
+        CHECK_FALSE(res->value("ok", true));
+        CHECK(res->value("code", std::string()) == "footprint_changed");
+        CHECK(read(fp_file) == editor_bytes);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='p0-1-locked-noop-mod'") == 0);
+        phase2_lcsc_check_db_healthy(*db);
+    }
+
+    SUBCASE("concurrent thread holding SourcePathLockGuard deletes .kicad_mod on non-empty write path without recreation")
+    {
+        using namespace std::chrono_literals;
+        // C702 生成新符号 STUB_C702（非 noop，走第 7 步真实写入），但复用同一目标 STUBFP.kicad_mod 路径
+        auto req = lcsc01_request(owner, "C702", "p0-1-locked-write-del");
+        req.expected_target = api::StagedImporter::TargetSnapshot{
+            .name = "DriftPkg",
+            .symbol_path = sym_dir.string(),
+            .footprint_path = fp_dir.string(),
+            .enabled = true,
+            .locked = false,
+            .is_protected = false,
+        };
+        const std::string fp_key = storage::source_key(fp_file);
+        const auto contentions_before = io::source_path_lock_contention_count();
+
+        std::promise<void> in_committing, lock_acquired;
+        std::thread editor([&] {
+            REQUIRE(in_committing.get_future().wait_for(5s) == std::future_status::ready);
+            auto lock_guard = io::acquire_source_path_lock(fp_key);
+            lock_acquired.set_value();
+            const auto end = std::chrono::steady_clock::now() + 5s;
+            while (io::source_path_lock_contention_count() <= contentions_before &&
+                   std::chrono::steady_clock::now() < end)
+                std::this_thread::yield();
+            fs::remove(fp_file);
+        });
+
+        api::StagedImporter::RunHooks hooks;
+        hooks.on_phase = [&](const auto& phase) {
+            if (phase == "committing")
+            {
+                in_committing.set_value();
+                REQUIRE(lock_acquired.get_future().wait_for(5s) == std::future_status::ready);
+            }
+        };
+        auto res = importer.run(req, hooks);
+        editor.join();
+
+        CHECK(io::source_path_lock_contention_count() > contentions_before);
+        // 第 7 步在源锁内检测到相对首次基线的漂移（文件已被删），拒绝提交且绝不重建文件
+        if (res.has_value())
+            CHECK_FALSE(res->value("ok", true));
+        else
+            CHECK_FALSE(res.error().message().empty());
+        CHECK_FALSE(fs::exists(fp_file));
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name='STUB_C702'") == 0);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='p0-1-locked-write-del'") == 0);
+        phase2_lcsc_check_db_healthy(*db);
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 P0-2 legacy /api/plugins/execute and /api/tasks share staged reset drain and post-try_enter_commit protection")
+{
+    using namespace std::chrono_literals;
+    REQUIRE(audit_python_available());
+    const auto root = temp.path() / "p0_2_routes";
+    const auto sym_dir = root / "sym";
+    const auto fp_dir = root / "fp";
+    const auto entered = root / "entered.flag";
+    const auto release = root / "release.flag";
+    fs::create_directories(sym_dir);
+    fs::create_directories(fp_dir);
+    const auto owner = lcsc01_register_package(*db, "RouteResetPkg", sym_dir.string(), fp_dir.string());
+
+    // 慢插件：进入 staging 后写 entered.flag，等待 release.flag 或被取消
+    const auto plugin_scan = root / "plugins";
+    write(plugin_scan / "stub" / "manifest.json", R"JSON({
+  "id": "stub.lcsc",
+  "name": "Stub LCSC",
+  "version": "1.0.0",
+  "actions": [ { "id": "import", "name": "Import", "protocol": "staged-import-v1", "cancelable": true } ]
+})JSON");
+    auto esc = [](const fs::path& p) {
+        std::string s = storage::path_to_utf8(p);
+        std::string out;
+        for (char c : s) {
+            if (c == '\\') out += "\\\\";
+            else if (c == '"') out += "\\\"";
+            else out.push_back(c);
+        }
+        return out;
+    };
+    const std::string script =
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "args = json.loads(sys.argv[2])\n"
+        "entered = Path(\"" + esc(entered) + "\")\n"
+        "release = Path(\"" + esc(release) + "\")\n"
+        "entered.write_text('1')\n"
+        "deadline = time.monotonic() + 8.0\n"
+        "while not release.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.01)\n"
+        "staging = Path(args['staging_dir'])\n"
+        "lcsc = args.get('lcsc_id', 'C9001')\n"
+        "(staging / 'p.kicad_sym').write_text("
+        "'(kicad_symbol_lib (version 20231120) (symbol \"' + lcsc + '\" "
+        "(property \"Reference\" \"U\") (property \"Value\" \"' + lcsc + '\") "
+        "(property \"Footprint\" \"\") (symbol \"' + lcsc + '_1_1\" "
+        "(pin passive line (at 0 0 0) (length 2.54) (name \"1\") (number \"1\")))))')\n"
+        "(staging / 'p.kicad_mod').write_text('(footprint \"FP_' + lcsc + '\" (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\")))')\n"
+        "(staging / 'manifest.json').write_text(json.dumps({"
+        "'protocol':'staged-import-v1','lcsc_id':lcsc,"
+        "'symbols':[{'name':lcsc,'file':'p.kicad_sym'}],"
+        "'footprint':{'name':'FP_' + lcsc,'file':'p.kicad_mod'}}))\n"
+        "print(json.dumps({'ok':True}))\n";
+    write(plugin_scan / "stub" / "plugin.py", script);
+
+    plugin::PluginManager pm({plugin_scan});
+    pm.discover();
+    plugin::TaskService tasks(nullptr, plugin::TaskLimits{});
+    api::ImportManager mgr(*db, nullptr, &matching_store);
+    mgr.attach_task_service(&tasks);
+
+    util::ConfigStore cfg_store((temp.path() / "p02_config.json").string());
+    httplib::Server srv;
+    api::register_plugin_routes(srv, &pm, *db);
+    api::register_plugin_task_routes(srv, &tasks, &pm, *db, &cfg_store, &matching_store);
+    api::register_settings_routes(srv, *db, &mgr, &cfg_store);
+    const int port = srv.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::thread srv_thread([&] { srv.listen_after_bind(); });
+    srv.wait_until_ready();
+
+    bool cleaned_up = false;
+    auto cleanup_server = [&] {
+        if (cleaned_up)
+            return;
+        cleaned_up = true;
+        srv.stop();
+        if (srv_thread.joinable())
+            srv_thread.join();
+        tasks.shutdown_all();
+        mgr.attach_task_service(nullptr);
+    };
+    struct ServerCleanupGuard
+    {
+        decltype(cleanup_server)& fn;
+        ~ServerCleanupGuard() noexcept { fn(); }
+    } server_cleanup_guard{cleanup_server};
+
+    // 通过旧同步路由 POST /api/plugins/execute?id=stub.lcsc 发起暂存导入
+    const nlohmann::json body1 = {
+        {"action", "import"},
+        {"lcsc_id", "C9001"},
+        {"operation_id", "p0-2-legacy-1"},
+        {"target_component_library_id", owner},
+        {"footprint_choice", {{"mode", "new"}}},
+    };
+    auto exec1 = std::async(std::launch::async, [&] {
+        httplib::Client cli("127.0.0.1", port);
+        cli.set_read_timeout(15, 0);
+        return cli.Post("/api/plugins/execute?id=stub.lcsc", body1.dump(), "application/json");
+    });
+
+    const auto wait_end = std::chrono::steady_clock::now() + 8s;
+    while (!fs::exists(entered) && exec1.wait_for(0s) != std::future_status::ready &&
+           std::chrono::steady_clock::now() < wait_end)
+        std::this_thread::yield();
+    if (!fs::exists(entered))
+    {
+        std::string diag = "exec1 not ready";
+        if (exec1.wait_for(1s) == std::future_status::ready)
+        {
+            auto early = exec1.get();
+            diag = "status=" + std::to_string(early ? early->status : -1) +
+                   " body=" + (early ? early->body : std::string("<null>"));
+        }
+        MESSAGE("P0-2 diag: ", diag);
+        FAIL("stub plugin never created entered.flag: ", diag);
+    }
+    REQUIRE(fs::exists(entered));
+
+    // 额外登记一个带确定性放行闸门的暂存任务，防止 exec1 进程被 reset 快速终止后提前恢复准入，
+    // 确保两条路由的拒新断言稳定发生在 reset_in_progress 窗口内（绝不靠时序碰运气）
+    std::promise<void> hold_entered, release_drain;
+    auto release_drain_f = release_drain.get_future().share();
+    auto hold_sub = tasks.submit(
+        "stub.lcsc", "import", /*cancelable=*/true,
+        [&](plugin::TaskService::Context& ctx) -> util::Result<nlohmann::json> {
+            hold_entered.set_value();
+            release_drain_f.wait_for(8s);
+            if (ctx.cancelled())
+                return std::unexpected(
+                    util::Error::make<util::Error::Kind::PluginError>("Drain hold cancelled"));
+            return nlohmann::json{{"ok", true}};
+        },
+        std::nullopt, false, /*blocks_db_reset=*/true);
+    REQUIRE(hold_sub.ok);
+    REQUIRE(hold_entered.get_future().wait_for(5s) == std::future_status::ready);
+
+    // 并发触发 reset：必须先关准入、拒绝新的 /api/plugins/execute 与 /api/tasks 暂存提交并排空旧任务，清空后无旧任务写回
+    auto reset_future = std::async(std::launch::async, [&] {
+        return mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+    });
+    const auto reset_wait = std::chrono::steady_clock::now() + 5s;
+    while (!mgr.is_reset_in_progress() && std::chrono::steady_clock::now() < reset_wait)
+        std::this_thread::yield();
+    REQUIRE(mgr.is_reset_in_progress());
+
+    // 重置期间旧路由 /api/plugins/execute 提交新暂存任务必须被拒（reset_in_progress）
+    const nlohmann::json body2 = {
+        {"action", "import"},
+        {"lcsc_id", "C9002"},
+        {"operation_id", "p0-2-legacy-rejected"},
+        {"target_component_library_id", owner},
+        {"footprint_choice", {{"mode", "new"}}},
+    };
+    httplib::Client cli2("127.0.0.1", port);
+    auto exec2 = cli2.Post("/api/plugins/execute?id=stub.lcsc", body2.dump(), "application/json");
+    REQUIRE(exec2 != nullptr);
+    auto j2 = nlohmann::json::parse(exec2->body);
+    CHECK_FALSE(j2.value("ok", true));
+    CHECK(j2.value("error_code", std::string()) == "reset_in_progress");
+
+    // 重置期间主路由 POST /api/tasks 提交新暂存任务也必须被拒（HTTP 409 reset_in_progress）
+    const nlohmann::json task_body = {
+        {"plugin_id", "stub.lcsc"},
+        {"action", "import"},
+        {"args",
+         {{"lcsc_id", "C9003"},
+          {"operation_id", "p0-2-task-rejected"},
+          {"target_component_library_id", owner},
+          {"footprint_choice", {{"mode", "new"}}}}},
+    };
+    auto task_rej = cli2.Post("/api/tasks", task_body.dump(), "application/json");
+    REQUIRE(task_rej != nullptr);
+    CHECK(task_rej->status == 409);
+    auto j_task_rej = nlohmann::json::parse(task_rej->body);
+    CHECK(j_task_rej.value("error_code", std::string()) == "reset_in_progress");
+
+    // 放行旧任务脚本与排空闸门使其快速退出 -> reset 完成且清空后 0 条旧写回
+    write(release, "1");
+    release_drain.set_value();
+    auto r1 = exec1.get();
+    auto reset_report = reset_future.get();
+    cleanup_server();
+
+    REQUIRE(r1 != nullptr);
+    auto j1 = nlohmann::json::parse(r1->body);
+    CHECK_FALSE(j1.value("ok", true));
+    REQUIRE(reset_report.ok);
+    CHECK(reset_report.cleared);
+    CHECK(count_rows(*db, "symbols") == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+
+    // 验证跨过 hooks.try_enter_commit 后，即便 reset 并发触发 DB staged drain，也不会误取消已进入提交期的任务
+    {
+        fs::remove(entered);
+        api::StagedImporter importer(*db, pm, &matching_store);
+        auto req_commit = lcsc01_request(owner, "C9004", "p0-2-post-commit-gate");
+        std::promise<void> in_commit_p, release_commit_p;
+        auto release_commit_f = release_commit_p.get_future().share();
+        api::StagedImporter::RunHooks hooks;
+        hooks.try_enter_commit = [&] {
+            // 模拟 TaskService::Context::try_enter_commit 成功返回 true
+            return true;
+        };
+        hooks.on_phase = [&](const std::string& phase) {
+            if (phase == "committing")
+            {
+                in_commit_p.set_value();
+                release_commit_f.wait_for(5s);
+            }
+        };
+        auto committing_future = std::async(std::launch::async, [&] {
+            return importer.run(req_commit, hooks);
+        });
+        REQUIRE(in_commit_p.get_future().wait_for(8s) == std::future_status::ready);
+
+        // 此时任务已越过 try_enter_commit 进入 committing；并发发起 reset 必须等待其完成真实提交，绝不误取消
+        auto reset2_future = std::async(std::launch::async, [&] {
+            return mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+        });
+        const auto w2 = std::chrono::steady_clock::now() + 3s;
+        while (!mgr.is_reset_in_progress() && std::chrono::steady_clock::now() < w2)
+            std::this_thread::yield();
+        REQUIRE(mgr.is_reset_in_progress());
+
+        release_commit_p.set_value();
+        auto commit_res = committing_future.get();
+        auto reset2_res = reset2_future.get();
+        REQUIRE(commit_res.has_value());
+        CHECK(commit_res->value("ok", false));
+        REQUIRE(reset2_res.ok);
+        CHECK(reset2_res.cleared);
+        // 清空发生在真实终态之后，最终数据表仍为 0，操作记录保留
+        CHECK(count_rows(*db, "symbols") == 0);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM import_operations WHERE id='p0-2-post-commit-gate'") == 1);
+    }
+    phase2_lcsc_check_db_healthy(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 P1-1-evict TaskService keeps unfinished terminal observer record under max_retained=1 until reset drains it")
+{
+    using namespace std::chrono_literals;
+    REQUIRE(audit_python_available());
+    const auto root = temp.path() / "p1_1_evict";
+    const auto sym_dir = root / "sym";
+    const auto fp_dir = root / "fp";
+    fs::create_directories(sym_dir);
+    fs::create_directories(fp_dir);
+    const auto owner = lcsc01_register_package(*db, "EvictPkg", sym_dir.string(), fp_dir.string());
+
+    const auto plugin_scan = root / "plugins";
+    write(plugin_scan / "stub" / "manifest.json", R"JSON({
+  "id": "stub.lcsc",
+  "name": "Stub LCSC",
+  "version": "1.0.0",
+  "actions": [
+    { "id": "import", "name": "Import", "protocol": "staged-import-v1", "cancelable": true },
+    { "id": "ping", "name": "Ping", "cancelable": false }
+  ]
+})JSON");
+    write(plugin_scan / "stub" / "plugin.py", R"PY(
+import json, os, sys
+action = sys.argv[1] if len(sys.argv) > 1 else ""
+args = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+if action == "ping":
+    print(json.dumps({"ok": True, "pong": True}))
+    sys.exit(0)
+staging = args.get("staging_dir", "")
+os.makedirs(staging, exist_ok=True)
+lcsc = args.get("lcsc_id", "C9101")
+sym_path = os.path.join(staging, "p.kicad_sym")
+fp_path = os.path.join(staging, "p.kicad_mod")
+with open(sym_path, "w", encoding="utf-8") as f:
+    f.write('(kicad_symbol_lib (version 20231120) (symbol "' + lcsc + '" (property "Reference" "U") (property "Value" "' + lcsc + '") (property "Footprint" "") (symbol "' + lcsc + '_1_1" (pin passive line (at 0 0 0) (length 2.54) (name "1") (number "1")))))')
+with open(fp_path, "w", encoding="utf-8") as f:
+    f.write('(footprint "FP_' + lcsc + '" (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))')
+with open(os.path.join(staging, "manifest.json"), "w", encoding="utf-8") as f:
+    json.dump({"protocol": "staged-import-v1", "lcsc_id": lcsc, "symbols": [{"name": lcsc, "file": "p.kicad_sym"}], "footprint": {"name": "FP_" + lcsc, "file": "p.kicad_mod"}}, f)
+print(json.dumps({"ok": True}))
+)PY");
+
+    plugin::PluginManager pm({plugin_scan});
+    pm.discover();
+
+    std::promise<void> in_committing_cb, release_committing_cb;
+    auto release_committing_f = release_committing_cb.get_future().share();
+    std::atomic<bool> released_committing{false};
+    auto release_committing_once = [&]() noexcept {
+        if (!released_committing.exchange(true))
+        {
+            try { release_committing_cb.set_value(); } catch (...) {}
+        }
+    };
+
+    std::promise<void> in_terminal_cb, release_terminal_cb;
+    auto release_cb_f = release_terminal_cb.get_future().share();
+    std::atomic<bool> released_cb{false};
+    auto release_once = [&]() noexcept {
+        if (!released_cb.exchange(true))
+        {
+            try { release_terminal_cb.set_value(); } catch (...) {}
+        }
+    };
+    struct CbReleaseGuard
+    {
+        decltype(release_committing_once)& fn_commit;
+        decltype(release_once)& fn_term;
+        ~CbReleaseGuard() noexcept
+        {
+            fn_commit();
+            fn_term();
+        }
+    } cb_release_guard{release_committing_once, release_once};
+
+    std::atomic<bool> blocked_committing_once{false};
+    std::atomic<bool> blocked_once{false};
+    plugin::TaskLimits limits;
+    limits.max_retained = 1;
+    plugin::TaskService tasks(
+        nullptr, limits,
+        [&](const plugin::TaskUpdate& u) {
+            if (u.phase == plugin::TaskPhase::Committing && !blocked_committing_once.exchange(true))
+            {
+                in_committing_cb.set_value();
+                release_committing_f.wait_for(8s);
+            }
+            if (u.state == plugin::TaskState::Succeeded && !blocked_once.exchange(true))
+            {
+                in_terminal_cb.set_value();
+                release_cb_f.wait_for(8s);
+            }
+        });
+
+    api::ImportManager mgr(*db, nullptr, &matching_store);
+    mgr.attach_task_service(&tasks);
+
+    util::ConfigStore cfg_store((temp.path() / "p11_evict_cfg.json").string());
+    httplib::Server srv;
+    api::register_plugin_routes(srv, &pm, *db);
+    api::register_plugin_task_routes(srv, &tasks, &pm, *db, &cfg_store, &matching_store);
+    api::register_settings_routes(srv, *db, &mgr, &cfg_store);
+    const int port = srv.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::thread srv_thread([&] { srv.listen_after_bind(); });
+    srv.wait_until_ready();
+    struct ServerGuard
+    {
+        httplib::Server& s;
+        std::thread& t;
+        plugin::TaskService& ts;
+        api::ImportManager& im;
+        ~ServerGuard() noexcept
+        {
+            s.stop();
+            if (t.joinable())
+                t.join();
+            ts.shutdown_all();
+            im.attach_task_service(nullptr);
+        }
+    } server_guard{srv, srv_thread, tasks, mgr};
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_read_timeout(15, 0);
+
+    // 1. 经真实 HTTP POST /api/tasks 提交暂存导入任务 1，先阻塞在 Committing 阶段
+    const nlohmann::json import_body = {
+        {"plugin_id", "stub.lcsc"},
+        {"action", "import"},
+        {"args",
+         {{"lcsc_id", "C9101"},
+          {"operation_id", "p1-1-evict-op"},
+          {"target_component_library_id", owner},
+          {"footprint_choice", {{"mode", "new"}}}}},
+    };
+    auto r1 = cli.Post("/api/tasks", import_body.dump(), "application/json");
+    REQUIRE(r1 != nullptr);
+    REQUIRE(r1->status == 200);
+    const std::string task1_id = nlohmann::json::parse(r1->body)["task_id"].get<std::string>();
+    REQUIRE(in_committing_cb.get_future().wait_for(8s) == std::future_status::ready);
+
+    // 1a. Committing 阻塞期间短截止 reset 必须超时且未清库，并恢复准入
+    auto commit_timeout_rep = mgr.reset_database(
+        api::ResetOptions{.drain_timeout = 80ms, .restart_after_reset = false});
+    CHECK_FALSE(commit_timeout_rep.ok);
+    CHECK_FALSE(commit_timeout_rep.cleared);
+    CHECK_FALSE(mgr.is_reset_in_progress());
+
+    // 放行 Committing -> 任务 1 提交落库并进入终态观察者回调阻塞（worker_completed=false）
+    release_committing_once();
+    REQUIRE(in_terminal_cb.get_future().wait_for(8s) == std::future_status::ready);
+    CHECK(count_rows(*db, "symbols") == 1);
+
+    // 2. 在任务 1 终态回调未返回期间，经真实 HTTP 提交任务 2（ping）并等其完成以触发 max_retained=1 淘汰
+    const nlohmann::json ping_body = {
+        {"plugin_id", "stub.lcsc"},
+        {"action", "ping"},
+        {"args", nlohmann::json::object()},
+    };
+    auto r2 = cli.Post("/api/tasks", ping_body.dump(), "application/json");
+    REQUIRE(r2 != nullptr);
+    REQUIRE(r2->status == 200);
+    const std::string task2_id = nlohmann::json::parse(r2->body)["task_id"].get<std::string>();
+    auto t2_done = tasks.wait_terminal(task2_id);
+    REQUIRE(t2_done.has_value());
+    CHECK(t2_done->state == plugin::TaskState::Succeeded);
+
+    // 任务 1 尚未完成终态观察者回调（worker_completed==false），绝不能被 max_retained=1 挤出 tasks_
+    auto check_t1 = cli.Get(("/api/tasks/" + task1_id).c_str());
+    REQUIRE(check_t1 != nullptr);
+    CHECK(check_t1->status == 200);
+
+    // 3. 终态观察者阻塞期间短截止 reset 必须超时且未清库（证明记录未被挤出且仍阻止 reset 清库）
+    auto term_timeout_rep = mgr.reset_database(
+        api::ResetOptions{.drain_timeout = 80ms, .restart_after_reset = false});
+    CHECK_FALSE(term_timeout_rep.ok);
+    CHECK_FALSE(term_timeout_rep.cleared);
+    CHECK_FALSE(mgr.is_reset_in_progress());
+    CHECK(count_rows(*db, "symbols") == 1);
+
+    // 4. 放行任务 1 终态观察者回调 -> worker_completed 置真并补跑淘汰清理 -> 后续 reset 重试成功清库
+    release_once();
+    auto reset_report = mgr.reset_database(api::ResetOptions{.restart_after_reset = false});
+    REQUIRE(reset_report.ok);
+    CHECK(reset_report.cleared);
+    CHECK(count_rows(*db, "symbols") == 0);
+
+    // worker_completed 置真后已补执行淘汰清理：较旧的任务 1 已被裁剪，较新的任务 2 保留
+    auto after_t1 = cli.Get(("/api/tasks/" + task1_id).c_str());
+    REQUIRE(after_t1 != nullptr);
+    CHECK(after_t1->status == 404);
+    auto after_t2 = cli.Get(("/api/tasks/" + task2_id).c_str());
+    REQUIRE(after_t2 != nullptr);
+    CHECK(after_t2->status == 200);
+
+    phase2_lcsc_check_db_healthy(*db);
 }
 

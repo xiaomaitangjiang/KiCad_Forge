@@ -1,4 +1,10 @@
 #include "workflows_fixture.h"
+#include "core/io/sexpr/path_util.h"
+
+#include <atomic>
+#include <future>
+#include <map>
+#include <thread>
 
 namespace
 {
@@ -6148,3 +6154,2238 @@ TEST_CASE_FIXTURE(U04AFixture, "U04-A retired matching target IDs map to current
     CHECK((*compiled)->evaluate(sample).type_id == "PowerManagement");
 }
 
+
+// ============================================================
+// Phase 1 Acceptance: R10 — 普通导入与编辑相遇（同源提交/回滚 + 无关路径不阻塞）
+// ============================================================
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R10 concurrent edit and import serialize on the same source without importing uncommitted bytes")
+{
+    const auto owner = group(false, false);
+
+    auto run_race = [&](bool edit_commits)
+    {
+        const fs::path target = temp.path() / (edit_commits ? "r10_commit" : "r10_rollback") /
+                                "Race.kicad_sym";
+        const std::string v1 =
+            "(kicad_symbol_lib (version 20231120)\n"
+            "  (symbol \"ORIG_SYM\" (property \"Reference\" \"R\") (property \"Footprint\" \"\"))\n)\n";
+        const std::string v2 =
+            "(kicad_symbol_lib (version 20231120)\n"
+            "  (symbol \"EDITED_SYM\" (property \"Reference\" \"R\") (property \"Footprint\" \"\"))\n)\n";
+        write(target, v1);
+
+        // 先为该目录登记可写组件库，并完成初始导入
+        std::string pkg_id;
+        {
+            auto session = db->session();
+            storage::ComponentLibraryRepository::ComponentLibrary cl;
+            cl.name = edit_commits ? "R10CommitPkg" : "R10RollbackPkg";
+            cl.symbol_path = storage::path_to_utf8(target.parent_path());
+            auto ins = storage::ComponentLibraryRepository(session).insert(cl);
+            REQUIRE(ins.has_value());
+            pkg_id = ins->id;
+        }
+        {
+            services::ImportPipeline init_pipe(*db, nullptr, false, &matching_store);
+            auto r0 = init_pipe | services::symbols_from{target.parent_path().string(), pkg_id} |
+                      services::execute;
+            REQUIRE(r0.ok());
+            REQUIRE(r0.symbols == 1);
+        }
+
+        // 使用同步屏障精确证明是来源路径锁（而非 writer 锁）阻断并发导入读取未提交文件：
+        // 1. import_thread 先完成入口 borrow_writer 与目录扫描，在 symbols_parse 回调处停在屏障（此时不持 DB 锁）；
+        // 2. edit_thread 拿来源锁、写 prepared、将磁盘替换为 v2，并在进入 business 前/内挂起；
+        // 3. 放行 import_thread 进入 parse_symbol_library -> 直接撞上来源锁（此时完全不碰 DB 锁）；
+        // 4. 随后放行 edit_thread 提交或回滚，验证结果严格一致。
+        std::mutex sync_mtx;
+        std::condition_variable sync_cv;
+        bool import_at_parse_barrier = false;
+        bool release_import_parse = false;
+        bool in_business = false;
+        bool release_edit = false;
+        std::atomic<bool> parse_finished{false};
+
+        services::ImportPipeline::Result import_res;
+        std::thread import_thread([&]
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store,
+                                          /*force_reimport=*/true);
+            import_res = pipe | services::symbols_from{target.parent_path().string(), pkg_id} |
+                         services::progress{[&](const std::string& phase, int completed, int total)
+                         {
+                             if (phase == "symbols_parse" && completed == 0 && total > 0)
+                             {
+                                 {
+                                     std::lock_guard lk(sync_mtx);
+                                     import_at_parse_barrier = true;
+                                 }
+                                 sync_cv.notify_all();
+                                 {
+                                     std::unique_lock lk(sync_mtx);
+                                     sync_cv.wait_for(lk, std::chrono::seconds(5),
+                                                      [&] { return release_import_parse; });
+                                 }
+                             }
+                             else if (phase == "symbols_parse" && total > 0 && completed >= total)
+                             {
+                                 parse_finished.store(true, std::memory_order_release);
+                             }
+                         }} |
+                         services::execute;
+        });
+
+        {
+            std::unique_lock lk(sync_mtx);
+            REQUIRE(sync_cv.wait_for(lk, std::chrono::seconds(5),
+                                     [&] { return import_at_parse_barrier; }));
+        }
+
+        // 此时 import_thread 已释放入口 DB 会话并停在 parse 屏障；启动 edit_thread 替换磁盘为 v2
+        std::thread edit_thread([&]
+        {
+            io::SourceMutationService mutations(*db);
+            (void) mutations.apply(
+                {io::FileChange{.path = target,
+                                .content = v2,
+                                .expected_digest = io::content_digest(v1),
+                                .owner = pkg_id}},
+                [&](storage::DbSession& s) -> util::Result<void>
+                {
+                    {
+                        std::lock_guard lk(sync_mtx);
+                        in_business = true;
+                    }
+                    sync_cv.notify_all();
+                    {
+                        std::unique_lock lk(sync_mtx);
+                        sync_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_edit; });
+                    }
+                    if (!edit_commits)
+                        return std::unexpected(
+                            util::Error::make<util::Error::Kind::ServiceError>("forced rollback"));
+                    auto syms = storage::SymbolRepository(s).find_all();
+                    if (!syms) return std::unexpected(syms.error());
+                    for (auto sym : *syms)
+                    {
+                        if (sym.name() == "ORIG_SYM")
+                        {
+                            sym.set_name("EDITED_SYM");
+                            if (auto u = storage::SymbolRepository(s).update(sym); !u)
+                                return u;
+                        }
+                    }
+                    return {};
+                });
+        });
+
+        {
+            std::unique_lock lk(sync_mtx);
+            REQUIRE(sync_cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_business; }));
+        }
+        // 磁盘已是未提交的 v2；记录来源锁竞争计数，放行 import_thread 并确定性等待其真实命中来源锁竞争点
+        const std::uint64_t contentions_before = io::source_path_lock_contention_count();
+        {
+            std::lock_guard lk(sync_mtx);
+            release_import_parse = true;
+        }
+        sync_cv.notify_all();
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (io::source_path_lock_contention_count() == contentions_before &&
+               std::chrono::steady_clock::now() < wait_deadline)
+        {
+            std::this_thread::yield();
+        }
+        // 确定性证明：并发导入线程确实已进入 parse_symbol_library 并阻塞在来源路径锁上，且未能读完未提交文件
+        REQUIRE(io::source_path_lock_contention_count() > contentions_before);
+        CHECK_FALSE(parse_finished.load(std::memory_order_acquire));
+
+        {
+            std::lock_guard lk(sync_mtx);
+            release_edit = true;
+        }
+        sync_cv.notify_all();
+
+        edit_thread.join();
+        import_thread.join();
+
+        for (const auto& e : import_res.errors)
+            MESSAGE("R10 import error: ", e);
+        CHECK(import_res.ok());
+        if (edit_commits)
+        {
+            CHECK(read(target) == v2);
+            CHECK(u04b1_count_symbols(*db, "name = 'EDITED_SYM'") == 1);
+            CHECK(u04b1_count_symbols(*db, "name = 'ORIG_SYM'") == 0);
+        }
+        else
+        {
+            // 编辑回滚后：磁盘回到 v1，数据库绝不能出现未提交的 EDITED_SYM
+            CHECK(read(target) == v1);
+            CHECK(u04b1_count_symbols(*db, "name = 'ORIG_SYM'") == 1);
+            CHECK(u04b1_count_symbols(*db, "name = 'EDITED_SYM'") == 0);
+        }
+        CHECK(count_rows(*db, "file_mutations") == 0);
+        // 校验版本一致、integrity_check=ok、foreign_key_check=0 行
+        {
+            auto session = db->session();
+            auto main_rev = session.current_revision();
+            REQUIRE(main_rev.has_value());
+            CHECK(*main_rev == db->data_version());
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &st, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok");
+            sqlite3_finalize(st);
+            st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &st, nullptr) == SQLITE_OK);
+            CHECK(sqlite3_step(st) == SQLITE_DONE);
+            sqlite3_finalize(st);
+        }
+    };
+
+    SUBCASE("edit commits while import waits on source lock") { run_race(true); }
+    SUBCASE("edit rolls back while import waits on source lock — no uncommitted bytes imported")
+    {
+        run_race(false);
+    }
+
+    SUBCASE("unrelated source import proceeds while another path has an in-flight prepared record")
+    {
+        const fs::path other_dir = temp.path() / "r10_unrelated";
+        const fs::path other_file = other_dir / "Independent.kicad_sym";
+        write(other_file,
+              "(kicad_symbol_lib (version 20231120)\n"
+              "  (symbol \"INDEP\" (property \"Reference\" \"R\") (property \"Footprint\" \"\"))\n)\n");
+        // 另一路径存在正常在途的 prepared 日志，不应阻断无关来源导入
+        insert_mutation_log(*db, "m-other-path-in-flight", "prepared",
+                            "{\"operation\":\"m-other\",\"files\":[{\"path\":\"other.kicad_sym\","
+                            "\"temp\":\"other.tmp\",\"backup\":\"other.bak\",\"existed\":true,"
+                            "\"remove\":false,\"old_digest\":\"0123456789ABCDEF\","
+                            "\"new_digest\":\"FEDCBA9876543210\"}]}");
+        CHECK_FALSE(db->writer_halted());
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        auto res = pipe | services::symbols_from{other_dir.string(), owner} | services::execute;
+        CHECK(res.ok());
+        CHECK(res.symbols == 1);
+        CHECK(u04b1_count_symbols(*db, "name = 'INDEP'") == 1);
+    }
+
+    SUBCASE("P0 #4 queued force-import cannot write import_link_state.dirty after prior writer halts uncertain")
+    {
+        const fs::path sym_dir = temp.path() / "p0_4_queued";
+        write(sym_dir / "Queued.kicad_sym",
+              "(kicad_symbol_lib (version 20231120)\n"
+              "  (symbol \"QUEUED\" (property \"Reference\" \"R\") (property \"Footprint\" \"\"))\n)\n");
+        // 先将 import_link_state.dirty 归零
+        {
+            auto s = db->session();
+            REQUIRE(s.begin().has_value());
+            REQUIRE(sqlite3_exec(s.handle(), "UPDATE import_link_state SET dirty=0 WHERE id=1",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(s.commit().has_value());
+        }
+
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool writer_holding = false;
+        bool finish_writer = false;
+
+        // 线程 A 持 writer，并在放行后经真实 WAL hook 触发 uncertain 停写门禁
+        std::thread holder([&]
+        {
+            auto s = db->session();
+            REQUIRE(s.begin().has_value());
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "INSERT INTO libraries(id,name,file_path) VALUES('h-lib','H','')",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_wal_hook(
+                s.handle(),
+                [](void*, sqlite3*, const char*, int) -> int { return SQLITE_IOERR; }, nullptr);
+            {
+                std::lock_guard lk(mtx);
+                writer_holding = true;
+            }
+            cv.notify_all();
+            {
+                std::unique_lock lk(mtx);
+                cv.wait_for(lk, std::chrono::seconds(5), [&] { return finish_writer; });
+            }
+            auto c = s.commit();
+            sqlite3_wal_hook(s.handle(), nullptr, nullptr);
+            CHECK_FALSE(c.has_value());
+            CHECK(c.error().uncertain());
+        });
+
+        {
+            std::unique_lock lk(mtx);
+            REQUIRE(cv.wait_for(lk, std::chrono::seconds(5), [&] { return writer_holding; }));
+        }
+
+        // 线程 B 发起强制导入：入口时 writer 尚未 halted，确定性等待其真实命中 borrow_writer 竞争点
+        const std::uint64_t writer_contentions_before = db->writer_lock_contentions();
+        services::ImportPipeline::Result queued_res;
+        std::thread queued_import([&]
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store,
+                                          /*force_reimport=*/true);
+            queued_res = pipe | services::symbols_from{sym_dir.string(), owner} | services::execute;
+        });
+
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (db->writer_lock_contentions() == writer_contentions_before &&
+               std::chrono::steady_clock::now() < wait_deadline)
+        {
+            std::this_thread::yield();
+        }
+        // 确定性证明：排队强制导入已越过入口检查并阻塞在 borrow_writer 互斥锁上
+        REQUIRE(db->writer_lock_contentions() > writer_contentions_before);
+        {
+            std::lock_guard lk(mtx);
+            finish_writer = true;
+        }
+        cv.notify_all();
+        holder.join();
+        queued_import.join();
+
+        CHECK(db->writer_halted());
+        CHECK_FALSE(queued_res.ok());
+        // 核心断言：排队的强制导入绝不可绕过停写门禁把 import_link_state.dirty 改回 1
+        CHECK(audit_scalar_int(*db, "SELECT dirty FROM import_link_state WHERE id=1") == 0);
+    }
+
+    SUBCASE("P1 #5 footprint 3D model candidate drift between parse and write aborts without writing unlocked path")
+    {
+        const fs::path pretty = temp.path() / "DriftPkg.pretty";
+        const fs::path model_root = temp.path() / "drift_models";
+        const fs::path lower_model = model_root / "DriftPart.step";
+        const fs::path higher_model = pretty / "DriftPart.step";
+        write(lower_model, "ISO-10303-21;\n/* lower priority root */\n");
+        const fs::path fp_file = pretty / "DriftFP.kicad_mod";
+        write(fp_file,
+              "(footprint \"DriftFP\" (layer \"F.Cu\")\n"
+              "  (model \"DriftPart.step\" (offset (xyz 0 0 0)))\n)\n");
+
+        // 在 parse 完成、write_footprint 开始前（footprints 进度回调 0/1）往高优先级目录抢建同名模型，制造候选漂移
+        bool injected_drift = false;
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        auto first = pipe | services::footprints_from{pretty.string()} |
+                     services::models_from{model_root.string()} |
+                     services::progress{[&](const std::string& phase, int completed, int total)
+                     {
+                         if (!injected_drift && phase == "footprints" && completed == 0 && total > 0)
+                         {
+                             injected_drift = true;
+                             write(higher_model, "ISO-10303-21;\n/* higher priority drift */\n");
+                         }
+                     }} |
+                     services::execute;
+
+        REQUIRE(injected_drift);
+        CHECK_FALSE(first.ok());
+        CHECK(first.footprints == 0);
+        // 绝不能把未持来源锁的漂移模型 higher_model 写进 models_3d 或关联表
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='DriftFP'") == 0);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprint_model_links") == 0);
+        {
+            auto s = db->session();
+            auto models = storage::Model3DRepository(s).find_all();
+            REQUIRE(models.has_value());
+            for (const auto& m : *models)
+                CHECK(storage::source_key(m.file_path()) != storage::source_key(higher_model));
+        }
+
+        // 再次导入时新候选被正确锁定并干净落库
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        auto second = retry | services::footprints_from{pretty.string()} |
+                      services::models_from{model_root.string()} | services::execute;
+        CHECK(second.ok());
+        CHECK(second.footprints == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='DriftFP'") == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprint_model_links") == 1);
+    }
+}
+
+namespace
+{
+void phase3_check_db_clean(storage::Database& db)
+{
+    auto session = db.session();
+    sqlite3* h = session.handle();
+    {
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(h, "PRAGMA integrity_check", -1, &st, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        const char* txt = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+        CHECK(std::string(txt ? txt : "") == "ok");
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    }
+    {
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(h, "PRAGMA foreign_key_check", -1, &st, nullptr) == SQLITE_OK);
+        int violations = 0;
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW)
+            ++violations;
+        sqlite3_finalize(st);
+        CHECK(rc == SQLITE_DONE);
+        CHECK(violations == 0);
+    }
+}
+}  // namespace
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch boundaries preserve UUIDs, revisions and mtimes")
+{
+    int n = 0;
+    SUBCASE("0 models") { n = 0; }
+    SUBCASE("1 model") { n = 1; }
+    SUBCASE("255 models") { n = 255; }
+    SUBCASE("256 models") { n = 256; }
+    SUBCASE("257 models") { n = 257; }
+
+    const auto root = temp.path() / "phase3_models_bounds";
+    fs::create_directories(root);
+    for (int i = 0; i < n; ++i)
+        write(root / ("Part-" + std::to_string(i) + ".step"), "solid part");
+
+    const auto start_rev = db->data_version();
+    std::vector<int64_t> published;
+    db->set_data_observer([&](int64_t rev) { published.push_back(rev); });
+
+    int completed = -1;
+    auto run = [&](bool force)
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store, force);
+        completed = -1;
+        pipe | services::progress{[&](const std::string& phase, int current, int total)
+                                  {
+                                      if (phase != "models")
+                                          return;
+                                      CHECK(total == n);
+                                      CHECK(current == completed + 1);
+                                      completed = current;
+                                  }};
+        return pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    };
+
+    const auto first = run(false);
+    REQUIRE(first.ok());
+    CHECK(first.models_3d == n);
+    CHECK(first.failed_files == 0);
+    CHECK(completed == n);
+    CHECK(count_rows(*db, "models_3d") == n);
+    CHECK(u04b1_imported_files(*db) == n);
+    const int expected_batches = n == 0 ? 0 : (n <= 256 ? 1 : 2);
+    CHECK(db->data_version() == start_rev + expected_batches);
+    CHECK(static_cast<int>(published.size()) == expected_batches);
+    db->set_data_observer(nullptr);
+
+    auto read_identities = [&]
+    {
+        std::map<std::string, std::string> rows;
+        auto session = db->session();
+        auto models = storage::Model3DRepository(session).find_all();
+        REQUIRE(models.has_value());
+        for (const auto& m : *models)
+            rows.emplace(storage::path_to_utf8(m.file_path()), m.id());
+        return rows;
+    };
+    const auto initial_ids = read_identities();
+    CHECK(static_cast<int>(initial_ids.size()) == n);
+
+    const auto warm = run(false);
+    CHECK(warm.ok());
+    CHECK(warm.models_3d == 0);
+    CHECK(warm.skipped == 0);  // IC-022: scan skipped stays internal, does not pollute Result.skipped
+    CHECK(completed == n);
+    CHECK(db->data_version() == start_rev + expected_batches);
+
+    const auto forced = run(true);
+    CHECK(forced.ok());
+    CHECK(forced.models_3d == n);
+    CHECK(completed == n);
+    CHECK(read_identities() == initial_ids);
+    CHECK(db->data_version() == start_rev + expected_batches);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch cancellation rolls back uncommitted batch and resumes cleanly")
+{
+    const auto root = temp.path() / "phase3_cancel_models";
+    int total_models = 257;
+    int cancel_at = 1;
+    SUBCASE("cancel on first file") { cancel_at = 1; }
+    SUBCASE("cancel right before first batch commit") { cancel_at = 256; }
+    SUBCASE("cancel right after first batch commit") { cancel_at = 257; }
+    SUBCASE("cancel right after final file release before pre-commit verification")
+    {
+        total_models = 4;
+        cancel_at = 4;
+    }
+
+    for (int i = 0; i < total_models; ++i)
+        write(root / (std::to_string(i) + ".step"), "solid");
+
+    std::atomic<bool> stop{false};
+    int completed = 0;
+    std::string terminal;
+    const auto start_rev = db->data_version();
+    services::ImportPipeline pipe(*db, &stop, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int current, int)
+                              {
+                                  if (phase == "models")
+                                  {
+                                      completed = current;
+                                      if (current == cancel_at)
+                                          stop.store(true);
+                                  }
+                                  terminal = phase;
+                              }};
+    const auto res = pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    REQUIRE(stop.load());
+    CHECK(terminal == "cancelled");
+    CHECK(completed == cancel_at);
+    const int expected_committed = (total_models == 257 && cancel_at == 257) ? 256 : 0;
+    CHECK(res.models_3d == expected_committed);
+    CHECK(res.failed_files == 0);
+    CHECK(res.error_count == 0);
+    CHECK(count_rows(*db, "models_3d") == expected_committed);
+    CHECK(u04b1_imported_files(*db) == expected_committed);
+    CHECK(db->data_version() == start_rev + (expected_committed > 0 ? 1 : 0));
+
+    services::ImportPipeline resume(*db, nullptr, false, &matching_store);
+    const auto resumed =
+        resume | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    CHECK(resumed.ok());
+    CHECK(resumed.models_3d == total_models - expected_committed);
+    CHECK(count_rows(*db, "models_3d") == total_models);
+    CHECK(u04b1_imported_files(*db) == total_models);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch isolates first middle last failures and retries same mtime")
+{
+    const auto root = temp.path() / "phase3_fail_models";
+    bool fail_all = false;
+    bool fail_rollback = false;
+    SUBCASE("first middle and last fail") { fail_all = false; }
+    SUBCASE("more than 100 failures bound error details") { fail_all = true; }
+    SUBCASE("failed outer rollback stops before the next batch")
+    {
+        fail_all = true;
+        fail_rollback = true;
+    }
+
+    for (int i = 0; i < 257; ++i)
+        write(root / (std::to_string(i) + ".step"), "solid data");
+
+    int attempts = 0;
+    {
+        auto session = db->session();
+        REQUIRE(sqlite3_create_function(
+                    session.handle(), "p3_attempt", 0, SQLITE_UTF8, &attempts,
+                    [](sqlite3_context* ctx, int, sqlite3_value**)
+                    {
+                        sqlite3_result_int(ctx, ++*static_cast<int*>(sqlite3_user_data(ctx)));
+                    },
+                    nullptr, nullptr) == SQLITE_OK);
+    }
+    const std::string cond = fail_all ? "p3_attempt() > 0" : "p3_attempt() IN (1, 129, 257)";
+    u04b1_raw_exec(*db, "CREATE TRIGGER p3_reject_models BEFORE INSERT ON models_3d WHEN " + cond +
+                            " BEGIN SELECT RAISE(ABORT, 'blocked model'); END");
+
+    auto run = [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    };
+
+    const auto start_rev = db->data_version();
+    std::optional<U04B1Authorizer> deny;
+    if (fail_rollback)
+        deny.emplace(*db, &u04b1_deny_first_rollback);
+    const auto first = run();
+    if (deny)
+    {
+        deny->remove();
+        CHECK(deny->hits.load() == 2);
+    }
+    {
+        auto session = db->session();
+        REQUIRE(sqlite3_create_function(session.handle(), "p3_attempt", 0, SQLITE_UTF8, nullptr,
+                                        nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
+    const int attempted = fail_rollback ? 256 : 257;
+    CHECK(attempts == attempted);
+    const int expected_failed = fail_all ? attempted : 3;
+    CHECK_FALSE(first.ok());
+    CHECK(first.failed_files == static_cast<std::uint64_t>(expected_failed));
+    CHECK(first.error_count ==
+          static_cast<std::uint64_t>(expected_failed + (fail_rollback ? 1 : 0)));
+    CHECK(static_cast<int>(first.errors.size()) == std::min(100, expected_failed));
+    CHECK(first.models_3d == attempted - expected_failed);
+    CHECK(count_rows(*db, "models_3d") == attempted - expected_failed);
+    CHECK(u04b1_imported_files(*db) == attempted - expected_failed);
+    if (!fail_all)
+        CHECK(db->data_version() > start_rev);  // IC-027: partial success advances revision
+    else
+        CHECK(db->data_version() == start_rev);
+
+    // 保留原文件与同 mtime，移除触发器后仅重试未提交的文件
+    u04b1_raw_exec(*db, "DROP TRIGGER p3_reject_models");
+    const auto retried = run();
+    CHECK(retried.ok());
+    CHECK(retried.models_3d == expected_failed + (257 - attempted));
+    CHECK(count_rows(*db, "models_3d") == 257);
+    CHECK(u04b1_imported_files(*db) == 257);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model batch separates savepoint and outer transaction faults")
+{
+    const auto root = temp.path() / "phase3_fault_models";
+    for (int i = 0; i < 4; ++i)
+        write(root / (std::to_string(i) + ".step"), "content");
+
+    struct Fault
+    {
+        int action = SQLITE_SAVEPOINT;
+        std::string_view op = "BEGIN";
+        int deny_at = 2;
+        int hits = 0;
+        int outer_rollbacks = 0;
+        int sp_rollbacks = 0;
+    } fault;
+    bool fail_write = false;
+    bool automatic = false;
+    bool deny_begin = false;
+    int expected_attempted = 2;
+
+    SUBCASE("deny outer BEGIN stops at the first source")
+    {
+        fault.action = SQLITE_TRANSACTION;
+        fault.op = "BEGIN";
+        fault.deny_at = 1;
+        deny_begin = true;
+        expected_attempted = 1;
+    }
+    SUBCASE("deny second SAVEPOINT BEGIN") {}
+    SUBCASE("deny second SAVEPOINT RELEASE") { fault.op = "RELEASE"; }
+    SUBCASE("deny SAVEPOINT ROLLBACK after single-file write failure")
+    {
+        fault.op = "ROLLBACK";
+        fault.deny_at = 1;
+        fail_write = true;
+    }
+    SUBCASE("deny outer TRANSACTION COMMIT rolls back full batch")
+    {
+        fault.action = SQLITE_TRANSACTION;
+        fault.op = "COMMIT";
+        fault.deny_at = 1;
+        expected_attempted = 4;
+    }
+    SUBCASE("SQLite RAISE(ROLLBACK) stops batch without redundant rollback")
+    {
+        automatic = true;
+        fail_write = true;
+        fault.op = "ROLLBACK";
+    }
+
+    if (fail_write)
+    {
+        u04b1_raw_exec(*db, "CREATE TRIGGER p3_second_bad BEFORE INSERT ON models_3d "
+                            "WHEN (SELECT COUNT(*) FROM models_3d)=1 BEGIN SELECT RAISE(" +
+                                std::string(automatic ? "ROLLBACK" : "ABORT") +
+                                ", 'second model blocked'); END");
+    }
+
+    const auto start_rev = db->data_version();
+    {
+        auto session = db->session();
+        REQUIRE(sqlite3_set_authorizer(
+                    session.handle(),
+                    [](void* state, int action, const char* op, const char*, const char*,
+                       const char*)
+                    {
+                        auto& f = *static_cast<Fault*>(state);
+                        if (!op)
+                            return SQLITE_OK;
+                        const std::string_view cmd(op);
+                        if (action == SQLITE_TRANSACTION && cmd == "ROLLBACK")
+                            ++f.outer_rollbacks;
+                        if (action == SQLITE_SAVEPOINT && cmd == "ROLLBACK")
+                            ++f.sp_rollbacks;
+                        if (action == f.action && cmd == f.op && ++f.hits == f.deny_at)
+                            return SQLITE_DENY;
+                        return SQLITE_OK;
+                    },
+                    &fault) == SQLITE_OK);
+    }
+
+    int processed = 0;
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int current, int)
+                              {
+                                  if (phase == "models")
+                                      processed = current;
+                              }};
+    const auto res = pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+
+    {
+        auto session = db->session();
+        REQUIRE(sqlite3_set_authorizer(session.handle(), nullptr, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_get_autocommit(session.handle()) == 1);
+    }
+
+    CHECK_FALSE(res.ok());
+    CHECK(res.models_3d == 0);
+    CHECK(res.failed_files == static_cast<std::uint64_t>(expected_attempted));
+    CHECK(processed == expected_attempted);
+    CHECK(res.error_count == static_cast<std::uint64_t>(fail_write && !automatic ? 2 : 1));
+    if (fail_write)
+    {
+        REQUIRE_FALSE(res.errors.empty());
+        CHECK(res.errors.front().find("second model blocked") != std::string::npos);
+    }
+    CHECK(fault.hits == (automatic ? 0 : fault.deny_at));
+    CHECK(fault.outer_rollbacks == (automatic || deny_begin ? 0 : 1));
+    CHECK(fault.sp_rollbacks == (fail_write && !automatic ? 1 : 0));
+    CHECK(db->data_version() == start_rev);
+    CHECK(count_rows(*db, "models_3d") == 0);
+    CHECK(u04b1_imported_files(*db) == 0);
+
+    if (fail_write)
+        u04b1_raw_exec(*db, "DROP TRIGGER p3_second_bad");
+
+    services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+    const auto recovered =
+        retry | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    CHECK(recovered.ok());
+    CHECK(recovered.models_3d == 4);
+    CHECK(count_rows(*db, "models_3d") == 4);
+    CHECK(u04b1_imported_files(*db) == 4);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 3D model UTF-8 paths, footprint refs, aliases, hardlinks and ambiguity")
+{
+    SUBCASE("UTF-8 Chinese path, footprint ref before scan, alias reuse, and duplicate UUID ambiguity")
+    {
+        const auto model_root = temp.path() / u8"模型目录";
+        const auto pretty = temp.path() / u8"我的器件.pretty";
+        const auto path = model_root / u8"混合Case.step";
+        const auto fp = pretty / u8"引脚.kicad_mod";
+        write(path, "solid");
+        write(fp, "(footprint \"Part\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/混合Case.step\"))");
+
+        int seeds = 0;
+        SUBCASE("footprint ref precedes scan without double-counting") { seeds = 0; }
+        SUBCASE("single registered non-canonical alias preserves UUID and stored path") { seeds = 1; }
+        SUBCASE("two UUIDs pointing to same file report ambiguity even with exact match") { seeds = 2; }
+
+        const auto alias = model_root / "." / path.filename();
+        std::string original_id;
+        if (seeds >= 1)
+        {
+            auto session = db->session();
+            storage::Model3DRepository models(session);
+            core::Model3D m;
+            m.set_file_path(alias);
+            m.set_format("step");
+            auto ins = models.insert(m);
+            REQUIRE(ins.has_value());
+            original_id = ins->id();
+            if (seeds == 2)
+            {
+                core::Model3D dup;
+                dup.set_file_path(path);
+                dup.set_format("step");
+                REQUIRE(models.insert(dup).has_value());
+            }
+        }
+
+        auto run = [&](bool force)
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store, force);
+            return pipe | services::footprints_from{storage::path_to_utf8(pretty)} |
+                   services::models_from{storage::path_to_utf8(model_root)} | services::execute;
+        };
+
+        const auto first = run(true);
+        if (seeds == 2)
+        {
+            CHECK_FALSE(first.ok());
+            CHECK(first.models_3d == 0);
+            CHECK(first.footprints == 0);
+            CHECK(first.failed_files == 2);
+            CHECK(count_rows(*db, "models_3d") == 2);
+            CHECK(count_rows(*db, "footprint_model_links") == 0);
+            CHECK(u04b1_imported_files(*db) == 0);
+            REQUIRE_FALSE(first.errors.empty());
+            CHECK(first.errors.front().find("ambiguous") != std::string::npos);
+            phase3_check_db_clean(*db);
+            return;
+        }
+
+        if (!first.ok())
+            MESSAGE(first.errors.front());
+        REQUIRE(first.ok());
+        CHECK(first.footprints == 1);
+        CHECK(first.models_3d == 1);
+        CHECK(count_rows(*db, "models_3d") == 1);
+        CHECK(count_rows(*db, "footprint_model_links") == 1);
+        const auto saved_utf8 = storage::path_to_utf8(seeds ? alias : fs::weakly_canonical(path));
+        {
+            auto session = db->session();
+            auto model = storage::Model3DRepository(session).find_by_path(saved_utf8);
+            REQUIRE(model.has_value());
+            if (seeds)
+                CHECK(model->id() == original_id);
+            // Windows 折叠键绝不写回原路径
+            CHECK(storage::path_to_utf8(model->file_path()) == saved_utf8);
+            auto fps = storage::FootprintRepository(session).find_all();
+            REQUIRE(fps.has_value());
+            REQUIRE(fps->size() == 1);
+            CHECK(fps->front().library_path() == storage::path_to_utf8(fp));
+            CHECK(fps->front().footprint_lib_name() == "我的器件");
+            auto links =
+                storage::RelationshipRepository(session).find_models_for_footprint(fps->front().id());
+            REQUIRE(links.has_value());
+            REQUIRE(links->size() == 1);
+            CHECK(links->front() == model->id());
+        }
+        const auto snapshots = u04b1_imported_map(*db);
+        CHECK(snapshots.size() == 2);
+        CHECK(snapshots.contains(saved_utf8));
+        CHECK(snapshots.contains(storage::path_to_utf8(fp)));
+
+        const auto warm = run(false);
+        CHECK(warm.ok());
+        CHECK(warm.models_3d == 0);
+        CHECK(warm.footprints == 0);
+        CHECK(warm.skipped == 1);
+        phase3_check_db_clean(*db);
+    }
+
+    SUBCASE("hard link alias reuses single UUID and rejects duplicate UUIDs for same file")
+    {
+        const auto file = temp.path() / "phase3_hardlinks" / "Actual.step";
+        auto first = model_file("original.step");
+        fs::create_directories(file.parent_path());
+        fs::create_hard_link(first.file_path(), file);
+        REQUIRE(fs::equivalent(first.file_path(), file));
+
+        bool ambiguous = false;
+        SUBCASE("single physical model via hardlink") { ambiguous = false; }
+        SUBCASE("two stored UUIDs on same physical model via hardlink")
+        {
+            ambiguous = true;
+            auto session = db->session();
+            core::Model3D dup;
+            dup.set_file_path(file);
+            dup.set_format("step");
+            REQUIRE(storage::Model3DRepository(session).insert(dup).has_value());
+        }
+
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        const auto res = pipe | services::models_from{storage::path_to_utf8(file.parent_path())} |
+                         services::execute;
+        CHECK(res.ok() == !ambiguous);
+        CHECK(res.models_3d == (ambiguous ? 0 : 1));
+        CHECK(res.failed_files == static_cast<std::uint64_t>(ambiguous ? 1 : 0));
+        CHECK(count_rows(*db, "models_3d") == (ambiguous ? 2 : 1));
+        const auto map = u04b1_imported_map(*db);
+        CHECK(map.size() == static_cast<std::size_t>(ambiguous ? 0 : 1));
+        if (!ambiguous)
+            CHECK(map.contains(storage::path_to_utf8(first.file_path())));
+        {
+            auto session = db->session();
+            auto stored = storage::Model3DRepository(session).find_by_id(first.id());
+            REQUIRE(stored.has_value());
+            CHECK(stored->file_path() == first.file_path());
+        }
+        if (!ambiguous)
+        {
+            // 同批硬链接与跨根重复扫描在 force=true 下也不重复计数
+            const auto peer = file.parent_path() / "PeerHardlink.step";
+            fs::create_hard_link(first.file_path(), peer);
+            services::ImportPipeline forced(*db, nullptr, false, &matching_store, true);
+            const auto f_res =
+                forced | services::models_from{storage::path_to_utf8(file.parent_path())} |
+                services::models_from{storage::path_to_utf8(first.file_path().parent_path())} |
+                services::execute;
+            CHECK(f_res.ok());
+            CHECK(f_res.models_3d == 1);
+            CHECK(count_rows(*db, "models_3d") == 1);
+        }
+        phase3_check_db_clean(*db);
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 a replaced model cannot publish the old scan or its mtime")
+{
+    const auto root = temp.path() / "phase3_changing_model";
+    struct Replacement
+    {
+        fs::path path;
+        fs::path backup;
+        fs::path incoming;
+        bool in_place = false;
+        fs::file_time_type original_stamp{};
+        bool attempted = false;
+        std::error_code error;
+
+        void apply()
+        {
+            if (attempted)
+                return;
+            attempted = true;
+            if (in_place)
+            {
+                // 原地等长覆写并恢复精确 mtime，保持同一 FileID / inode
+                std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+                if (!f)
+                {
+                    error = std::make_error_code(std::errc::io_error);
+                    return;
+                }
+                f.seekp(0);
+                f.write("solid B", 7);
+                f.flush();
+                f.close();
+                if (!f)
+                {
+                    error = std::make_error_code(std::errc::io_error);
+                    return;
+                }
+                fs::last_write_time(path, original_stamp, error);
+                return;
+            }
+            fs::rename(path, backup, error);
+            if (!error)
+                fs::rename(incoming, path, error);
+        }
+    } change{root / "One.step", temp.path() / "old_model.step", temp.path() / "new_model.step"};
+
+    write(change.path, "solid A");
+    write(change.incoming, "solid B");
+    const auto stamp = fs::last_write_time(change.path);
+    change.original_stamp = stamp;
+    fs::last_write_time(change.incoming, stamp);
+    enum class Window
+    {
+        BeforeBegin,
+        DuringModelInsert,
+        DuringSnapshotUpsert,
+        AfterFirstRelease,
+        InPlaceSameFileId
+    };
+    Window window = Window::BeforeBegin;
+    SUBCASE("same time and size before BEGIN") { window = Window::BeforeBegin; }
+    SUBCASE("same time and size during model insert") { window = Window::DuringModelInsert; }
+    SUBCASE("same time and size during imported_files upsert before COMMIT")
+    {
+        window = Window::DuringSnapshotUpsert;
+    }
+    SUBCASE("same time and size on already-RELEASEd item during second file write before COMMIT")
+    {
+        window = Window::AfterFirstRelease;
+    }
+    SUBCASE("in-place same-length same-mtime overwrite preserving FileID caught by pre-commit digest")
+    {
+        window = Window::InPlaceSameFileId;
+        change.in_place = true;
+    }
+    const auto two_path = root / "Two.step";
+    if (window == Window::AfterFirstRelease)
+    {
+        write(two_path, "solid A");
+        fs::last_write_time(two_path, stamp);
+    }
+    const int total_files = (window == Window::AfterFirstRelease) ? 2 : 1;
+
+    struct HookCtx
+    {
+        Replacement* change = nullptr;
+        Window window = Window::BeforeBegin;
+        fs::path one_path;
+        fs::path two_path;
+        bool first_target_resolved = false;
+        int model_inserts = 0;
+    } hook{&change, window, root / "One.step", two_path, false, 0};
+
+    const auto revision = db->data_version();
+    {
+        auto session = db->session();
+        if (window == Window::BeforeBegin)
+        {
+            REQUIRE(sqlite3_set_authorizer(
+                        session.handle(),
+                        [](void* p, int action, const char* op, const char*, const char*,
+                           const char*)
+                        {
+                            if (action == SQLITE_TRANSACTION && op && std::string_view(op) == "BEGIN")
+                                static_cast<HookCtx*>(p)->change->apply();
+                            return SQLITE_OK;
+                        },
+                        &hook) == SQLITE_OK);
+        }
+        else
+        {
+            if (window == Window::AfterFirstRelease)
+            {
+                // 按实际执行顺序捕获首个插入的 3D 模型路径，消除文件系统枚举顺序依赖（P1 ③）
+                sqlite3_trace_v2(
+                    session.handle(), SQLITE_TRACE_STMT,
+                    [](unsigned, void* p, void* stmt_ptr, void*) -> int
+                    {
+                        auto& h = *static_cast<HookCtx*>(p);
+                        if (h.first_target_resolved)
+                            return 0;
+                        char* expanded = sqlite3_expanded_sql(static_cast<sqlite3_stmt*>(stmt_ptr));
+                        if (!expanded)
+                            return 0;
+                        const std::string_view sql(expanded);
+                        if (sql.find("INSERT") != std::string_view::npos &&
+                            sql.find("models_3d") != std::string_view::npos)
+                        {
+                            if (sql.find("Two.step") != std::string_view::npos)
+                            {
+                                h.change->path = h.two_path;
+                                h.first_target_resolved = true;
+                            }
+                            else if (sql.find("One.step") != std::string_view::npos)
+                            {
+                                h.change->path = h.one_path;
+                                h.first_target_resolved = true;
+                            }
+                        }
+                        sqlite3_free(expanded);
+                        return 0;
+                    },
+                    &hook);
+            }
+            sqlite3_update_hook(
+                session.handle(),
+                [](void* p, int action, const char*, const char* table, sqlite3_int64)
+                {
+                    auto& h = *static_cast<HookCtx*>(p);
+                    if (action != SQLITE_INSERT && action != SQLITE_UPDATE)
+                        return;
+                    const std::string_view tbl(table);
+                    if (h.window == Window::DuringModelInsert && tbl == "models_3d")
+                        h.change->apply();
+                    else if ((h.window == Window::DuringSnapshotUpsert ||
+                              h.window == Window::InPlaceSameFileId) &&
+                             tbl == "imported_files")
+                        h.change->apply();
+                    else if (h.window == Window::AfterFirstRelease && tbl == "models_3d")
+                    {
+                        if (++h.model_inserts == 2)
+                            h.change->apply();
+                    }
+                },
+                &hook);
+        }
+    }
+    auto run = [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    };
+    const auto result = run();
+    {
+        auto session = db->session();
+        sqlite3_update_hook(session.handle(), nullptr, nullptr);
+        sqlite3_trace_v2(session.handle(), 0, nullptr, nullptr);
+        REQUIRE(sqlite3_set_authorizer(session.handle(), nullptr, nullptr) == SQLITE_OK);
+    }
+    if (window == Window::AfterFirstRelease)
+        REQUIRE(hook.first_target_resolved);
+    REQUIRE(change.attempted);
+    REQUIRE_FALSE(change.error);
+    REQUIRE(fs::last_write_time(change.path) == stamp);
+    REQUIRE(read(change.path) == "solid B");
+    CHECK_FALSE(result.ok());
+    CHECK(result.failed_files == static_cast<std::uint64_t>(total_files));
+    CHECK(result.error_count == 1);
+    CHECK(result.models_3d == 0);
+    CHECK(db->data_version() == revision);
+    CHECK(count_rows(*db, "models_3d") == 0);
+    CHECK(u04b1_imported_files(*db) == 0);
+
+    const auto retry = run();
+    REQUIRE(retry.ok());
+    CHECK(retry.models_3d == total_files);
+    CHECK(count_rows(*db, "models_3d") == total_files);
+    CHECK(u04b1_imported_files(*db) == total_files);
+    CHECK(db->data_version() == revision + 1);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(
+    LibraryFixture,
+    "PHASE3 footprint batch re-verifies released items before COMMIT against progress-callback edits and higher-priority models")
+{
+    const auto pretty = temp.path() / "P01BatchFp.pretty";
+    const auto high_root = temp.path() / "p01_batch_high";
+    const auto low_root = temp.path() / "p01_batch_low";
+    fs::create_directories(high_root);
+    const auto fp1 = pretty / "Fp1.kicad_mod";
+    const auto fp2 = pretty / "Fp2.kicad_mod";
+    const auto low_model = low_root / "Body.step";
+    const auto high_model = high_root / "Body.step";
+
+    const std::string fp1_v1 =
+        "(footprint \"OrigOne\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+    const std::string fp1_v2 =
+        "(footprint \"NextOne\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+    const std::string fp2_v1 =
+        "(footprint \"OrigTwo\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+    const std::string fp2_v2 =
+        "(footprint \"NextTwo\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+    REQUIRE(fp1_v1.size() == fp1_v2.size());
+    REQUIRE(fp2_v1.size() == fp2_v2.size());
+
+    write(low_model, "solid low");
+    write(fp1, fp1_v1);
+    write(fp2, fp2_v1);
+    const auto stamp1 = fs::last_write_time(fp1);
+    const auto stamp2 = fs::last_write_time(fp2);
+
+    bool inject_higher_priority = false;
+    SUBCASE("same-timestamp same-length overwrite of first footprint at footprints progress==1 rolls back full batch")
+    {
+        inject_higher_priority = false;
+    }
+    SUBCASE("higher-priority 3D model appearing at footprints progress==1 rolls back full batch")
+    {
+        inject_higher_priority = true;
+    }
+
+    bool injected = false;
+    const auto start_rev = db->data_version();
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        const auto res =
+            pipe | services::footprints_from{storage::path_to_utf8(pretty)} |
+            services::models_from{storage::path_to_utf8(high_root)} |
+            services::models_from{storage::path_to_utf8(low_root)} |
+            services::progress{[&](const std::string& phase, int completed, int total)
+                               {
+                                   if (!injected && phase == "footprints" && total == 2 &&
+                                       completed == 1)
+                                   {
+                                       injected = true;
+                                       if (inject_higher_priority)
+                                       {
+                                           write(high_model, "solid high");
+                                       }
+                                       else
+                                       {
+                                           // 同时原地同戳同长改写两文件，无论枚举顺序如何首个已 RELEASE 文件必然漂移
+                                           write(fp1, fp1_v2);
+                                           fs::last_write_time(fp1, stamp1);
+                                           write(fp2, fp2_v2);
+                                           fs::last_write_time(fp2, stamp2);
+                                       }
+                                   }
+                               }} |
+            services::execute;
+        REQUIRE(injected);
+        CHECK_FALSE(res.ok());
+        CHECK(res.footprints == 0);
+        CHECK(count_rows(*db, "footprints") == 0);
+        CHECK(count_rows(*db, "footprint_model_links") == 0);
+        CHECK_FALSE(u04b1_imported_map(*db).contains(storage::path_to_utf8(fp1)));
+        CHECK_FALSE(u04b1_imported_map(*db).contains(storage::path_to_utf8(fp2)));
+        (void)start_rev;
+    }
+
+    services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+    const auto recovered = retry | services::footprints_from{storage::path_to_utf8(pretty)} |
+                           services::models_from{storage::path_to_utf8(high_root)} |
+                           services::models_from{storage::path_to_utf8(low_root)} |
+                           services::execute;
+    REQUIRE(recovered.ok());
+    CHECK(recovered.footprints == 2);
+    CHECK(count_rows(*db, "footprints") == 2);
+    CHECK(count_rows(*db, "footprint_model_links") == 2);
+    if (inject_higher_priority)
+    {
+        auto session = db->session();
+        auto high_rec = storage::Model3DRepository(session).find_by_path(
+            storage::path_to_utf8(fs::weakly_canonical(high_model)));
+        REQUIRE(high_rec.has_value());
+        auto fps = storage::FootprintRepository(session).find_all();
+        REQUIRE(fps.has_value());
+        for (const auto& f : *fps)
+        {
+            auto links = storage::RelationshipRepository(session).find_models_for_footprint(f.id());
+            REQUIRE(links.has_value());
+            REQUIRE(links->size() == 1);
+            CHECK(links->front() == high_rec->id());
+        }
+    }
+    else
+    {
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='NextOne'") == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='NextTwo'") == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='OrigOne'") == 0);
+    }
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(
+    LibraryFixture,
+    "PHASE3 footprint batch refreshes physical index before COMMIT to prevent wrong model links and duplicate UUIDs")
+{
+    const auto pretty = temp.path() / "P03FpAlias.pretty";
+    const auto root_a = temp.path() / "p03_fp_root_a";
+    const auto root_b = temp.path() / "p03_fp_root_b";
+    const auto path_a = root_a / "ModelA.step";
+    const auto path_b = root_b / "ModelB.step";
+    const auto fp_path = pretty / "Part.kicad_mod";
+
+    bool reverse_redirect = false;
+    SUBCASE("registered alias A replaced with unrelated file during link INSERT prevents wrong link")
+    {
+        reverse_redirect = false;
+    }
+    SUBCASE("unrelated A redirected to hardlink B during link INSERT prevents duplicate UUID")
+    {
+        reverse_redirect = true;
+    }
+
+    write(path_a, "solid shared A");
+    fs::create_directories(root_b);
+    if (reverse_redirect)
+        write(path_b, "solid separate B");
+    else
+        fs::create_hard_link(path_a, path_b);
+
+    // 预登记 path_a
+    std::string uuid_a;
+    {
+        services::ImportPipeline seed(*db, nullptr, false, &matching_store);
+        REQUIRE((seed | services::models_from{storage::path_to_utf8(root_a)} | services::execute)
+                    .ok());
+        auto session = db->session();
+        auto all = storage::Model3DRepository(session).find_all();
+        REQUIRE(all.has_value());
+        REQUIRE(all->size() == 1);
+        uuid_a = all->front().id();
+    }
+
+    write(fp_path,
+          "(footprint \"Part\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/ModelB.step\"))");
+
+    struct LinkMutator
+    {
+        fs::path path_a;
+        fs::path path_b;
+        bool reverse_redirect = false;
+        bool fired = false;
+        void run()
+        {
+            if (fired)
+                return;
+            fired = true;
+            fs::remove(path_a);
+            if (reverse_redirect)
+            {
+                fs::create_hard_link(path_b, path_a);
+            }
+            else
+            {
+                std::ofstream out(path_a, std::ios::binary | std::ios::trunc);
+                out << "solid unrelated new A";
+                out.close();
+            }
+        }
+    } mut{path_a, path_b, reverse_redirect, false};
+
+    {
+        auto session = db->session();
+        sqlite3_update_hook(
+            session.handle(),
+            [](void* p, int action, const char*, const char* table, sqlite3_int64)
+            {
+                if (action == SQLITE_INSERT && std::string_view(table) == "footprint_model_links")
+                    static_cast<LinkMutator*>(p)->run();
+            },
+            &mut);
+    }
+
+    auto run_fp = [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::footprints_from{storage::path_to_utf8(pretty)} |
+               services::models_from{storage::path_to_utf8(root_b)} | services::execute;
+    };
+    const auto first = run_fp();
+    {
+        auto session = db->session();
+        sqlite3_update_hook(session.handle(), nullptr, nullptr);
+    }
+    REQUIRE(mut.fired);
+    CHECK_FALSE(first.ok());
+    CHECK(first.footprints == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+    CHECK(count_rows(*db, "footprint_model_links") == 0);
+    // 绝不能产生错链或重复 UUID（注意：未提交的 B 不得残留）
+    if (reverse_redirect)
+    {
+        // root_b 后续扫描可能运行，但因 A 与 B 已为硬链接，无论如何库内仅允许保留唯一的 uuid_a
+        CHECK(count_rows(*db, "models_3d") == 1);
+    }
+
+    const auto retry = run_fp();
+    REQUIRE(retry.ok());
+    CHECK(retry.footprints == 1);
+    CHECK(count_rows(*db, "footprint_model_links") == 1);
+    CHECK(count_rows(*db, "models_3d") == (reverse_redirect ? 1 : 2));
+    {
+        auto session = db->session();
+        auto fps = storage::FootprintRepository(session).find_all();
+        REQUIRE(fps.has_value());
+        REQUIRE(fps->size() == 1);
+        auto links =
+            storage::RelationshipRepository(session).find_models_for_footprint(fps->front().id());
+        REQUIRE(links.has_value());
+        REQUIRE(links->size() == 1);
+        if (reverse_redirect)
+            CHECK(links->front() == uuid_a);
+        else
+            CHECK(links->front() != uuid_a);
+    }
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(
+    LibraryFixture,
+    "PHASE3 update_hook same-timestamp same-length replacement during symbol, footprint, and ref model DML rolls back cleanly")
+{
+    struct MidDmlSwap
+    {
+        fs::path target;
+        std::string replacement;
+        fs::file_time_type stamp;
+        std::string_view trigger_table;
+        bool triggered = false;
+        void run()
+        {
+            if (triggered)
+                return;
+            triggered = true;
+            std::ofstream out(target, std::ios::binary | std::ios::trunc);
+            out.write(replacement.data(), static_cast<std::streamsize>(replacement.size()));
+            out.close();
+            fs::last_write_time(target, stamp);
+        }
+    };
+
+    SUBCASE("symbol replaced during symbols INSERT and imported_files UPSERT")
+    {
+        const auto sym_dir = temp.path() / "p01_sym_dml";
+        const auto sym_path = sym_dir / "Parts.kicad_sym";
+        const std::string v1 = "(kicad_symbol_lib (version 20231120) (symbol \"OrigSym\"))";
+        const std::string v2 = "(kicad_symbol_lib (version 20231120) (symbol \"NextSym\"))";
+        REQUIRE(v1.size() == v2.size());
+        write(sym_path, v1);
+        const auto stamp = fs::last_write_time(sym_path);
+
+        std::string_view tbl = "symbols";
+        SUBCASE("during symbols INSERT") { tbl = "symbols"; }
+        SUBCASE("during imported_files UPSERT") { tbl = "imported_files"; }
+
+        MidDmlSwap swap{sym_path, v2, stamp, tbl, false};
+        const auto start_rev = db->data_version();
+        {
+            auto session = db->session();
+            sqlite3_update_hook(
+                session.handle(),
+                [](void* p, int action, const char*, const char* table, sqlite3_int64)
+                {
+                    auto& s = *static_cast<MidDmlSwap*>(p);
+                    if ((action == SQLITE_INSERT || action == SQLITE_UPDATE) &&
+                        std::string_view(table) == s.trigger_table)
+                        s.run();
+                },
+                &swap);
+        }
+        auto run = [&]
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+            return pipe | services::symbols_from{storage::path_to_utf8(sym_dir)} |
+                   services::execute;
+        };
+        const auto first = run();
+        {
+            auto session = db->session();
+            sqlite3_update_hook(session.handle(), nullptr, nullptr);
+        }
+        REQUIRE(swap.triggered);
+        CHECK_FALSE(first.ok());
+        CHECK(first.symbols == 0);
+        CHECK(first.failed_files == 1);
+        CHECK(db->data_version() == start_rev);
+        CHECK(count_rows(*db, "symbols") == 0);
+        CHECK(u04b1_imported_files(*db) == 0);
+
+        const auto retry = run();
+        REQUIRE(retry.ok());
+        CHECK(retry.symbols == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name='NextSym'") == 1);
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name='OrigSym'") == 0);
+        phase3_check_db_clean(*db);
+    }
+
+    SUBCASE("footprint and referenced 3D model replaced during DML")
+    {
+        const auto pretty = temp.path() / "P01FpDml.pretty";
+        const auto model_root = temp.path() / "p01_models";
+        const auto fp_path = pretty / "Chip.kicad_mod";
+        const auto model_path = model_root / "Body.step";
+        const std::string fp_v1 =
+            "(footprint \"OrigFp\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+        const std::string fp_v2 =
+            "(footprint \"NextFp\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))";
+        const std::string m_v1 = "solid model_v1";
+        const std::string m_v2 = "solid model_v2";
+        REQUIRE(fp_v1.size() == fp_v2.size());
+        REQUIRE(m_v1.size() == m_v2.size());
+        write(fp_path, fp_v1);
+        write(model_path, m_v1);
+
+        MidDmlSwap swap{};
+        bool replace_fp = true;
+        SUBCASE("footprint replaced during footprints INSERT")
+        {
+            swap = {fp_path, fp_v2, fs::last_write_time(fp_path), "footprints", false};
+        }
+        SUBCASE("footprint replaced during imported_files UPSERT")
+        {
+            swap = {fp_path, fp_v2, fs::last_write_time(fp_path), "imported_files", false};
+        }
+        SUBCASE("referenced 3D model replaced during models_3d INSERT")
+        {
+            replace_fp = false;
+            swap = {model_path, m_v2, fs::last_write_time(model_path), "models_3d", false};
+        }
+        SUBCASE("referenced 3D model replaced during footprint_model_links INSERT")
+        {
+            replace_fp = false;
+            swap = {model_path, m_v2, fs::last_write_time(model_path), "footprint_model_links",
+                    false};
+        }
+
+        const auto start_rev = db->data_version();
+        {
+            auto session = db->session();
+            sqlite3_update_hook(
+                session.handle(),
+                [](void* p, int action, const char*, const char* table, sqlite3_int64)
+                {
+                    auto& s = *static_cast<MidDmlSwap*>(p);
+                    if ((action == SQLITE_INSERT || action == SQLITE_UPDATE) &&
+                        std::string_view(table) == s.trigger_table)
+                        s.run();
+                },
+                &swap);
+        }
+        auto run = [&]
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+            return pipe | services::footprints_from{storage::path_to_utf8(pretty)} |
+                   services::models_from{storage::path_to_utf8(model_root)} | services::execute;
+        };
+        const auto first = run();
+        {
+            auto session = db->session();
+            sqlite3_update_hook(session.handle(), nullptr, nullptr);
+        }
+        REQUIRE(swap.triggered);
+        CHECK_FALSE(first.ok());
+        CHECK(first.footprints == 0);
+        CHECK(count_rows(*db, "footprints") == 0);
+        CHECK(count_rows(*db, "footprint_model_links") == 0);
+        if (replace_fp)
+        {
+            // footprints 失败后 models 扫描可能仍扫描 model_root，故只核对 footprint 无残留且无旧快照
+            CHECK_FALSE(u04b1_imported_map(*db).contains(storage::path_to_utf8(fp_path)));
+        }
+        else
+        {
+            CHECK_FALSE(u04b1_imported_map(*db).contains(storage::path_to_utf8(fp_path)));
+        }
+
+        const auto retry = run();
+        REQUIRE(retry.ok());
+        CHECK(retry.footprints == 1);
+        CHECK(count_rows(*db, "footprint_model_links") == 1);
+        if (replace_fp)
+        {
+            CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='NextFp'") == 1);
+            CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='OrigFp'") == 0);
+        }
+        else
+        {
+            CHECK(read(model_path) == m_v2);
+            CHECK(db->data_version() > start_rev);
+        }
+        phase3_check_db_clean(*db);
+    }
+}
+
+TEST_CASE_FIXTURE(
+    LibraryFixture,
+    "PHASE3 cross-root hardlink redirect refreshes physical index and prevents duplicate UUID")
+{
+    const auto root1 = temp.path() / "p03_root1";
+    const auto root2 = temp.path() / "p03_root2";
+    const auto path_a = root1 / "Alpha.step";
+    const auto path_b = root2 / "Beta.step";
+    write(path_a, "solid alpha");
+    write(path_b, "solid beta");
+    // 给 path_b 不同秒级 mtime，避免复用 uuid_a 时因同秒跳过而未走更新路径
+    fs::last_write_time(path_b, fs::last_write_time(path_a) + std::chrono::seconds(5));
+
+    // 1. 先冷导入 root1，登记 path_a 的原 UUID
+    {
+        services::ImportPipeline init(*db, nullptr, false, &matching_store);
+        const auto r0 = init | services::models_from{storage::path_to_utf8(root1)} | services::execute;
+        REQUIRE(r0.ok());
+        CHECK(r0.models_3d == 1);
+    }
+    std::string uuid_a;
+    fs::path stored_a;
+    {
+        auto session = db->session();
+        auto all = storage::Model3DRepository(session).find_all();
+        REQUIRE(all.has_value());
+        REQUIRE(all->size() == 1);
+        uuid_a = all->front().id();
+        stored_a = all->front().file_path();
+    }
+
+    auto redirect_a_to_b = [&]
+    {
+        fs::remove(path_a);
+        fs::create_hard_link(path_b, path_a);
+        REQUIRE(fs::equivalent(path_a, path_b));
+    };
+
+    bool redirect_during_dml = false;
+    SUBCASE("redirect between root1 and root2 reuses existing UUID without creating duplicate")
+    {
+        redirect_during_dml = false;
+    }
+    SUBCASE("redirect during root2 models_3d INSERT aborts commit and retry reuses existing UUID")
+    {
+        redirect_during_dml = true;
+    }
+
+    bool redirected = false;
+    struct HookState
+    {
+        std::function<void()> fn;
+        bool* done = nullptr;
+    } hook_state{[&]
+                 {
+                     if (!*hook_state.done)
+                     {
+                         *hook_state.done = true;
+                         redirect_a_to_b();
+                     }
+                 },
+                 &redirected};
+
+    if (redirect_during_dml)
+    {
+        auto session = db->session();
+        sqlite3_update_hook(
+            session.handle(),
+            [](void* p, int action, const char*, const char* table, sqlite3_int64)
+            {
+                if (action == SQLITE_INSERT && std::string_view(table) == "models_3d")
+                    static_cast<HookState*>(p)->fn();
+            },
+            &hook_state);
+    }
+
+    auto run_both = [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        if (!redirect_during_dml)
+        {
+            pipe | services::progress{[&](const std::string& phase, int completed, int total)
+                                      {
+                                          if (!redirected && phase == "models" && total == 1 &&
+                                              completed == 1)
+                                          {
+                                              redirected = true;
+                                              redirect_a_to_b();
+                                          }
+                                      }};
+        }
+        return pipe | services::models_from{storage::path_to_utf8(root1)} |
+               services::models_from{storage::path_to_utf8(root2)} | services::execute;
+    };
+
+    const auto res = run_both();
+    if (redirect_during_dml)
+    {
+        auto session = db->session();
+        sqlite3_update_hook(session.handle(), nullptr, nullptr);
+    }
+    REQUIRE(redirected);
+    // 无论哪种时机，绝不能为同一物理文件新建第二个 UUID
+    CHECK(count_rows(*db, "models_3d") == 1);
+    {
+        auto session = db->session();
+        auto all = storage::Model3DRepository(session).find_all();
+        REQUIRE(all.has_value());
+        REQUIRE(all->size() == 1);
+        CHECK(all->front().id() == uuid_a);
+        CHECK(all->front().file_path() == stored_a);
+    }
+    if (redirect_during_dml)
+    {
+        CHECK_FALSE(res.ok());
+        // 重试后复用 uuid_a 且不新建第二条记录
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        const auto r2 = retry | services::models_from{storage::path_to_utf8(root2)} |
+                        services::execute;
+        REQUIRE(r2.ok());
+        CHECK(count_rows(*db, "models_3d") == 1);
+        auto session = db->session();
+        auto stored = storage::Model3DRepository(session).find_by_id(uuid_a);
+        REQUIRE(stored.has_value());
+        CHECK(stored->file_path() == stored_a);
+    }
+    else
+    {
+        REQUIRE(res.ok());
+        CHECK(res.models_3d == 1);
+    }
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(
+    LibraryFixture,
+    "PHASE3 independent WAL reader sees zero uncommitted 3D batch rows before COMMIT and exact revision after COMMIT")
+{
+    const auto root = temp.path() / "p12_wal_barrier";
+    for (int i = 0; i < 8; ++i)
+        write(root / ("Part_" + std::to_string(i) + ".step"), "solid wal");
+
+    const auto start_rev = db->data_version();
+    // 先确认启用独立 WAL reader 再安装钩子，避免非 WAL 回退时主线程同步读与写锁互等
+    REQUIRE(db->uses_independent_reader());
+    std::promise<void> entered_tx;
+    std::promise<void> allow_commit;
+    auto entered_fut = entered_tx.get_future();
+    auto allow_fut = allow_commit.get_future();
+    std::atomic<bool> hook_timed_out{false};
+    struct BarrierCtx
+    {
+        std::promise<void>* entered = nullptr;
+        std::future<void>* allow = nullptr;
+        std::atomic<bool>* timed_out = nullptr;
+        int inserts = 0;
+    } barrier{&entered_tx, &allow_fut, &hook_timed_out, 0};
+
+    {
+        auto session = db->session();
+        sqlite3_update_hook(
+            session.handle(),
+            [](void* p, int action, const char*, const char* table, sqlite3_int64)
+            {
+                auto& b = *static_cast<BarrierCtx*>(p);
+                if (action == SQLITE_INSERT && std::string_view(table) == "models_3d" &&
+                    ++b.inserts == 4)
+                {
+                    b.entered->set_value();
+                    if (b.allow->wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+                        b.timed_out->store(true, std::memory_order_release);
+                }
+            },
+            &barrier);
+    }
+
+    auto writer_fut = std::async(std::launch::async, [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    });
+
+    // RAII 守卫：确保无论任意断言或异常提前退出，必先放行 allow_commit 屏障并回收 writer_fut，避免 future 析构死锁（P1 ②）
+    bool released = false;
+    auto release_barrier = [&]
+    {
+        if (!released)
+        {
+            released = true;
+            allow_commit.set_value();
+        }
+    };
+    struct BarrierGuard
+    {
+        std::function<void()> release;
+        std::future<services::ImportPipeline::Result>* fut;
+        storage::Database* db_ptr;
+        ~BarrierGuard()
+        {
+            release();
+            if (fut->valid())
+                (void)fut->wait_for(std::chrono::seconds(10));
+            if (auto s = db_ptr->try_session(std::chrono::seconds(5)); s)
+                sqlite3_update_hook(s->handle(), nullptr, nullptr);
+        }
+    } guard{release_barrier, &writer_fut, db.get()};
+
+    // 确定性屏障：等待 writer 已插入第 4 条（事务内未 COMMIT），由独立 WAL reader 读取
+    const bool reached =
+        entered_fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    util::Result<std::pair<int64_t, int>> before =
+        std::unexpected(util::Error::make<util::Error::Kind::DbError>("barrier not reached"));
+    if (reached)
+    {
+        before = db->with_read_snapshot([&](const storage::ReadSnapshot& snap)
+                                        -> util::Result<std::pair<int64_t, int>>
+        {
+            auto models = storage::Model3DRepository(snap).find_all();
+            if (!models)
+                return std::unexpected(models.error());
+            return std::pair<int64_t, int>{snap.revision(), static_cast<int>(models->size())};
+        });
+    }
+
+    // 先放行并带超时回收后台 writer，再执行全部断言，杜绝失败路径析构阻塞
+    release_barrier();
+    const bool writer_finished =
+        writer_fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    REQUIRE(reached);
+    REQUIRE(writer_finished);
+    const auto import_res = writer_fut.get();
+    CHECK_FALSE(hook_timed_out.load(std::memory_order_acquire));
+    {
+        auto session = db->session();
+        sqlite3_update_hook(session.handle(), nullptr, nullptr);
+    }
+    REQUIRE(before.has_value());
+    CHECK(before->first == start_rev);
+    CHECK(before->second == 0);  // 未提交批对独立 reader 不可见
+    REQUIRE(import_res.ok());
+    CHECK(import_res.models_3d == 8);
+
+    {
+        auto after = db->with_read_snapshot([&](const storage::ReadSnapshot& snap)
+                                            -> util::Result<std::pair<int64_t, int>>
+        {
+            auto models = storage::Model3DRepository(snap).find_all();
+            if (!models)
+                return std::unexpected(models.error());
+            return std::pair<int64_t, int>{snap.revision(), static_cast<int>(models->size())};
+        });
+        REQUIRE(after.has_value());
+        CHECK(after->first == db->data_version());
+        CHECK(after->first == start_rev + 1);
+        CHECK(after->second == 8);
+    }
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE("PHASE3 streaming file_content_digest matches recovery digest across block boundaries and rejects size mismatch")
+{
+    test_support::TempDirectory temp;
+    const auto path = temp.path() / u8"封装摘要.step";
+    CHECK_FALSE(io::file_content_digest(path, 0).has_value());
+    CHECK_FALSE(io::file_content_digest(temp.path(), 0).has_value());
+
+    for (std::size_t size : {0u, 1u, 65535u, 65536u, 65537u, 196615u})
+    {
+        CAPTURE(size);
+        std::string bytes(size, '\0');
+        for (std::size_t i = 0; i < size; ++i)
+            bytes[i] = static_cast<char>((i * 31 + i / 257) % 256);
+        std::ofstream out(path, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        REQUIRE(out.good());
+
+        auto digest = io::file_content_digest(path, size);
+        REQUIRE(digest.has_value());
+        CHECK(*digest == io::content_digest(bytes));
+        CHECK_FALSE(io::file_content_digest(path, size + 1).has_value());
+        if (size > 0)
+            CHECK_FALSE(io::file_content_digest(path, size - 1).has_value());
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 same-timestamp and same-length replacement is rejected by streaming source_stamp digest")
+{
+    const auto dir = temp.path() / "Phase3SameStamp.pretty";
+    const auto path = dir / "One.kicad_mod";
+    write(path, "(footprint One)");
+    const auto stamp = fs::last_write_time(path);
+
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    pipe | services::progress{[&](const std::string& phase, int completed, int)
+                              {
+                                  if (phase == "footprints_parse" && completed == 1)
+                                  {
+                                      std::ofstream rep(path, std::ios::binary);
+                                      rep << "(footprint Two)";
+                                      rep.close();
+                                      fs::last_write_time(path, stamp);
+                                  }
+                              }};
+    const auto stale = pipe | services::footprints_from{storage::path_to_utf8(dir)} | services::execute;
+    CHECK_FALSE(stale.ok());
+    CHECK(stale.failed_files == 1);
+    CHECK(u04b1_imported_files(*db) == 0);
+    CHECK(count_rows(*db, "footprints") == 0);
+
+    services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+    REQUIRE((retry | services::footprints_from{storage::path_to_utf8(dir)} | services::execute).ok());
+    CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='Two'") == 1);
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE3 pre-write stamp recheck catches parent dir retarget, symbol replacement and higher-priority 3D candidate")
+{
+    SUBCASE("symbol library replaced with identical timestamp and length between parse and write")
+    {
+        const auto sym_dir = temp.path() / "phase3_sym_retarget";
+        const auto sym_file = sym_dir / "Parts.kicad_sym";
+        write(sym_file,
+              "(kicad_symbol_lib (version 20231120)\n"
+              "  (symbol \"Alpha\" (property \"Reference\" \"U\") (property \"Value\" \"Alpha\"))\n)\n");
+        const auto stamp = fs::last_write_time(sym_file);
+
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        pipe | services::progress{[&](const std::string& phase, int completed, int)
+                                  {
+                                      if (phase == "symbols_parse" && completed == 1)
+                                      {
+                                          std::ofstream rep(sym_file, std::ios::binary);
+                                          rep << "(kicad_symbol_lib (version 20231120)\n"
+                                                 "  (symbol \"Bravo\" (property \"Reference\" \"U\") (property \"Value\" \"Bravo\"))\n)\n";
+                                          rep.close();
+                                          fs::last_write_time(sym_file, stamp);
+                                      }
+                                  }};
+        const auto stale =
+            pipe | services::symbols_from{storage::path_to_utf8(sym_dir), ""} | services::execute;
+        CHECK_FALSE(stale.ok());
+        CHECK(stale.failed_files == 1);
+        CHECK(count_rows(*db, "symbols") == 0);
+        CHECK(u04b1_imported_files(*db) == 0);
+
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        REQUIRE((retry | services::symbols_from{storage::path_to_utf8(sym_dir), ""} |
+                 services::execute)
+                    .ok());
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM symbols WHERE name='Bravo'") == 1);
+        phase3_check_db_clean(*db);
+    }
+
+    SUBCASE("parent directory swapped to another directory between footprint parse and write")
+    {
+        const auto dir = temp.path() / "SwapDir.pretty";
+        const auto moved = temp.path() / "SwapDirOld.pretty";
+        const auto fp_file = dir / "Part.kicad_mod";
+        write(fp_file, "(footprint \"OrigName\" (layer \"F.Cu\"))");
+        const auto stamp = fs::last_write_time(fp_file);
+
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        pipe | services::progress{[&](const std::string& phase, int completed, int)
+                                  {
+                                      if (phase == "footprints_parse" && completed == 1)
+                                      {
+                                          fs::rename(dir, moved);
+                                          write(fp_file, "(footprint \"NextName\" (layer \"F.Cu\"))");
+                                          fs::last_write_time(fp_file, stamp);
+                                      }
+                                  }};
+        const auto stale =
+            pipe | services::footprints_from{storage::path_to_utf8(dir)} | services::execute;
+        CHECK_FALSE(stale.ok());
+        CHECK(stale.failed_files == 1);
+        CHECK(count_rows(*db, "footprints") == 0);
+        CHECK(u04b1_imported_files(*db) == 0);
+
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        REQUIRE((retry | services::footprints_from{storage::path_to_utf8(dir)} | services::execute)
+                    .ok());
+        CHECK(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='NextName'") == 1);
+        phase3_check_db_clean(*db);
+    }
+
+    SUBCASE("higher-priority ordered model root candidate appearing after parse aborts footprint write and retry switches target")
+    {
+        const auto pretty = temp.path() / "PrioPkg.pretty";
+        const auto high_root = temp.path() / "prio_models_high";
+        const auto low_root = temp.path() / "prio_models_low";
+        fs::create_directories(high_root);
+        const auto low_model = low_root / "Body.step";
+        const auto high_model = high_root / "Body.step";
+        write(low_model, "solid low");
+        write(pretty / "Chip.kicad_mod",
+              "(footprint \"Chip\" (layer \"F.Cu\") (model \"${KICAD10_3DMODEL_DIR}/Body.step\"))");
+
+        // 先断言初始有序多根解析命中低优先级根
+        const std::vector<std::string> ordered_roots = {
+            storage::path_to_utf8(high_root),
+            storage::path_to_utf8(low_root),
+        };
+        const auto initial_resolved =
+            sexpr::resolve_model_path("${KICAD10_3DMODEL_DIR}/Body.step", pretty, ordered_roots);
+        REQUIRE(fs::equivalent(initial_resolved, low_model));
+
+        bool injected = false;
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        const auto stale =
+            pipe | services::footprints_from{storage::path_to_utf8(pretty)} |
+            services::models_from{storage::path_to_utf8(high_root)} |
+            services::models_from{storage::path_to_utf8(low_root)} |
+            services::progress{[&](const std::string& phase, int completed, int total)
+                               {
+                                   if (!injected && phase == "footprints" && completed == 0 &&
+                                       total > 0)
+                                   {
+                                       injected = true;
+                                       write(high_model, "solid high");
+                                   }
+                               }} |
+            services::execute;
+        REQUIRE(injected);
+        CHECK_FALSE(stale.ok());
+        CHECK(stale.footprints == 0);
+        CHECK(count_rows(*db, "footprints") == 0);
+        CHECK(count_rows(*db, "footprint_model_links") == 0);
+
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        const auto recovered = retry | services::footprints_from{storage::path_to_utf8(pretty)} |
+                               services::models_from{storage::path_to_utf8(high_root)} |
+                               services::models_from{storage::path_to_utf8(low_root)} |
+                               services::execute;
+        REQUIRE(recovered.ok());
+        CHECK(recovered.footprints == 1);
+        CHECK(count_rows(*db, "footprint_model_links") == 1);
+        {
+            auto session = db->session();
+            auto fps = storage::FootprintRepository(session).find_all();
+            REQUIRE(fps.has_value());
+            REQUIRE(fps->size() == 1);
+            auto linked =
+                storage::RelationshipRepository(session).find_models_for_footprint(fps->front().id());
+            REQUIRE(linked.has_value());
+            REQUIRE(linked->size() == 1);
+            auto high_rec =
+                storage::Model3DRepository(session).find_by_path(
+                    storage::path_to_utf8(fs::weakly_canonical(high_model)));
+            REQUIRE(high_rec.has_value());
+            CHECK(linked->front() == high_rec->id());
+            CHECK(fs::equivalent(high_rec->file_path(), high_model));
+        }
+        phase3_check_db_clean(*db);
+    }
+}
+
+TEST_CASE_FIXTURE(
+    LibraryFixture,
+    "PHASE3 cold and reimport result equivalence preserves UUIDs, inheritance, properties, pins, types, locks, KF/Pre, manual links, and mtime")
+{
+    const auto sym_dir = temp.path() / "eq_syms";
+    const auto pretty_dir = temp.path() / "EqPkg.pretty";
+    const auto model_dir = temp.path() / "eq_models";
+
+    const auto sym_file = sym_dir / "EqParts.kicad_sym";
+    const auto fp_file = pretty_dir / "SOIC-8.kicad_mod";
+    const auto model_file_path = model_dir / "SOIC-8.step";
+
+    const std::string sym_v1 = R"((kicad_symbol_lib (version 20231120) (generator kicad_symbol_editor)
+  (symbol "BaseOpAmp" (in_bom yes) (on_board yes)
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "BaseOpAmp" (at 0 0 0))
+    (property "Footprint" "EqPkg:SOIC-8" (at 0 0 0))
+    (property "Description" "运放\"基类\"\\双通道" (at 0 0 0))
+    (property "CustomNote" "Line1\nLine2\tΩ" (at 0 0 0))
+    (symbol "BaseOpAmp_1_1"
+      (pin input line (at -5.08 2.54 0) (length 2.54) (name "IN+" (effects (font (size 1.27 1.27)))) (number "3" (effects (font (size 1.27 1.27)))))
+      (pin input line (at -5.08 -2.54 0) (length 2.54) (name "IN-" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))
+      (pin output line (at 5.08 0 180) (length 2.54) (name "OUT" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+    )
+  )
+  (symbol "DerivedOpAmp" (extends "BaseOpAmp")
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "DerivedOpAmp" (at 0 0 0))
+    (property "Footprint" "EqPkg:SOIC-8" (at 0 0 0))
+    (property "MPN" "LM358-DR" (at 0 0 0))
+  )
+))";
+
+    write(sym_file, sym_v1);
+    write(fp_file,
+          "(footprint \"SOIC-8\" (layer \"F.Cu\") (descr \"贴片\\\"8引脚\\\"\") "
+          "(model \"${KICAD10_3DMODEL_DIR}/SOIC-8.step\"))");
+    write(model_file_path, "solid SOIC-8");
+
+    // 1. 注册一个已锁定元件库，确保冷导入与强制重导都不改写只读源文件且归属不变
+    const std::string comp_lib_id = "phase3-locked-comp-lib";
+    {
+        auto session = db->session();
+        storage::ComponentLibraryRepository::ComponentLibrary cl;
+        cl.id = comp_lib_id;
+        cl.name = "LockedEqLib";
+        cl.symbol_path = storage::path_to_utf8(sym_dir);
+        cl.footprint_path = storage::path_to_utf8(pretty_dir);
+        cl.model_3d_path = storage::path_to_utf8(model_dir);
+        cl.locked = true;
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(cl).has_value());
+    }
+
+    auto run_import = [&](bool force)
+    {
+        services::ImportPipeline pipe(*db, nullptr, /*write_kf_id=*/true, &matching_store, force);
+        return pipe | services::symbols_from{storage::path_to_utf8(sym_dir), comp_lib_id} |
+               services::footprints_from{storage::path_to_utf8(pretty_dir)} |
+               services::models_from{storage::path_to_utf8(model_dir)} | services::execute;
+    };
+
+    const auto cold = run_import(false);
+    REQUIRE(cold.ok());
+    CHECK(cold.symbols == 1);  // 1 symbol library file containing 2 symbols
+    CHECK(count_rows(*db, "symbols") == 2);
+    CHECK(cold.footprints == 1);
+    CHECK(cold.models_3d == 1);
+    // 锁定库严禁写回 Kicad_Forge_ID 到源文件
+    CHECK(read(sym_file) == sym_v1);
+
+    // 核对继承符号（DerivedOpAmp）继承了基类的 3 个引脚与属性，且手工设置分类与手工关系
+    std::string base_id;
+    std::string derived_id;
+    std::string derived_kf_v1;
+    std::string fp_id;
+    std::string model_id;
+    {
+        auto session = db->session();
+        storage::SymbolRepository syms(session);
+        storage::FootprintRepository fps(session);
+        storage::Model3DRepository models(session);
+        storage::RelationshipRepository rels(session);
+
+        auto all_syms = syms.find_all();
+        REQUIRE(all_syms.has_value());
+        REQUIRE(all_syms->size() == 2);
+        for (const auto& s : *all_syms)
+        {
+            if (s.name() == "BaseOpAmp")
+                base_id = s.id();
+            else if (s.name() == "DerivedOpAmp")
+            {
+                derived_id = s.id();
+                derived_kf_v1 = s.Kicad_Forge_ID();
+                CHECK(s.pins().size() == 3);
+                CHECK(s.mpn() == "LM358-DR");
+                CHECK(s.Pre_Kicad_Forge_ID().empty());
+            }
+        }
+        REQUIRE_FALSE(base_id.empty());
+        REQUIRE_FALSE(derived_id.empty());
+        REQUIRE_FALSE(derived_kf_v1.empty());
+
+        auto all_fps = fps.find_all();
+        REQUIRE(all_fps.has_value());
+        REQUIRE(all_fps->size() == 1);
+        fp_id = all_fps->front().id();
+
+        auto all_models = models.find_all();
+        REQUIRE(all_models.has_value());
+        REQUIRE(all_models->size() == 1);
+        model_id = all_models->front().id();
+
+        // 赋予已知类型与手工关联，验证强制重导后完全保留
+        auto base_opt = syms.find_by_id(base_id);
+        REQUIRE(base_opt.has_value());
+        base_opt->component_type_id = "IC";
+        REQUIRE(syms.update(*base_opt).has_value());
+        REQUIRE(rels.link_symbol_to_footprint(base_id, fp_id, "manual").has_value());
+    }
+
+    auto expected_mtime_s = [](const fs::path& p) -> int64_t
+    {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::file_clock::to_sys(fs::last_write_time(p)).time_since_epoch())
+            .count();
+    };
+    const auto mtimes_after_cold = u04b1_imported_map(*db);
+    REQUIRE(mtimes_after_cold.size() == 3);
+    CHECK(mtimes_after_cold.at(storage::path_to_utf8(sym_file)) == expected_mtime_s(sym_file));
+    CHECK(mtimes_after_cold.at(storage::path_to_utf8(fp_file)) == expected_mtime_s(fp_file));
+    CHECK(mtimes_after_cold.at(storage::path_to_utf8(fs::weakly_canonical(model_file_path))) ==
+          expected_mtime_s(model_file_path));
+
+    // 2. 无变化增量重导：0 写入、版本不变、mtime 与关系不变
+    const auto rev_after_setup = db->data_version();
+    const auto warm = run_import(false);
+    REQUIRE(warm.ok());
+    CHECK(warm.symbols == 0);
+    CHECK(warm.footprints == 0);
+    CHECK(warm.models_3d == 0);
+    CHECK(db->data_version() == rev_after_setup);
+
+    // 3. 修改 BaseOpAmp 增加第 4 个引脚（验证继承同步与 KF/Pre 版本链推进）后强制重导：
+    //    原 UUID、BaseOpAmp 类型、锁定状态、手工关联保持不变，DerivedOpAmp 继承 4 个引脚且 KF/Pre 链正确推进
+    const std::string sym_v2 = R"((kicad_symbol_lib (version 20231120) (generator kicad_symbol_editor)
+  (symbol "BaseOpAmp" (in_bom yes) (on_board yes)
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "BaseOpAmp" (at 0 0 0))
+    (property "Footprint" "EqPkg:SOIC-8" (at 0 0 0))
+    (property "Description" "运放\"基类\"\\双通道" (at 0 0 0))
+    (property "CustomNote" "Line1\nLine2\tΩ" (at 0 0 0))
+    (symbol "BaseOpAmp_1_1"
+      (pin input line (at -5.08 2.54 0) (length 2.54) (name "IN+" (effects (font (size 1.27 1.27)))) (number "3" (effects (font (size 1.27 1.27)))))
+      (pin input line (at -5.08 -2.54 0) (length 2.54) (name "IN-" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))
+      (pin output line (at 5.08 0 180) (length 2.54) (name "OUT" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      (pin power_in line (at 0 5.08 270) (length 2.54) (name "V+" (effects (font (size 1.27 1.27)))) (number "8" (effects (font (size 1.27 1.27)))))
+    )
+  )
+  (symbol "DerivedOpAmp" (extends "BaseOpAmp")
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "DerivedOpAmp-Rev2" (at 0 0 0))
+    (property "Footprint" "EqPkg:SOIC-8" (at 0 0 0))
+    (property "MPN" "LM358-DR-V2" (at 0 0 0))
+  )
+))";
+    write(sym_file, sym_v2);
+    // 显式拉开跨秒时间戳，防止同秒 mtime 掩盖漏更新（P1 ④）
+    fs::last_write_time(sym_file, fs::last_write_time(sym_file) + std::chrono::seconds(5));
+    fs::last_write_time(fp_file, fs::last_write_time(fp_file) + std::chrono::seconds(6));
+    fs::last_write_time(model_file_path,
+                        fs::last_write_time(model_file_path) + std::chrono::seconds(7));
+
+    const auto forced = run_import(true);
+    REQUIRE(forced.ok());
+    CHECK(forced.symbols == 1);
+    CHECK(count_rows(*db, "symbols") == 2);
+    CHECK(forced.footprints == 1);
+    CHECK(forced.models_3d == 1);
+    CHECK(read(sym_file) == sym_v2);  // 锁定库依然未被写回
+
+    {
+        auto session = db->session();
+        storage::SymbolRepository syms(session);
+        storage::FootprintRepository fps(session);
+        storage::Model3DRepository models(session);
+        storage::RelationshipRepository rels(session);
+
+        auto base_after = syms.find_by_id(base_id);
+        REQUIRE(base_after.has_value());
+        CHECK(base_after->component_type_id == "IC");
+        CHECK(base_after->description() == R"(运放\"基类\"\\双通道)");
+        CHECK(base_after->properties().at("CustomNote") == R"(Line1\nLine2\tΩ)");
+        REQUIRE(base_after->pins().size() == 4);
+        CHECK(base_after->pins()[0].number == "3");
+        CHECK(base_after->pins()[0].name == "IN+");
+        CHECK(base_after->pins()[0].electrical_type == "input");
+        CHECK(base_after->pins()[0].x == doctest::Approx(0.0));
+        CHECK(base_after->pins()[0].y == doctest::Approx(0.0));
+        CHECK(base_after->pins()[1].number == "2");
+        CHECK(base_after->pins()[1].name == "IN-");
+        CHECK(base_after->pins()[1].electrical_type == "input");
+        CHECK(base_after->pins()[1].x == doctest::Approx(0.0));
+        CHECK(base_after->pins()[1].y == doctest::Approx(0.0));
+        CHECK(base_after->pins()[2].number == "1");
+        CHECK(base_after->pins()[2].name == "OUT");
+        CHECK(base_after->pins()[2].electrical_type == "output");
+        CHECK(base_after->pins()[2].x == doctest::Approx(0.0));
+        CHECK(base_after->pins()[2].y == doctest::Approx(0.0));
+        CHECK(base_after->pins()[3].number == "8");
+        CHECK(base_after->pins()[3].name == "V+");
+        CHECK(base_after->pins()[3].electrical_type == "power_in");
+        CHECK(base_after->pins()[3].x == doctest::Approx(0.0));
+        CHECK(base_after->pins()[3].y == doctest::Approx(0.0));
+
+        auto derived_after = syms.find_by_id(derived_id);
+        REQUIRE(derived_after.has_value());
+        CHECK(derived_after->default_value() == "DerivedOpAmp-Rev2");
+        CHECK(derived_after->mpn() == "LM358-DR-V2");
+        REQUIRE(derived_after->pins().size() == 4);
+        // 完整核对派生符号继承的全部 4 个引脚（含前三脚与新增第四脚的完整字段与坐标）
+        for (std::size_t pi = 0; pi < 4; ++pi)
+        {
+            CHECK(derived_after->pins()[pi].number == base_after->pins()[pi].number);
+            CHECK(derived_after->pins()[pi].name == base_after->pins()[pi].name);
+            CHECK(derived_after->pins()[pi].electrical_type ==
+                  base_after->pins()[pi].electrical_type);
+            CHECK(derived_after->pins()[pi].x == doctest::Approx(base_after->pins()[pi].x));
+            CHECK(derived_after->pins()[pi].y == doctest::Approx(base_after->pins()[pi].y));
+        }
+        CHECK(derived_after->Kicad_Forge_ID() != derived_kf_v1);
+        CHECK(derived_after->Pre_Kicad_Forge_ID() == derived_kf_v1);
+
+        // 核对库归属（component_library_id）未发生漂移
+        auto libs_after = storage::LibraryRepository(session).find_all();
+        REQUIRE(libs_after.has_value());
+        auto lib_it = std::find_if(libs_after->begin(), libs_after->end(),
+                                   [&](const auto& l) { return l.id == base_after->library_id(); });
+        REQUIRE(lib_it != libs_after->end());
+        CHECK(lib_it->component_library_id == comp_lib_id);
+
+        auto fp_after = fps.find_by_id(fp_id);
+        REQUIRE(fp_after.has_value());
+        auto model_after = models.find_by_id(model_id);
+        REQUIRE(model_after.has_value());
+
+        auto sfl = rels.find_footprint_for_symbol(base_id);
+        REQUIRE(sfl.has_value());
+        CHECK(*sfl == std::optional<core::Uuid>{fp_id});
+        auto fml = rels.find_models_for_footprint(fp_id);
+        REQUIRE(fml.has_value());
+        REQUIRE(fml->size() == 1);
+        CHECK(fml->front() == model_id);
+
+        // 严格核对 link_type：手工关系保持 manual（不退化为 auto），显式模型关联保持 explicit
+        auto query_text = [&](const char* sql) -> std::string
+        {
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(session.handle(), sql, -1, &st, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+            std::string out = txt ? txt : "";
+            sqlite3_finalize(st);
+            return out;
+        };
+        CHECK(query_text(("SELECT link_type FROM symbol_footprint_links WHERE symbol_id='" +
+                          base_id + "' AND footprint_id='" + fp_id + "'")
+                             .c_str()) == "manual");
+        CHECK(query_text(("SELECT link_type FROM footprint_model_links WHERE footprint_id='" +
+                          fp_id + "' AND model_id='" + model_id + "'")
+                             .c_str()) == "explicit");
+
+        auto cl_all = storage::ComponentLibraryRepository(session).find_all();
+        REQUIRE(cl_all.has_value());
+        auto cl_it = std::find_if(cl_all->begin(), cl_all->end(),
+                                  [&](const auto& c) { return c.id == comp_lib_id; });
+        REQUIRE(cl_it != cl_all->end());
+        CHECK(cl_it->locked);
+    }
+
+    const auto mtimes_after_forced = u04b1_imported_map(*db);
+    REQUIRE(mtimes_after_forced.size() == 3);
+    const auto sym_key = storage::path_to_utf8(sym_file);
+    const auto fp_key = storage::path_to_utf8(fp_file);
+    const auto model_key = storage::path_to_utf8(fs::weakly_canonical(model_file_path));
+    CHECK(mtimes_after_forced.at(sym_key) == expected_mtime_s(sym_file));
+    CHECK(mtimes_after_forced.at(fp_key) == expected_mtime_s(fp_file));
+    CHECK(mtimes_after_forced.at(model_key) == expected_mtime_s(model_file_path));
+    CHECK(mtimes_after_forced.at(sym_key) > mtimes_after_cold.at(sym_key));
+    CHECK(mtimes_after_forced.at(fp_key) > mtimes_after_cold.at(fp_key));
+    CHECK(mtimes_after_forced.at(model_key) > mtimes_after_cold.at(model_key));
+    phase3_check_db_clean(*db);
+}

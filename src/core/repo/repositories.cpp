@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <random>
+#include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
@@ -12,9 +14,77 @@
 namespace kforge::storage {
 using Kind = util::Error::Kind;
 
+namespace detail {
+void finalize_reusable_stmt(sqlite3_stmt* stmt) noexcept {
+    if (stmt != nullptr) {
+        sqlite3_finalize(stmt);
+    }
+}
+}  // namespace detail
+
 // ============================================================
 // Internal helpers
 // ============================================================
+
+static util::Error make_repo_sqlite_error(sqlite3* db, const std::string& context) {
+    const int ext = db ? sqlite3_extended_errcode(db) : SQLITE_ERROR;
+    const char* msg = db ? sqlite3_errmsg(db) : "no connection";
+    return util::Error::make_with_sqlite_code<Kind::DbError>(
+        context + ": " + (msg ? msg : "unknown"), ext);
+}
+
+/// 同一连接、同线程、同一显式事务内的语句租约；任何退出路径（成功、部分绑定失败、
+/// step 失败）均调用 sqlite3_reset + sqlite3_clear_bindings，不覆盖/不重复计入首因。
+class StmtLease {
+public:
+    StmtLease(sqlite3* db, DbSession* session, detail::ReusableStmt& slot, const char* sql,
+              bool allow_reuse)
+        : db_(db) {
+        const std::uint64_t cur_tx =
+            (allow_reuse && session && session->in_transaction()) ? session->tx_id() : 0;
+        if (cur_tx != 0) {
+            if (slot.stmt != nullptr && slot.tx_id == cur_tx) {
+                stmt_ = slot.stmt;
+                reused_ = true;
+                return;
+            }
+            slot.reset();
+            if (sqlite3_prepare_v2(db_, sql, -1, &slot.stmt, nullptr) == SQLITE_OK) {
+                slot.tx_id = cur_tx;
+                stmt_ = slot.stmt;
+                reused_ = true;
+            }
+        } else {
+            slot.reset();
+            if (sqlite3_prepare_v2(db_, sql, -1, &local_, nullptr) == SQLITE_OK) {
+                stmt_ = local_;
+            }
+        }
+    }
+
+    ~StmtLease() noexcept {
+        if (reused_ && stmt_ != nullptr) {
+            (void)sqlite3_reset(stmt_);
+            (void)sqlite3_clear_bindings(stmt_);
+        } else if (local_ != nullptr) {
+            sqlite3_finalize(local_);
+            local_ = nullptr;
+        }
+    }
+
+    StmtLease(const StmtLease&) = delete;
+    StmtLease& operator=(const StmtLease&) = delete;
+
+    sqlite3_stmt* get() const noexcept { return stmt_; }
+    operator sqlite3_stmt*() const noexcept { return stmt_; }
+    explicit operator bool() const noexcept { return stmt_ != nullptr; }
+
+private:
+    sqlite3* db_{nullptr};
+    sqlite3_stmt* local_{nullptr};
+    sqlite3_stmt* stmt_{nullptr};
+    bool reused_{false};
+};
 
 /// RAII wrapper for sqlite3_stmt that finalises on scope exit.
 class ScopedStmt {
@@ -52,18 +122,7 @@ inline int col_int(sqlite3_stmt* stmt, int idx) {
     return sqlite3_column_int(stmt, idx);
 }
 
-/// 数据库里的路径文本是 UTF-8 契约：路径列一律按 UTF-8 存、按 UTF-8 读。
-/// 窄串会被按 ANSI 代码页重新解释（中文路径直接变坏），必须经 char8_t 转换。
-inline std::filesystem::path path_from_utf8(const std::string& utf8) {
-    if (utf8.empty()) return {};
-    const auto* bytes = reinterpret_cast<const char8_t*>(utf8.data());
-    return std::filesystem::path(std::u8string_view(bytes, utf8.size()));
-}
-
-inline std::string path_to_utf8(const std::filesystem::path& path) {
-    auto text = path.u8string();
-    return std::string(text.begin(), text.end());
-}
+// UTF-8 路径转换复用 core/db/source_key.h 中的 path_from_utf8 / path_to_utf8。
 
 inline double col_double(sqlite3_stmt* stmt, int idx) {
     return sqlite3_column_double(stmt, idx);
@@ -94,60 +153,224 @@ static std::string make_uuid() {
     return uuid;
 }
 
-/// Bind a TEXT parameter; helper to avoid reinterpret_cast noise.
-static inline void bind_text(sqlite3_stmt* stmt, int idx, const std::string& val) {
-    sqlite3_bind_text(stmt, idx, val.c_str(), static_cast<int>(val.size()),
-                      SQLITE_TRANSIENT);
+/// Bind a TEXT parameter; returns true on SQLITE_OK, keeps SQLITE_TRANSIENT.
+static inline bool bind_text(sqlite3_stmt* stmt, int idx, const std::string& val) {
+    return sqlite3_bind_text(stmt, idx, val.c_str(), static_cast<int>(val.size()),
+                             SQLITE_TRANSIENT) == SQLITE_OK;
 }
 
-static inline void bind_text_nullable(sqlite3_stmt* stmt, int idx,
-                                       const std::string& val) {
+static inline bool bind_text_nullable(sqlite3_stmt* stmt, int idx,
+                                      const std::string& val) {
     if (val.empty())
-        sqlite3_bind_null(stmt, idx);
-    else
-        sqlite3_bind_text(stmt, idx, val.c_str(), static_cast<int>(val.size()),
-                          SQLITE_TRANSIENT);
+        return sqlite3_bind_null(stmt, idx) == SQLITE_OK;
+    return sqlite3_bind_text(stmt, idx, val.c_str(), static_cast<int>(val.size()),
+                             SQLITE_TRANSIENT) == SQLITE_OK;
+}
+
+static inline bool bind_int(sqlite3_stmt* stmt, int idx, int val) {
+    return sqlite3_bind_int(stmt, idx, val) == SQLITE_OK;
+}
+
+static inline bool bind_int64(sqlite3_stmt* stmt, int idx, int64_t val) {
+    return sqlite3_bind_int64(stmt, idx, val) == SQLITE_OK;
+}
+
+static inline bool bind_double(sqlite3_stmt* stmt, int idx, double val) {
+    return sqlite3_bind_double(stmt, idx, val) == SQLITE_OK;
 }
 
 // ============================================================
 // Enum ↔ string conversions
 // ============================================================
 
+/// Strict RFC 3629 UTF-8 validation + RFC 8259 JSON string escaping matching nlohmann::json::dump().
+/// Returns false on any ill-formed UTF-8 byte sequence (lone continuation, overlong, surrogate,
+/// >U+10FFFF, or truncated sequence) so invalid JSON can never be written to the database.
+static bool append_json_string(std::string& out, std::string_view s) {
+    out.push_back('"');
+    const char* data = s.data();
+    const std::size_t n = s.size();
+    std::size_t chunk_start = 0;
+    for (std::size_t i = 0; i < n;) {
+        const unsigned char c = static_cast<unsigned char>(data[i]);
+        if (c < 0x80) {
+            if (c >= 0x20 && c != '"' && c != '\\') {
+                ++i;
+                continue;
+            }
+            if (i > chunk_start) {
+                out.append(data + chunk_start, i - chunk_start);
+            }
+            switch (c) {
+                case '"':  out.append("\\\"", 2); break;
+                case '\\': out.append("\\\\", 2); break;
+                case '\b': out.append("\\b", 2); break;
+                case '\f': out.append("\\f", 2); break;
+                case '\n': out.append("\\n", 2); break;
+                case '\r': out.append("\\r", 2); break;
+                case '\t': out.append("\\t", 2); break;
+                default: {
+                    static constexpr char hex[] = "0123456789abcdef";
+                    char esc[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f]};
+                    out.append(esc, 6);
+                    break;
+                }
+            }
+            ++i;
+            chunk_start = i;
+            continue;
+        }
+        // Multi-byte UTF-8 strict RFC 3629 check
+        auto is_cont = [](unsigned char b) noexcept { return (b & 0xC0u) == 0x80u; };
+        if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 1 >= n || !is_cont(static_cast<unsigned char>(data[i + 1])))
+                return false;
+            i += 2;
+        } else if (c == 0xE0) {
+            if (i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(data[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(data[i + 2]);
+            if (b1 < 0xA0 || b1 > 0xBF || !is_cont(b2)) return false;
+            i += 3;
+        } else if ((c >= 0xE1 && c <= 0xEC) || (c >= 0xEE && c <= 0xEF)) {
+            if (i + 2 >= n || !is_cont(static_cast<unsigned char>(data[i + 1])) ||
+                !is_cont(static_cast<unsigned char>(data[i + 2])))
+                return false;
+            i += 3;
+        } else if (c == 0xED) {
+            if (i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(data[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(data[i + 2]);
+            if (b1 < 0x80 || b1 > 0x9F || !is_cont(b2)) return false;  // reject UTF-16 surrogates
+            i += 3;
+        } else if (c == 0xF0) {
+            if (i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(data[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(data[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(data[i + 3]);
+            if (b1 < 0x90 || b1 > 0xBF || !is_cont(b2) || !is_cont(b3)) return false;
+            i += 4;
+        } else if (c >= 0xF1 && c <= 0xF3) {
+            if (i + 3 >= n || !is_cont(static_cast<unsigned char>(data[i + 1])) ||
+                !is_cont(static_cast<unsigned char>(data[i + 2])) ||
+                !is_cont(static_cast<unsigned char>(data[i + 3])))
+                return false;
+            i += 4;
+        } else if (c == 0xF4) {
+            if (i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(data[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(data[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(data[i + 3]);
+            if (b1 < 0x80 || b1 > 0x8F || !is_cont(b2) || !is_cont(b3)) return false;
+            i += 4;
+        } else {
+            return false;  // lone continuation (0x80..0xBF), overlong 0xC0/0xC1, or >0xF4
+        }
+    }
+    if (n > chunk_start) {
+        out.append(data + chunk_start, n - chunk_start);
+    }
+    out.push_back('"');
+    return true;
+}
+
+/// Reuse nlohmann::json(v).dump() directly so coordinate formatting is 100% byte-for-byte
+/// identical to the locked nlohmann::json 3.12.0 representation (including 0.0001, -0.0, NaN/Inf).
+static void append_json_double(std::string& out, double v) {
+    out.append(nlohmann::json(v).dump());
+}
+
+/// Serialize sorted key→string entries directly to JSON without intermediate DOM trees.
+static util::Result<std::string> serialize_sorted_kv_json(
+    std::vector<std::pair<std::string_view, std::string_view>>& entries)
+{
+    if (entries.empty()) return std::string("{}");
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::size_t approx = 2 + entries.size() * 6;
+    for (const auto& [k, v] : entries) approx += k.size() + v.size();
+    std::string out;
+    out.reserve(approx);
+    out.push_back('{');
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        if (!append_json_string(out, entries[i].first)) {
+            return std::unexpected(util::Error::make<Kind::ValidationError>(
+                "Invalid UTF-8 in property key"));
+        }
+        out.push_back(':');
+        if (!append_json_string(out, entries[i].second)) {
+            return std::unexpected(util::Error::make<Kind::ValidationError>(
+                "Invalid UTF-8 in property value"));
+        }
+    }
+    out.push_back('}');
+    return out;
+}
+
 /// Serialize a string→string properties map to JSON.
-static std::string properties_to_json(
+static util::Result<std::string> properties_to_json(
     const std::unordered_map<std::string, std::string>& props)
 {
-    if (props.empty()) return "{}";
-    nlohmann::json j = nlohmann::json::object();
+    if (props.empty()) return std::string("{}");
+    std::vector<std::pair<std::string_view, std::string_view>> entries;
+    entries.reserve(props.size());
     for (const auto& [key, value] : props) {
-        j[key] = value;
+        entries.emplace_back(key, value);
     }
-    return j.dump();
+    return serialize_sorted_kv_json(entries);
 }
 
 /// Serialize a symbol's properties + pin definitions to the properties_json column.
 /// insert 与 update 共用同一份序列化：只有一处写 _pins_json，更新之后回读的
 /// pins() 才不会凭空变空（update 曾只写 properties，pin 定义被丢在库里）。
 /// pins() 为空时显式清掉 _pins_json：免得不存在的引脚从旧 JSON 里复活。
-static std::string symbol_properties_json(const core::Symbol& sym)
+static util::Result<std::string> symbol_properties_json(const core::Symbol& sym)
 {
-    auto props = sym.properties();
-    if (sym.pins().empty()) {
-        props.erase("_pins_json");
-    } else {
-        nlohmann::json pins_arr = nlohmann::json::array();
-        for (const auto& p : sym.pins()) {
-            nlohmann::json pj;
-            pj["name"] = p.name;
-            pj["number"] = p.number;
-            pj["electrical_type"] = p.electrical_type;
-            pj["x"] = p.x;
-            pj["y"] = p.y;
-            pins_arr.push_back(pj);
+    const auto& raw_props = sym.properties();
+    const auto& pins = sym.pins();
+
+    std::string pins_str;
+    if (!pins.empty()) {
+        pins_str.reserve(pins.size() * 96 + 2);
+        pins_str.push_back('[');
+        for (std::size_t i = 0; i < pins.size(); ++i) {
+            if (i > 0) pins_str.push_back(',');
+            const auto& p = pins[i];
+            pins_str.append("{\"electrical_type\":");
+            if (!append_json_string(pins_str, p.electrical_type)) {
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Invalid UTF-8 in pin electrical_type"));
+            }
+            pins_str.append(",\"name\":");
+            if (!append_json_string(pins_str, p.name)) {
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Invalid UTF-8 in pin name"));
+            }
+            pins_str.append(",\"number\":");
+            if (!append_json_string(pins_str, p.number)) {
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Invalid UTF-8 in pin number"));
+            }
+            pins_str.append(",\"x\":");
+            append_json_double(pins_str, p.x);
+            pins_str.append(",\"y\":");
+            append_json_double(pins_str, p.y);
+            pins_str.push_back('}');
         }
-        props["_pins_json"] = pins_arr.dump();
+        pins_str.push_back(']');
     }
-    return properties_to_json(props);
+
+    std::vector<std::pair<std::string_view, std::string_view>> entries;
+    entries.reserve(raw_props.size() + (pins.empty() ? 0 : 1));
+    for (const auto& [key, value] : raw_props) {
+        if (key == "_pins_json") continue;
+        entries.emplace_back(key, value);
+    }
+    if (!pins.empty()) {
+        entries.emplace_back("_pins_json", pins_str);
+    }
+    return serialize_sorted_kv_json(entries);
 }
 
 /// Deserialize JSON back into a properties map.
@@ -177,6 +400,10 @@ json_to_properties(const std::string& json,
 // ============================================================
 
 util::Result<core::LibraryMeta> LibraryRepository::insert(const core::LibraryMeta& lib) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     // 身份是来源路径，不是名字：同名不同来源的库必须落在不同行上。
     // 未落盘的虚拟库来源键为空，此时身份就是 UUID，不做去重。
     core::LibraryMeta l = lib;
@@ -184,6 +411,8 @@ util::Result<core::LibraryMeta> LibraryRepository::insert(const core::LibraryMet
         l.source_key = existing_source_key(l.file_path);
     if (!l.source_key.empty()) {
         if (auto existing = find_by_source_key(l.source_key)) {
+            if (auto committed = tx.finish(); !committed)
+                return std::unexpected(committed.error());
             return *existing;  // 同一来源已在册 —— 保留原 UUID
         }
     }
@@ -201,6 +430,8 @@ util::Result<core::LibraryMeta> LibraryRepository::insert(const core::LibraryMet
     bind_text_nullable(stmt, 6, l.source_key);
     rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return l;
 }
 
@@ -234,15 +465,31 @@ util::Result<core::LibraryMeta> LibraryRepository::find_by_source_key(const std:
 
 util::Result<core::LibraryMeta> LibraryRepository::upsert_by_source_key(
     const core::LibraryMeta& lib) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     core::LibraryMeta incoming = lib;
     if (incoming.source_key.empty())
         incoming.source_key = existing_source_key(incoming.file_path);
-    if (incoming.source_key.empty())
-        return insert(incoming);  // 虚拟库：按 UUID 落行
+    if (incoming.source_key.empty()) {
+        auto res = insert(incoming);  // 虚拟库：按 UUID 落行
+        if (!res) return res;
+        if (auto committed = tx.finish(); !committed)
+            return std::unexpected(committed.error());
+        return res;
+    }
 
     auto existing = find_by_source_key(incoming.source_key);
-    if (!existing)
-        return insert(incoming);
+    if (!existing) {
+        if (existing.error().kind() != Kind::NotFound)
+            return std::unexpected(existing.error());
+        auto res = insert(incoming);
+        if (!res) return res;
+        if (auto committed = tx.finish(); !committed)
+            return std::unexpected(committed.error());
+        return res;
+    }
 
     // 同一源文件被配置到两个不同组件库：报归属冲突，不暗中改 owner
     if (!existing->component_library_id.empty() && !incoming.component_library_id.empty() &&
@@ -279,6 +526,8 @@ util::Result<core::LibraryMeta> LibraryRepository::upsert_by_source_key(
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Upsert library step: " + std::string(sqlite3_errmsg(db_))));
     }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return updated;
 }
 
@@ -316,13 +565,16 @@ int LibraryRepository::count() const {
 }
 
 util::Result<void> LibraryRepository::remove(const core::Uuid& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_, "DELETE FROM libraries WHERE id = ?", -1, stmt.ref(), nullptr);
     if (rc != SQLITE_OK) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
     sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_STATIC);
     if (sqlite3_step(stmt) != SQLITE_DONE)
         return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    return {};
+    return tx.finish();
 }
 
 // ============================================================
@@ -381,40 +633,50 @@ core::Symbol SymbolRepository::row_to_symbol(sqlite3_stmt* stmt) const {
     return sym;
 }
 
-void SymbolRepository::bind_symbol_params(sqlite3_stmt* stmt,
-                                           const core::Symbol& sym) const {
+bool SymbolRepository::bind_symbol_params(sqlite3_stmt* stmt,
+                                          const core::Symbol& sym,
+                                          const std::string& properties_json) const {
     // Params: id(1), library_id(2), name(3), lib_id(4), default_value(5),
     // footprint_ref(6), datasheet(7), description(8), mpn(9),
     // reference_prefix(10), is_power(11), pin_count(12),
     // component_type(13), package_type(14), properties_json(15),
     // Kicad_Forge_ID(16), Pre_Kicad_Forge_ID(17)
-    bind_text(stmt, 1,  sym.id());
-    bind_text(stmt, 2,  sym.library_id());
-    bind_text(stmt, 3,  sym.name());
-    bind_text(stmt, 4,  sym.lib_id());
-    bind_text(stmt, 5,  sym.default_value());
-    bind_text(stmt, 6,  sym.footprint());
-    bind_text(stmt, 7,  sym.datasheet());
-    bind_text(stmt, 8,  sym.description());
-    bind_text(stmt, 9,  sym.mpn());
-    bind_text(stmt, 10, sym.reference_prefix());
-    sqlite3_bind_int(stmt, 11, sym.is_power() ? 1 : 0);
-    sqlite3_bind_int(stmt, 12, sym.pin_count());
-    bind_text(stmt, 13, sym.component_type_id);
-    bind_text(stmt, 14, sym.package_type_id);
-    bind_text(stmt, 15, symbol_properties_json(sym));  // 含 _pins_json，与 update 同一份序列化
-    bind_text(stmt, 16, sym.Kicad_Forge_ID());
-    bind_text(stmt, 17, sym.Pre_Kicad_Forge_ID());
+    return bind_text(stmt, 1,  sym.id()) &&
+           bind_text(stmt, 2,  sym.library_id()) &&
+           bind_text(stmt, 3,  sym.name()) &&
+           bind_text(stmt, 4,  sym.lib_id()) &&
+           bind_text(stmt, 5,  sym.default_value()) &&
+           bind_text(stmt, 6,  sym.footprint()) &&
+           bind_text(stmt, 7,  sym.datasheet()) &&
+           bind_text(stmt, 8,  sym.description()) &&
+           bind_text(stmt, 9,  sym.mpn()) &&
+           bind_text(stmt, 10, sym.reference_prefix()) &&
+           bind_int(stmt, 11, sym.is_power() ? 1 : 0) &&
+           bind_int(stmt, 12, sym.pin_count()) &&
+           bind_text(stmt, 13, sym.component_type_id) &&
+           bind_text(stmt, 14, sym.package_type_id) &&
+           bind_text(stmt, 15, properties_json) &&
+           bind_text(stmt, 16, sym.Kicad_Forge_ID()) &&
+           bind_text(stmt, 17, sym.Pre_Kicad_Forge_ID());
 }
 
 util::Result<core::Symbol> SymbolRepository::insert(const core::Symbol& sym) {
+    auto props_json = symbol_properties_json(sym);
+    if (!props_json)
+        return std::unexpected(props_json.error());
+
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     // Ensure default library exists for foreign key
     if (sym.library_id() == "default" &&
         sqlite3_exec(db_, "INSERT OR IGNORE INTO libraries(id,name,file_path,component_library_id) "
                          "VALUES('default','Default Library','',NULL)",
                      nullptr, nullptr, nullptr) != SQLITE_OK)
-        return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    const char* sql =
+        return std::unexpected(make_repo_sqlite_error(db_, "Ensure default library"));
+    static constexpr const char* kSql =
         "INSERT OR IGNORE INTO symbols (id, library_id, name, lib_id, default_value, "
         "footprint_ref, datasheet, description, mpn, reference_prefix, "
         "is_power, pin_count, component_type, package_type, properties_json, "
@@ -426,65 +688,82 @@ util::Result<core::Symbol> SymbolRepository::insert(const core::Symbol& sym) {
     if (s.id().empty()) s.set_id(make_uuid());
     if (s.Kicad_Forge_ID().empty()) s.set_Kicad_Forge_ID(core::Symbol::compute_hash(s));
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Insert symbol prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, insert_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Insert symbol prepare"));
+        if (!bind_symbol_params(stmt, s, *props_json))
+            return std::unexpected(make_repo_sqlite_error(db_, "Insert symbol bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Insert symbol step"));
+        if (sqlite3_changes(db_) != 1) {
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Insert symbol ignored (duplicate key or constraint): " + s.name()));
+        }
     }
-
-    bind_symbol_params(stmt, s);
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Insert symbol step: " + std::string(sqlite3_errmsg(db_))));
-    }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return s;
 }
 
 util::Result<void> SymbolRepository::update(const core::Symbol& sym) {
-    const char* sql =
+    auto props_json = symbol_properties_json(sym);
+    if (!props_json)
+        return std::unexpected(props_json.error());
+
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
         "UPDATE symbols SET name=?1, default_value=?2, footprint_ref=?3, "
         "datasheet=?4, description=?5, mpn=?6, reference_prefix=?7, "
         "is_power=?8, pin_count=?9, component_type=?10, package_type=?11, "
         "properties_json=?12, Kicad_Forge_ID=?13, Pre_Kicad_Forge_ID=?14 "
         "WHERE id=?15";
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Update symbol prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, update_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Update symbol prepare"));
+        const bool bound =
+            bind_text(stmt, 1,  sym.name()) &&
+            bind_text(stmt, 2,  sym.default_value()) &&
+            bind_text(stmt, 3,  sym.footprint()) &&
+            bind_text(stmt, 4,  sym.datasheet()) &&
+            bind_text(stmt, 5,  sym.description()) &&
+            bind_text(stmt, 6,  sym.mpn()) &&
+            bind_text(stmt, 7,  sym.reference_prefix()) &&
+            bind_int(stmt, 8,  sym.is_power() ? 1 : 0) &&
+            bind_int(stmt, 9,  sym.pin_count()) &&
+            bind_text(stmt, 10, sym.component_type_id) &&
+            bind_text(stmt, 11, sym.package_type_id) &&
+            bind_text(stmt, 12, *props_json) &&
+            bind_text(stmt, 13, sym.Kicad_Forge_ID()) &&
+            bind_text(stmt, 14, sym.Pre_Kicad_Forge_ID()) &&
+            bind_text(stmt, 15, sym.id());
+        if (!bound)
+            return std::unexpected(make_repo_sqlite_error(db_, "Update symbol bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Update symbol step"));
+        if (sqlite3_changes(db_) != 1) {
+            return std::unexpected(util::Error::make<Kind::NotFound>(
+                "Symbol not found for update: " + sym.id()));
+        }
     }
-
-    bind_text(stmt, 1,  sym.name());
-    bind_text(stmt, 2,  sym.default_value());
-    bind_text(stmt, 3,  sym.footprint());
-    bind_text(stmt, 4,  sym.datasheet());
-    bind_text(stmt, 5,  sym.description());
-    bind_text(stmt, 6,  sym.mpn());
-    bind_text(stmt, 7,  sym.reference_prefix());
-    sqlite3_bind_int(stmt, 8,  sym.is_power() ? 1 : 0);
-    sqlite3_bind_int(stmt, 9,  sym.pin_count());
-    bind_text(stmt, 10, sym.component_type_id);
-    bind_text(stmt, 11, sym.package_type_id);
-    bind_text(stmt, 12, symbol_properties_json(sym));
-    bind_text(stmt, 13, sym.Kicad_Forge_ID());
-    bind_text(stmt, 14, sym.Pre_Kicad_Forge_ID());
-    bind_text(stmt, 15, sym.id());
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Update symbol step: " + std::string(sqlite3_errmsg(db_))));
-    }
-    return {};
+    return tx.finish();
 }
 
 util::Result<bool> SymbolRepository::update_component_type_if_current(
     const core::Uuid& id, const std::string& expected_type_id,
     const std::string& new_type_id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     // COALESCE 把 NULL 和空串当成同一件事（老行的 component_type 可能是 NULL）；
     // 值与目标相同不算变更，不让「没改」被计成 updated
     const char* sql =
@@ -508,10 +787,17 @@ util::Result<bool> SymbolRepository::update_component_type_if_current(
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Update symbol type step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return sqlite3_changes(db_) > 0;
+    const bool updated = sqlite3_changes(db_) > 0;
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
+    return updated;
 }
 
 util::Result<void> SymbolRepository::remove(const core::Uuid& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql = "DELETE FROM symbols WHERE id = ?1";
 
     ScopedStmt stmt;
@@ -528,7 +814,7 @@ util::Result<void> SymbolRepository::remove(const core::Uuid& id) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Delete symbol step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<core::Symbol> SymbolRepository::find_by_name(const std::string& name) {
@@ -840,39 +1126,58 @@ bool SymbolScope::contains(const std::string& package, const std::string& librar
         && (library_id.empty() || library_id == library);
 }
 
-util::Result<void> SymbolScope::validate(const DbSession& session) const
+namespace
 {
-    auto* db = session.handle();
-    if (!component_library_id.empty())
+util::Result<void> validate_symbol_scope_on_handle(sqlite3* db, const SymbolScope& scope)
+{
+    if (!scope.component_library_id.empty())
     {
         ScopedStmt stmt;
         if (sqlite3_prepare_v2(db, "SELECT 1 FROM component_libraries WHERE id = ?1",
                                -1, stmt.ref(), nullptr) != SQLITE_OK)
             return std::unexpected(symbol_query_error(db));
-        bind_text(stmt, 1, component_library_id);
+        if (sqlite3_bind_text(stmt, 1, scope.component_library_id.c_str(),
+                              static_cast<int>(scope.component_library_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK)
+            return std::unexpected(symbol_query_error(db));
         const auto rc = sqlite3_step(stmt);
         if (rc == SQLITE_DONE)
-            return std::unexpected(util::Error::make<Kind::ValidationError>("Unknown component_library_id"));
+            return std::unexpected(
+                util::Error::make<Kind::ValidationError>("Unknown component_library_id"));
         if (rc != SQLITE_ROW)
             return std::unexpected(symbol_query_error(db));
     }
-    if (!library_id.empty())
+    if (!scope.library_id.empty())
     {
         ScopedStmt stmt;
         if (sqlite3_prepare_v2(db, "SELECT component_library_id FROM libraries WHERE id = ?1",
                                -1, stmt.ref(), nullptr) != SQLITE_OK)
             return std::unexpected(symbol_query_error(db));
-        bind_text(stmt, 1, library_id);
+        if (sqlite3_bind_text(stmt, 1, scope.library_id.c_str(),
+                              static_cast<int>(scope.library_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK)
+            return std::unexpected(symbol_query_error(db));
         const auto rc = sqlite3_step(stmt);
         if (rc == SQLITE_DONE)
             return std::unexpected(util::Error::make<Kind::ValidationError>("Unknown library_id"));
         if (rc != SQLITE_ROW)
             return std::unexpected(symbol_query_error(db));
-        if (!contains(col_text(stmt, 0), library_id))
+        if (!scope.contains(col_text(stmt, 0), scope.library_id))
             return std::unexpected(util::Error::make<Kind::ValidationError>(
                 "library_id does not belong to component_library_id"));
     }
     return {};
+}
+}  // namespace
+
+util::Result<void> SymbolScope::validate(const DbSession& session) const
+{
+    return validate_symbol_scope_on_handle(session.handle(), *this);
+}
+
+util::Result<void> SymbolScope::validate(const ReadSnapshot& snapshot) const
+{
+    return validate_symbol_scope_on_handle(snapshot.handle(), *this);
 }
 
 util::Result<ClassificationCounts> SymbolRepository::classification_counts(const SymbolScope& scope)
@@ -1393,7 +1698,16 @@ core::Footprint FootprintRepository::row_to_footprint(sqlite3_stmt* stmt) const 
 
 util::Result<core::Footprint> FootprintRepository::insert(
     const core::Footprint& fp) {
-    const char* sql =
+    auto props_json = properties_to_json(fp.properties());
+    if (!props_json)
+        return std::unexpected(props_json.error());
+
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
         "INSERT OR IGNORE INTO footprints (id, name, library_path, description, tags, "
         "pad_count, courtyard_w, courtyard_h, package_type, properties_json, "
         "source_key, footprint_lib_name) "
@@ -1402,32 +1716,35 @@ util::Result<core::Footprint> FootprintRepository::insert(
     core::Footprint f = fp;
     if (f.id().empty()) f.set_id(make_uuid());
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Insert footprint prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, insert_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Insert footprint prepare"));
+        const bool bound =
+            bind_text(stmt, 1, f.id()) &&
+            bind_text(stmt, 2, f.name()) &&
+            bind_text(stmt, 3, f.library_path()) &&
+            bind_text(stmt, 4, f.description()) &&
+            bind_text(stmt, 5, f.tags()) &&
+            bind_int(stmt, 6, f.pad_count()) &&
+            bind_double(stmt, 7, f.courtyard_width) &&
+            bind_double(stmt, 8, f.courtyard_height) &&
+            bind_text(stmt, 9, f.package_type_id) &&
+            bind_text(stmt, 10, *props_json) &&
+            bind_text_nullable(stmt, 11, f.source_key()) &&
+            bind_text(stmt, 12, f.footprint_lib_name());
+        if (!bound)
+            return std::unexpected(make_repo_sqlite_error(db_, "Insert footprint bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Insert footprint step"));
+        if (sqlite3_changes(db_) != 1) {
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Insert footprint ignored (duplicate key or constraint): " + f.name()));
+        }
     }
-
-    bind_text(stmt, 1, f.id());
-    bind_text(stmt, 2, f.name());
-    bind_text(stmt, 3, f.library_path());
-    bind_text(stmt, 4, f.description());
-    bind_text(stmt, 5, f.tags());
-    sqlite3_bind_int(stmt, 6, f.pad_count());
-    sqlite3_bind_double(stmt, 7, f.courtyard_width);
-    sqlite3_bind_double(stmt, 8, f.courtyard_height);
-    bind_text(stmt, 9, f.package_type_id);
-    bind_text(stmt, 10, properties_to_json(f.properties()));
-    // 未落盘的封装保持 NULL，由 UUID 识别（部分唯一索引只约束已落盘来源）
-    bind_text_nullable(stmt, 11, f.source_key());
-    bind_text(stmt, 12, f.footprint_lib_name());
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Insert footprint step: " + std::string(sqlite3_errmsg(db_))));
-    }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return f;
 }
 
@@ -1489,38 +1806,53 @@ util::Result<core::Footprint> FootprintRepository::resolve_legacy_reference(
 }
 
 util::Result<void> FootprintRepository::update(const core::Footprint& fp) {
-    const char* sql =
+    auto props_json = properties_to_json(fp.properties());
+    if (!props_json)
+        return std::unexpected(props_json.error());
+
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
         "UPDATE footprints SET name=?1, description=?2, tags=?3, "
         "pad_count=?4, package_type=?5, properties_json=?6, library_path=?8, "
         "source_key=?9, footprint_lib_name=?10 WHERE id=?7";
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Update footprint prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, update_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Update footprint prepare"));
+        const bool bound =
+            bind_text(stmt, 1, fp.name()) &&
+            bind_text(stmt, 2, fp.description()) &&
+            bind_text(stmt, 3, fp.tags()) &&
+            bind_int(stmt, 4, fp.pad_count()) &&
+            bind_text(stmt, 5, fp.package_type_id) &&
+            bind_text(stmt, 6, *props_json) &&
+            bind_text(stmt, 7, fp.id()) &&
+            bind_text(stmt, 8, fp.library_path()) &&
+            bind_text_nullable(stmt, 9, fp.source_key()) &&
+            bind_text(stmt, 10, fp.footprint_lib_name());
+        if (!bound)
+            return std::unexpected(make_repo_sqlite_error(db_, "Update footprint bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Update footprint step"));
+        if (sqlite3_changes(db_) != 1) {
+            return std::unexpected(util::Error::make<Kind::NotFound>(
+                "Footprint not found for update: " + fp.id()));
+        }
     }
-
-    bind_text(stmt, 1, fp.name());
-    bind_text(stmt, 2, fp.description());
-    bind_text(stmt, 3, fp.tags());
-    sqlite3_bind_int(stmt, 4, fp.pad_count());
-    bind_text(stmt, 5, fp.package_type_id);
-    bind_text(stmt, 6, properties_to_json(fp.properties()));
-    bind_text(stmt, 7, fp.id());
-    bind_text(stmt, 8, fp.library_path());
-    bind_text_nullable(stmt, 9, fp.source_key());
-    bind_text(stmt, 10, fp.footprint_lib_name());
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Update footprint step: " + std::string(sqlite3_errmsg(db_))));
-    }
-    return {};
+    return tx.finish();
 }
 
 util::Result<void> FootprintRepository::remove(const core::Uuid& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql = "DELETE FROM footprints WHERE id = ?1";
 
     ScopedStmt stmt;
@@ -1537,7 +1869,7 @@ util::Result<void> FootprintRepository::remove(const core::Uuid& id) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Delete footprint step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<core::Footprint> FootprintRepository::find_by_id(
@@ -1735,7 +2067,12 @@ core::Model3D Model3DRepository::row_to_model(sqlite3_stmt* stmt) const {
 }
 
 util::Result<core::Model3D> Model3DRepository::insert(const core::Model3D& m) {
-    const char* sql =
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
         "INSERT INTO models_3d (id, file_path, format, description, "
         "width, height, depth, source) "
         "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
@@ -1743,60 +2080,75 @@ util::Result<core::Model3D> Model3DRepository::insert(const core::Model3D& m) {
     core::Model3D model = m;
     if (model.id().empty()) model.set_id(make_uuid());
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Insert 3D model prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, insert_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Insert 3D model prepare"));
+        const bool bound =
+            bind_text(stmt, 1, model.id()) &&
+            bind_text(stmt, 2, path_to_utf8(model.file_path())) &&
+            bind_text(stmt, 3, model.format()) &&
+            bind_text(stmt, 4, model.description()) &&
+            bind_double(stmt, 5, model.width) &&
+            bind_double(stmt, 6, model.height) &&
+            bind_double(stmt, 7, model.depth) &&
+            bind_text(stmt, 8, model.source());
+        if (!bound)
+            return std::unexpected(make_repo_sqlite_error(db_, "Insert 3D model bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Insert 3D model step"));
+        if (sqlite3_changes(db_) != 1) {
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Insert 3D model ignored: " + path_to_utf8(model.file_path())));
+        }
     }
-
-    bind_text(stmt, 1, model.id());
-    bind_text(stmt, 2, path_to_utf8(model.file_path()));
-    bind_text(stmt, 3, model.format());
-    bind_text(stmt, 4, model.description());
-    sqlite3_bind_double(stmt, 5, model.width);
-    sqlite3_bind_double(stmt, 6, model.height);
-    sqlite3_bind_double(stmt, 7, model.depth);
-    bind_text(stmt, 8, model.source());
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Insert 3D model step: " + std::string(sqlite3_errmsg(db_))));
-    }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return model;
 }
 
 util::Result<void> Model3DRepository::update(const core::Model3D& m) {
-    const char* sql =
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
         "UPDATE models_3d SET file_path=?1, format=?2, description=?3, "
         "width=?4, height=?5, depth=?6, source=?7 WHERE id=?8";
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Update 3D model prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, update_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Update 3D model prepare"));
+        const bool bound =
+            bind_text(stmt, 1, path_to_utf8(m.file_path())) &&
+            bind_text(stmt, 2, m.format()) &&
+            bind_text(stmt, 3, m.description()) &&
+            bind_double(stmt, 4, m.width) &&
+            bind_double(stmt, 5, m.height) &&
+            bind_double(stmt, 6, m.depth) &&
+            bind_text(stmt, 7, m.source()) &&
+            bind_text(stmt, 8, m.id());
+        if (!bound)
+            return std::unexpected(make_repo_sqlite_error(db_, "Update 3D model bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Update 3D model step"));
+        if (sqlite3_changes(db_) != 1) {
+            return std::unexpected(util::Error::make<Kind::NotFound>(
+                "3D model not found for update: " + m.id()));
+        }
     }
-
-    bind_text(stmt, 1, path_to_utf8(m.file_path()));
-    bind_text(stmt, 2, m.format());
-    bind_text(stmt, 3, m.description());
-    sqlite3_bind_double(stmt, 4, m.width);
-    sqlite3_bind_double(stmt, 5, m.height);
-    sqlite3_bind_double(stmt, 6, m.depth);
-    bind_text(stmt, 7, m.source());
-    bind_text(stmt, 8, m.id());
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Update 3D model step: " + std::string(sqlite3_errmsg(db_))));
-    }
-    return {};
+    return tx.finish();
 }
 
 util::Result<void> Model3DRepository::remove(const core::Uuid& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql = "DELETE FROM models_3d WHERE id = ?1";
 
     ScopedStmt stmt;
@@ -1813,7 +2165,7 @@ util::Result<void> Model3DRepository::remove(const core::Uuid& id) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Delete 3D model step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<core::Model3D> Model3DRepository::find_by_id(
@@ -1947,15 +2299,11 @@ util::Result<std::vector<core::Model3D>> Model3DRepository::find_orphans() {
 }
 
 int Model3DRepository::count() const {
-    const char* sql = "SELECT COUNT(*) FROM models_3d";
+    return count_checked().value_or(0);
+}
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) return 0;
-
-    rc = sqlite3_step(stmt);
-    if (rc == SQLITE_ROW) return sqlite3_column_int(stmt, 0);
-    return 0;
+util::Result<int> Model3DRepository::count_checked() const {
+    return count_rows(db_, "SELECT COUNT(*) FROM models_3d");
 }
 
 // ============================================================
@@ -1967,54 +2315,60 @@ int Model3DRepository::count() const {
 util::Result<void> RelationshipRepository::link_symbol_to_footprint(
     const core::Uuid& sym_id, const core::Uuid& fp_id,
     const std::string& link_type, double confidence) {
-    const char* sql =
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
         "INSERT OR REPLACE INTO symbol_footprint_links "
         "(id, symbol_id, footprint_id, link_type, confidence) "
         "VALUES (?1, ?2, ?3, ?4, ?5)";
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Link symbol-footprint prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, link_sym_fp_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Link symbol-footprint prepare"));
+        const bool bound =
+            bind_text(stmt, 1, make_uuid()) &&
+            bind_text(stmt, 2, sym_id) &&
+            bind_text(stmt, 3, fp_id) &&
+            bind_text(stmt, 4, link_type) &&
+            bind_double(stmt, 5, confidence);
+        if (!bound)
+            return std::unexpected(make_repo_sqlite_error(db_, "Link symbol-footprint bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Link symbol-footprint step"));
+        if (sqlite3_changes(db_) != 1)
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Link symbol-footprint ignored"));
     }
-
-    bind_text(stmt, 1, make_uuid());
-    bind_text(stmt, 2, sym_id);
-    bind_text(stmt, 3, fp_id);
-    bind_text(stmt, 4, link_type);
-    sqlite3_bind_double(stmt, 5, confidence);
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Link symbol-footprint step: " + std::string(sqlite3_errmsg(db_))));
-    }
-    return {};
+    return tx.finish();
 }
 
 util::Result<void> RelationshipRepository::unlink_symbol_footprint(
     const core::Uuid& sym_id, const core::Uuid& fp_id) {
-    const char* sql =
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
         "DELETE FROM symbol_footprint_links "
         "WHERE symbol_id = ?1 AND footprint_id = ?2";
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Unlink symbol-footprint prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, unlink_sym_fp_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Unlink symbol-footprint prepare"));
+        if (!bind_text(stmt, 1, sym_id) || !bind_text(stmt, 2, fp_id))
+            return std::unexpected(make_repo_sqlite_error(db_, "Unlink symbol-footprint bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Unlink symbol-footprint step"));
     }
-
-    bind_text(stmt, 1, sym_id);
-    bind_text(stmt, 2, fp_id);
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Unlink symbol-footprint step: " + std::string(sqlite3_errmsg(db_))));
-    }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::optional<core::Uuid>>
@@ -2073,28 +2427,34 @@ RelationshipRepository::find_symbols_for_footprint(const core::Uuid& fp_id) {
 util::Result<void> RelationshipRepository::link_footprint_to_model(
     const core::Uuid& fp_id, const core::Uuid& model_id,
     const std::string& link_type) {
-    const char* sql =
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
         "INSERT OR REPLACE INTO footprint_model_links "
         "(id, footprint_id, model_id, link_type) VALUES (?1, ?2, ?3, ?4)";
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Link footprint-model prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, link_fp_model_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Link footprint-model prepare"));
+        const bool bound =
+            bind_text(stmt, 1, make_uuid()) &&
+            bind_text(stmt, 2, fp_id) &&
+            bind_text(stmt, 3, model_id) &&
+            bind_text(stmt, 4, link_type);
+        if (!bound)
+            return std::unexpected(make_repo_sqlite_error(db_, "Link footprint-model bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Link footprint-model step"));
+        if (sqlite3_changes(db_) != 1)
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Link footprint-model ignored"));
     }
-
-    bind_text(stmt, 1, make_uuid());
-    bind_text(stmt, 2, fp_id);
-    bind_text(stmt, 3, model_id);
-    bind_text(stmt, 4, link_type);
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Link footprint-model step: " + std::string(sqlite3_errmsg(db_))));
-    }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::unordered_map<std::string, std::string>>
@@ -2168,6 +2528,10 @@ RelationshipRepository::find_symbol_link_rows(const core::Uuid& sym_id) {
 }
 
 util::Result<void> RelationshipRepository::unlink_all_symbol_footprints(    const core::Uuid& sym_id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,
         "DELETE FROM symbol_footprint_links WHERE symbol_id = ?1",
@@ -2182,7 +2546,7 @@ util::Result<void> RelationshipRepository::unlink_all_symbol_footprints(    cons
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Unlink all symbol footprints step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::unordered_map<std::string, std::vector<std::string>>>
@@ -2210,51 +2574,47 @@ RelationshipRepository::find_all_model_links() {
 
 util::Result<void> RelationshipRepository::unlink_footprint_model(
     const core::Uuid& fp_id, const core::Uuid& model_id) {
-    const char* sql =
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
         "DELETE FROM footprint_model_links "
         "WHERE footprint_id = ?1 AND model_id = ?2";
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Unlink footprint-model prepare: " + std::string(sqlite3_errmsg(db_))));
+    {
+        StmtLease stmt(db_, session_, unlink_fp_model_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Unlink footprint-model prepare"));
+        if (!bind_text(stmt, 1, fp_id) || !bind_text(stmt, 2, model_id))
+            return std::unexpected(make_repo_sqlite_error(db_, "Unlink footprint-model bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Unlink footprint-model step"));
     }
-
-    bind_text(stmt, 1, fp_id);
-    bind_text(stmt, 2, model_id);
-
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Unlink footprint-model step: " + std::string(sqlite3_errmsg(db_))));
-    }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::vector<core::Uuid>>
 RelationshipRepository::find_models_for_footprint(const core::Uuid& fp_id) {
-    const char* sql =
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    static constexpr const char* kSql =
         "SELECT model_id FROM footprint_model_links WHERE footprint_id = ?1";
 
     std::vector<core::Uuid> result;
+    StmtLease stmt(db_, session_, find_models_for_fp_stmt_, kSql, reuse_in_outer_tx);
+    if (!stmt)
+        return std::unexpected(make_repo_sqlite_error(db_, "Find models for footprint prepare"));
+    if (!bind_text(stmt, 1, fp_id))
+        return std::unexpected(make_repo_sqlite_error(db_, "Find models for footprint bind"));
 
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Find models for footprint prepare: " + std::string(sqlite3_errmsg(db_))));
-    }
-
-    bind_text(stmt, 1, fp_id);
-
+    int rc = SQLITE_OK;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         result.push_back(col_text(stmt, 0));
     }
-    if (rc != SQLITE_DONE) {
-        return std::unexpected(util::Error::make<Kind::DbError>(
-            "Find models for footprint step: " + std::string(sqlite3_errmsg(db_))));
-    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(make_repo_sqlite_error(db_, "Find models for footprint step"));
     return result;
 }
 
@@ -2400,6 +2760,10 @@ ComponentLibraryRepository::row_to_library(sqlite3_stmt* stmt) const {
 
 util::Result<ComponentLibraryRepository::ComponentLibrary>
 ComponentLibraryRepository::insert(const ComponentLibrary& lib) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "INSERT INTO component_libraries (id, name, symbol_path, footprint_path, "
         "model_3d_path, enabled, sort_order, locked, protected) "
@@ -2433,10 +2797,16 @@ ComponentLibraryRepository::insert(const ComponentLibrary& lib) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Insert component library step: " + std::string(sqlite3_errmsg(db_))));
     }
+    if (auto committed = tx.finish(); !committed)
+        return std::unexpected(committed.error());
     return l;
 }
 
 util::Result<void> ComponentLibraryRepository::update(const ComponentLibrary& lib) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql =
         "UPDATE component_libraries SET name=?1, symbol_path=?2, footprint_path=?3, "
         "model_3d_path=?4, enabled=?5, sort_order=?6, locked=?8, protected=?9 WHERE id=?7";
@@ -2463,10 +2833,14 @@ util::Result<void> ComponentLibraryRepository::update(const ComponentLibrary& li
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Update component library step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<void> ComponentLibraryRepository::remove(const std::string& id) {
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
     const char* sql = "DELETE FROM component_libraries WHERE id = ?1";
 
     ScopedStmt stmt;
@@ -2482,7 +2856,7 @@ util::Result<void> ComponentLibraryRepository::remove(const std::string& id) {
         return std::unexpected(util::Error::make<Kind::DbError>(
             "Delete component library step: " + std::string(sqlite3_errmsg(db_))));
     }
-    return {};
+    return tx.finish();
 }
 
 util::Result<std::vector<ComponentLibraryRepository::ComponentLibrary>>
@@ -2555,28 +2929,44 @@ util::Result<std::optional<int64_t>> ImportedFilesRepository::find_mtime(
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,
         "SELECT mtime FROM imported_files WHERE file_path=?", -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    bind_text(stmt, 1, path);
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-    {
+    if (rc != SQLITE_OK)
+        return std::unexpected(make_repo_sqlite_error(db_, "Find imported mtime prepare"));
+    if (!bind_text(stmt, 1, path))
+        return std::unexpected(make_repo_sqlite_error(db_, "Find imported mtime bind"));
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW)
         return std::optional<int64_t>{sqlite3_column_int64(stmt, 0)};
-    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(make_repo_sqlite_error(db_, "Find imported mtime step"));
     return std::optional<int64_t>{};
 }
 
 util::Result<void> ImportedFilesRepository::upsert(const std::string& path, int64_t mtime)
 {
-    ScopedStmt stmt;
-    int rc = sqlite3_prepare_v2(db_,
-        "INSERT INTO imported_files(file_path, mtime) VALUES(?,?) "
-        "ON CONFLICT(file_path) DO UPDATE SET mtime=excluded.mtime",
-        -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    bind_text(stmt, 1, path);
-    sqlite3_bind_int64(stmt, 2, mtime);
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    return {};
+    const bool reuse_in_outer_tx = session_ != nullptr && session_->in_transaction();
+    DbSession::ScopedWriteTransaction tx(session_);
+    if (auto started = tx.start(); !started)
+        return std::unexpected(started.error());
+
+    static constexpr const char* kSql =
+        "INSERT INTO imported_files(file_path, mtime) VALUES(?1,?2) "
+        "ON CONFLICT(file_path) DO UPDATE SET mtime=excluded.mtime";
+
+    {
+        StmtLease stmt(db_, session_, upsert_stmt_, kSql, reuse_in_outer_tx);
+        if (!stmt)
+            return std::unexpected(make_repo_sqlite_error(db_, "Upsert imported_files prepare"));
+        if (!bind_text(stmt, 1, path) || !bind_int64(stmt, 2, mtime))
+            return std::unexpected(make_repo_sqlite_error(db_, "Upsert imported_files bind"));
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(make_repo_sqlite_error(db_, "Upsert imported_files step"));
+        if (sqlite3_changes(db_) != 1) {
+            return std::unexpected(util::Error::make<Kind::DbError>(
+                "Upsert imported_files ignored: " + path));
+        }
+    }
+    return tx.finish();
 }
 
 util::Result<std::unordered_map<std::string, int64_t>> ImportedFilesRepository::all()
@@ -2585,11 +2975,14 @@ util::Result<std::unordered_map<std::string, int64_t>> ImportedFilesRepository::
     ScopedStmt stmt;
     int rc = sqlite3_prepare_v2(db_,
         "SELECT file_path, mtime FROM imported_files", -1, stmt.ref(), nullptr);
-    if (rc != SQLITE_OK) return std::unexpected(util::Error::make<Kind::DbError>(sqlite3_errmsg(db_)));
-    while (sqlite3_step(stmt) == SQLITE_ROW)
+    if (rc != SQLITE_OK)
+        return std::unexpected(make_repo_sqlite_error(db_, "Read imported files prepare"));
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
     {
         map[col_text(stmt, 0)] = sqlite3_column_int64(stmt, 1);
     }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(make_repo_sqlite_error(db_, "Read imported files step"));
     return map;
 }
 

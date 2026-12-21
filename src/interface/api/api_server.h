@@ -17,11 +17,12 @@
 #include "util/config_store.h"
 #include "util/error.h"
 
-namespace kforge::services { class LibraryService; }
+namespace kforge::services { class LibraryService; class SymbolBindingManager; }
 namespace kforge::plugin { class TaskService; }
 
 namespace kforge::api {
 class EventHub;
+class SymbolPageReader;
 struct TypeMatchingStartup;
 struct FootprintMatchingStartup;
 
@@ -71,6 +72,8 @@ private:
     std::unique_ptr<std::thread> thread_;
     storage::Database* db_{nullptr};
     StatusCountsCache status_counts_;
+    std::shared_ptr<services::SymbolBindingManager> binding_manager_;
+    std::shared_ptr<SymbolPageReader> symbol_page_reader_;
     plugin::PluginManager* plugins_{nullptr};
     std::unique_ptr<plugin::TaskService> tasks_;  // owns async plugin/import tasks
     std::shared_ptr<EventHub> events_;

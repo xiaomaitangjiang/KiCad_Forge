@@ -503,6 +503,11 @@ def wait_for_application(process, log_path, opener, data_dir, previous_log_sizes
 def check_instance_restart(binary, env, opener, log_dir, previous_instance_id):
     log_path = log_dir / "restart-stdout.log"
     data_dir = binary.parent / "data"
+    with closing(sqlite3.connect(data_dir / "meta.db")) as db:
+        persisted = db.execute("SELECT revision FROM kforge_data_revision WHERE id = 1").fetchone()
+    require(persisted is not None and type(persisted[0]) is int and persisted[0] > 0,
+            "Restart fixture has no committed persisted kforge_data_revision row: " + str(persisted))
+    persisted_revision = persisted[0]
     previous_log_sizes = {log: log.stat().st_size for log in data_dir.glob("*.log")}
     with log_path.open("w", encoding="utf-8") as stdout:
         process = subprocess.Popen([str(binary), "--headless", "--no-auto-import"],
@@ -511,7 +516,9 @@ def check_instance_restart(binary, env, opener, log_dir, previous_instance_id):
             url = wait_for_application(process, log_path, opener, data_dir, previous_log_sizes)
             page = request_json(opener, url, "/api/symbols?format=page&fields=ids")
             require(page.get("instance_id") and page["instance_id"] != previous_instance_id
-                    and page.get("data_revision") == 0, "Stale data version after restart: " + str(page))
+                    and page.get("data_revision") == persisted_revision,
+                    "Restart must refresh instance_id while preserving the persisted data revision: "
+                    + str(page) + " (persisted " + str(persisted_revision) + ")")
             require(request_json(opener, url, "/api/bye", {}).get("ok") is True, "Restart shutdown failed")
             require(process.wait(timeout=15) == 0, f"Application exit code: {process.returncode}")
         finally:

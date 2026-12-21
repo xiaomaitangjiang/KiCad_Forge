@@ -142,106 +142,130 @@ json build_library_manifest(storage::Database& db,
             target = fs::path(target_argument);
     }
 
-    std::vector<SymbolRow> symbols;
-    std::unordered_map<std::string, FootprintRow> footprints;
-    std::unordered_map<std::string, std::string> models;
+    std::vector<storage::ComponentLibraryRepository::ComponentLibrary> all_components;
+    std::vector<core::LibraryMeta> all_libraries;
+    std::vector<core::Symbol> all_symbols;
+    services::Snapshot snapshot;
     json libraries = json::array();
     std::unordered_set<std::string> seen_libraries;
 
+    // 读事务内仅执行纯 SQL 读取自持数据，绝不做 path_related / weakly_canonical 磁盘访问
+    auto read_res = db.with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+        {
+            auto components = storage::ComponentLibraryRepository(snap).find_all();
+            if (!components)
+                return std::unexpected(components.error());
+            auto libs = storage::LibraryRepository(snap).find_all();
+            if (!libs)
+                return std::unexpected(libs.error());
+            auto syms = storage::SymbolRepository(snap).find_all();
+            if (!syms)
+                return std::unexpected(syms.error());
+            auto loaded = services::load_snapshot_light_data(snap);
+            if (!loaded)
+                return std::unexpected(loaded.error());
+
+            all_components = std::move(*components);
+            all_libraries = std::move(*libs);
+            all_symbols = std::move(*syms);
+            snapshot = std::move(*loaded);
+            return {};
+        });
+    if (!read_res)
+        return {{"ok", false}, {"error", read_res.error().format_message()}};
+
+    // 释放 reader 后在事务外完成路径归属（weakly_canonical）、建索引、文件检查与逐项解析
+    std::unordered_set<std::string> selected_components;
+    for (const auto& component : all_components)
     {
-        auto session = db.session();
-        storage::ComponentLibraryRepository component_libraries(session);
-        storage::LibraryRepository library_repository(session);
-        storage::SymbolRepository symbol_repository(session);
-
-        auto all_components = component_libraries.find_all();
-        if (!all_components)
-            return {{"ok", false}, {"error", all_components.error().format_message()}};
-        std::unordered_set<std::string> selected_components;
-        for (const auto& component : *all_components)
+        if (path_related(component.symbol_path, root) ||
+            path_related(component.footprint_path, root) ||
+            path_related(component.model_3d_path, root) ||
+            (!target.empty() && (path_related(component.symbol_path, target) ||
+                                 path_related(component.footprint_path, target) ||
+                                 path_related(component.model_3d_path, target))))
         {
-            if (path_related(component.symbol_path, root) ||
-                path_related(component.footprint_path, root) ||
-                path_related(component.model_3d_path, root) ||
-                (!target.empty() && (path_related(component.symbol_path, target) ||
-                                     path_related(component.footprint_path, target) ||
-                                     path_related(component.model_3d_path, target))))
-            {
-                selected_components.insert(component.id);
-            }
+            selected_components.insert(component.id);
         }
+    }
 
-        auto all_libraries = library_repository.find_all();
-        if (!all_libraries)
-            return {{"ok", false}, {"error", all_libraries.error().format_message()}};
-        std::vector<core::LibraryMeta> selected_libraries;
-        for (const auto& library : *all_libraries)
+    std::vector<core::LibraryMeta> selected_libraries;
+    std::unordered_map<std::string, std::size_t> selected_lib_index;
+    for (auto& library : all_libraries)
+    {
+        const bool belongs =
+            selected_components.contains(library.component_library_id) ||
+            path_related(library.file_path, root) ||
+            (!target.empty() && path_related(library.file_path, target));
+        if (!belongs)
+            continue;
+        if (!seen_libraries.insert(library.id).second)
+            continue;
+        selected_lib_index.emplace(library.id, selected_libraries.size());
+        selected_libraries.push_back(std::move(library));
+    }
+
+    std::vector<std::pair<core::LibraryMeta, std::vector<core::Symbol>>> library_symbols;
+    library_symbols.reserve(selected_libraries.size());
+    for (auto& library : selected_libraries)
+        library_symbols.emplace_back(std::move(library), std::vector<core::Symbol>{});
+    for (auto& sym : all_symbols)
+    {
+        if (auto it = selected_lib_index.find(sym.library_id()); it != selected_lib_index.end())
+            library_symbols[it->second].second.push_back(std::move(sym));
+    }
+
+    services::build_snapshot_indices(snapshot);
+    services::FileCheckContext files;
+    std::vector<SymbolRow> symbols;
+    std::unordered_map<std::string, FootprintRow> footprints;
+    std::unordered_map<std::string, std::string> models;
+
+    for (auto& [library, rows] : library_symbols)
+    {
+        libraries.push_back({{"id", library.id},
+                             {"name", library.name},
+                             {"source_key", library.source_key},
+                             {"component_library_id", library.component_library_id}});
+        for (auto& symbol : rows)
         {
-            const bool belongs =
-                selected_components.contains(library.component_library_id) ||
-                path_related(library.file_path, root) ||
-                (!target.empty() && path_related(library.file_path, target));
-            if (!belongs)
-                continue;
-            if (!seen_libraries.insert(library.id).second)
-                continue;
-            selected_libraries.push_back(library);
-            libraries.push_back({{"id", library.id},
-                                 {"name", library.name},
-                                 {"source_key", library.source_key},
-                                 {"component_library_id", library.component_library_id}});
-        }
-
-        auto loaded = services::load_snapshot_light(session);
-        if (!loaded)
-            return {{"ok", false}, {"error", loaded.error().format_message()}};
-        const services::Snapshot& snapshot = *loaded;
-        services::FileCheckContext files;
-
-        for (const auto& library : selected_libraries)
-        {
-            auto rows = symbol_repository.find_by_library(library.id);
-            if (!rows)
-                return {{"ok", false}, {"error", rows.error().format_message()}};
-            for (auto& symbol : *rows)
+            SymbolRow row;
+            row.library = library;
+            auto resolution = services::resolve_symbol(symbol, snapshot, files);
+            row.footprint_id = resolution.footprint_id;
+            if (!row.footprint_id.empty())
             {
-                SymbolRow row;
-                row.library = library;
-                auto resolution = services::resolve_symbol(symbol, snapshot, files);
-                row.footprint_id = resolution.footprint_id;
-                if (!row.footprint_id.empty())
+                const auto* footprint = snapshot.footprint(row.footprint_id);
+                if (footprint != nullptr)
                 {
-                    const auto* footprint = snapshot.footprint(row.footprint_id);
-                    if (footprint != nullptr)
+                    auto found = footprints.find(row.footprint_id);
+                    if (found == footprints.end())
                     {
-                        auto found = footprints.find(row.footprint_id);
-                        if (found == footprints.end())
+                        FootprintRow footprint_row;
+                        footprint_row.footprint = *footprint;
+                        footprints.emplace(row.footprint_id, std::move(footprint_row));
+                    }
+                    if (auto links = snapshot.model_links.find(row.footprint_id);
+                        links != snapshot.model_links.end())
+                    {
+                        for (const auto& model_id : links->second)
                         {
-                            FootprintRow footprint_row;
-                            footprint_row.footprint = *footprint;
-                            footprints.emplace(row.footprint_id, std::move(footprint_row));
-                        }
-                        if (auto links = snapshot.model_links.find(row.footprint_id);
-                            links != snapshot.model_links.end())
-                        {
-                            for (const auto& model_id : links->second)
+                            if (const auto* model = snapshot.model(model_id))
                             {
-                                if (const auto* model = snapshot.model(model_id))
-                                {
-                                    models[model_id] = model->file_path().generic_string();
-                                }
+                                models[model_id] = model->file_path().generic_string();
                             }
                         }
                     }
                 }
-                if (!resolution.model_id.empty())
-                {
-                    if (const auto* model = snapshot.model(resolution.model_id))
-                        models[resolution.model_id] = model->file_path().generic_string();
-                }
-                row.symbol = std::move(symbol);
-                symbols.push_back(std::move(row));
             }
+            if (!resolution.model_id.empty())
+            {
+                if (const auto* model = snapshot.model(resolution.model_id))
+                    models[resolution.model_id] = model->file_path().generic_string();
+            }
+            row.symbol = std::move(symbol);
+            symbols.push_back(std::move(row));
         }
     }
 

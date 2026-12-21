@@ -606,7 +606,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "source key backfill keys unique rows and leav
     run("INSERT INTO libraries(id,name,file_path,component_library_id,source_key) "
         "VALUES('old4','missing','" + missing_file.string() + "',NULL,NULL)");
 
-    auto report = storage::backfill_source_keys(session.handle());
+    auto report_res = storage::backfill_source_keys(session.handle());
+    REQUIRE(report_res.has_value());
+    auto& report = *report_res;
     CHECK(report.libraries_keyed == 1);       // 只有唯一的 old3 落键
     CHECK(report.libraries_unresolved == 1);  // 文件缺失的 old4
     REQUIRE(report.conflicts.size() == 1);    // 同一来源两行
@@ -830,6 +832,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "committed source mutations finalize or leave 
     }
     if (deferred)
     {
+        // 残留未清时已暂停后续业务写入（R2/R3/R11）
+        CHECK(db->writer_halted());
+        CHECK_FALSE(db->execute("UPDATE libraries SET name='blocked'").has_value());
         if (block_artifact_cleanup)
         {
             CHECK(mutations.recover().conflicts == 1);
@@ -838,7 +843,9 @@ TEST_CASE_FIXTURE(LibraryFixture, "committed source mutations finalize or leave 
         }
         else
         {
-            REQUIRE(db->execute("DROP TRIGGER block_finalize").has_value());
+            auto session = db->session();
+            REQUIRE(sqlite3_exec(session.handle(), "DROP TRIGGER block_finalize", nullptr, nullptr,
+                                 nullptr) == SQLITE_OK);
         }
         CHECK(mutations.recover().finalized == 1);
     }
@@ -1764,3 +1771,1262 @@ TEST_CASE_FIXTURE(LibraryFixture, "LOCAL_AUDIT parses a standard KiCad pin and R
     CHECK(sym.pins()[1].electrical_type == "output");
 }
 
+
+// ============================================================
+// Phase 1 Acceptance: R7, R9, R12 — 打开、备份、热日志恢复、原子升级与历史外键补齐
+// ============================================================
+namespace
+{
+void phase1_check_db_healthy(storage::Database& db)
+{
+    auto session = db.session();
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA integrity_check", -1, &stmt, nullptr) ==
+            SQLITE_OK);
+    REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+    const auto* ok = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    CHECK(std::string(ok ? ok : "") == "ok");
+    CHECK(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), "PRAGMA foreign_key_check", -1, &stmt, nullptr) ==
+            SQLITE_OK);
+    CHECK(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+}
+
+int phase1_pragma_int(storage::Database& db, const char* pragma)
+{
+    auto session = db.session();
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), pragma, -1, &stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+    const int val = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return val;
+}
+
+std::string phase1_pragma_text(storage::Database& db, const char* pragma)
+{
+    auto session = db.session();
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(session.handle(), pragma, -1, &stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+    const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    std::string val = txt ? txt : "";
+    sqlite3_finalize(stmt);
+    return val;
+}
+
+int phase1_count_bak_files(const fs::path& dir)
+{
+    int count = 0;
+    for (const auto& entry : fs::directory_iterator(dir))
+    {
+        if (entry.path().extension() == ".bak")
+            ++count;
+    }
+    return count;
+}
+
+void phase1_create_legacy_v4_db(const fs::path& db_path, const std::string& extra_sql)
+{
+    sqlite3* raw = nullptr;
+    const std::string utf8 = storage::path_to_utf8(db_path);
+    REQUIRE(sqlite3_open_v2(utf8.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                            nullptr) == SQLITE_OK);
+    const char* ddl = R"SQL(
+        PRAGMA journal_mode=DELETE;
+        CREATE TABLE component_libraries (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL,
+            symbol_path TEXT DEFAULT '', footprint_path TEXT DEFAULT '',
+            model_3d_path TEXT DEFAULT '', enabled INTEGER DEFAULT 1,
+            sort_order INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE libraries (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, file_path TEXT NOT NULL,
+            component_library_id TEXT DEFAULT '',
+            description TEXT DEFAULT '', created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE symbols (
+            id TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+            name TEXT NOT NULL, lib_id TEXT NOT NULL, default_value TEXT DEFAULT '',
+            footprint_ref TEXT DEFAULT '', datasheet TEXT DEFAULT '',
+            description TEXT DEFAULT '', mpn TEXT DEFAULT '',
+            reference_prefix TEXT DEFAULT 'U', is_power INTEGER DEFAULT 0,
+            pin_count INTEGER DEFAULT 0, component_type TEXT DEFAULT 'Unknown',
+            package_type TEXT DEFAULT 'Unknown', properties_json TEXT DEFAULT '{}',
+            created_at TEXT DEFAULT (datetime('now')),
+            UNIQUE(library_id, name)
+        );
+        CREATE TABLE footprints (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, library_path TEXT DEFAULT '',
+            description TEXT DEFAULT '', tags TEXT DEFAULT '',
+            pad_count INTEGER DEFAULT 0, courtyard_w REAL DEFAULT 0,
+            courtyard_h REAL DEFAULT 0, package_type TEXT DEFAULT 'Unknown',
+            properties_json TEXT DEFAULT '{}', created_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE models_3d (
+            id TEXT PRIMARY KEY, file_path TEXT NOT NULL UNIQUE,
+            format TEXT DEFAULT 'step', description TEXT DEFAULT '',
+            width REAL DEFAULT 0, height REAL DEFAULT 0, depth REAL DEFAULT 0,
+            source TEXT DEFAULT 'unknown', created_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE symbol_footprint_links (
+            id TEXT PRIMARY KEY,
+            symbol_id TEXT NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+            footprint_id TEXT NOT NULL REFERENCES footprints(id) ON DELETE CASCADE,
+            link_type TEXT DEFAULT 'explicit', confidence REAL DEFAULT 1.0,
+            created_at TEXT DEFAULT (datetime('now')),
+            UNIQUE(symbol_id, footprint_id)
+        );
+        CREATE TABLE footprint_model_links (
+            id TEXT PRIMARY KEY,
+            footprint_id TEXT NOT NULL REFERENCES footprints(id) ON DELETE CASCADE,
+            model_id TEXT NOT NULL REFERENCES models_3d(id) ON DELETE CASCADE,
+            link_type TEXT DEFAULT 'explicit',
+            created_at TEXT DEFAULT (datetime('now')),
+            UNIQUE(footprint_id, model_id)
+        );
+        CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+            applied_at TEXT DEFAULT (datetime('now'))
+        );
+        INSERT INTO schema_migrations(version,name) VALUES(1,'001_initial.sql');
+        INSERT INTO schema_migrations(version,name) VALUES(4,'004_component_libraries.sql');
+    )SQL";
+    char* err = nullptr;
+    REQUIRE(sqlite3_exec(raw, ddl, nullptr, nullptr, &err) == SQLITE_OK);
+    if (!extra_sql.empty())
+    {
+        if (sqlite3_exec(raw, extra_sql.c_str(), nullptr, nullptr, &err) != SQLITE_OK)
+        {
+            std::string msg = err ? err : "unknown";
+            sqlite3_free(err);
+            sqlite3_close(raw);
+            FAIL("legacy extra_sql failed: " << msg);
+        }
+    }
+    REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+}
+}  // namespace
+
+TEST_CASE("PHASE1 R7/R9/R12 open handles new, empty, Chinese UTF-8, parentless relative, memory, and FULL pragma")
+{
+    test_support::TempDirectory temp;
+
+    SUBCASE("new, Chinese UTF-8 path, commit and reopen keep synchronous=FULL and zero spurious backups")
+    {
+        const fs::path cn_dir = temp.path() / storage::path_from_utf8("中文库目录");
+        const fs::path db_path = cn_dir / storage::path_from_utf8("主库_测试.db");
+        {
+            auto opened = storage::Database::open(db_path, std::string(""));
+            REQUIRE(opened.has_value());
+            CHECK((*opened)->is_wal());
+            CHECK(phase1_pragma_text(**opened, "PRAGMA journal_mode") == "wal");
+            CHECK(phase1_pragma_int(**opened, "PRAGMA foreign_keys") == 1);
+            CHECK(phase1_pragma_int(**opened, "PRAGMA main.synchronous") == 2);
+            CHECK((*opened)->synchronous_mode() == 2);
+            CHECK((*opened)->data_version() == 0);
+            CHECK(phase1_count_bak_files(cn_dir) == 0);
+
+            {
+                auto session = (*opened)->session();
+                core::LibraryMeta lib;
+                lib.id = "cn-lib-1";
+                lib.name = "中文库";
+                REQUIRE(storage::LibraryRepository(session).insert(lib).has_value());
+            }
+            CHECK(phase1_pragma_int(**opened, "PRAGMA main.synchronous") == 2);
+            CHECK((*opened)->data_version() == 1);
+            phase1_check_db_healthy(**opened);
+        }
+        {
+            auto reopened = storage::Database::open(db_path, std::string(""));
+            REQUIRE(reopened.has_value());
+            CHECK(phase1_pragma_int(**reopened, "PRAGMA main.synchronous") == 2);
+            CHECK(phase1_pragma_int(**reopened, "PRAGMA foreign_keys") == 1);
+            CHECK((*reopened)->data_version() == 1);
+            CHECK(phase1_count_bak_files(cn_dir) == 0);
+            phase1_check_db_healthy(**reopened);
+        }
+    }
+
+    SUBCASE("empty 0-byte file initializes cleanly without creating backup")
+    {
+        const fs::path empty_db = temp.path() / "empty.db";
+        {
+            std::ofstream out(empty_db, std::ios::binary);
+            REQUIRE(out.good());
+        }
+        REQUIRE(fs::file_size(empty_db) == 0);
+        auto opened = storage::Database::open(empty_db, std::string(""));
+        REQUIRE(opened.has_value());
+        CHECK((*opened)->data_version() == 0);
+        CHECK(phase1_pragma_int(**opened, "PRAGMA main.synchronous") == 2);
+        CHECK(phase1_count_bak_files(temp.path()) == 0);
+        phase1_check_db_healthy(**opened);
+    }
+
+    SUBCASE("parentless relative path and :memory: open cleanly")
+    {
+        struct RestoreCwd
+        {
+            fs::path prev = fs::current_path();
+            ~RestoreCwd() { std::error_code ec; fs::current_path(prev, ec); }
+        } guard;
+        fs::current_path(temp.path());
+        auto rel = storage::Database::open(fs::path("rel_only.db"), std::string(""));
+        REQUIRE(rel.has_value());
+        CHECK((*rel)->path().is_absolute());
+        CHECK(phase1_pragma_int(**rel, "PRAGMA main.synchronous") == 2);
+        phase1_check_db_healthy(**rel);
+
+        auto mem = storage::Database::open(fs::path(":memory:"), std::string(""));
+        REQUIRE(mem.has_value());
+        CHECK((*mem)->is_memory());
+        CHECK_FALSE((*mem)->is_wal());
+        CHECK(phase1_pragma_int(**mem, "PRAGMA foreign_keys") == 1);
+        CHECK((*mem)->data_version() == 0);
+        phase1_check_db_healthy(**mem);
+    }
+}
+
+TEST_CASE("PHASE1 R7/R9/R12 unknown non-WAL DB is rejected without modifying page 1 or creating WAL")
+{
+    test_support::TempDirectory temp;
+
+    SUBCASE("unknown table DB is rejected untouched")
+    {
+        const fs::path alien = temp.path() / "alien.db";
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(alien).c_str(), &raw,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(raw,
+                                 "PRAGMA journal_mode=DELETE;"
+                                 "CREATE TABLE foreign_records(id INTEGER PRIMARY KEY, payload TEXT);"
+                                 "INSERT INTO foreign_records VALUES(1, 'keep-me');",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
+
+        const std::string before_bytes = read(alien);
+        REQUIRE(before_bytes.size() >= 4096);
+
+        auto rejected = storage::Database::open(alien, std::string(""));
+        CHECK_FALSE(rejected.has_value());
+        CHECK(read(alien) == before_bytes);  // 首页与整库字节一字未改
+        CHECK_FALSE(fs::exists(fs::path(alien.string() + "-wal")));
+        CHECK_FALSE(fs::exists(fs::path(alien.string() + "-shm")));
+        CHECK(phase1_count_bak_files(temp.path()) == 0);
+    }
+
+    SUBCASE("view-only unknown non-WAL DB is not misclassified as empty and stays untouched")
+    {
+        const fs::path view_only = temp.path() / "view_only.db";
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(view_only).c_str(), &raw,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(raw,
+                                 "PRAGMA journal_mode=DELETE;"
+                                 "CREATE VIEW foreign_view AS SELECT 1 AS x;",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
+
+        const std::string before_bytes = read(view_only);
+        REQUIRE(before_bytes.size() >= 4096);
+
+        auto rejected = storage::Database::open(view_only, std::string(""));
+        CHECK_FALSE(rejected.has_value());
+        CHECK(read(view_only) == before_bytes);
+        CHECK_FALSE(fs::exists(fs::path(view_only.string() + "-wal")));
+        CHECK_FALSE(fs::exists(fs::path(view_only.string() + "-shm")));
+        CHECK(phase1_count_bak_files(temp.path()) == 0);
+    }
+
+    SUBCASE("P0 #1 view named sqliteX is not misclassified as internal or empty and stays untouched")
+    {
+        const fs::path sqlite_x = temp.path() / "sqliteX_view.db";
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(sqlite_x).c_str(), &raw,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(raw,
+                                 "PRAGMA journal_mode=DELETE;"
+                                 "CREATE VIEW sqliteX AS SELECT 1;",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
+
+        const std::string before_bytes = read(sqlite_x);
+        REQUIRE(before_bytes.size() >= 4096);
+
+        auto rejected = storage::Database::open(sqlite_x, std::string(""));
+        CHECK_FALSE(rejected.has_value());
+        CHECK(read(sqlite_x) == before_bytes);
+        CHECK_FALSE(fs::exists(fs::path(sqlite_x.string() + "-wal")));
+        CHECK_FALSE(fs::exists(fs::path(sqlite_x.string() + "-shm")));
+        CHECK(phase1_count_bak_files(temp.path()) == 0);
+    }
+}
+
+TEST_CASE("PHASE1 R7/R9/R12 independent process interrupted non-WAL write recovers known DB and rejects unknown DB")
+{
+    // 禁止静默跳过：环境缺 Python 时显式失败以防止假绿
+    REQUIRE(audit_python_available());
+    test_support::TempDirectory temp;
+
+    auto spawn_hot_journal = [&](const fs::path& db_path, const std::string& update_sql) -> bool
+    {
+        const fs::path script = temp.path() / "make_hot_journal.py";
+        write(script,
+              "import os, sqlite3, sys\n"
+              "conn = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+              "conn.execute('PRAGMA journal_mode=DELETE')\n"
+              "conn.execute('PRAGMA synchronous=FULL')\n"
+              "conn.execute('PRAGMA cache_size=1')\n"
+              "conn.execute('BEGIN EXCLUSIVE')\n"
+              "conn.execute(sys.argv[2], ('uncommitted-crash-' + 'X' * 65536,))\n"
+              "os._exit(42)\n");
+        std::string cmd = "python -B \"" + storage::path_to_utf8(script) + "\" \"" +
+                          storage::path_to_utf8(db_path) + "\" \"" + update_sql + "\"";
+        const int rc = std::system(cmd.c_str());
+        (void) rc;
+        return fs::exists(fs::path(db_path.string() + "-journal"));
+    };
+
+    SUBCASE("known legacy KiForge DB recovers old committed value via native rollback and upgrades")
+    {
+        const fs::path known = temp.path() / "known_hot.db";
+        phase1_create_legacy_v4_db(
+            known,
+            "INSERT INTO component_libraries(id,name) VALUES('pkg1','Pkg1');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib1','Lib1','','pkg1');"
+            "INSERT INTO symbols(id,library_id,name,lib_id,description) "
+            "VALUES('sym1','lib1','R1','Lib1:R1','committed-old');");
+
+        REQUIRE(spawn_hot_journal(
+            known,
+            "UPDATE symbols SET description=? WHERE id='sym1'"));
+
+        // 确认独立只读预检确实遇到 SQLITE_READONLY_ROLLBACK (776)
+        {
+            sqlite3* ro = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(known).c_str(), &ro, SQLITE_OPEN_READONLY,
+                                    nullptr) == SQLITE_OK);
+            sqlite3_stmt* st = nullptr;
+            const int prep = sqlite3_prepare_v2(ro, "SELECT name FROM sqlite_master", -1, &st, nullptr);
+            const int ext = sqlite3_extended_errcode(ro);
+            sqlite3_finalize(st);
+            sqlite3_close(ro);
+            CHECK(prep != SQLITE_OK);
+            CHECK(ext == SQLITE_READONLY_ROLLBACK);
+        }
+
+        auto opened = storage::Database::open(known, std::string(""));
+        REQUIRE(opened.has_value());
+        {
+            auto session = (*opened)->session();
+            auto sym = storage::SymbolRepository(session).find_by_id("sym1");
+            REQUIRE(sym.has_value());
+            CHECK(sym->description() == "committed-old");
+        }
+        phase1_check_db_healthy(**opened);
+    }
+
+    SUBCASE("unknown DB with hot journal is rejected without modifying DB or journal")
+    {
+        const fs::path unknown = temp.path() / "unknown_hot.db";
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(unknown).c_str(), &raw,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(raw,
+                                 "PRAGMA journal_mode=DELETE;"
+                                 "CREATE TABLE unrelated_items(id INTEGER PRIMARY KEY, val TEXT);"
+                                 "INSERT INTO unrelated_items VALUES(1, 'v1');",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
+        REQUIRE(spawn_hot_journal(unknown, "UPDATE unrelated_items SET val=? WHERE id=1"));
+        {
+            sqlite3* ro = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(unknown).c_str(), &ro, SQLITE_OPEN_READONLY,
+                                    nullptr) == SQLITE_OK);
+            sqlite3_stmt* st = nullptr;
+            const int prep = sqlite3_prepare_v2(ro, "SELECT name FROM sqlite_master", -1, &st, nullptr);
+            const int ext = sqlite3_extended_errcode(ro);
+            sqlite3_finalize(st);
+            sqlite3_close(ro);
+            CHECK(prep != SQLITE_OK);
+            CHECK(ext == SQLITE_READONLY_ROLLBACK);
+        }
+        const fs::path journal = fs::path(unknown.string() + "-journal");
+        const std::string db_before = read(unknown);
+        const std::string j_before = read(journal);
+
+        auto rejected = storage::Database::open(unknown, std::string(""));
+        CHECK_FALSE(rejected.has_value());
+        CHECK(read(unknown) == db_before);
+        CHECK(read(journal) == j_before);
+        CHECK_FALSE(fs::exists(fs::path(unknown.string() + "-wal")));
+        CHECK_FALSE(fs::exists(fs::path(unknown.string() + "-shm")));
+    }
+
+    SUBCASE("spoofed schema_migrations(001_initial.sql) hot-journal DB is rejected without touching DB or journal")
+    {
+        const fs::path spoofed = temp.path() / "spoofed_migrations_hot.db";
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(spoofed).c_str(), &raw,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(raw,
+                                 "PRAGMA journal_mode=DELETE;"
+                                 "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                                 "INSERT INTO schema_migrations VALUES(1, '001_initial.sql');"
+                                 "CREATE TABLE alien_payload(id INTEGER PRIMARY KEY, body TEXT);"
+                                 "INSERT INTO alien_payload VALUES(1, 'orig');",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
+        REQUIRE(spawn_hot_journal(spoofed, "UPDATE alien_payload SET body=? WHERE id=1"));
+        {
+            sqlite3* ro = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(spoofed).c_str(), &ro, SQLITE_OPEN_READONLY,
+                                    nullptr) == SQLITE_OK);
+            sqlite3_stmt* st = nullptr;
+            const int prep = sqlite3_prepare_v2(ro, "SELECT name FROM sqlite_master", -1, &st, nullptr);
+            const int ext = sqlite3_extended_errcode(ro);
+            sqlite3_finalize(st);
+            sqlite3_close(ro);
+            CHECK(prep != SQLITE_OK);
+            CHECK(ext == SQLITE_READONLY_ROLLBACK);
+        }
+        const fs::path journal = fs::path(spoofed.string() + "-journal");
+        const std::string db_before = read(spoofed);
+        const std::string j_before = read(journal);
+
+        auto rejected = storage::Database::open(spoofed, std::string(""));
+        CHECK_FALSE(rejected.has_value());
+        CHECK(read(spoofed) == db_before);
+        CHECK(read(journal) == j_before);
+        CHECK_FALSE(fs::exists(fs::path(spoofed.string() + "-wal")));
+        CHECK_FALSE(fs::exists(fs::path(spoofed.string() + "-shm")));
+    }
+}
+
+TEST_CASE("PHASE1 R7/R9/R12 backup exits within deadline when target or source is locked and succeeds after unlock")
+{
+    test_support::TempDirectory temp;
+    auto opened = storage::Database::open(temp.path() / "src.db", std::string(""));
+    REQUIRE(opened.has_value());
+    {
+        auto session = (*opened)->session();
+        core::LibraryMeta lib;
+        lib.id = "bak-lib";
+        lib.name = "BakLib";
+        REQUIRE(storage::LibraryRepository(session).insert(lib).has_value());
+    }
+
+    const fs::path dest = temp.path() / "locked_backup.db";
+    sqlite3* locker = nullptr;
+    REQUIRE(sqlite3_open_v2(storage::path_to_utf8(dest).c_str(), &locker,
+                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(locker, "CREATE TABLE hold(x); BEGIN EXCLUSIVE; INSERT INTO hold VALUES(1);",
+                         nullptr, nullptr, nullptr) == SQLITE_OK);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto failed = (*opened)->backup_to(dest, std::chrono::milliseconds(200));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    CHECK_FALSE(failed.has_value());
+    CHECK(elapsed.count() < 2500);
+
+    REQUIRE(sqlite3_exec(locker, "ROLLBACK;", nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_close(locker) == SQLITE_OK);
+
+    // 源库锁被另一线程长期占用时，backup_to 同样在总截止时间内有界退出（不无限阻塞在互斥锁上）
+    {
+        std::mutex hold_mtx;
+        std::condition_variable hold_cv;
+        bool holding = false;
+        bool release = false;
+        std::thread holder([&]
+        {
+            auto s = (*opened)->session();
+            {
+                std::lock_guard lk(hold_mtx);
+                holding = true;
+            }
+            hold_cv.notify_all();
+            std::unique_lock lk(hold_mtx);
+            hold_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release; });
+        });
+        {
+            std::unique_lock lk(hold_mtx);
+            REQUIRE(hold_cv.wait_for(lk, std::chrono::seconds(5), [&] { return holding; }));
+        }
+        const fs::path src_locked_dest = temp.path() / "src_locked_backup.db";
+        const auto s0 = std::chrono::steady_clock::now();
+        auto src_timed_out = (*opened)->backup_to(src_locked_dest, std::chrono::milliseconds(150));
+        const auto src_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - s0);
+        CHECK_FALSE(src_timed_out.has_value());
+        CHECK(src_elapsed.count() < 1500);
+        CHECK_FALSE(fs::exists(src_locked_dest));
+        {
+            std::lock_guard lk(hold_mtx);
+            release = true;
+        }
+        hold_cv.notify_all();
+        holder.join();
+    }
+
+    // 取消标志同样能及时退出
+    std::atomic<bool> cancelled{true};
+    CHECK_FALSE((*opened)->backup_to(temp.path() / "cancelled.db", std::chrono::seconds(5),
+                                     &cancelled).has_value());
+    CHECK_FALSE(fs::exists(temp.path() / "cancelled.db"));
+
+    // 解锁后备份成功且可独立重开验证
+    auto ok = (*opened)->backup_to(dest, std::chrono::seconds(5));
+    REQUIRE(ok.has_value());
+    auto reopened = storage::Database::open(dest, std::string(""));
+    REQUIRE(reopened.has_value());
+    phase1_check_db_healthy(**reopened);
+    CHECK(audit_scalar_int(**reopened, "SELECT COUNT(*) FROM libraries WHERE id='bak-lib'") == 1);
+}
+
+TEST_CASE("PHASE3 v6-to-v7 upgrade preserves business revision, rejects missing registrations, rolls back revision overflow and keeps custom indexes")
+{
+    test_support::TempDirectory temp;
+    const fs::path path = temp.path() / "v6-upgrade.db";
+    const fs::path share = temp.path() / "kicad-share";
+    fs::create_directories(share / "symbols");
+
+    {
+        auto opened = storage::Database::open(path, std::string(""));
+        REQUIRE(opened.has_value());
+        auto session = (*opened)->session();
+        REQUIRE(sqlite3_exec(session.handle(),
+                             "DELETE FROM schema_migrations WHERE version=7;"
+                             "UPDATE kforge_data_revision SET revision=5 WHERE id=1;"
+                             "CREATE INDEX idx_models_3d_path ON models_3d(file_path);",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
+
+    auto alter_fixture = [&](const char* sql)
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(path).c_str(), &raw, SQLITE_OPEN_READWRITE,
+                                nullptr) == SQLITE_OK);
+        const int rc = sqlite3_exec(raw, sql, nullptr, nullptr, nullptr);
+        REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        REQUIRE(rc == SQLITE_OK);
+    };
+
+    SUBCASE("default library change during v6-to-v7 upgrade advances revision exactly once")
+    {
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            auto db = storage::Database::open(path, storage::path_to_utf8(share));
+            REQUIRE(db.has_value());
+            CHECK((*db)->schema_version() == 7);
+            CHECK((*db)->data_version() == 6);
+            CHECK(audit_scalar_int(**db, "SELECT revision FROM kforge_data_revision") == 6);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM component_libraries "
+                                         "WHERE id='default' AND locked=1 AND protected=1 "
+                                         "AND symbol_path LIKE '%/symbols'") == 1);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM pragma_index_list('models_3d') "
+                                         "WHERE name='idx_models_3d_path'") == 0);
+            phase1_check_db_healthy(**db);
+        }
+        CHECK(phase1_count_bak_files(temp.path()) == 1);
+    }
+
+    SUBCASE("missing historical migration registration is rejected before taking backup")
+    {
+        alter_fixture("DELETE FROM schema_migrations WHERE version=2");
+        CHECK_FALSE(storage::Database::open(path, std::string("")).has_value());
+        CHECK(phase1_count_bak_files(temp.path()) == 0);
+    }
+
+    SUBCASE("revision overflow rolls back index drop, default library edit and v7 registration")
+    {
+        alter_fixture("UPDATE kforge_data_revision SET revision=9223372036854775807");
+        CHECK_FALSE(storage::Database::open(path, storage::path_to_utf8(share)).has_value());
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(path).c_str(), &raw, SQLITE_OPEN_READONLY,
+                                nullptr) == SQLITE_OK);
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(
+                    raw, "SELECT (SELECT MAX(version) FROM schema_migrations),"
+                         "(SELECT COUNT(*) FROM sqlite_master WHERE name='idx_models_3d_path'),"
+                         "(SELECT COUNT(*) FROM component_libraries WHERE id='default' "
+                         "AND symbol_path='' AND protected=0 AND locked=0)",
+                    -1, &st, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(st, 0) == 6);
+        CHECK(sqlite3_column_int(st, 1) == 1);
+        CHECK(sqlite3_column_int(st, 2) == 1);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+        REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        CHECK(phase1_count_bak_files(temp.path()) == 1);
+    }
+
+    SUBCASE("custom user indexes reusing legacy names are preserved across upgrade and reopen")
+    {
+        alter_fixture("CREATE UNIQUE INDEX idx_symbols_name ON symbols(name);"
+                      "CREATE INDEX idx_symbols_library ON symbols(library_id DESC);"
+                      "CREATE INDEX idx_sfl_symbol ON symbol_footprint_links(symbol_id) "
+                      "WHERE link_type='manual';"
+                      "CREATE INDEX idx_fml_footprint ON footprints(name COLLATE NOCASE);");
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            auto db = storage::Database::open(path, std::string(""));
+            REQUIRE(db.has_value());
+            CHECK((*db)->schema_version() == 7);
+            CHECK((*db)->data_version() == 5);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                                         "AND name IN ('idx_symbols_name','idx_symbols_library',"
+                                         "'idx_sfl_symbol','idx_fml_footprint')") == 4);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM pragma_index_list('symbols') "
+                                         "WHERE name='idx_symbols_name' AND \"unique\"=1") == 1);
+            CHECK(audit_scalar_int(**db, "SELECT COUNT(*) FROM pragma_index_list('models_3d') "
+                                         "WHERE name='idx_models_3d_path'") == 0);
+            phase1_check_db_healthy(**db);
+        }
+    }
+}
+
+TEST_CASE("PHASE1 R7/R9/R12 legacy upgrade repairs FKs, converts empty owner to NULL, rejects dangling refs and fake upgrades")
+{
+    test_support::TempDirectory temp;
+    const fs::path sym_unique = temp.path() / storage::path_from_utf8("中文符号库") / "Unique.kicad_sym";
+    const fs::path sym_dup = temp.path() / storage::path_from_utf8("中文符号库") / "Dup.kicad_sym";
+    write(sym_unique, source);
+    write(sym_dup, source);
+
+    SUBCASE("clean legacy v4 DB upgrades atomically, preserves UUIDs/children, repairs SET DEFAULT NULL, writes single backup")
+    {
+        const fs::path legacy = temp.path() / "legacy_ok.db";
+        phase1_create_legacy_v4_db(
+            legacy,
+            "INSERT INTO component_libraries(id,name) VALUES('pkg-keep','UserPkg');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib-owned','Owned','" +
+                storage::path_to_utf8(sym_unique) + "','pkg-keep');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib-empty','EmptyOwner','" +
+                storage::path_to_utf8(sym_dup) + "','');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib-dup2','Dup2','" +
+                storage::path_to_utf8(sym_dup) + "','');"
+            "INSERT INTO symbols(id,library_id,name,lib_id) VALUES('sym-keep','lib-owned','R1','Owned:R1');");
+
+        auto upgraded = storage::Database::open(legacy, std::string(""));
+        REQUIRE(upgraded.has_value());
+        CHECK((*upgraded)->schema_version() == storage::Database::kLatestSchemaVersion);
+        CHECK((*upgraded)->data_version() == 0);
+        CHECK(phase1_pragma_int(**upgraded, "PRAGMA main.synchronous") == 2);
+        CHECK(phase1_count_bak_files(temp.path()) == 1);  // A03 与 v6 共用一次升级前备份
+        CHECK(fs::exists(fs::path(legacy.string() + ".source-key-report.txt")));
+        phase1_check_db_healthy(**upgraded);
+
+        // UUID 与子表完全保留，空串 owner 转 NULL
+        CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM symbols WHERE id='sym-keep' AND library_id='lib-owned'") == 1);
+        CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM libraries WHERE id='lib-empty' AND component_library_id IS NULL") == 1);
+        CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM libraries WHERE id='lib-owned' AND source_key IS NOT NULL") == 1);
+        CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM libraries WHERE id IN ('lib-empty','lib-dup2') AND source_key IS NULL") == 2);
+
+        // 对照新旧库的外键约束与默认 NULL（component_library_id -> component_libraries(id) ON DELETE SET DEFAULT）
+        {
+            auto fresh = storage::Database::open(fs::path(":memory:"), std::string(""));
+            REQUIRE(fresh.has_value());
+            auto inspect_lib_fk = [](storage::Database& d) -> std::tuple<std::string, std::string, std::string, std::string>
+            {
+                auto s = d.session();
+                sqlite3_stmt* st = nullptr;
+                REQUIRE(sqlite3_prepare_v2(s.handle(), "PRAGMA foreign_key_list(libraries)", -1, &st, nullptr) == SQLITE_OK);
+                std::tuple<std::string, std::string, std::string, std::string> fk;
+                if (sqlite3_step(st) == SQLITE_ROW)
+                {
+                    auto col = [&](int idx) -> std::string
+                    {
+                        const auto* p = reinterpret_cast<const char*>(sqlite3_column_text(st, idx));
+                        return p ? p : "";
+                    };
+                    fk = {col(2), col(3), col(4), col(6)};
+                }
+                sqlite3_finalize(st);
+                return fk;
+            };
+            auto fk_fresh = inspect_lib_fk(**fresh);
+            auto fk_upgraded = inspect_lib_fk(**upgraded);
+            CHECK(fk_upgraded == fk_fresh);
+            CHECK(std::get<0>(fk_upgraded) == "component_libraries");
+            CHECK(std::get<1>(fk_upgraded) == "component_library_id");
+            CHECK(std::get<2>(fk_upgraded) == "id");
+            CHECK(std::get<3>(fk_upgraded) == "SET DEFAULT");
+        }
+
+        // 删除父记录 component_libraries 后，子记录 component_library_id 置 NULL，不产生空串孤儿
+        REQUIRE((*upgraded)->execute("DELETE FROM component_libraries WHERE id='pkg-keep'").has_value());
+        CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM libraries WHERE id='lib-owned' AND component_library_id IS NULL") == 1);
+        phase1_check_db_healthy(**upgraded);
+    }
+
+    SUBCASE("injected registration failure aborts upgrade atomically without fake upgrade")
+    {
+        const fs::path reg_fail = temp.path() / "legacy_reg_fail.db";
+        phase1_create_legacy_v4_db(
+            reg_fail,
+            "INSERT INTO component_libraries(id,name) VALUES('pkg-1','Pkg1');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib-1','Lib1','','pkg-1');"
+            "CREATE TRIGGER block_v6_reg BEFORE INSERT ON schema_migrations "
+            "WHEN NEW.version = 6 BEGIN SELECT RAISE(ABORT, 'injected reg fail'); END;");
+
+        auto failed = storage::Database::open(reg_fail, std::string(""));
+        CHECK_FALSE(failed.has_value());
+        CHECK(phase1_count_bak_files(temp.path()) == 1);
+
+        sqlite3* check = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(reg_fail).c_str(), &check, SQLITE_OPEN_READONLY,
+                                nullptr) == SQLITE_OK);
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(check, "SELECT MAX(version) FROM schema_migrations", -1, &st,
+                                   nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(st, 0) == 4);
+        sqlite3_finalize(st);
+        sqlite3_close(check);
+    }
+
+    SUBCASE("falsely registered v6 DB lacking required columns or FK is rejected without silent skip")
+    {
+        const fs::path fake_v6 = temp.path() / "fake_v6.db";
+        phase1_create_legacy_v4_db(
+            fake_v6,
+            "INSERT INTO schema_migrations(version,name) VALUES(6,'006_data_revision_and_fk.sql');");
+        CHECK_FALSE(storage::Database::open(fake_v6, std::string("")).has_value());
+    }
+
+    SUBCASE("unexplained dangling component_library_id aborts upgrade without fake upgrade")
+    {
+        const fs::path bad = temp.path() / "legacy_dangling.db";
+        phase1_create_legacy_v4_db(
+            bad,
+            "INSERT INTO libraries(id,name,file_path,component_library_id) "
+            "VALUES('lib-orphan','Orphan','','nonexistent-pkg');");
+
+        auto failed = storage::Database::open(bad, std::string(""));
+        CHECK_FALSE(failed.has_value());
+        CHECK(phase1_count_bak_files(temp.path()) == 1);  // 原库备份留证
+
+        // 确认未假登记 v6
+        sqlite3* check = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(bad).c_str(), &check, SQLITE_OPEN_READONLY,
+                                nullptr) == SQLITE_OK);
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(check, "SELECT COUNT(*) FROM schema_migrations WHERE version=6",
+                                   -1, &st, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(st, 0) == 0);
+        sqlite3_finalize(st);
+        sqlite3_close(check);
+    }
+
+    SUBCASE("registered v6 DB with missing/corrupt kforge_data_revision or missing column fails open")
+    {
+        const fs::path corrupt = temp.path() / "corrupt_v6.db";
+        {
+            auto opened = storage::Database::open(corrupt, std::string(""));
+            REQUIRE(opened.has_value());
+            auto session = (*opened)->session();
+            REQUIRE(sqlite3_exec(session.handle(), "DELETE FROM kforge_data_revision", nullptr,
+                                 nullptr, nullptr) == SQLITE_OK);
+        }
+        CHECK_FALSE(storage::Database::open(corrupt, std::string("")).has_value());
+    }
+
+    SUBCASE("A03 backfill propagates SQL failure both directly and across full Database::open upgrade")
+    {
+        auto mem = storage::Database::open(fs::path(":memory:"), std::string(""));
+        REQUIRE(mem.has_value());
+        auto session = (*mem)->session();
+        REQUIRE(sqlite3_exec(session.handle(),
+                             ("INSERT INTO libraries(id,name,file_path,component_library_id,source_key) "
+                              "VALUES('bf-1','Unique','" + storage::path_to_utf8(sym_unique) + "',NULL,NULL);"
+                              "CREATE TRIGGER block_bf_update BEFORE UPDATE OF source_key ON libraries "
+                              "BEGIN SELECT RAISE(ABORT, 'injected backfill sql error'); END;").c_str(),
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto res = storage::backfill_source_keys(session.handle());
+        CHECK_FALSE(res.has_value());
+
+        // 经完整 Database::open 迁移入口：A03 回填中途触发 SQL 失败必须整笔原子回滚且保留备份
+        const fs::path mid_fail = temp.path() / "legacy_mid_a03_fail.db";
+        phase1_create_legacy_v4_db(
+            mid_fail,
+            "INSERT INTO component_libraries(id,name) VALUES('pkg-mid','PkgMid');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib-mid','Mid','" +
+                storage::path_to_utf8(sym_unique) + "','pkg-mid');"
+            "CREATE TRIGGER block_a03_mid BEFORE UPDATE ON libraries "
+            "WHEN NEW.source_key IS NOT NULL BEGIN SELECT RAISE(ABORT, 'mid-migration a03 fail'); END;");
+        auto failed = storage::Database::open(mid_fail, std::string(""));
+        CHECK_FALSE(failed.has_value());
+        CHECK(phase1_count_bak_files(temp.path()) >= 1);
+
+        sqlite3* check = nullptr;
+        REQUIRE(sqlite3_open_v2(storage::path_to_utf8(mid_fail).c_str(), &check, SQLITE_OPEN_READONLY,
+                                nullptr) == SQLITE_OK);
+        sqlite3_stmt* st = nullptr;
+        REQUIRE(sqlite3_prepare_v2(check, "SELECT MAX(version) FROM schema_migrations", -1, &st,
+                                   nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(st, 0) == 4);  // 整笔升级已原子回滚，未假升 v6
+        sqlite3_finalize(st);
+        sqlite3_close(check);
+    }
+
+    SUBCASE("P1 #2 table rebuild preserves extra indexes/triggers (including sqliteX*), rejects tampered WHERE predicate, extra columns, and RAISE(IGNORE) migration registration")
+    {
+        // 1. 表重建保留自定义索引与触发器（包含易被 LIKE 'sqlite_%' 误过滤的 sqliteX 前缀对象）
+        const fs::path custom_obj_db = temp.path() / "legacy_extra_objs.db";
+        phase1_create_legacy_v4_db(
+            custom_obj_db,
+            "INSERT INTO component_libraries(id,name) VALUES('pkg-x','PkgX');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id) VALUES('lib-x','LibX','','pkg-x');"
+            "CREATE INDEX idx_custom_lib_name ON libraries(name);"
+            "CREATE INDEX sqliteX_lib_idx ON libraries(file_path);"
+            "CREATE TABLE custom_lib_audit(lib_id TEXT);"
+            "CREATE TRIGGER trg_custom_lib_audit AFTER INSERT ON libraries "
+            "BEGIN INSERT INTO custom_lib_audit(lib_id) VALUES(NEW.id); END;"
+            "CREATE TRIGGER sqliteX_lib_trg AFTER INSERT ON libraries "
+            "BEGIN INSERT INTO custom_lib_audit(lib_id) VALUES('sx:' || NEW.id); END;");
+        auto upgraded = storage::Database::open(custom_obj_db, std::string(""));
+        REQUIRE(upgraded.has_value());
+        CHECK(audit_scalar_int(**upgraded,
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_custom_lib_name'") == 1);
+        CHECK(audit_scalar_int(**upgraded,
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='sqliteX_lib_idx'") == 1);
+        CHECK(audit_scalar_int(**upgraded,
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='trg_custom_lib_audit'") == 1);
+        CHECK(audit_scalar_int(**upgraded,
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='sqliteX_lib_trg'") == 1);
+        REQUIRE((*upgraded)->execute("INSERT INTO libraries(id,name,file_path) VALUES('lib-x2','LibX2','')").has_value());
+        CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM custom_lib_audit WHERE lib_id='lib-x2'") == 1);
+        CHECK(audit_scalar_int(**upgraded, "SELECT COUNT(*) FROM custom_lib_audit WHERE lib_id='sx:lib-x2'") == 1);
+        phase1_check_db_healthy(**upgraded);
+
+        // 2. 同名但定义错误的索引（非 UNIQUE / 非 partial）在重开校验时必须被拒绝
+        const fs::path bad_idx_db = temp.path() / "bad_index_def.db";
+        {
+            auto opened = storage::Database::open(bad_idx_db, std::string(""));
+            REQUIRE(opened.has_value());
+            auto s = (*opened)->session();
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "DROP INDEX uq_libraries_source_key;"
+                                 "CREATE INDEX uq_libraries_source_key ON libraries(name);",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        CHECK_FALSE(storage::Database::open(bad_idx_db, std::string("")).has_value());
+
+        // 2b. P1 #1：WHERE 谓词被弱化为 `WHERE source_key IS NOT NULL AND 0` 时重开必须明确拒绝
+        const fs::path weakened_idx_db = temp.path() / "weakened_where_idx.db";
+        {
+            auto opened = storage::Database::open(weakened_idx_db, std::string(""));
+            REQUIRE(opened.has_value());
+            auto s = (*opened)->session();
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "DROP INDEX uq_libraries_source_key;"
+                                 "CREATE UNIQUE INDEX uq_libraries_source_key "
+                                 "ON libraries(source_key) WHERE source_key IS NOT NULL AND 0;",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        CHECK_FALSE(storage::Database::open(weakened_idx_db, std::string("")).has_value());
+
+        // 2c. 反例：引用标识符 `[null]` 绝不可误当成关键字 NULL（WHERE source_key IS NOT [null] 必须拒开）
+        const fs::path quoted_null_idx_db = temp.path() / "quoted_null_where_idx.db";
+        {
+            auto opened = storage::Database::open(quoted_null_idx_db, std::string(""));
+            REQUIRE(opened.has_value());
+            auto s = (*opened)->session();
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "ALTER TABLE libraries ADD COLUMN [null] TEXT;"
+                                 "DROP INDEX uq_libraries_source_key;"
+                                 "CREATE UNIQUE INDEX uq_libraries_source_key "
+                                 "ON libraries(source_key) WHERE source_key IS NOT [null];",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        CHECK_FALSE(storage::Database::open(quoted_null_idx_db, std::string("")).has_value());
+
+        // 2d. 正例：仅左侧列名合法引用（"source_key" / [source_key]）且右侧为未引用 IS NOT NULL 正常放行
+        const fs::path quoted_col_idx_db = temp.path() / "quoted_col_where_idx.db";
+        {
+            auto opened = storage::Database::open(quoted_col_idx_db, std::string(""));
+            REQUIRE(opened.has_value());
+            auto s = (*opened)->session();
+            REQUIRE(sqlite3_exec(s.handle(),
+                                 "DROP INDEX uq_libraries_source_key;"
+                                 "CREATE UNIQUE INDEX uq_libraries_source_key "
+                                 "ON libraries(source_key) WHERE \"source_key\" IS NOT NULL;"
+                                 "DROP INDEX uq_footprints_source_key;"
+                                 "CREATE UNIQUE INDEX uq_footprints_source_key "
+                                 "ON footprints(source_key) WHERE [source_key] IS NOT NULL;",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        {
+            auto reopened = storage::Database::open(quoted_col_idx_db, std::string(""));
+            REQUIRE(reopened.has_value());
+            phase1_check_db_healthy(**reopened);
+        }
+
+        // 3. P1 #2：旧表含白名单外额外有值列时，表重建前通过 table_xinfo 拒升并完整保留原表与列值
+        const fs::path extra_col_db = temp.path() / "legacy_extra_col.db";
+        phase1_create_legacy_v4_db(
+            extra_col_db,
+            "ALTER TABLE libraries ADD COLUMN custom_note TEXT DEFAULT '';"
+            "INSERT INTO component_libraries(id,name) VALUES('pkg-ec','PkgEC');"
+            "INSERT INTO libraries(id,name,file_path,component_library_id,custom_note) "
+            "VALUES('lib-ec','LibEC','','pkg-ec','preserve-my-value');");
+        CHECK_FALSE(storage::Database::open(extra_col_db, std::string("")).has_value());
+        {
+            sqlite3* check = nullptr;
+            REQUIRE(sqlite3_open_v2(storage::path_to_utf8(extra_col_db).c_str(), &check,
+                                    SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(check,
+                                       "SELECT custom_note FROM libraries WHERE id='lib-ec'",
+                                       -1, &st, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            const auto* val = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+            CHECK(std::string(val ? val : "") == "preserve-my-value");
+            sqlite3_finalize(st);
+            st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(check, "SELECT MAX(version) FROM schema_migrations",
+                                       -1, &st, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(st) == SQLITE_ROW);
+            CHECK(sqlite3_column_int(st, 0) == 4);
+            sqlite3_finalize(st);
+            sqlite3_close(check);
+        }
+
+        // 4. RAISE(IGNORE) 静默吞掉 schema_migrations v6 登记必须中止升级
+        const fs::path ignore_reg_db = temp.path() / "ignore_reg.db";
+        phase1_create_legacy_v4_db(
+            ignore_reg_db,
+            "CREATE TRIGGER silent_skip_v6 BEFORE INSERT ON schema_migrations "
+            "WHEN NEW.version = 6 BEGIN SELECT RAISE(IGNORE); END;");
+        CHECK_FALSE(storage::Database::open(ignore_reg_db, std::string("")).has_value());
+    }
+}
+
+namespace kforge::services
+{
+struct BindingManagerTestAccess
+{
+    static void set_before_index_build_hook(SymbolBindingManager& mgr,
+                                            std::function<void(std::int64_t)> hook)
+    {
+        mgr.before_index_build_hook_ = std::move(hook);
+    }
+
+    static bool has_live_catalog(const SymbolBindingManager& mgr)
+    {
+        std::lock_guard lock(mgr.catalog_mutex_);
+        return mgr.footprint_catalog_ != nullptr;
+    }
+
+    static std::weak_ptr<const void> weak_catalog(const SymbolBindingManager& mgr)
+    {
+        std::lock_guard lock(mgr.catalog_mutex_);
+        return mgr.footprint_catalog_;
+    }
+};
+}  // namespace kforge::services
+
+TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 R6 SymbolBindingManager lazy catalog, single-load status search, stale rejection, root boundary, and isolation")
+{
+    // 1. 准备严格根路径边界（libs vs libs2）、同名歧义（不同 .pretty 同名封装）与缺失文件候选
+    const fs::path root_a = temp.path() / "libs";
+    const fs::path root_b = temp.path() / "libs2";
+    const fs::path fp_a1_path = root_a / "PkgDup.pretty" / "DupPart.kicad_mod";
+    const fs::path fp_a2_path = root_a / "sub" / "PkgDup.pretty" / "DupPart.kicad_mod";
+    const fs::path fp_a_missing = root_a / "PkgDup.pretty" / "MissingPart.kicad_mod";
+    const fs::path fp_b_path = root_b / "PkgDup.pretty" / "DupPart.kicad_mod";
+    write(fp_a1_path, "(footprint \"DupPart\" (layer \"F.Cu\") (pad \"1\" smd rect))");
+    write(fp_a2_path, "(footprint \"DupPart\" (layer \"F.Cu\") (pad \"1\" smd rect))");
+    write(fp_b_path, "(footprint \"DupPart\" (layer \"F.Cu\") (pad \"1\" smd rect))");
+    // fp_a_missing 故意不落盘
+
+    std::string pkg_a_id;
+    std::string pkg_b_id;
+    std::string fp_a1_id;
+    std::string fp_a2_id;
+    std::string fp_a_missing_id;
+    std::string fp_b_id;
+    auto sym = symbol();
+    auto mdl = model_file("r6_model.step", true);
+
+    {
+        auto session = db->session();
+        REQUIRE(session.begin().has_value());
+        storage::ComponentLibraryRepository::ComponentLibrary pkg_a;
+        pkg_a.id = "pkg-root-a";
+        pkg_a.name = "RootA";
+        pkg_a.footprint_path = storage::path_to_utf8(root_a);
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(pkg_a).has_value());
+        pkg_a_id = pkg_a.id;
+
+        storage::ComponentLibraryRepository::ComponentLibrary pkg_b;
+        pkg_b.id = "pkg-root-b";
+        pkg_b.name = "RootB";
+        pkg_b.footprint_path = storage::path_to_utf8(root_b);
+        REQUIRE(storage::ComponentLibraryRepository(session).insert(pkg_b).has_value());
+        pkg_b_id = pkg_b.id;
+
+        auto insert_fp = [&](const fs::path& p, const std::string& name) {
+            core::Footprint fp;
+            fp.set_name(name);
+            fp.set_library_path(storage::path_to_utf8(p));
+            auto inserted = storage::FootprintRepository(session).insert(fp);
+            REQUIRE(inserted.has_value());
+            return inserted->id();
+        };
+        fp_a1_id = insert_fp(fp_a1_path, "DupPart");
+        fp_a2_id = insert_fp(fp_a2_path, "DupPart");
+        fp_a_missing_id = insert_fp(fp_a_missing, "MissingPart");
+        fp_b_id = insert_fp(fp_b_path, "DupPart");
+        REQUIRE(session.commit().has_value());
+    }
+
+    // 2. 懒加载校验：构造、get()、assign_footprint()、assign_model() 绝不构建搜索索引
+    services::SymbolBindingManager mgr(*db);
+    CHECK(mgr.catalog_builds() == 0);
+    CHECK_FALSE(services::BindingManagerTestAccess::has_live_catalog(mgr));
+
+    auto detail = mgr.get(sym.id());
+    REQUIRE(detail.has_value());
+    CHECK(mgr.catalog_builds() == 0);
+
+    REQUIRE(mgr.assign_footprint(sym.id(), fp_a1_id).has_value());
+    CHECK(mgr.catalog_builds() == 0);
+
+    REQUIRE(mgr.assign_model(fp_a1_id, mdl.id()).has_value());
+    CHECK(mgr.catalog_builds() == 0);
+
+    // 3. 首次 search_footprints_with_status：只构建一次封装投影（跳过无关 symbols / models_3d 表），
+    //    保留严格根路径边界（libs2 不命中 libs）、同名双 UUID 歧义候选、available_only 与 limit
+    services::SymbolBindingManager::FootprintSearchFilter filter_a;
+    filter_a.component_library_id = pkg_a_id;
+    filter_a.query = "Part";
+    int unrelated_table_hits = 0;
+    auto all_a = [&] {
+        storage::DatabaseTestAccess::ScopedReadAuthorizer block_unrelated(
+            *db,
+            [](void* ctx, int action, const char* table, const char*, const char*,
+               const char*) -> int
+            {
+                if (action == SQLITE_READ && table &&
+                    (std::string_view(table) == "symbols" ||
+                     std::string_view(table) == "models_3d"))
+                {
+                    ++*static_cast<int*>(ctx);
+                    return SQLITE_DENY;
+                }
+                return SQLITE_OK;
+            },
+            &unrelated_table_hits);
+        REQUIRE(block_unrelated.installed());
+        return mgr.search_footprints_with_status(filter_a, /*available_only=*/false,
+                                                 /*final_limit=*/10);
+    }();
+    CHECK(unrelated_table_hits == 0);
+    REQUIRE(all_a.has_value());
+    CHECK(mgr.catalog_builds() == 1);
+    CHECK(all_a->size() == 3);  // fp_a1, fp_a2, fp_a_missing — 绝不含 libs2 下的 fp_b
+    for (const auto& cand : *all_a)
+        CHECK(cand.ref.source != nullptr);
+
+    bool saw_a1 = false, saw_a2 = false, saw_missing = false, saw_b = false;
+    for (const auto& cand : *all_a)
+    {
+        if (cand.ref.id == fp_a1_id)
+        {
+            saw_a1 = true;
+            CHECK(cand.status.status == services::FootprintStatus::Available);
+        }
+        else if (cand.ref.id == fp_a2_id)
+        {
+            saw_a2 = true;
+            CHECK(cand.status.status == services::FootprintStatus::Available);
+        }
+        else if (cand.ref.id == fp_a_missing_id)
+        {
+            saw_missing = true;
+            CHECK(cand.status.status == services::FootprintStatus::Stale);
+        }
+        else if (cand.ref.id == fp_b_id)
+        {
+            saw_b = true;
+        }
+    }
+    CHECK(saw_a1);
+    CHECK(saw_a2);
+    CHECK(saw_missing);
+    CHECK_FALSE(saw_b);
+
+    // 4. 命中缓存的二次 search_footprints_with_status：仅检查持久化版本，不再全表扫描 footprints
+    int select_footprints_count = 0;
+    {
+        storage::DatabaseTestAccess::ScopedReadTrace trace(
+            *db, SQLITE_TRACE_STMT,
+            [](unsigned mask, void* ctx, void*, void* sql_ptr) -> int
+            {
+                if ((mask & SQLITE_TRACE_STMT) && sql_ptr)
+                {
+                    std::string_view sql(static_cast<const char*>(sql_ptr));
+                    if (sql.find("FROM footprints") != std::string_view::npos)
+                        ++*static_cast<int*>(ctx);
+                }
+                return 0;
+            },
+            &select_footprints_count);
+        REQUIRE(trace.installed());
+        auto avail_a = mgr.search_footprints_with_status(filter_a, /*available_only=*/true, /*final_limit=*/1);
+        REQUIRE(avail_a.has_value());
+        CHECK(avail_a->size() == 1);  // 遵守 final_limit=1 且过滤掉 missing
+        CHECK((*avail_a)[0].status.status == services::FootprintStatus::Available);
+    }
+    CHECK(select_footprints_count == 0);
+    CHECK(mgr.catalog_builds() == 1);
+    CHECK(mgr.cache_hits() >= 1);
+
+    auto weak_v_old = services::BindingManagerTestAccess::weak_catalog(mgr);
+    CHECK_FALSE(weak_v_old.expired());
+
+    // 5. 暂停 V7 旧构建 + 提交 V8 新封装 → 晚到 V7 绝不覆盖 V8，且旧引用在锁外释放回收
+    const fs::path fp_v7_path = root_a / "PkgDup.pretty" / "Ver7Part.kicad_mod";
+    const fs::path fp_v8_path = root_a / "PkgDup.pretty" / "Ver8Part.kicad_mod";
+    write(fp_v7_path, "(footprint \"Ver7Part\" (layer \"F.Cu\"))");
+    write(fp_v8_path, "(footprint \"Ver8Part\" (layer \"F.Cu\"))");
+    {
+        auto session = db->session();
+        REQUIRE(session.begin().has_value());
+        core::Footprint fp;
+        fp.set_name("Ver7Part");
+        fp.set_library_path(storage::path_to_utf8(fp_v7_path));
+        REQUIRE(storage::FootprintRepository(session).insert(fp).has_value());
+        REQUIRE(session.commit().has_value());
+    }
+    const std::int64_t v7 = db->data_version();
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool paused = false;
+    bool released = false;
+    services::BindingManagerTestAccess::set_before_index_build_hook(
+        mgr,
+        [&](std::int64_t rev)
+        {
+            if (rev != v7)
+                return;
+            std::unique_lock lk(mu);
+            paused = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return released; });
+        });
+
+    util::Result<std::vector<services::SymbolBindingManager::FootprintRef>> v7_res =
+        std::vector<services::SymbolBindingManager::FootprintRef>{};
+    std::thread t_v7([&] { v7_res = mgr.search_footprints("Ver", 20); });
+    {
+        std::unique_lock lk(mu);
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(5), [&] { return paused; }));
+    }
+
+    // 提交 V8
+    {
+        auto session = db->session();
+        REQUIRE(session.begin().has_value());
+        core::Footprint fp;
+        fp.set_name("Ver8Part");
+        fp.set_library_path(storage::path_to_utf8(fp_v8_path));
+        REQUIRE(storage::FootprintRepository(session).insert(fp).has_value());
+        REQUIRE(session.commit().has_value());
+    }
+    const std::int64_t v8 = db->data_version();
+    REQUIRE(v8 > v7);
+
+    auto v8_res = mgr.search_footprints("Ver", 20);
+    REQUIRE(v8_res.has_value());
+    CHECK(v8_res->size() == 2);
+    CHECK(mgr.cached_revision() == v8);
+    // 仍持有旧 ref.source（all_a）时旧投影保持存活；调用方释放后立即回收
+    CHECK_FALSE(weak_v_old.expired());
+    all_a->clear();
+    CHECK(weak_v_old.expired());
+
+    {
+        std::lock_guard lk(mu);
+        released = true;
+    }
+    cv.notify_all();
+    t_v7.join();
+    services::BindingManagerTestAccess::set_before_index_build_hook(mgr, {});
+
+    REQUIRE(v7_res.has_value());
+    CHECK(v7_res->size() == 1);  // V7 快照只含 Ver7Part，不含 Ver8Part
+    CHECK((*v7_res)[0].name == "Ver7Part");
+    CHECK(mgr.cached_revision() == v8);  // 晚到 V7 不覆盖 V8
+
+    // 6. 构建失败保留已有好缓存（V8），解除故障后同版 V9 恢复
+    {
+        auto session = db->session();
+        REQUIRE(session.begin().has_value());
+        core::Footprint fp;
+        fp.set_name("Ver9Part");
+        fp.set_library_path(storage::path_to_utf8(fp_v8_path));
+        REQUIRE(storage::FootprintRepository(session).insert(fp).has_value());
+        REQUIRE(session.commit().has_value());
+    }
+    const std::int64_t v9 = db->data_version();
+    {
+        int deny_hits = 0;
+        storage::DatabaseTestAccess::ScopedReadAuthorizer deny(
+            *db,
+            [](void* data, int action, const char* table, const char*, const char*,
+               const char*) -> int
+            {
+                if (action == SQLITE_READ && table && std::string_view(table) == "footprints")
+                {
+                    ++*static_cast<int*>(data);
+                    return SQLITE_DENY;
+                }
+                return SQLITE_OK;
+            },
+            &deny_hits);
+        REQUIRE(deny.installed());
+        auto failed = mgr.search_footprints("Ver", 20);
+        CHECK_FALSE(failed.has_value());
+        CHECK(deny_hits > 0);
+        CHECK(mgr.cached_revision() == v8);
+    }
+    auto recovered = mgr.search_footprints("Ver", 20);
+    REQUIRE(recovered.has_value());
+    CHECK(recovered->size() == 3);
+    CHECK(mgr.cached_revision() == v9);
+
+    // 7. 独立实例无全局状态串用：第二个同版本数据库上的 manager 完全隔离
+    auto other_opened = storage::Database::open(temp.path() / "other_r6.db", std::string(""));
+    REQUIRE(other_opened.has_value());
+    services::SymbolBindingManager other_mgr(**other_opened);
+    auto other_res = other_mgr.search_footprints("Ver", 20);
+    REQUIRE(other_res.has_value());
+    CHECK(other_res->empty());
+
+    phase1_check_db_healthy(*db);
+}

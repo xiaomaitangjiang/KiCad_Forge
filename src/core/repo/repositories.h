@@ -21,6 +21,39 @@ struct sqlite3_stmt;
 
 namespace kforge::storage {
 
+namespace detail {
+void finalize_reusable_stmt(sqlite3_stmt* stmt) noexcept;
+
+/// 同一连接、同线程、同一显式事务内复用的 sqlite3_stmt 槽位；离开仓储作用域自动 finalize。
+struct ReusableStmt {
+    sqlite3_stmt* stmt{nullptr};
+    std::uint64_t tx_id{0};
+
+    ReusableStmt() = default;
+    ~ReusableStmt() { reset(); }
+    ReusableStmt(const ReusableStmt&) = delete;
+    ReusableStmt& operator=(const ReusableStmt&) = delete;
+    ReusableStmt(ReusableStmt&& other) noexcept
+        : stmt(std::exchange(other.stmt, nullptr)), tx_id(std::exchange(other.tx_id, 0)) {}
+    ReusableStmt& operator=(ReusableStmt&& other) noexcept {
+        if (this != &other) {
+            reset();
+            stmt = std::exchange(other.stmt, nullptr);
+            tx_id = std::exchange(other.tx_id, 0);
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (stmt != nullptr) {
+            finalize_reusable_stmt(stmt);
+            stmt = nullptr;
+        }
+        tx_id = 0;
+    }
+};
+}  // namespace detail
+
 /// @brief Keyword, foreign-key, and sort parameters accepted by repository queries.
 struct SymbolQueryFilter {
     std::string keyword;
@@ -40,6 +73,7 @@ struct SymbolScope {
     /// @param session Database session used for the checks.
     /// @return Success or the first validation error.
     util::Result<void> validate(const DbSession& session) const;
+    util::Result<void> validate(const ReadSnapshot& snapshot) const;
     /// @brief Tests whether a (package, library) pair belongs to this scope.
     /// @param package Component library id.
     /// @param library Symbol library id.
@@ -102,7 +136,9 @@ struct SymbolMembership {
 class LibraryRepository {
 public:
     // 借用 session 的连接；仓储不得比 session 活得久
+    explicit LibraryRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit LibraryRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit LibraryRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     /// 身份是来源键（同名不同来源是两行）；虚拟库（来源键为空）按 UUID 落行
     util::Result<core::LibraryMeta> insert(const core::LibraryMeta& lib);
@@ -115,6 +151,7 @@ public:
 
 private:
     sqlite3* db_;
+    DbSession* session_{nullptr};
 };
 
 // ============================================================
@@ -123,7 +160,9 @@ private:
 /// @brief CRUD repository for symbols.
 class SymbolRepository {
 public:
+    explicit SymbolRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit SymbolRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit SymbolRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     util::Result<core::Symbol> insert(const core::Symbol& sym);
     util::Result<void> update(const core::Symbol& sym);
@@ -203,8 +242,12 @@ public:
 
 private:
     core::Symbol row_to_symbol(sqlite3_stmt* stmt) const;
-    void bind_symbol_params(sqlite3_stmt* stmt, const core::Symbol& sym) const;
+    bool bind_symbol_params(sqlite3_stmt* stmt, const core::Symbol& sym,
+                            const std::string& properties_json) const;
     sqlite3* db_;
+    DbSession* session_{nullptr};
+    detail::ReusableStmt insert_stmt_;
+    detail::ReusableStmt update_stmt_;
 };
 
 // ============================================================
@@ -213,7 +256,9 @@ private:
 /// @brief CRUD repository for footprints.
 class FootprintRepository {
 public:
+    explicit FootprintRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit FootprintRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit FootprintRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     util::Result<core::Footprint> insert(const core::Footprint& fp);
     util::Result<void> update(const core::Footprint& fp);
@@ -243,6 +288,9 @@ public:
 private:
     core::Footprint row_to_footprint(sqlite3_stmt* stmt) const;
     sqlite3* db_;
+    DbSession* session_{nullptr};
+    detail::ReusableStmt insert_stmt_;
+    detail::ReusableStmt update_stmt_;
 };
 
 // ============================================================
@@ -251,7 +299,9 @@ private:
 /// @brief CRUD repository for 3D models.
 class Model3DRepository {
 public:
+    explicit Model3DRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit Model3DRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit Model3DRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     util::Result<core::Model3D> insert(const core::Model3D& m);
     util::Result<void> update(const core::Model3D& m);
@@ -262,11 +312,15 @@ public:
     /// 存在性判定只需要 id + 文件路径。
     util::Result<std::vector<core::Model3D>> find_all_for_index();
     util::Result<std::vector<core::Model3D>> find_orphans();
+    util::Result<int> count_checked() const;
     int count() const;
 
 private:
     core::Model3D row_to_model(sqlite3_stmt* stmt) const;
     sqlite3* db_;
+    DbSession* session_{nullptr};
+    detail::ReusableStmt insert_stmt_;
+    detail::ReusableStmt update_stmt_;
 };
 
 // ============================================================
@@ -275,7 +329,9 @@ private:
 /// @brief Repository for symbol ↔ footprint ↔ 3D-model links.
 class RelationshipRepository {
 public:
+    explicit RelationshipRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit RelationshipRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit RelationshipRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     // Symbol ↔ Footprint
     util::Result<void> link_symbol_to_footprint(
@@ -330,6 +386,12 @@ public:
 
 private:
     sqlite3* db_;
+    DbSession* session_{nullptr};
+    detail::ReusableStmt link_sym_fp_stmt_;
+    detail::ReusableStmt unlink_sym_fp_stmt_;
+    detail::ReusableStmt link_fp_model_stmt_;
+    detail::ReusableStmt unlink_fp_model_stmt_;
+    detail::ReusableStmt find_models_for_fp_stmt_;
 };
 
 // ============================================================
@@ -338,7 +400,9 @@ private:
 /// @brief Repository for component libraries (symbol + footprint + 3D roots).
 class ComponentLibraryRepository {
 public:
+    explicit ComponentLibraryRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit ComponentLibraryRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit ComponentLibraryRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     struct ComponentLibrary {
         std::string id;
@@ -362,6 +426,7 @@ public:
 private:
     ComponentLibrary row_to_library(sqlite3_stmt* stmt) const;
     sqlite3* db_;
+    DbSession* session_{nullptr};
 };
 
 // ============================================================
@@ -370,7 +435,9 @@ private:
 /// @brief Repository for per-file mtimes used by incremental import.
 class ImportedFilesRepository {
 public:
+    explicit ImportedFilesRepository(DbSession& session) : db_(session.handle()), session_(&session) {}
     explicit ImportedFilesRepository(const DbSession& session) : db_(session.handle()) {}
+    explicit ImportedFilesRepository(const ReadSnapshot& snapshot) : db_(snapshot.handle()) {}
 
     // Returns the stored mtime (seconds since epoch) if the file was imported before
     util::Result<std::optional<int64_t>> find_mtime(const std::string& path);
@@ -380,6 +447,8 @@ public:
 
 private:
     sqlite3* db_;
+    DbSession* session_{nullptr};
+    detail::ReusableStmt upsert_stmt_;
 };
 
 }  // namespace kforge::storage

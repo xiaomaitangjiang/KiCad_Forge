@@ -25,6 +25,17 @@ services::ImportPipeline::Result run_import(storage::Database& db, util::ConfigS
                                             classifier::TypeMatchingStore* store, bool force,
                                             services::progress progress)
 {
+    if (db.writer_halted())
+    {
+        const std::string message =
+            "import paused because database writer is halted: " + db.writer_halt_reason();
+        kforge::util::log_error{}("Import: {}", message);
+        services::ImportPipeline::Result failed;
+        failed.error_count = 1;
+        failed.errors.push_back(message);
+        return failed;
+    }
+
     auto libs = [&db]
     {
         auto session = db.session();
@@ -148,28 +159,100 @@ void ImportOrchestrator::finish_progress(const services::ImportPipeline::Result&
     update_progress(cancel_requested() ? "cancelled" : result.ok() ? "done" : "failed", 0, 0);
 }
 
+struct ImportOrchestrator::ActiveGuard
+{
+    ImportOrchestrator* self{nullptr};
+    void disarm() noexcept { self = nullptr; }
+    ~ActiveGuard() noexcept
+    {
+        if (self)
+            self->mark_inactive();
+    }
+};
+
+void ImportOrchestrator::mark_inactive() noexcept
+{
+    running_.store(false, std::memory_order_release);
+    std::lock_guard state_lock(run_state_mutex_);
+    active_ = false;
+    // 在持锁状态下唤醒，解锁后绝不再触碰 run_cv_（防并发析构 UAF）
+    run_cv_.notify_all();
+}
+
+void ImportOrchestrator::set_before_commit_admitted_hook(std::function<void()> hook)
+{
+    std::lock_guard lock(run_state_mutex_);
+    before_commit_admitted_hook_ = std::move(hook);
+}
+
+void ImportOrchestrator::run_before_commit_admitted_hook()
+{
+    std::function<void()> hook;
+    {
+        std::lock_guard lock(run_state_mutex_);
+        hook = before_commit_admitted_hook_;
+    }
+    if (hook)
+        hook();
+}
+
 void ImportOrchestrator::start()
 {
+    (void) start_checked();
+}
+
+util::Result<void> ImportOrchestrator::start_checked(AdmitCommitFn commit_admitted)
+{
+    if (db_ && db_->writer_halted())
+    {
+        return std::unexpected(util::Error::make<util::Error::Kind::DbError>(
+            "Cannot start import while database writer is halted: " + db_->writer_halt_reason()));
+    }
     std::unique_lock execution(execution_mutex_, std::try_to_lock);
-    if (!execution.owns_lock()) return;
+    if (!execution.owns_lock())
+        return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+            "Import execution gate is busy"));
     if (running_.load(std::memory_order_acquire))
     {
-        return;
+        return {};
     }
 
-    if (import_thread_.joinable()) import_thread_.join();
+    if (import_thread_.joinable())
+        import_thread_.join();
 
-    cancel_ = false;  // reset after a previous stop()
+    run_before_commit_admitted_hook();
+
+    // join 之后在同一个 gate 锁临界区内复验代次与准入并清除 cancel_，彻底消除清取消窗口
+    auto clear_cancel = [this]() noexcept { cancel_.store(false, std::memory_order_release); };
+    if (commit_admitted)
+    {
+        if (!commit_admitted(clear_cancel))
+            return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+                "Import start cancelled by reset or shutdown"));
+    }
+    else
+    {
+        clear_cancel();
+    }
+
     sym_count_ = 0;
     fp_count_ = 0;
-    update_progress("scanning", 0, 0);
-    running_.store(true, std::memory_order_release);
+    {
+        std::lock_guard state_lock(run_state_mutex_);
+        active_ = true;
+    }
+    // 从置位 active_ 起即由 RAII 守卫保护，确保 update_progress/observer 拷贝或线程创建抛异常都不会卡死排空
+    ActiveGuard start_guard{this};
 
     try
     {
+        update_progress("scanning", 0, 0);
+        running_.store(true, std::memory_order_release);
+
         import_thread_ = std::thread(
             [this]()
             {
+                ActiveGuard thread_guard{this};
 #ifndef _WIN32
                 util::install_thread_altstack();
 #endif
@@ -200,27 +283,32 @@ void ImportOrchestrator::start()
                         import_seq_.fetch_add(1, std::memory_order_relaxed);
                         services::note_successful_edit();
                     }
-                    finish_progress(result);
-                    running_.store(false, std::memory_order_release);
+                    try { finish_progress(result); } catch (...) {}
                 }, [&](const std::exception& e) {
                     util::report_current_exception();
-                    update_progress("failed", 0, 0);
-                    running_.store(false, std::memory_order_release);
+                    try { update_progress("failed", 0, 0); } catch (...) {}
                     kforge::util::log_error{}("Auto-import exception: {}", e.what());
                 }, [&] {
                     util::report_current_exception();
-                    update_progress("failed", 0, 0);
-                    running_.store(false, std::memory_order_release);
+                    try { update_progress("failed", 0, 0); } catch (...) {}
                     kforge::util::log_error{}("Auto-import unknown exception");
                 });
             });
+        start_guard.disarm();
+    }
+    catch (const std::exception& e)
+    {
+        try { update_progress("failed", 0, 0); } catch (...) {}
+        return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+            std::string("Cannot start auto-import thread: ") + e.what()));
     }
     catch (...)
     {
-        update_progress("failed", 0, 0);
-        running_.store(false, std::memory_order_release);
-        throw;
+        try { update_progress("failed", 0, 0); } catch (...) {}
+        return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+            "Cannot start auto-import thread: unknown exception"));
     }
+    return {};
 }
 
 void ImportOrchestrator::stop()
@@ -229,6 +317,39 @@ void ImportOrchestrator::stop()
     cancel_ = true;
     std::lock_guard execution(execution_mutex_);
     stop_locked();
+}
+
+bool ImportOrchestrator::stop_with_timeout(std::optional<std::chrono::milliseconds> timeout)
+{
+    if (!timeout)
+        return stop_until(std::nullopt);
+    return stop_until(std::chrono::steady_clock::now() + *timeout);
+}
+
+bool ImportOrchestrator::stop_until(std::optional<std::chrono::steady_clock::time_point> deadline)
+{
+    cancel_.store(true, std::memory_order_release);
+    if (!deadline)
+    {
+        stop();
+        return true;
+    }
+    {
+        std::unique_lock state_lock(run_state_mutex_);
+        if (!run_cv_.wait_until(state_lock, *deadline, [this] { return !active_; }))
+            return false;
+    }
+    std::unique_lock execution(execution_mutex_, std::defer_lock);
+    if (!execution.try_lock_until(*deadline))
+        return false;
+    // 取到 execution_mutex_ 后再次确认在等待间隙没有新任务仍处于 active_
+    {
+        std::unique_lock state_lock(run_state_mutex_);
+        if (!run_cv_.wait_until(state_lock, *deadline, [this] { return !active_; }))
+            return false;
+    }
+    stop_locked();
+    return true;
 }
 
 void ImportOrchestrator::stop_locked()
@@ -242,7 +363,8 @@ void ImportOrchestrator::stop_locked()
     }
 }
 
-services::ImportPipeline::Result ImportOrchestrator::run_now(bool force)
+services::ImportPipeline::Result ImportOrchestrator::run_now(bool force,
+                                                             AdmitCommitFn commit_admitted)
 {
     std::unique_lock execution(execution_mutex_, std::try_to_lock);
     if (!execution.owns_lock())
@@ -253,13 +375,37 @@ services::ImportPipeline::Result ImportOrchestrator::run_now(bool force)
         return busy;
     }
     stop_locked();
-    cancel_ = false;
+    run_before_commit_admitted_hook();
+
+    // join 之后在同一个 gate 锁临界区内复验代次与准入并清除 cancel_，彻底消除清取消窗口
+    auto clear_cancel = [this]() noexcept { cancel_.store(false, std::memory_order_release); };
+    if (commit_admitted)
+    {
+        if (!commit_admitted(clear_cancel))
+        {
+            services::ImportPipeline::Result cancelled;
+            cancelled.error_count = 1;
+            cancelled.errors.push_back("Import cancelled by reset or shutdown");
+            return cancelled;
+        }
+    }
+    else
+    {
+        clear_cancel();
+    }
+
     sym_count_ = 0;
     fp_count_ = 0;
-    update_progress("scanning", 0, 0);
-    running_.store(true, std::memory_order_release);
+    // 取得 execution_mutex_ 后立即登记 active_ 并用 RAII 兜底，覆盖 scanning 进度回调期间的排空与异常退出
+    {
+        std::lock_guard state_lock(run_state_mutex_);
+        active_ = true;
+    }
+    ActiveGuard active_guard{this};
     try
     {
+        update_progress("scanning", 0, 0);
+        running_.store(true, std::memory_order_release);
         auto result = run_import(*db_, config_, &cancel_, matching_store_, force,
             services::progress{[this](const auto& phase, int completed, int total)
             {
@@ -275,14 +421,12 @@ services::ImportPipeline::Result ImportOrchestrator::run_now(bool force)
             if (committed_something(result))
                 services::note_successful_edit();
         }
-        finish_progress(result);
-        running_.store(false, std::memory_order_release);
+        try { finish_progress(result); } catch (...) {}
         return result;
     }
     catch (...)
     {
-        update_progress("failed", 0, 0);
-        running_.store(false, std::memory_order_release);
+        try { update_progress("failed", 0, 0); } catch (...) {}
         throw;
     }
 }

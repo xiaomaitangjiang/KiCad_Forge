@@ -134,50 +134,249 @@ util::Result<int> LibraryService::scan_3d_models(const std::filesystem::path& di
 // ============================================================
 
 util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
-    const core::Uuid& lib_id) {
-    std::string file_path;
+    const core::Uuid& lib_id, bool delete_file) {
+    if (lib_id.empty())
+        return std::unexpected(util::Error::make<Kind::ValidationError>("Missing library id"));
+
+    // 严格遵守统一锁序：editing_commit_mutex() → 来源路径锁 → 写会话。
+    std::lock_guard<std::mutex> edit_lock(editing_commit_mutex());
+
+    std::filesystem::path file_path;
+    std::string source_key;
+    std::string component_library_id;
+    bool found = false;
     {
-        auto session = db_->session();
+        auto borrowed = db_->borrow_writer();
+        if (!borrowed)
+            return std::unexpected(borrowed.error());
+        auto& session = *borrowed;
         auto libs = storage::LibraryRepository(session).find_all();
-        if (libs)
-            for (auto& l : *libs)
-                if (l.id == lib_id) file_path = l.file_path.string();
-        if (file_path.empty())
+        if (!libs)
+            return std::unexpected(libs.error());
+        for (const auto& l : *libs)
+        {
+            if (l.id == lib_id)
+            {
+                file_path = l.file_path;
+                source_key = l.source_key;
+                component_library_id = l.component_library_id;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
             return std::unexpected(
                 util::Error::make<Kind::NotFound>("Library not found: " + lib_id));
+
+        // 统一保护判定：归属组件库锁/保护，或文件位于官方/锁定/保护根内均拒绝
+        if (!component_library_id.empty())
+        {
+            auto groups = storage::ComponentLibraryRepository(session).find_all();
+            if (!groups)
+                return std::unexpected(groups.error());
+            for (const auto& cl : *groups)
+            {
+                if (cl.id == component_library_id && (cl.locked || cl.is_protected))
+                    return std::unexpected(
+                        util::Error::make<Kind::ValidationError>("Library is locked"));
+            }
+        }
+        if (!file_path.empty())
+        {
+            auto blocked = io::source_write_blocked(session, file_path, component_library_id);
+            if (!blocked)
+                return std::unexpected(blocked.error());
+            if (*blocked)
+                return std::unexpected(
+                    util::Error::make<Kind::ValidationError>("Library is locked"));
+        }
     }
+
+    const bool is_virtual = file_path.empty();
+    const std::string expected_key = is_virtual ? std::string{} : storage::source_key(file_path);
 
     int removed = 0;
     auto drop_rows = [&](storage::DbSession& session) -> util::Result<void>
     {
+        removed = 0;
         storage::LibraryRepository lr(session);
         storage::SymbolRepository sr(session);
+
+        // 事务内复核目标存在性、路径身份（file_path/source_key/owner）与锁/保护状态，防止并发改指绕过
+        auto libs = lr.find_all();
+        if (!libs)
+            return std::unexpected(libs.error());
+        std::optional<core::LibraryMeta> current_lib;
+        for (const auto& l : *libs)
+        {
+            if (l.id == lib_id)
+            {
+                current_lib = l;
+                break;
+            }
+        }
+        if (!current_lib)
+            return std::unexpected(
+                util::Error::make<Kind::NotFound>("Library not found: " + lib_id));
+        if (current_lib->file_path != file_path || current_lib->source_key != source_key ||
+            current_lib->component_library_id != component_library_id)
+        {
+            return std::unexpected(util::Error::make<Kind::ValidationError>(
+                "Library source identity changed concurrently; retry delete"));
+        }
+        if (!current_lib->component_library_id.empty())
+        {
+            auto groups = storage::ComponentLibraryRepository(session).find_all();
+            if (!groups)
+                return std::unexpected(groups.error());
+            for (const auto& cl : *groups)
+            {
+                if (cl.id == current_lib->component_library_id && (cl.locked || cl.is_protected))
+                    return std::unexpected(
+                        util::Error::make<Kind::ValidationError>("Library is locked"));
+            }
+        }
+        if (!current_lib->file_path.empty())
+        {
+            auto blocked = io::source_write_blocked(session, current_lib->file_path,
+                                                    current_lib->component_library_id);
+            if (!blocked)
+                return std::unexpected(blocked.error());
+            if (*blocked)
+                return std::unexpected(
+                    util::Error::make<Kind::ValidationError>("Library is locked"));
+        }
+
         auto syms = sr.find_by_library(lib_id);
-        if (!syms) return std::unexpected(syms.error());
-        for (auto& s : *syms)
-            if (sr.remove(s.id())) removed++;
-        if (auto result = lr.remove(lib_id); !result) return result;
+        if (!syms)
+            return std::unexpected(syms.error());
+        for (const auto& s : *syms)
+        {
+            // 任一行删除失败都必须向上传播并回滚整笔事务，不得只少算计数
+            if (auto r = sr.remove(s.id()); !r)
+                return std::unexpected(r.error());
+            removed++;
+        }
+        if (auto result = lr.remove(lib_id); !result)
+            return std::unexpected(result.error());
         return {};
     };
 
-    if (!std::filesystem::is_regular_file(file_path)) {
-        // 没有源文件：只清数据库行。会话必须先在 note_successful_edit 前释放：
-        // 统一锁序是 editing_commit_mutex -> DB session，避免与 undo 倒序互等。
+    // 区分“真实文件缺失”与“I/O/权限/非普通文件探测失败”，严禁把探测失败误判为源缺失直接删库行。
+    std::string expected_digest;
+    if (!is_virtual && delete_file)
+    {
+        if (expected_key.empty())
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot normalize library source path: " + storage::path_to_utf8(file_path)));
+
+        auto file_lock = io::acquire_source_path_lock(expected_key);
+        std::error_code ec;
+        const auto sym_st = std::filesystem::symlink_status(file_path, ec);
+        bool source_missing = false;
+        if (sym_st.type() == std::filesystem::file_type::not_found)
         {
-            auto session = db_->session();
-            if (auto dropped = drop_rows(session); !dropped)
-                return std::unexpected(dropped.error());
+            source_missing = true;
         }
-        note_successful_edit();
+        else if (ec)
+        {
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot inspect library source: " + storage::path_to_utf8(file_path) +
+                ": error " + std::to_string(ec.value())));
+        }
+        else
+        {
+            const auto target_st = std::filesystem::status(file_path, ec);
+            if (ec)
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Cannot inspect library source target: " + storage::path_to_utf8(file_path) +
+                    ": error " + std::to_string(ec.value())));
+            if (!std::filesystem::is_regular_file(target_st))
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Library source path is not a regular file: " +
+                    storage::path_to_utf8(file_path)));
+            std::ifstream in(file_path, std::ios::binary);
+            if (!in)
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Cannot read library source: " + storage::path_to_utf8(file_path)));
+            std::string bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+            if (in.bad())
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Cannot read library source: " + storage::path_to_utf8(file_path)));
+            expected_digest = io::content_digest(bytes);
+        }
+
+        if (source_missing)
+        {
+            // 源确实缺失：在仍持有来源锁的情况下借 writer 删除数据库行，防止并发抢建同名文件
+            {
+                auto borrowed = db_->borrow_writer();
+                if (!borrowed)
+                    return std::unexpected(borrowed.error());
+                auto& session = *borrowed;
+                if (auto begun = session.begin(); !begun)
+                    return std::unexpected(begun.error());
+                if (auto dropped = drop_rows(session); !dropped)
+                {
+                    (void) session.rollback();
+                    return std::unexpected(dropped.error());
+                }
+                if (auto committed = session.commit(); !committed)
+                    return std::unexpected(committed.error());
+            }
+            file_lock.unlock();
+            note_successful_edit_locked();
+            return DeleteLibResult{removed, ""};
+        }
+    }
+
+    // 仅注销 或 空路径虚拟库：不删盘，走显式数据库事务（若带文件路径则按锁序先取来源锁）
+    if (!delete_file || is_virtual)
+    {
+        {
+            io::SourcePathLockGuard file_lock;
+            if (!expected_key.empty())
+                file_lock = io::acquire_source_path_lock(expected_key);
+            auto borrowed = db_->borrow_writer();
+            if (!borrowed)
+                return std::unexpected(borrowed.error());
+            auto& session = *borrowed;
+            if (auto begun = session.begin(); !begun)
+                return std::unexpected(begun.error());
+            if (auto dropped = drop_rows(session); !dropped)
+            {
+                (void) session.rollback();
+                return std::unexpected(dropped.error());
+            }
+            if (auto committed = session.commit(); !committed)
+                return std::unexpected(committed.error());
+        }
+        // 已释放会话与来源锁，在 editing_commit_mutex() 下按规则处理一次历史
+        note_successful_edit_locked();
         return DeleteLibResult{removed, ""};
     }
 
-    // 文件删除与行删除同一次变更：任一步失败两边一起回退
+    // 实际删文件：文件删除与行删除同一次 SourceMutationService::apply 变更（持 editing_commit_mutex -> 来源锁 -> writer）
     io::SourceMutationService mutations(*db_);
-    auto applied = mutations.apply({io::FileChange{.path = file_path, .remove = true}}, drop_rows);
-    if (!applied) return std::unexpected(applied.error());
-    note_successful_edit();
-    return DeleteLibResult{removed, file_path};
+    auto applied = mutations.apply(
+        {io::FileChange{.path = file_path,
+                        .remove = true,
+                        .expected_digest = expected_digest,
+                        .owner = component_library_id}},
+        [&](storage::DbSession& session) -> util::Result<void>
+        {
+            if (!source_key.empty() && source_key != expected_key)
+            {
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Library source_key does not match file identity"));
+            }
+            return drop_rows(session);
+        });
+    if (!applied)
+        return std::unexpected(applied.error());
+    note_successful_edit_locked();
+    return DeleteLibResult{removed, storage::path_to_utf8(file_path)};
 }
 
 // ============================================================
@@ -186,28 +385,63 @@ util::Result<LibraryService::DeleteLibResult> LibraryService::delete_library(
 
 util::Result<void> LibraryService::delete_symbol(const core::Uuid& sym_id) {
     std::string sym_name;
-    std::filesystem::path source_file;
+    core::LibraryMeta library;
+    auto check_target = [&](const storage::DbSession& session, bool initial) -> util::Result<void> {
+        auto sym = storage::SymbolRepository(session).find_by_id(sym_id);
+        if (!sym)
+            return std::unexpected(sym.error());
+        auto libs = storage::LibraryRepository(session).find_all();
+        if (!libs)
+            return std::unexpected(libs.error());
+        auto found = std::ranges::find(*libs, sym->library_id(), &core::LibraryMeta::id);
+        if (found == libs->end())
+            return std::unexpected(util::Error::make<Kind::NotFound>("Library not found"));
+        if (!initial && (sym->name() != sym_name || found->id != library.id ||
+                         found->component_library_id != library.component_library_id ||
+                         found->file_path != library.file_path ||
+                         found->source_key != library.source_key))
+        {
+            return std::unexpected(util::Error::make<Kind::ValidationError>("Symbol source changed"));
+        }
+        if (!found->file_path.empty())
+        {
+            auto locked =
+                io::source_write_blocked(session, found->file_path, found->component_library_id);
+            if (!locked)
+                return std::unexpected(locked.error());
+            if (*locked)
+                return std::unexpected(util::Error::make<Kind::ValidationError>(
+                    "Symbol belongs to a locked library"));
+        }
+        else if (!found->component_library_id.empty())
+        {
+            auto groups = storage::ComponentLibraryRepository(session).find_all();
+            if (!groups)
+                return std::unexpected(groups.error());
+            for (const auto& group : *groups)
+                if (group.id == found->component_library_id && (group.locked || group.is_protected))
+                    return std::unexpected(util::Error::make<Kind::ValidationError>(
+                        "Symbol belongs to a locked library"));
+        }
+        if (initial)
+        {
+            sym_name = sym->name();
+            library = *found;
+        }
+        return {};
+    };
     {
         auto session = db_->session();
-        storage::SymbolRepository sr(session);
-        auto sym = sr.find_by_id(sym_id);
-        if (!sym) return std::unexpected(util::Error::make<Kind::NotFound>("Symbol not found"));
-        sym_name = sym->name();
-        auto libs = storage::LibraryRepository(session).find_all();
-        if (libs)
-            for (auto& l : *libs) {
-                if (l.id != sym->library_id() || l.file_path.empty()) continue;
-                source_file = l.file_path;
-                break;
-            }
+        if (auto checked = check_target(session, true); !checked)
+            return checked;
     }
 
+    const auto& source_file = library.file_path;
     auto remove_row = [&](storage::DbSession& session) -> util::Result<void>
     {
-        storage::SymbolRepository sr(session);
-        if (!sr.remove(sym_id))
-            return std::unexpected(util::Error::make<Kind::DbError>("Failed to remove symbol"));
-        return {};
+        if (auto checked = check_target(session, false); !checked)
+            return checked;
+        return storage::SymbolRepository(session).remove(sym_id);
     };
 
     // 没有源文件（或节点不在文件里）：只删数据库行
@@ -216,15 +450,28 @@ util::Result<void> LibraryService::delete_symbol(const core::Uuid& sym_id) {
         // 先释放 DB 会话再记历史，保持 editing_commit_mutex -> DB 的锁序。
         {
             auto session = db_->session();
+            if (auto begun = session.begin(); !begun)
+                return std::unexpected(begun.error());
             if (auto removed = remove_row(session); !removed)
+            {
+                (void) session.rollback();
                 return removed;
+            }
+            if (auto committed = session.commit(); !committed)
+                return std::unexpected(committed.error());
         }
         note_successful_edit();
         return {};
     }
     {
         std::ifstream in(source_file, std::ios::binary);
+        if (!in)
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot read symbol source: " + storage::path_to_utf8(source_file)));
         original.assign(std::istreambuf_iterator<char>(in), {});
+        if (in.bad())
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot read symbol source: " + storage::path_to_utf8(source_file)));
     }
     auto node_start = sexpr::find_node(original, "symbol", sym_name);
     if (!node_start)
@@ -232,8 +479,15 @@ util::Result<void> LibraryService::delete_symbol(const core::Uuid& sym_id) {
         // 先释放 DB 会话再记历史，保持 editing_commit_mutex -> DB 的锁序。
         {
             auto session = db_->session();
+            if (auto begun = session.begin(); !begun)
+                return std::unexpected(begun.error());
             if (auto removed = remove_row(session); !removed)
+            {
+                (void) session.rollback();
                 return removed;
+            }
+            if (auto committed = session.commit(); !committed)
+                return std::unexpected(committed.error());
         }
         note_successful_edit();
         return {};
@@ -242,7 +496,7 @@ util::Result<void> LibraryService::delete_symbol(const core::Uuid& sym_id) {
     if (node_end == std::string_view::npos)
     {
         return std::unexpected(util::Error::make<Kind::ParseError>(
-            "Malformed symbol node in " + source_file.string()));
+            "Malformed symbol node in " + storage::path_to_utf8(source_file)));
     }
 
     // 文件删除 + 行删除一起提交：失败时文件与库行都回到原状
@@ -431,22 +685,25 @@ int LibraryService::patch_kf_id_to_file(
 // Stats queries
 // ============================================================
 
-int LibraryService::symbol_count() const {
-    auto session = db_->session();
-    storage::SymbolRepository repo(session);
-    return repo.count();
+util::Result<int> LibraryService::symbol_count() const {
+    return db_->with_read_snapshot(
+        [](const storage::ReadSnapshot& snap) -> util::Result<int> {
+            return storage::SymbolRepository(snap).count_checked();
+        });
 }
 
-int LibraryService::footprint_count() const {
-    auto session = db_->session();
-    storage::FootprintRepository repo(session);
-    return repo.count();
+util::Result<int> LibraryService::footprint_count() const {
+    return db_->with_read_snapshot(
+        [](const storage::ReadSnapshot& snap) -> util::Result<int> {
+            return storage::FootprintRepository(snap).count_checked();
+        });
 }
 
-int LibraryService::model_3d_count() const {
-    auto session = db_->session();
-    storage::Model3DRepository repo(session);
-    return repo.count();
+util::Result<int> LibraryService::model_3d_count() const {
+    return db_->with_read_snapshot(
+        [](const storage::ReadSnapshot& snap) -> util::Result<int> {
+            return storage::Model3DRepository(snap).count_checked();
+        });
 }
 
 }  // namespace kforge::services

@@ -445,3 +445,67 @@ TEST_CASE_FIXTURE(MatchingStartupFixture, "U04-B2 startup DB failure prevents ma
     }
     CHECK_FALSE(MatchingApiProbe::started);
 }
+
+// ============================================================
+// Phase 1 Acceptance: DbService UTF-8 open & RecoveryReport startup gate (R2/R3/R11)
+// ============================================================
+TEST_CASE_FIXTURE(StartupFixture, "PHASE1 DbService opens Chinese UTF-8 path and blocks startup on recovery conflict")
+{
+    const auto cn_dir = temp.path() / kforge::storage::path_from_utf8("启动中文目录");
+    const auto db_path = cn_dir / kforge::storage::path_from_utf8("启动主库.db");
+    const std::string db_utf8 = kforge::storage::path_to_utf8(db_path);
+
+    // 1. 正常通过 UTF-8 路径打开并注入一条损坏的恢复日志
+    {
+        kforge::util::ConfigStore config(temp.path() / "config.json");
+        auto l = make_launcher(
+            emplace<TestLogger>(),
+            own(DbService{db_utf8}),
+            config,
+            emplace<ImportManager>(&matching_store),
+            emplace<ApiProbe>());
+        REQUIRE(l.launch_all().ok());
+        CHECK(ApiProbe::started);
+        auto& db = l.get<DbService>().database();
+        REQUIRE(db.execute(
+            "INSERT INTO file_mutations(id,state,plan_json) "
+            "VALUES('corrupt-startup','prepared','{not-valid-json')").has_value());
+    }
+
+    // 2. 损坏日志存在时 DbService::build 必须失败，阻止 ImportManager 和 ApiProbe 启动
+    ApiProbe::started = false;
+    {
+        kforge::util::ConfigStore config(temp.path() / "config.json");
+        auto l = make_launcher(
+            emplace<TestLogger>(),
+            own(DbService{db_utf8}),
+            config,
+            emplace<ImportManager>(&matching_store),
+            emplace<ApiProbe>());
+        const auto result = l.launch_all();
+        REQUIRE_FALSE(result.ok());
+        CHECK(failed_by<DbService>(result));
+        CHECK(l.get<DbService>().db == nullptr);
+        CHECK(l.get<ImportManager>().orchestrator() == nullptr);
+        CHECK_FALSE(ApiProbe::started);
+    }
+
+    // 3. 清除故障记录后重启恢复正常
+    {
+        auto opened = kforge::storage::Database::open(db_path, std::string(""));
+        REQUIRE(opened.has_value());
+        REQUIRE((*opened)->execute("DELETE FROM file_mutations WHERE id='corrupt-startup'").has_value());
+    }
+    ApiProbe::started = false;
+    {
+        kforge::util::ConfigStore config(temp.path() / "config.json");
+        auto l = make_launcher(
+            emplace<TestLogger>(),
+            own(DbService{db_utf8}),
+            config,
+            emplace<ImportManager>(&matching_store),
+            emplace<ApiProbe>());
+        REQUIRE(l.launch_all().ok());
+        CHECK(ApiProbe::started);
+    }
+}

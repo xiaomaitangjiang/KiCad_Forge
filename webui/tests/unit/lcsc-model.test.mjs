@@ -116,6 +116,55 @@ test('LCSC keeps the original ID after an unknown write and reconciles before se
   model.dispose()
 })
 
+test('LCSC reconciles an in-progress operation through 404 and refresh failure without another write', async () => {
+  const writes = [], reads = []
+  let refreshes = 0
+  const { model } = setup({
+    onRefresh: async () => { if (++refreshes === 1) throw new Error('offline') },
+    api: {
+      executePlugin: async (_plugin, body) => {
+        if (body.action === 'analyze') return analyzed('C123')
+        writes.push(body.operation_id)
+        return { ok: false, plugin_result: { ok: false, code: 'operation_in_progress', error: 'In progress' } }
+      },
+      importOperation: async id => {
+        reads.push(id)
+        return reads.length < 2 ? null : { ok: true, operationId: id, mode: 'new' }
+      },
+    },
+  })
+  await ready(model)
+  await model.runImport()
+  assert.equal(model.getSnapshot().resultUnknown, true)
+  assert.equal(model.getSnapshot().frozen, true)
+  await model.runImport()
+  assert.equal(model.getSnapshot().resultUnknown, true)
+  await model.runImport()
+  assert.equal(model.getSnapshot().completed, true)
+  assert.equal(model.getSnapshot().refreshError, 'offline')
+  await model.runImport()
+  await model.refreshAfterImport()
+  assert.equal(refreshes, 2)
+  assert.equal(writes.length, 1)
+  assert.deepEqual(reads, [writes[0], writes[0]])
+  model.dispose()
+})
+
+test('LCSC task bridge carries the failed uncertain terminal without duplicating submission', async () => {
+  const handle = standardHandle()
+  let submits = 0
+  const api = createTaskApi({ tasks: { run: async () => { submits++; return handle } } })
+  const result = api.executePlugin('plugin', { action: 'import', operation_id: 'uncertain' })
+  await tick()
+  handle.publish({ state: 'failed', uncertain: true, error: 'unknown commit' })
+  const response = await result
+  assert.equal(response.ok, false)
+  assert.equal(response.uncertain, true)
+  assert.equal(submits, 1)
+  assert.equal(handle.listenerCount(), 0)
+  api.dispose()
+})
+
 test('LCSC candidate UUID and query guard isolate same-name candidates and late search', async () => {
   const pending = deferred()
   const { model } = setup({ api: { searchFootprints: () => pending.promise } })

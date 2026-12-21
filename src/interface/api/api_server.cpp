@@ -6,11 +6,13 @@
 #include "interface/api/import_progress_throttle.h"
 #include "interface/api/graphics_routes.h"
 #include "interface/api/routes.h"
+#include "interface/api/symbol_page.h"
 #include "interface/api/footprint_matching.h"
 #include "interface/api/type_matching.h"
 #include "interface/service/classification/service.h"
 #include "interface/service/correspondence/service.h"
 #include "interface/service/editing/history.h"
+#include "interface/service/library/binding.h"
 #include "interface/service/library/service.h"
 #include "plugin/plugin_manager.h"
 #include "plugin/task_service.h"
@@ -32,13 +34,6 @@ using json = nlohmann::json;
 
 namespace kforge::api
 {
-
-// Implemented in routes.cpp. Declared here because routes.h is outside this
-// change's write scope; ApiServer owns the TaskService and hands it to the
-// route group before the HTTP server starts.
-void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* tasks,
-                                 plugin::PluginManager* plugins, storage::Database& db,
-                                 util::ConfigStore* config);
 
 namespace
 {
@@ -150,6 +145,12 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
     type_matching_ = type_matching;
     footprint_matching_ = footprint_matching;
 
+    // 绑定服务、分页读取器与状态计数缓存全部归本次打开的 ApiServer 所有，
+    // 重开创建新实例，旧请求无法访问新缓存。
+    status_counts_.reset();
+    binding_manager_ = std::make_shared<services::SymbolBindingManager>(*db_);
+    symbol_page_reader_ = std::make_shared<SymbolPageReader>(*db_);
+
     // TaskService owns async plugin actions and admission; it is created before
     // route registration so handlers can be wired to the same instance.
     events_ = std::make_shared<EventHub>(storage::Database::instance_id());
@@ -172,6 +173,8 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
             events->publish("data.changed", {{"instance_id", storage::Database::instance_id()},
                                              {"data_revision", revision}}, "data.changed");
     });
+    if (import_manager_)
+        import_manager_->attach_task_service(tasks_.get());
     if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
         orchestrator->set_progress_observer([hub, throttle = std::make_shared<ImportProgressThrottle>()](
                                                 const auto& progress, bool importing)
@@ -242,30 +245,27 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
             }
         });
 
-    // port 0 = auto-assign
+    // 先完成端口绑定再拉起监听线程并等待就绪，避免启动后立即 shutdown 漏掉 Server::stop()
     if (port_ == 0)
     {
         port_ = srv_->bind_to_any_port("127.0.0.1");
-        if (port_ < 0)
-        {
-            kforge::util::log_error{}("Failed to bind to any port");
-            return std::unexpected(
-                kforge::util::Error::make<kforge::util::Error::Kind::ServiceError>("bind failed"));
-        }
-        thread_ = std::make_unique<std::thread>(
-            [this]()
-            {
-                srv_->listen_after_bind();
-            });
     }
-    else
+    else if (!srv_->bind_to_port("127.0.0.1", port_))
     {
-        thread_ = std::make_unique<std::thread>(
-            [this]()
-            {
-                srv_->listen("127.0.0.1", port_);
-            });
+        port_ = -1;
     }
+    if (port_ < 0)
+    {
+        kforge::util::log_error{}("Failed to bind server port");
+        return std::unexpected(
+            kforge::util::Error::make<kforge::util::Error::Kind::ServiceError>("bind failed"));
+    }
+    thread_ = std::make_unique<std::thread>(
+        [this]()
+        {
+            srv_->listen_after_bind();
+        });
+    srv_->wait_until_ready();
     kforge::util::log_info{}("Server bound to 127.0.0.1:{}", port_);
 
     // Expose the host API to plugin subprocesses (search APIs etc.)
@@ -283,7 +283,8 @@ void ApiServer::wait()
         thread_->join();
     }
 }
-// 停 HTTP 服务与线程；依赖的导入/插件由各自服务销毁（此处仅作为 ApiServer 依赖的连带停止）
+// 停机顺序：先停接新请求（同时通知 SSE 与导入取消以唤醒在途处理器）→ 等待 HTTP 线程退出 →
+// 停止任务、插件与全部导入并等待退出 → 释放本实例缓存/服务与 reader → 最后由 DbService 释放 writer。
 void ApiServer::shutdown()
 {
     // Claim cleanup once, while Launcher still owns the dependent services.
@@ -296,23 +297,10 @@ void ApiServer::shutdown()
         db_->set_data_observer(nullptr);
     if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
         orchestrator->set_progress_observer(nullptr);
+    if (import_manager_)
+        import_manager_->request_shutdown_cancel();
 
-    // Close admission and converge all tasks while the service is still alive;
-    // HTTP handlers may still be reading task snapshots here.
-    if (tasks_)
-    {
-        try
-        {
-            tasks_->shutdown_all();
-        }
-        catch (const std::exception& e)
-        {
-            kforge::util::log_error{}("Task service shutdown error: {}", e.what());
-        }
-    }
-
-    // Stop HTTP before dropping plugin/task services: no route may observe a
-    // released object through the file-local dependency bridges.
+    // 1. 先停接新 HTTP 请求并等待在途 HTTP 调用退出（不持工作线程所需的锁）
     kforge::util::log_info{}("Shutdown: stopping HTTP server...");
     if (srv_)
     {
@@ -337,6 +325,19 @@ void ApiServer::shutdown()
         thread_.reset();
     }
 
+    // 2. 停止任务、插件与全部导入（后台/手动/目录），等待全部在途及排队调用退出
+    if (tasks_)
+    {
+        try
+        {
+            tasks_->shutdown_all();
+        }
+        catch (const std::exception& e)
+        {
+            kforge::util::log_error{}("Task service shutdown error: {}", e.what());
+        }
+    }
+
     kforge::util::log_info{}("Shutdown: stopping plugins...");
     if (plugins_)
     {
@@ -354,13 +355,19 @@ void ApiServer::shutdown()
         }
     }
 
-    // HTTP workers are gone and no route can acquire the task service now.
-    tasks_.reset();
-
     if (import_manager_)
     {
-        import_manager_->stop_async();
+        import_manager_->attach_task_service(nullptr);
+        import_manager_->stop_all_and_close();
     }
+
+    // 3. 释放本实例拥有的服务与缓存，再关闭独立 reader（最后由 DbService 释放 writer 长期语句与连接）
+    tasks_.reset();
+    binding_manager_.reset();
+    symbol_page_reader_.reset();
+    status_counts_.reset();
+    if (db_)
+        db_->close_reader();
 }
 
 void ApiServer::touch_heartbeat()
@@ -432,7 +439,7 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
 {
     // ---- Route groups (extracted to src/api/routes.cpp) ----
     register_library_routes(*srv_, *db_);
-    register_symbol_routes(*srv_, *db_);
+    register_symbol_routes(*srv_, *db_, binding_manager_, symbol_page_reader_);
     register_library_manifest_routes(*srv_, *db_);
     register_graphics_routes(*srv_, *db_);
     register_plugin_routes(*srv_, plugins_, *db_);

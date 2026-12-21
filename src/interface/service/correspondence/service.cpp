@@ -102,24 +102,29 @@ util::Result<std::vector<correspondence::Issue>> CorrespondenceService::check_al
     std::vector<storage::CheckSymbolRow> rows;
     Snapshot snapshot;
 
-    {
-        auto session = db_->session();  // 同一快照内取符号与关联，不被同进程写入穿插
-        const storage::SymbolScope scope{
-            .component_library_id = options.component_library_id,
-            .library_id = options.library_id,
-        };
-        if (auto valid = scope.validate(session); !valid)
-            return std::unexpected(valid.error());
+    auto read_res = db_->with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+        {
+            const storage::SymbolScope scope{
+                .component_library_id = options.component_library_id,
+                .library_id = options.library_id,
+            };
+            if (auto valid = scope.validate(snap); !valid)
+                return std::unexpected(valid.error());
 
-        storage::SymbolRepository sr(session);
-        auto loaded_rows = sr.find_for_check(scope);
-        if (!loaded_rows) return std::unexpected(loaded_rows.error());
-        auto loaded_snapshot = load_snapshot_light(session);
-        if (!loaded_snapshot) return std::unexpected(loaded_snapshot.error());
+            storage::SymbolRepository sr(snap);
+            auto loaded_rows = sr.find_for_check(scope);
+            if (!loaded_rows) return std::unexpected(loaded_rows.error());
+            auto loaded_snapshot = load_snapshot_light_data(snap);
+            if (!loaded_snapshot) return std::unexpected(loaded_snapshot.error());
 
-        rows = std::move(*loaded_rows);
-        snapshot = std::move(*loaded_snapshot);
-    }  // 检查与文件 stat 在 DB 会话外执行，不阻塞写入与导入
+            rows = std::move(*loaded_rows);
+            snapshot = std::move(*loaded_snapshot);
+            return {};
+        });
+    if (!read_res) return std::unexpected(read_res.error());
+    // 建索引、检查与文件 stat 全部移出读事务
+    build_snapshot_indices(snapshot);
 
     FileCheckContext files;
     std::vector<correspondence::Issue> issues;
@@ -206,27 +211,32 @@ CorrespondenceService::suggest_matches(
     std::vector<storage::MatchingSymbolRow> rows;
     Snapshot catalog;
     std::vector<storage::ComponentLibraryRepository::ComponentLibrary> packages;
-    {
-        auto session = db_->session();
-        const storage::SymbolScope scope{
-            .component_library_id = options.component_library_id,
-            .library_id = options.library_id,
-        };
-        if (auto valid = scope.validate(session); !valid)
-            return std::unexpected(valid.error());
+    auto read_res = db_->with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+        {
+            const storage::SymbolScope scope{
+                .component_library_id = options.component_library_id,
+                .library_id = options.library_id,
+            };
+            if (auto valid = scope.validate(snap); !valid)
+                return std::unexpected(valid.error());
 
-        storage::SymbolRepository sr(session);
-        auto loaded_rows = sr.find_for_footprint_matching(scope);
-        if (!loaded_rows) return std::unexpected(loaded_rows.error());
-        auto loaded_catalog = load_snapshot_light(session);
-        if (!loaded_catalog) return std::unexpected(loaded_catalog.error());
-        auto loaded_packages = storage::ComponentLibraryRepository(session).find_all();
-        if (!loaded_packages) return std::unexpected(loaded_packages.error());
+            storage::SymbolRepository sr(snap);
+            auto loaded_rows = sr.find_for_footprint_matching(scope);
+            if (!loaded_rows) return std::unexpected(loaded_rows.error());
+            auto loaded_catalog = load_snapshot_light_data(snap);
+            if (!loaded_catalog) return std::unexpected(loaded_catalog.error());
+            auto loaded_packages = storage::ComponentLibraryRepository(snap).find_all();
+            if (!loaded_packages) return std::unexpected(loaded_packages.error());
 
-        rows = std::move(*loaded_rows);
-        catalog = std::move(*loaded_catalog);
-        packages = std::move(*loaded_packages);
-    }  // 匹配与文件 stat 在 DB 会话外执行
+            rows = std::move(*loaded_rows);
+            catalog = std::move(*loaded_catalog);
+            packages = std::move(*loaded_packages);
+            return {};
+        });
+    if (!read_res) return std::unexpected(read_res.error());
+    // 建索引、匹配与文件 stat 全部移出读事务
+    build_snapshot_indices(catalog);
 
     const auto fp_index = build_footprint_index(catalog, packages);
     FileCheckContext files;
@@ -304,29 +314,33 @@ CorrespondenceService::suggest_matches_for(
     std::string symbol_pkg_id;
     Snapshot catalog;
     std::vector<storage::ComponentLibraryRepository::ComponentLibrary> packages;
-    {
-        auto session = db_->session();
-        storage::SymbolRepository sr(session);
-        auto loaded_sym = sr.find_by_id(symbol_id);
-        if (!loaded_sym) return std::unexpected(loaded_sym.error());
-        auto loaded_catalog = load_snapshot_light(session);
-        if (!loaded_catalog) return std::unexpected(loaded_catalog.error());
-        auto loaded_packages = storage::ComponentLibraryRepository(session).find_all();
-        if (!loaded_packages) return std::unexpected(loaded_packages.error());
-        auto loaded_libs = storage::LibraryRepository(session).find_all();
-        if (loaded_libs) {
+    auto read_res = db_->with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+        {
+            storage::SymbolRepository sr(snap);
+            auto loaded_sym = sr.find_by_id(symbol_id);
+            if (!loaded_sym) return std::unexpected(loaded_sym.error());
+            auto loaded_catalog = load_snapshot_light_data(snap);
+            if (!loaded_catalog) return std::unexpected(loaded_catalog.error());
+            auto loaded_packages = storage::ComponentLibraryRepository(snap).find_all();
+            if (!loaded_packages) return std::unexpected(loaded_packages.error());
+            auto loaded_libs = storage::LibraryRepository(snap).find_all();
+            if (!loaded_libs)
+                return std::unexpected(loaded_libs.error());
             for (const auto& lib : *loaded_libs) {
                 if (lib.id == loaded_sym->library_id()) {
                     symbol_pkg_id = lib.component_library_id;
                     break;
                 }
             }
-        }
 
-        sym = std::move(*loaded_sym);
-        catalog = std::move(*loaded_catalog);
-        packages = std::move(*loaded_packages);
-    }
+            sym = std::move(*loaded_sym);
+            catalog = std::move(*loaded_catalog);
+            packages = std::move(*loaded_packages);
+            return {};
+        });
+    if (!read_res) return std::unexpected(read_res.error());
+    build_snapshot_indices(catalog);
 
     const auto fp_index = build_footprint_index(catalog, packages);
     FileCheckContext files;
@@ -373,15 +387,19 @@ CorrespondenceService::preview_sample_matches(
 
     Snapshot catalog;
     std::vector<storage::ComponentLibraryRepository::ComponentLibrary> packages;
-    {
-        auto session = db_->session();
-        auto loaded_catalog = load_snapshot_light(session);
-        if (!loaded_catalog) return std::unexpected(loaded_catalog.error());
-        auto loaded_packages = storage::ComponentLibraryRepository(session).find_all();
-        if (!loaded_packages) return std::unexpected(loaded_packages.error());
-        catalog = std::move(*loaded_catalog);
-        packages = std::move(*loaded_packages);
-    }
+    auto read_res = db_->with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+        {
+            auto loaded_catalog = load_snapshot_light_data(snap);
+            if (!loaded_catalog) return std::unexpected(loaded_catalog.error());
+            auto loaded_packages = storage::ComponentLibraryRepository(snap).find_all();
+            if (!loaded_packages) return std::unexpected(loaded_packages.error());
+            catalog = std::move(*loaded_catalog);
+            packages = std::move(*loaded_packages);
+            return {};
+        });
+    if (!read_res) return std::unexpected(read_res.error());
+    build_snapshot_indices(catalog);
 
     const auto fp_index = build_footprint_index(catalog, packages);
     FileCheckContext files;
