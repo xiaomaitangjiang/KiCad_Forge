@@ -21,10 +21,13 @@
 #include <random>
 #include <sqlite3.h>
 #include <sstream>
+#include <sys/stat.h>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace kforge::io
@@ -766,20 +769,58 @@ util::Result<std::string> file_content_digest(const fs::path& path, std::uintmax
         return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
             "Cannot read complete import source: " + storage::path_to_utf8(path)));
     };
-    std::ifstream in(path, std::ios::binary);
+    // 目录在 POSIX/BSD 上也能被流成功打开：必须基于已打开的句柄确认常规文件，
+    // 否则 expected_size == 0 的空读循环会把目录误当成 0 字节文件算出摘要。
+#ifdef _WIN32
+    std::FILE* file = ::_wfopen(path.c_str(), L"rb");
+#else
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+#endif
+    if (!file)
+        return failed();
+    struct FileCloser
+    {
+        std::FILE* file;
+        ~FileCloser()
+        {
+            if (file)
+                std::fclose(file);
+        }
+    } closer{file};
+#ifdef _WIN32
+    struct _stat64 info
+    {
+    };
+    const int descriptor = ::_fileno(file);
+    if (descriptor < 0 || ::_fstat64(descriptor, &info) != 0 ||
+        (info.st_mode & _S_IFMT) != _S_IFREG)
+        return failed();
+#else
+    struct stat info
+    {
+    };
+    const int descriptor = ::fileno(file);
+    if (descriptor < 0 || ::fstat(descriptor, &info) != 0 || !S_ISREG(info.st_mode))
+        return failed();
+#endif
     XXH64_state_t state;
-    if (!in || XXH64_reset(&state, 0) != XXH_OK)
+    if (XXH64_reset(&state, 0) != XXH_OK)
         return failed();
     std::array<char, 64 * 1024> block;
-    while (in)
+    for (;;)
     {
-        in.read(block.data(), static_cast<std::streamsize>(block.size()));
-        const auto n = static_cast<std::size_t>(in.gcount());
+        const std::size_t n = std::fread(block.data(), 1, block.size(), file);
         if (n > expected_size || XXH64_update(&state, block.data(), n) != XXH_OK)
             return failed();
         expected_size -= n;
+        if (n < block.size())
+        {
+            if (std::ferror(file))
+                return failed();
+            break;
+        }
     }
-    if (in.bad() || !in.eof() || expected_size != 0)
+    if (expected_size != 0)
         return failed();
     return format_digest(XXH64_digest(&state));
 }

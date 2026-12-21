@@ -138,7 +138,8 @@ struct RecoveryReport
 std::string content_digest(const std::string& bytes);
 
 /// 流式文件内容摘要（64KB 块读，与 content_digest/恢复日志格式完全等价；
-/// 整段读取成功且实际字节数严格等于 expected_size 才返回摘要）。
+/// 基于已打开句柄确认为常规文件，且整段读取成功、实际字节数严格等于
+/// expected_size 才返回摘要）。
 util::Result<std::string> file_content_digest(const std::filesystem::path& path,
                                               std::uintmax_t expected_size);
 
