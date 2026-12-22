@@ -1,11 +1,12 @@
 import Icon from '../ui/Icon.tsx'
 import AboutModal from './topbar/AboutModal.tsx'
+import UpdateAvailableModal from './topbar/UpdateAvailableModal.tsx'
 import { useNativeWindow } from './topbar/useNativeWindow.ts'
 import type { WorkbenchController } from '../stores/workbenchStore.ts'
 import { notify } from '../stores/dialogStore.ts'
 import type { AppInfo } from '../models/workspace.ts'
 import { asApiError } from '../api.ts'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api.ts'
 import { Menu } from '../ui/Menu.tsx'
@@ -42,6 +43,9 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
   const frozenEdit = menu?.target ?? null
   const [about, setAbout] = useState<{ opener: HTMLElement | null } | null>(null)
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null)
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const checkingUpdatesRef = useRef(false)
+  const [updateNotice, setUpdateNotice] = useState<{ opener: HTMLElement | null; version: string; releaseUrl: string } | null>(null)
   const { nativeWindow, maximized, windowAction, onTopbarPointerDown } = useNativeWindow()
 
 
@@ -73,6 +77,13 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
   }
 
   async function checkUpdates() {
+    if (checkingUpdatesRef.current) return
+    checkingUpdatesRef.current = true
+    setCheckingUpdates(true)
+    const opener = menu?.opener ?? (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null)
+    setUpdateNotice(null)
     try {
       const info = await loadAppInfo()
       if (!info?.version || !normalizeVersion(info.version))
@@ -83,12 +94,17 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
       })
       if (!response.ok) throw new Error('HTTP ' + response.status)
       const release = await response.json()
-      const latest = String(release?.tag_name || '')
+      const latest = String(release?.tag_name || '').trim()
       if (!normalizeVersion(latest)) throw new Error(t('topbar.invalidRelease'))
-      if (compareVersions(latest, info.version) > 0)
-        toastMsg(t('topbar.updateAvailable', { version: latest }))
-      else
+      if (compareVersions(latest, info.version) > 0) {
+        setUpdateNotice({
+          opener,
+          version: latest,
+          releaseUrl: `${HOMEPAGE}/releases/tag/${encodeURIComponent(latest)}`,
+        })
+      } else {
         toastMsg(t('topbar.upToDate'))
+      }
     } catch (cause) {
       const error = asApiError(cause)
       // 网络层失败（断网/超时/代理拦截）给一句用户能读懂的提示，不再抛
@@ -100,6 +116,9 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
       toastMsg(t('topbar.updateFailed', {
         error: networkFailure ? t('topbar.updateNetworkFailed') : message,
       }))
+    } finally {
+      checkingUpdatesRef.current = false
+      setCheckingUpdates(false)
     }
   }
 
@@ -197,7 +216,7 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
           loadAppInfo().catch(() => {})
         } },
         { id: 'homepage', label: t('topbar.homepage'), run: openHomepage },
-        { id: 'checkUpdates', label: t('topbar.checkUpdates'), run: checkUpdates },
+        { id: 'checkUpdates', label: t('topbar.checkUpdates'), disabled: checkingUpdates, run: checkUpdates },
       ],
     },
   ]
@@ -283,6 +302,15 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
           onClose={() => setAbout(null)}
           onEscape={() => openMenu ? setMenu(null) : setAbout(null)}
           openHomepage={openHomepage}
+        />
+      ) : null}
+      {updateNotice ? (
+        <UpdateAvailableModal
+          opener={updateNotice.opener}
+          version={updateNotice.version}
+          releaseUrl={updateNotice.releaseUrl}
+          onClose={() => setUpdateNotice(null)}
+          onEscape={() => setUpdateNotice(null)}
         />
       ) : null}
     </>
