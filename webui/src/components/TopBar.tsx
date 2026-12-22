@@ -6,7 +6,7 @@ import type { WorkbenchController } from '../stores/workbenchStore.ts'
 import { notify } from '../stores/dialogStore.ts'
 import type { AppInfo } from '../models/workspace.ts'
 import { asApiError } from '../api.ts'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api.ts'
 import { Menu } from '../ui/Menu.tsx'
@@ -22,6 +22,7 @@ interface MenuItem {
 
 const HOMEPAGE = 'https://github.com/xiaomaitangjiang/KiCad_Forge'
 const LATEST_RELEASE_API = 'https://api.github.com/repos/xiaomaitangjiang/KiCad_Forge/releases/latest'
+const UPDATE_CHECK_TIMEOUT_MS = 8000
 
 const EMPTY_STATES = {
   copy: { disabled: true, reason: 'noTarget' },
@@ -36,7 +37,7 @@ const EMPTY_STATES = {
 /// 编辑命令统一交给 editingRuntime：菜单打开前冻结目标与选区，
 /// 快捷键、菜单、对象列表右键共用同一份可用状态（ED-001/002/003）。
 export default function TopBar({ toastMsg = notify, controller = null, editScopeKey = '' }: {toastMsg?(message: string): void; controller?: Pick<WorkbenchController, 'layout' | 'saveState' | 'togglePrimarySidebar' | 'toggleAuxiliarySidebar' | 'toggleBottomPanel' | 'toggleCompactRows' | 'resetLayout' | 'retrySave'> | null; editScopeKey?: string}) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [menu, setMenu] = useState<{ id: string; scope: string; opener: HTMLElement | null; target: ReturnType<typeof editingRuntime.freeze> } | null>(null)
   if (menu && menu.scope !== editScopeKey) setMenu(null)
   const openMenu = menu?.id ?? null
@@ -45,14 +46,29 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
   const checkingUpdatesRef = useRef(false)
-  const [updateNotice, setUpdateNotice] = useState<{ opener: HTMLElement | null; version: string; releaseUrl: string } | null>(null)
+  const mountedRef = useRef(true)
+  const updateNoticeSeqRef = useRef(0)
+  const updateAbortRef = useRef<AbortController | null>(null)
+  const [updateNotice, setUpdateNotice] = useState<{ id: number; opener: HTMLElement | null; version: string; releaseUrl: string } | null>(null)
   const { nativeWindow, maximized, windowAction, onTopbarPointerDown } = useNativeWindow()
 
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      updateAbortRef.current?.abort()
+      updateAbortRef.current = null
+    }
+  }, [])
+
+  function closeUpdateNotice(noticeId: number) {
+    setUpdateNotice((current) => (current?.id === noticeId ? null : current))
+  }
 
   async function loadAppInfo() {
     if (appInfo) return appInfo
     const info = await api.appInfo()
-    setAppInfo(info)
+    if (mountedRef.current) setAppInfo(info)
     return info
   }
 
@@ -84,28 +100,41 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
       ? document.activeElement
       : null)
     setUpdateNotice(null)
+    let timeoutId: ReturnType<typeof setTimeout> | null = null
+    let controller: AbortController | null = null
     try {
       const info = await loadAppInfo()
+      if (!mountedRef.current) return
       if (!info?.version || !normalizeVersion(info.version))
-        throw new Error(t('topbar.versionUnknown'))
+        throw new Error(i18n.t('topbar.versionUnknown'))
+      controller = new AbortController()
+      updateAbortRef.current = controller
+      timeoutId = setTimeout(() => {
+        controller?.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      }, UPDATE_CHECK_TIMEOUT_MS)
       const response = await fetch(LATEST_RELEASE_API, {
         headers: { Accept: 'application/vnd.github+json' },
-        signal: AbortSignal.timeout(8000),
+        signal: controller.signal,
       })
+      if (!mountedRef.current) return
       if (!response.ok) throw new Error('HTTP ' + response.status)
       const release = await response.json()
+      if (!mountedRef.current) return
       const latest = String(release?.tag_name || '').trim()
-      if (!normalizeVersion(latest)) throw new Error(t('topbar.invalidRelease'))
+      if (!normalizeVersion(latest)) throw new Error(i18n.t('topbar.invalidRelease'))
       if (compareVersions(latest, info.version) > 0) {
+        updateNoticeSeqRef.current += 1
         setUpdateNotice({
+          id: updateNoticeSeqRef.current,
           opener,
           version: latest,
           releaseUrl: `${HOMEPAGE}/releases/tag/${encodeURIComponent(latest)}`,
         })
       } else {
-        toastMsg(t('topbar.upToDate'))
+        toastMsg(i18n.t('topbar.upToDate'))
       }
     } catch (cause) {
+      if (!mountedRef.current) return
       const error = asApiError(cause)
       // 网络层失败（断网/超时/代理拦截）给一句用户能读懂的提示，不再抛
       // "Failed to fetch" 这类裸错误；HTTP 状态与版本解析问题保留原始信息。
@@ -113,12 +142,14 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
       const message = String(error?.message || error || '')
       const networkFailure = error?.kind === 'network' || name === 'TimeoutError'
         || /Failed to fetch|NetworkError|Load failed|timed out|timeout/i.test(message)
-      toastMsg(t('topbar.updateFailed', {
-        error: networkFailure ? t('topbar.updateNetworkFailed') : message,
+      toastMsg(i18n.t('topbar.updateFailed', {
+        error: networkFailure ? i18n.t('topbar.updateNetworkFailed') : message,
       }))
     } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId)
+      if (controller && updateAbortRef.current === controller) updateAbortRef.current = null
       checkingUpdatesRef.current = false
-      setCheckingUpdates(false)
+      if (mountedRef.current) setCheckingUpdates(false)
     }
   }
 
@@ -306,11 +337,12 @@ export default function TopBar({ toastMsg = notify, controller = null, editScope
       ) : null}
       {updateNotice ? (
         <UpdateAvailableModal
+          key={updateNotice.id}
           opener={updateNotice.opener}
           version={updateNotice.version}
           releaseUrl={updateNotice.releaseUrl}
-          onClose={() => setUpdateNotice(null)}
-          onEscape={() => setUpdateNotice(null)}
+          onClose={() => closeUpdateNotice(updateNotice.id)}
+          onEscape={() => openMenu ? setMenu(null) : closeUpdateNotice(updateNotice.id)}
         />
       ) : null}
     </>

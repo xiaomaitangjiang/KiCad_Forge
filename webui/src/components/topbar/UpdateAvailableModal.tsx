@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, asApiError } from '../../api.ts'
 import { Modal } from '../Dialog.tsx'
@@ -12,16 +12,31 @@ export default function UpdateAvailableModal({ opener, version, releaseUrl, onCl
 }) {
   const { t } = useTranslation()
   const [releaseError, setReleaseError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  const openingRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   async function openRelease() {
+    if (openingRef.current) return
+    openingRef.current = true
     setReleaseError(null)
     try {
       const result = await api.openUrl(releaseUrl)
+      if (!mountedRef.current) return
       if (!result?.ok) throw new Error(result?.error || '')
       onClose()
     } catch (cause) {
+      if (!mountedRef.current) return
       const error = asApiError(cause)
       setReleaseError(error.message || '')
+    } finally {
+      openingRef.current = false
     }
   }
 

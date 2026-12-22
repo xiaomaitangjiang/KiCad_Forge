@@ -643,6 +643,168 @@ const NATIVE_SCENARIOS = [
   },
 ]
 
+async function dispatchNativeKey(cdp, { key, code, vk, modifiers = 0, text = '' }) {
+  const base = { key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers }
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    ...base,
+    ...(text ? { text, unmodifiedText: text } : {}),
+  })
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+}
+
+async function dispatchNativeMouseClick(cdp, rect, label) {
+  check(rect && Number.isFinite(rect.x) && Number.isFinite(rect.y) && rect.width > 0 && rect.height > 0,
+    `${label}: 无效坐标 ${JSON.stringify(rect)}`)
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y, button: 'none', buttons: 0 })
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', buttons: 1, clickCount: 1 })
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', buttons: 0, clickCount: 1 })
+}
+
+async function openUpdateHelpMenu(cdp, snap) {
+  await dispatchNativeMouseClick(cdp, snap.helpTriggerRect, '帮助菜单入口')
+  return cdp.eval('window.__harness.nativeUpdate.waitForDropdown()')
+}
+
+const TOPBAR_UPDATE_NATIVE_SCENARIOS = [
+  {
+    name: 'native-update: 旧窗打开时从帮助菜单发起新检查主动清旧态，非升级结果只提示一次',
+    async run(cdp) {
+      const networkToast = '检查更新失败：无法连接更新服务，请检查网络后重试。'
+      const cases = [
+        ['同版', { tag: 'v1.2.0' }, '已是最新版本'],
+        ['低版', { tag: 'v1.1.9' }, '已是最新版本'],
+        ['无效 tag', { tag: 'not-a-version' }, '检查更新失败：版本信息无效'],
+        ['HTTP 404', { status: 404 }, '检查更新失败：HTTP 404'],
+        ['超时', { error: 'TimeoutError' }, networkToast],
+        ['网络错误', { error: 'Failed to fetch' }, networkToast],
+      ]
+      for (const [label, response, toast] of cases) {
+        let snap = await cdp.eval('window.__harness.nativeUpdate.prepare()')
+        snap = await openUpdateHelpMenu(cdp, snap)
+        await dispatchNativeMouseClick(cdp, snap.checkItemRect, '检查更新菜单项')
+        snap = await cdp.eval('window.__harness.nativeUpdate.waitForModal()')
+        await cdp.eval('window.__harness.nativeUpdate.prepareRecheck()')
+        snap = await openUpdateHelpMenu(cdp, snap)
+        check(snap.modalOpen, `${label}：展开帮助菜单后旧弹窗应保持打开`)
+        await dispatchNativeMouseClick(cdp, snap.checkItemRect, '旧弹窗打开时的检查更新菜单项')
+        snap = await cdp.eval('window.__harness.nativeUpdate.waitForRecheck()')
+        check(!snap.modalOpen && snap.toasts.length === 0, `${label}：在收到回包前应主动清掉旧窗`)
+        snap = await cdp.eval(`window.__harness.nativeUpdate.finishRecheck(${JSON.stringify(response)})`)
+        check(!snap.modalOpen && snap.toasts.length === 1 && snap.toasts[0] === toast,
+          `${label}：新检查应只展示一次对应 toast，实际 ${JSON.stringify(snap)}`)
+        check(snap.recheckUrls.length === 1 && snap.recheckUrls[0] ===
+          'https://api.github.com/repos/xiaomaitangjiang/KiCad_Forge/releases/latest',
+          `${label}：新检查应只请求一次旧仓库 Releases API，实际 ${JSON.stringify(snap.recheckUrls)}`)
+      }
+    },
+  },
+  {
+    name: 'native-update: 帮助入口触发后，真实 Tab/Shift+Tab 移焦、Enter 在途防重复且仅发 1 次 open-url 并归还焦点',
+    async run(cdp) {
+      let snap = await cdp.eval(`window.__harness.nativeUpdate.prepare(${JSON.stringify({
+        initialFocus: 'help-trigger', releaseTag: 'v2.0.0', holdOpenUrl: true,
+      })})`)
+      snap = await openUpdateHelpMenu(cdp, snap)
+      await dispatchNativeMouseClick(cdp, snap.checkItemRect, '检查更新菜单项')
+      snap = await cdp.eval('window.__harness.nativeUpdate.waitForModal()')
+      check(snap.modalOpen && snap.modalTitle.includes('v2.0.0'),
+        `更新弹窗应打开并展示 v2.0.0，实际 ${JSON.stringify(snap)}`)
+      check(snap.activeElement?.text === '查看新版本' && snap.activeElement?.autofocus === true,
+        `初始焦点应落在带 data-autofocus 的「查看新版本」，实际 ${JSON.stringify(snap.activeElement)}`)
+      check(snap.toasts.length === 0, `发现新版本不应走 toast，实际 ${JSON.stringify(snap.toasts)}`)
+
+      // 真实 Shift+Tab / Tab 导航验证浏览器原生焦点顺序
+      await dispatchNativeKey(cdp, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 8 })
+      snap = await cdp.eval('window.__harness.nativeUpdate.settle()')
+      check(snap.activeElement?.inModal && snap.activeElement?.text === '关闭',
+        `Shift+Tab 应把焦点移到「关闭」，实际 ${JSON.stringify(snap.activeElement)}`)
+      await dispatchNativeKey(cdp, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 0 })
+      snap = await cdp.eval('window.__harness.nativeUpdate.settle()')
+      check(snap.activeElement?.inModal && snap.activeElement?.text === '查看新版本',
+        `Tab 应把焦点移回「查看新版本」，实际 ${JSON.stringify(snap.activeElement)}`)
+
+      // 真实 Enter 激活（不手调 .click()）+ 在途再按一次 Enter 防重复触发
+      await dispatchNativeKey(cdp, { key: 'Enter', code: 'Enter', vk: 13, text: '\r' })
+      snap = await cdp.eval('window.__harness.nativeUpdate.waitForOpenUrlCalls(1)')
+      await dispatchNativeKey(cdp, { key: 'Enter', code: 'Enter', vk: 13, text: '\r' })
+      snap = await cdp.eval('window.__harness.nativeUpdate.settle()')
+      check(snap.openUrlCalls.length === 1,
+        `真实 Enter 与在途连按只应发出 1 次 POST /api/open-url，实际 ${JSON.stringify(snap.openUrlCalls)}`)
+      check(snap.openUrlCalls[0] === 'https://github.com/xiaomaitangjiang/KiCad_Forge/releases/tag/v2.0.0',
+        `应打开 KiCad_Forge v2.0.0 release，实际 ${JSON.stringify(snap.openUrlCalls)}`)
+      check(snap.modalClicks.some((entry) => entry.text === '查看新版本' && entry.trusted === true),
+        `Enter 激活必须触发 isTrusted=true 点击，实际 ${JSON.stringify(snap.modalClicks)}`)
+
+      await cdp.eval('window.__harness.nativeUpdate.releaseOpenUrl({ ok: true })')
+      snap = await cdp.eval('window.__harness.nativeUpdate.waitForModalClosed()')
+      check(!snap.modalOpen, 'openUrl 成功后更新弹窗应关闭')
+      check(snap.activeElement?.className?.includes('topbar-trigger') && snap.activeElement?.text === '帮助',
+        `打开成功后焦点应归还帮助菜单入口，实际 ${JSON.stringify(snap.activeElement)}`)
+    },
+  },
+  {
+    name: 'native-update: 外部输入框聚焦触发后，真实 Tab 移焦并按 Escape 关闭归还焦点给输入框',
+    async run(cdp) {
+      let snap = await cdp.eval(`window.__harness.nativeUpdate.prepare(${JSON.stringify({
+        initialFocus: 'external-input', releaseTag: 'v2.0.0',
+      })})`)
+      check(snap.activeElement?.testid === 'external-focus-input',
+        `初始焦点应在外部输入框，实际 ${JSON.stringify(snap.activeElement)}`)
+      snap = await cdp.eval('window.__harness.nativeUpdate.openModalPreservingOpener()')
+      check(snap.activeElement?.text === '查看新版本',
+        `弹窗初始焦点应为「查看新版本」，实际 ${JSON.stringify(snap.activeElement)}`)
+      await dispatchNativeKey(cdp, { key: 'Tab', code: 'Tab', vk: 9 })
+      snap = await cdp.eval('window.__harness.nativeUpdate.settle()')
+      check(snap.activeElement?.inModal && snap.activeElement?.text !== '查看新版本',
+        `Tab 应将焦点移至弹窗内其它可聚焦控件，实际 ${JSON.stringify(snap.activeElement)}`)
+      await dispatchNativeKey(cdp, { key: 'Escape', code: 'Escape', vk: 27 })
+      snap = await cdp.eval('window.__harness.nativeUpdate.waitForModalClosed()')
+      check(!snap.modalOpen, 'Escape 应关闭更新弹窗')
+      check(snap.openUrlCalls.length === 0, `Escape 关闭不得发出 open-url，实际 ${JSON.stringify(snap.openUrlCalls)}`)
+      check(snap.activeElement?.testid === 'external-focus-input',
+        `Escape 关闭后焦点应归还外部输入框，实际 ${JSON.stringify(snap.activeElement)}`)
+    },
+  },
+  {
+    name: 'native-update: 外部按钮聚焦触发后，真实点击「关闭」关闭弹窗并归还焦点给外部按钮',
+    async run(cdp) {
+      let snap = await cdp.eval(`window.__harness.nativeUpdate.prepare(${JSON.stringify({
+        initialFocus: 'external-button', releaseTag: 'v2.0.0',
+      })})`)
+      check(snap.activeElement?.testid === 'external-focus-button',
+        `初始焦点应在外部按钮，实际 ${JSON.stringify(snap.activeElement)}`)
+      snap = await cdp.eval('window.__harness.nativeUpdate.openModalPreservingOpener()')
+      check(snap.activeElement?.text === '查看新版本',
+        `弹窗初始焦点应为「查看新版本」，实际 ${JSON.stringify(snap.activeElement)}`)
+      await dispatchNativeMouseClick(cdp, snap.closeButtonRect, '更新弹窗关闭按钮')
+      snap = await cdp.eval('window.__harness.nativeUpdate.waitForModalClosed()')
+      check(!snap.modalOpen, '点击「关闭」应关闭更新弹窗')
+      check(snap.openUrlCalls.length === 0, `点击关闭不得发出 open-url，实际 ${JSON.stringify(snap.openUrlCalls)}`)
+      check(snap.modalClicks.some((entry) => entry.text === '关闭' && entry.trusted === true),
+        `关闭点击必须为 isTrusted=true，实际 ${JSON.stringify(snap.modalClicks)}`)
+      check(snap.activeElement?.testid === 'external-focus-button',
+        `点击关闭后焦点应归还外部按钮，实际 ${JSON.stringify(snap.activeElement)}`)
+    },
+  },
+]
+
+async function runTypesNativeUpdateSuite(cdp) {
+  const results = []
+  await cdp.send('Page.bringToFront')
+  for (const def of TOPBAR_UPDATE_NATIVE_SCENARIOS) {
+    try {
+      await def.run(cdp)
+      results.push({ name: def.name, ok: true })
+    } catch (cause) {
+      results.push({ name: def.name, ok: false, error: String(cause?.message || cause) })
+    } finally {
+      await cdp.eval('window.__harness.nativeUpdate.cleanup()').catch(() => {})
+    }
+  }
+  return results
+}
+
 async function runNativeSuite(cdp) {
   const results = []
   await cdp.send('Page.bringToFront')
@@ -770,6 +932,9 @@ export async function main() {
       const outcome = await cdp.eval(`window.__harness.run(${JSON.stringify(mode)}, ${JSON.stringify(options)})`,
         runTimeoutMs ? { timeoutMs: runTimeoutMs } : {})
       const results = validateOutcome(outcome, mode)
+      if (mode === 'types' && !options.onlyImportProgress && !options.onlySettingsImport) {
+        results.push(...await runTypesNativeUpdateSuite(cdp))
+      }
       if (mode === 'type-matching') {
         for (const [width, height] of [[1440, 900], [390, 844]]) {
           await cdp.send('Emulation.setDeviceMetricsOverride', {
