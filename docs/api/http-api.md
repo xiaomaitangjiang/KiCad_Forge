@@ -1087,7 +1087,7 @@ source_changed/cas_skipped/deleted/rolled_back`；不要从 `reason` 文本反�
 
 ### POST /api/open-log-dir
 
-在系统文件管理器中打开当前数据目录（日志文件 `forge_YYYY-MM-DD.log` 就在其中）。
+在系统文件管理器中打开当前数据与日志目录（其中包含 `meta.db`、`config.json` 与 `forge_YYYY-MM-DD.log` 等日志文件）。
 
 ```
 发送: POST /api/open-log-dir  (无 body)
