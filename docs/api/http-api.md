@@ -1076,13 +1076,11 @@ source_changed/cas_skipped/deleted/rolled_back`；不要从 `reason` 文本反�
 
 ### GET /api/app-info
 
-返回应用版本、项目主页和日志目录（顶栏“关于/检查更新”使用）。
+返回应用版本和当前数据与日志目录（顶栏「关于／检查更新」使用）。项目主页地址由前端配置。若目录解析失败，响应仍为 HTTP 200，保留 `ok: true` 和 `version`，以 `error` 提供原因。
 
 ```
 发送: GET /api/app-info
-返回: { "ok": true, "version": "0.1.1",
-        "homepage": "https://github.com/xiaomaitangjiang/KiCad_Forge",
-        "log_dir": "C:\\...\\data" }
+返回: { "ok": true, "version": "1.2.0", "log_dir": "C:\\...\\data" }
 ```
 
 ### POST /api/open-log-dir
@@ -1098,13 +1096,17 @@ source_changed/cas_skipped/deleted/rolled_back`；不要从 `reason` 文本反�
 
 ### POST /api/open-url
 
-用系统默认浏览器打开项目链接。仅接受项目主页及其子路径，其他 URL 返回 400。
+将 URL 交给系统默认浏览器。请求体必须为含字符串 `url` 的 JSON 对象。URL 必须以 `http://` 或 `https://` 开头（大小写不敏感），长度不得超过 2048 字节，且不得含 ASCII 空白或控制字符。协议后的 authority 部分（截至第一个 `/`、`?` 或 `#`）不能为空且不得含 `@`。域名和路径由调用方提供。
+
+输入被拒绝或系统无法打开时均返回 HTTP 200，调用方通过 JSON 的 `ok` 与 `error` 判断结果。
 
 ```
 发送: { "url": "https://github.com/xiaomaitangjiang/KiCad_Forge/releases" }
 返回: { "ok": true }
-// 非白名单:
-返回: 400 { "ok": false, "error": "URL is not allowed" }
+// 输入被拒绝:
+返回: { "ok": false, "error": "URL is not allowed" }
+// 系统无法打开:
+返回: { "ok": false, "error": "Could not open the URL" }
 ```
 
 ---

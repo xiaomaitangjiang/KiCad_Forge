@@ -6,7 +6,7 @@
 
 ## 1. 添加本地元件库
 
-从[下载页](https://xiaomaitangjiang.github.io/KiCad_Forge/#download)选择对应系统和处理器的安装包。首次启动时，Winnow 会尝试检测本机的 KiCad 官方库。如果左侧已出现 KiCad Libraries，可以直接[查找元件](#2-查找已有元件)。
+从[下载页](https://xiaomaitangjiang.github.io/KiCad_Forge/#download)选择对应系统和处理器的安装包。首次启动时，KiCad Forge 会尝试检测本机的 KiCad 官方库。如果左侧已出现 KiCad Libraries，可以直接[查找元件](#2-查找已有元件)。
 
 要管理自己的库，打开「设置 → 库路径」，填写库名和路径。示例中的自建库叫 `EXT_Lib`，你可以使用自己的名称。
 

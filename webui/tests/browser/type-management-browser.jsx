@@ -2137,28 +2137,36 @@ async function aboutRenameNoticeKeepsOldRepository() {
     assert((modal.textContent || '').includes(EN_RENAME_NOTICE), `英文关于弹窗应包含更名预告，实际 ${JSON.stringify(modal.textContent)}`)
     assert(!$$('.about-modal a[href*="winnow" i]').length, '英文关于弹窗不得提供 winnow 仓库链接')
     assert(!$$('.about-modal a, .about-modal button').some((node) => /winnow/i.test(node.textContent || '')), '英文关于弹窗不得提供文案为 Winnow 的可点击入口')
-    await switchI18nLanguage('zh')
-
     const toasts = []
     stubAppInfo('1.2.0')
     mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
     await settle(1)
     assertEq($('.topbar-logo')?.getAttribute('alt'), 'KiCad Forge', '顶栏保留 KiCad Forge 品牌')
-    const items = await openTopBarHelpMenu('帮助')
-    const aboutItem = items.find((node) => (node.textContent || '').trim() === '关于 KiCad Forge')
-    assert(aboutItem, '帮助菜单仍显示「关于 KiCad Forge」')
-    click(aboutItem)
-    await waitUntil(() => $('.about-modal')?.textContent?.includes(ZH_RENAME_NOTICE), 3000, '真实顶栏关于弹窗显示更名预告')
-    assertEq($('.about-modal .about-logo')?.getAttribute('alt'), 'KiCad Forge', '关于弹窗保留 KiCad Forge 字标')
-    assert(!$$('.about-modal a[href*="winnow" i]').length, '顶栏关于弹窗不渲染 winnow 链接')
-    const homepage = [...$('.about-modal').querySelectorAll('button')].find((button) => (button.textContent || '').trim() === '项目主页')
-    assert(homepage, '关于弹窗保留项目主页按钮')
-    const before = countPosts(OPEN_URL_PATH)
-    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
-    click(homepage)
-    await waitUntil(() => countPosts(OPEN_URL_PATH) === before + 1, 3000, '项目主页按钮发出 POST /api/open-url')
-    assertEq(lastPost(OPEN_URL_PATH)?.body?.url, OLD_HOMEPAGE, '项目主页仍打开 KiCad_Forge 旧仓库')
-    assertEq(toasts.length, 0, '打开旧仓库主页成功不提示失败')
+    const copies = [
+      { lang: 'zh', menu: '帮助', about: '关于 KiCad Forge', notice: ZH_RENAME_NOTICE, homepage: '项目主页' },
+      { lang: 'en', menu: 'Help', about: 'About KiCad Forge', notice: EN_RENAME_NOTICE, homepage: 'Project Homepage' },
+    ]
+    for (const copy of copies) {
+      await switchI18nLanguage(copy.lang)
+      const items = await openTopBarHelpMenu(copy.menu)
+      const aboutItem = items.find((node) => (node.textContent || '').trim() === copy.about)
+      assert(aboutItem, `${copy.lang} 帮助菜单仍显示「${copy.about}」`)
+      click(aboutItem)
+      await waitUntil(() => $('.about-modal')?.textContent?.includes(copy.notice),
+        3000, `${copy.lang} 真实顶栏关于弹窗显示更名预告`)
+      assertEq($('.about-modal .about-logo')?.getAttribute('alt'), 'KiCad Forge', '关于弹窗保留 KiCad Forge 字标')
+      assert(!$$('.about-modal a[href*="winnow" i]').length, '顶栏关于弹窗不渲染 winnow 链接')
+      const homepage = $$('.about-modal button').find((button) => (button.textContent || '').trim() === copy.homepage)
+      assert(homepage, `${copy.lang} 关于弹窗保留「${copy.homepage}」按钮`)
+      const before = countPosts(OPEN_URL_PATH)
+      respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+      click(homepage)
+      await waitUntil(() => countPosts(OPEN_URL_PATH) === before + 1, 3000, '项目主页按钮发出 POST /api/open-url')
+      assertEq(lastPost(OPEN_URL_PATH)?.body?.url, OLD_HOMEPAGE, '项目主页仍打开 KiCad_Forge 旧仓库')
+      assertEq(toasts.length, 0, '打开旧仓库主页成功不提示失败')
+      pressEscape()
+      await waitUntil(() => !$('.about-modal'), 3000, 'Escape 关闭关于弹窗')
+    }
   } finally {
     await switchI18nLanguage('zh')
   }

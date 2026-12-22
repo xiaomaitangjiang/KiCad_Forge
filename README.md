@@ -43,7 +43,7 @@ Kicad_Forge 是一个现代化的元件库图形管理工具，旨在为 KiCad �
 
 ### 下载
 
-从 [最新 Release](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest) 下载对应系统和 CPU 架构的安装包。目前最新版本为 [1.1.2](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/tag/v1.1.2)，提供以下格式；历史版本可在 [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) 中查看。
+从 [最新 Release](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest) 下载下列格式中适用于你的系统和 CPU 架构的安装包。历史版本可在 [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases) 中查看。
 
 | 平台 | 推荐格式 | 其他下载 |
 | --- | --- | --- |
