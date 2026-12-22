@@ -10,6 +10,7 @@ export default function AboutModal({ opener, appInfo, onClose, onEscape, openHom
       <p className="about-version">{t('topbar.version', { version: appInfo?.version || '—' })}</p>
       <p className="about-text">{t('topbar.aboutText')}</p>
       <p className="about-text">{t('topbar.license')}</p>
+      <p className="about-text about-notice">{t('topbar.renameNotice')}</p>
       {appInfo?.log_dir ? <p className="about-path">{appInfo.log_dir}</p> : null}
       <div className="about-actions">
         <button type="button" className="btn-ghost" onClick={openHomepage}>{t('topbar.homepage')}</button>

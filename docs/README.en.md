@@ -42,7 +42,7 @@ Preview matching rules against a sample or the database before applying them. Sa
 
 ### Download
 
-Download the package for your operating system and CPU architecture from the [latest release](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest). The current version, [1.1.2](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/tag/v1.1.2), provides the formats below. Older versions are available under [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases).
+Download the package for your operating system and CPU architecture from the [latest release](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest) using the formats below. Older versions are available under [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases).
 
 | Platform | Recommended format | Other downloads |
 | --- | --- | --- |

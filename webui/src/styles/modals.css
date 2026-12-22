@@ -134,6 +134,11 @@
 .about-modal h3 { font-size: 20px; font-weight: 700; letter-spacing: -0.4px; }
 .about-version { margin-top: 4px; color: var(--text2); font-size: 12.5px; }
 .about-text { margin-top: 10px; color: var(--text2); font-size: 12.5px; line-height: 1.6; }
+.about-notice { border-top: 1px solid var(--sep); padding-top: 10px; }
 .about-path { margin-top: 8px; color: var(--text3); font-size: 11px; word-break: break-all; font-family: var(--mono); }
 .about-actions { display: flex; justify-content: center; gap: 10px; margin-top: 20px; }
 .about-actions button { padding: 8px 16px; border-radius: 7px; border: none; cursor: pointer; font: 12.5px var(--font); }
+.update-modal { width: min(430px, calc(100vw - 48px)); text-align: center; }
+.update-modal .modal-header { margin-bottom: 8px; }
+.update-error { margin: 4px 0 0; color: var(--red); font-size: 12.5px; line-height: 1.5; }
+.update-actions { margin-top: 16px; }

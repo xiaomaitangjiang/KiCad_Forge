@@ -39,6 +39,7 @@ import { symbolPageResponse, verifySelectionResponse } from './symbol-page-fixtu
 import { useComponentTypesQuery as useComponentTypes } from '../../src/queries/useWorkspaceQueries'
 import Sidebar from '../../src/components/Sidebar'
 import TopBar from '../../src/components/TopBar.tsx'
+import AboutModal from '../../src/components/topbar/AboutModal.tsx'
 import ActivityBar from '../../src/workbench/ActivityBar'
 import { buildTypeMap } from '../../src/lib/typeMetadata'
 import { PluginsPanel } from '../../src/components/settings/PluginsPanel'
@@ -230,8 +231,9 @@ function installFetch() {
     const method = (init.method || 'GET').toUpperCase()
     let body = null
     try { body = init.body ? JSON.parse(init.body) : null } catch { body = init.body }
-    // search 一并记录：查询状态（关键词 / 目标库）只体现在 query string 上
-    const call = { path, method, body, search: url.search }
+    // search 一并记录：查询状态（关键词 / 目标库）只体现在 query string 上；
+    // url 记录完整来源，signal 透传供更新检查超时中止测试使用。
+    const call = { path, method, body, search: url.search, url: url.href, signal: init.signal || null }
     if (path === '/api/symbols') symbolRevision += 1
     call.symbolRevision = symbolRevision
     const pageResponse = (payload, status) => makeResponse(symbolPageResponse(payload, url, call.symbolRevision), status)
@@ -2062,6 +2064,597 @@ async function helpMenuOpensDataAndLogDirectory() {
   assertEq(i18n.language, 'zh', '场景收尾必须把语言恢复成 zh')
 }
 
+// 顶栏更新检查：AboutModal 更名预告、发现新版本弹窗、失败重试及重复触发保护。
+const RELEASE_PATH = '/repos/xiaomaitangjiang/KiCad_Forge/releases/latest'
+const RELEASE_API_URL = 'https://api.github.com/repos/xiaomaitangjiang/KiCad_Forge/releases/latest'
+const OLD_HOMEPAGE = 'https://github.com/xiaomaitangjiang/KiCad_Forge'
+const APP_INFO_PATH = '/api/app-info'
+const OPEN_URL_PATH = '/api/open-url'
+const ZH_RENAME_NOTICE = 'KiCad Forge 将从 2.0.0 起更名为 Winnow。项目会在原仓库继续维护。你可以继续通过「帮助 → 检查更新」查找新版本。'
+const EN_RENAME_NOTICE = 'Starting with version 2.0.0, KiCad Forge will be called Winnow. Development will continue in the same repository. Use Help → Check for Updates to find new releases.'
+
+function stubAppInfo(version) {
+  stubPath(APP_INFO_PATH, () => ({ status: 200, payload: { version } }))
+}
+function releaseCalls() { return net.calls.filter((call) => call.url === RELEASE_API_URL) }
+async function switchI18nLanguage(lang) {
+  await act(async () => { await i18n.changeLanguage(lang) })
+  await settle(1)
+}
+function focusTopBarMenuTrigger(label) {
+  const trigger = topbarMenuTrigger(label)
+  assert(trigger, `夹具无效：顶栏没有「${label}」菜单入口`)
+  trigger.focus()
+  assertEq(document.activeElement, trigger, `顶栏「${label}」入口应获得焦点`)
+  return trigger
+}
+async function openTopBarMenuForCheck(menuLabel = '帮助', itemLabel = '检查更新') {
+  const trigger = focusTopBarMenuTrigger(menuLabel)
+  click(trigger)
+  await waitUntil(() => $$('.topbar-dropdown .topbar-item').length > 0, 3000, `顶栏「${menuLabel}」菜单展开`)
+  const items = $$('.topbar-dropdown .topbar-item')
+  const item = items.find((node) => (node.textContent || '').trim() === itemLabel)
+  assert(item, `顶栏「${menuLabel}」菜单缺少「${itemLabel}」，实际 ${JSON.stringify(items.map((node) => (node.textContent || '').trim()))}`)
+  return { trigger, item }
+}
+async function triggerUpdateCheck(menuLabel = '帮助', itemLabel = '检查更新') {
+  const { trigger, item } = await openTopBarMenuForCheck(menuLabel, itemLabel)
+  click(item)
+  // 让点击触发的首个微任务（读取已缓存 appInfo 后立刻失败/发请求）也落在 act 窗口内
+  await act(async () => { await Promise.resolve() })
+  return trigger
+}
+function updateModalButton(label) {
+  const modal = $('.update-modal')
+  if (!modal) return null
+  return [...modal.querySelectorAll('button')].find((button) => (button.textContent || '').trim() === label) || null
+}
+async function waitForUpdateModal(ms = 4000) {
+  await waitUntil(() => $('.update-modal'), ms, '更新弹窗应打开')
+  return $('.update-modal')
+}
+async function closeUpdateModal(label = '关闭') {
+  const button = updateModalButton(label)
+  assert(button, `更新弹窗缺少「${label}」按钮`)
+  click(button)
+  await waitUntil(() => !$('.update-modal'), 3000, '更新弹窗应关闭')
+}
+
+async function aboutRenameNoticeKeepsOldRepository() {
+  try {
+    await switchI18nLanguage('zh')
+    mount(<AboutModal opener={null} appInfo={{ version: '1.2.0' }} onClose={() => {}} onEscape={() => {}} openHomepage={() => {}} />)
+    await settle(1)
+    let modal = $('.about-modal')
+    assert(modal, '夹具无效：直接挂载真实 AboutModal 应渲染 .about-modal')
+    assert((modal.textContent || '').includes(ZH_RENAME_NOTICE), `中文关于弹窗应包含更名预告，实际 ${JSON.stringify(modal.textContent)}`)
+    assertEq(modal.querySelector('.about-version')?.textContent, '版本 1.2.0', '关于弹窗仍显示当前版本')
+    assert(!$$('.about-modal a[href*="winnow" i]').length, '中文关于弹窗不得提供 winnow 仓库链接')
+    assert(!$$('.about-modal a, .about-modal button').some((node) => /winnow/i.test(node.textContent || '')), '中文关于弹窗不得提供文案为 Winnow 的可点击入口')
+    await switchI18nLanguage('en')
+    modal = $('.about-modal')
+    assert(modal, '切换英文后关于弹窗仍存在')
+    assert((modal.textContent || '').includes(EN_RENAME_NOTICE), `英文关于弹窗应包含更名预告，实际 ${JSON.stringify(modal.textContent)}`)
+    assert(!$$('.about-modal a[href*="winnow" i]').length, '英文关于弹窗不得提供 winnow 仓库链接')
+    assert(!$$('.about-modal a, .about-modal button').some((node) => /winnow/i.test(node.textContent || '')), '英文关于弹窗不得提供文案为 Winnow 的可点击入口')
+    const toasts = []
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    assertEq($('.topbar-logo')?.getAttribute('alt'), 'KiCad Forge', '顶栏保留 KiCad Forge 品牌')
+    const copies = [
+      { lang: 'zh', menu: '帮助', about: '关于 KiCad Forge', notice: ZH_RENAME_NOTICE, homepage: '项目主页' },
+      { lang: 'en', menu: 'Help', about: 'About KiCad Forge', notice: EN_RENAME_NOTICE, homepage: 'Project Homepage' },
+    ]
+    for (const copy of copies) {
+      await switchI18nLanguage(copy.lang)
+      const items = await openTopBarHelpMenu(copy.menu)
+      const aboutItem = items.find((node) => (node.textContent || '').trim() === copy.about)
+      assert(aboutItem, `${copy.lang} 帮助菜单仍显示「${copy.about}」`)
+      click(aboutItem)
+      await waitUntil(() => $('.about-modal')?.textContent?.includes(copy.notice),
+        3000, `${copy.lang} 真实顶栏关于弹窗显示更名预告`)
+      assertEq($('.about-modal .about-logo')?.getAttribute('alt'), 'KiCad Forge', '关于弹窗保留 KiCad Forge 字标')
+      assert(!$$('.about-modal a[href*="winnow" i]').length, '顶栏关于弹窗不渲染 winnow 链接')
+      const homepage = $$('.about-modal button').find((button) => (button.textContent || '').trim() === copy.homepage)
+      assert(homepage, `${copy.lang} 关于弹窗保留「${copy.homepage}」按钮`)
+      const before = countPosts(OPEN_URL_PATH)
+      respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+      click(homepage)
+      await waitUntil(() => countPosts(OPEN_URL_PATH) === before + 1, 3000, '项目主页按钮发出 POST /api/open-url')
+      assertEq(lastPost(OPEN_URL_PATH)?.body?.url, OLD_HOMEPAGE, '项目主页仍打开 KiCad_Forge 旧仓库')
+      assertEq(toasts.length, 0, '打开旧仓库主页成功不提示失败')
+      pressEscape()
+      await waitUntil(() => !$('.about-modal'), 3000, 'Escape 关闭关于弹窗')
+    }
+  } finally {
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateAvailableStaleInstanceCannotCloseNewModal() {
+  const toasts = []
+  try {
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+
+    // 实例 A：打开 v2.0.0 更新弹窗并挂起 openUrl
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0' } }))
+    await triggerUpdateCheck()
+    await waitForUpdateModal()
+    const gateA = holdNext(OPEN_URL_PATH, 'POST')
+    const viewA = updateModalButton('查看新版本')
+    assert(viewA, '实例 A 应有「查看新版本」按钮')
+    click(viewA)
+    await waitUntil(() => gateA.call, 3000, '实例 A 发出 POST /api/open-url 并挂起')
+    assertEq(gateA.call?.body?.url, `${OLD_HOMEPAGE}/releases/tag/v2.0.0`, '实例 A 打开对应 release URL')
+
+    // Escape 关闭实例 A，随后同版本重查打开实例 B
+    pressEscape()
+    await waitUntil(() => !$('.update-modal'), 3000, 'Escape 应关闭实例 A')
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0' } }))
+    await triggerUpdateCheck()
+    await waitForUpdateModal()
+
+    // 实例 B：openUrl 返回失败并在弹窗内展示错误
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: false, error: 'denied-b' } }), 'POST')
+    const viewB = updateModalButton('查看新版本')
+    assert(viewB, '实例 B 应有「查看新版本」按钮')
+    click(viewB)
+    await waitUntil(() => $('.update-modal [role="alert"]')?.textContent === '打开新版本页面失败：denied-b',
+      3000, '实例 B 应在弹窗内显示失败原因')
+
+    // 放行旧实例 A 的成功回包：绝不能误关实例 B 或清掉实例 B 的错误/重试界面
+    gateA.resolve({ ok: true })
+    await settle(3)
+    assert($('.update-modal'), '旧实例 A 成功回包后实例 B 必须继续保持打开')
+    assertEq($('.update-modal [role="alert"]')?.textContent, '打开新版本页面失败：denied-b',
+      '旧实例 A 回包不能清除实例 B 的内联错误')
+    assert(updateModalButton('查看新版本') && updateModalButton('关闭'),
+      '旧实例 A 回包后实例 B 必须保留操作按钮')
+    assertEq(toasts.length, 0, '弹窗路径不应产生额外 toast')
+
+    // 点实例 B 重试成功并正常关闭
+    const postsBeforeRetry = countPosts(OPEN_URL_PATH)
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+    click(updateModalButton('查看新版本'))
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === postsBeforeRetry + 1, 3000, '实例 B 重试发出 POST /api/open-url')
+    await waitUntil(() => !$('.update-modal'), 3000, '实例 B 重试成功后应正常关闭弹窗')
+  } finally {
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateAvailableOpenUrlInFlightGuard() {
+  const toasts = []
+  try {
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0' } }))
+    await triggerUpdateCheck()
+    await waitForUpdateModal()
+
+    const gate = holdNext(OPEN_URL_PATH, 'POST')
+    const view = updateModalButton('查看新版本')
+    const close = updateModalButton('关闭')
+    assert(view && close, '更新弹窗应有「查看新版本」与「关闭」按钮')
+    // 同批次连续双击 + 在途再次点击：同步 openingRef 必须只发出 1 次 POST /api/open-url
+    act(() => {
+      view.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      view.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await waitUntil(() => gate.call, 3000, '首次点击应发出 POST /api/open-url 并挂起')
+    click(view)
+    await settle(2)
+    assertEq(countPosts(OPEN_URL_PATH), 1, 'openUrl 在途期间连续点击只允许发出 1 次请求')
+    assert($('.update-modal') && updateModalButton('查看新版本') && updateModalButton('关闭'),
+      'openUrl 在途期间不隐藏操作按钮')
+    assertEq(updateModalButton('关闭')?.disabled, false, 'openUrl 在途期间关闭按钮仍随时可用')
+
+    // 放行失败后自动解锁，可直接重试成功
+    gate.resolve({ ok: false, error: 'busy' })
+    await waitUntil(() => $('.update-modal [role="alert"]')?.textContent === '打开新版本页面失败：busy',
+      3000, '首个请求失败后显示内联错误')
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+    click(updateModalButton('查看新版本'))
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === 2, 3000, '失败后重试应发出第 2 次 POST /api/open-url')
+    await waitUntil(() => !$('.update-modal'), 3000, '重试成功后应关闭弹窗')
+    assertEq(toasts.length, 0, '弹窗内打开失败与重试均不走 toast')
+  } finally {
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateAvailableReleaseFailureAndRetry() {
+  const toasts = []
+  try {
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0' } }))
+    await triggerUpdateCheck()
+    await waitForUpdateModal()
+    const view = updateModalButton('查看新版本')
+    assert(view, '更新弹窗应有「查看新版本」')
+    const beforeFail1 = countPosts(OPEN_URL_PATH)
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: false, error: 'denied' } }), 'POST')
+    click(view)
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === beforeFail1 + 1, 3000, '打开失败场景发出 POST /api/open-url')
+    assertEq(lastPost(OPEN_URL_PATH)?.body?.url, `${OLD_HOMEPAGE}/releases/tag/v2.0.0`, '失败场景仍请求正确 release URL')
+    await waitUntil(() => $('.update-modal [role="alert"]')?.textContent === '打开新版本页面失败：denied', 3000, '中文界面应在弹窗内给出失败原因')
+    assert($('.update-modal'), '打开失败后弹窗必须保留')
+    assert(updateModalButton('查看新版本') && updateModalButton('关闭'), '打开失败后操作按钮必须保留')
+    assertEq(toasts.length, 0, '弹窗内失败不应再走 toast')
+
+    await switchI18nLanguage('en')
+    await waitUntil(() => $('.update-modal [role="alert"]')?.textContent === 'Could not open the release page: denied', 3000, '英文界面应即时重译内联失败原因')
+    assert(updateModalButton('View release') && updateModalButton('Close'), '英文界面仍保留两个操作按钮')
+    const beforeFail2 = countPosts(OPEN_URL_PATH)
+    respondOnce(OPEN_URL_PATH, () => { throw new Error('offline') }, 'POST')
+    click(updateModalButton('View release'))
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === beforeFail2 + 1, 3000, '重试异常场景发出 POST /api/open-url')
+    await waitUntil(() => ($('.update-modal [role="alert"]')?.textContent || '').includes('Network error'), 3000, '接口抛异常时弹窗内显示解析后的原因')
+    assert(!($('.update-modal [role="alert"]')?.textContent || '').includes('denied'), '重试后不能残留上一次错误')
+    assert($('.update-modal') && updateModalButton('View release') && updateModalButton('Close'), '异常后弹窗和按钮仍在')
+    assertEq(toasts.length, 0, '异常失败也不额外走 toast')
+
+    const gate = holdNext(OPEN_URL_PATH, 'POST')
+    const beforeRetry = countPosts(OPEN_URL_PATH)
+    click(updateModalButton('View release'))
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === beforeRetry + 1 && gate.call, 3000, '重试成功场景发出 POST /api/open-url')
+    assertEq($('.update-modal [role="alert"]'), null, '点击重试后应立即清掉旧错误')
+    assert($('.update-modal') && updateModalButton('View release'), '等待重试期间弹窗和操作按钮仍在')
+    assertEq(gate.call?.body?.url, `${OLD_HOMEPAGE}/releases/tag/v2.0.0`, '重试打开同一个 release URL')
+    gate.resolve({ ok: true })
+    await settle(2)
+    await waitUntil(() => !$('.update-modal'), 3000, '重试成功后应关闭更新弹窗')
+    assertEq($('.update-modal [role="alert"]'), null, '成功后不能残留内联错误')
+
+    await switchI18nLanguage('zh')
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0-rc/1' } }))
+    await triggerUpdateCheck()
+    const modal = await waitForUpdateModal()
+    assert((modal.querySelector('h3')?.textContent || '').includes('v2.0.0-rc/1'), '目标版本应显示 release tag')
+    assertEq($('.update-modal [role="alert"]'), null, '新的更新弹窗不能残留旧错误')
+    const viewEncoded = updateModalButton('查看新版本')
+    assert(viewEncoded, '编码场景更新弹窗应有「查看新版本」')
+    const beforeEncoded = countPosts(OPEN_URL_PATH)
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+    click(viewEncoded)
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === beforeEncoded + 1, 3000, '编码场景发出 POST /api/open-url')
+    assertEq(lastPost(OPEN_URL_PATH)?.body?.url, `${OLD_HOMEPAGE}/releases/tag/v2.0.0-rc%2F1`, 'tag 必须按单个路径段编码')
+    await waitUntil(() => !$('.update-modal'), 3000, '编码场景成功后关闭弹窗')
+    assertEq(net.calls.filter((call) => /winnow/i.test(call.url || '')).length, 0, '更新流程绝不能请求 winnow 仓库')
+  } finally {
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateCheckSynchronousBatchDoubleTrigger() {
+  const toasts = []
+  let pendingAppInfo = null
+  let pendingRelease = null
+  try {
+    // 场景 1：首次 await（/api/app-info）之前同批次双触发，同步 ref 必须挡住第二次
+    pendingAppInfo = holdNext(APP_INFO_PATH, 'GET')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    const { item: firstItem } = await openTopBarMenuForCheck()
+    act(() => {
+      firstItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      firstItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await waitUntil(() => countCalls(APP_INFO_PATH) === 1 && pendingAppInfo.call, 3000, '同批双触发仅发 1 次 app-info')
+    await settle(2)
+    assertEq(countCalls(APP_INFO_PATH), 1, '首次 await 前同批双触发不得发第 2 次 app-info')
+    assertEq(releaseCalls().length, 0, 'app-info 未返回前不发 Releases 请求')
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v1.2.0' } }))
+    pendingAppInfo.resolve({ version: '1.2.0' })
+    await waitUntil(() => toasts.length === 1, 3000, '第一轮检查完成并提示已是最新版本')
+    await settle(2)
+    assertEq(releaseCalls().length, 1, '第一轮仅发 1 次 Releases 请求且不排队')
+    assertEq(toasts.length, 1, '第一轮只产生 1 条 toast')
+
+    // 场景 2：appInfo 已缓存时，在首个微任务/fetch 之前同批次双触发，仍只发 1 次 Releases 请求
+    pendingRelease = holdReleaseDeferred()
+    const { item: secondItem } = await openTopBarMenuForCheck()
+    act(() => {
+      secondItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      secondItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await waitUntil(() => releaseCalls().length === 2, 3000, '已缓存 appInfo 后同批双触发进入单次 Releases 请求')
+    await settle(2)
+    assertEq(releaseCalls().length, 2, '已缓存 appInfo 时同批双触发只允许新增 1 次 Releases 请求')
+    pendingRelease.resolve('v1.2.0')
+    await waitUntil(() => toasts.length === 2, 3000, '第二轮检查完成')
+    await settle(2)
+    assertEq(releaseCalls().length, 2, '第二轮结束后没有排队请求')
+    assertEq(toasts.length, 2, '第二轮只追加 1 条 toast')
+  } finally {
+    if (pendingAppInfo && !pendingAppInfo.done) pendingAppInfo.resolve({ version: '1.2.0' })
+    if (pendingRelease && !pendingRelease.done) pendingRelease.resolve('v1.2.0')
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateCheckTimeoutTimerAbortsFetch() {
+  const toasts = []
+  const origSetTimeout = window.setTimeout
+  const origClearTimeout = window.clearTimeout
+  const captured8s = []
+  const clearedIds = new Set()
+  let nextSyntheticId = 900001
+  window.setTimeout = (fn, delay, ...args) => {
+    if (delay === 8000 && typeof fn === 'function') {
+      const id = nextSyntheticId++
+      captured8s.push({ id, fn: () => fn(...args), delay })
+      return id
+    }
+    return origSetTimeout.call(window, fn, delay, ...args)
+  }
+  window.clearTimeout = (id) => {
+    clearedIds.add(id)
+    if (typeof id === 'number' && id >= 900001) return
+    origClearTimeout.call(window, id)
+  }
+  try {
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+
+    let seenSignal = null
+    respondOnce(RELEASE_PATH, (call) => new Promise((_resolve, reject) => {
+      seenSignal = call.signal
+      if (call.signal?.aborted) {
+        reject(call.signal.reason)
+        return
+      }
+      call.signal?.addEventListener('abort', () => {
+        reject(call.signal.reason)
+      }, { once: true })
+    }), 'GET')
+
+    await triggerUpdateCheck()
+    await waitUntil(() => seenSignal && captured8s.length === 1, 3000, '应注册 8000ms 超时定时器并把 AbortSignal 传给 fetch')
+    assertEq(captured8s[0].delay, 8000, '更新检查超时定时器必须为 8000ms')
+    assertEq(seenSignal.aborted, false, '定时器触发前 AbortSignal 尚未中止')
+
+    act(() => { captured8s[0].fn() })
+    await waitUntil(() => toasts.length === 1, 3000, '8000ms 超时回调应中止 fetch 并提示网络超时')
+    assertEq(seenSignal.aborted, true, '8000ms 定时器必须真实触发 AbortController.abort()')
+    assertEq(seenSignal.reason?.name, 'TimeoutError', '中止原因应为 TimeoutError')
+    assertEq(toasts[0], '检查更新失败：无法连接更新服务，请检查网络后重试。', '超时中止应展示网络错误提示')
+    assert(clearedIds.has(captured8s[0].id), 'finally 应清理超时定时器句柄')
+
+    // 正常返回时也必须清理 8000ms 定时器
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v1.2.0' } }))
+    await triggerUpdateCheck()
+    await waitUntil(() => toasts.length === 2, 3000, '恢复后正常检查应成功返回')
+    assertEq(captured8s.length, 2, '第二轮检查也注册 8000ms 定时器')
+    assert(clearedIds.has(captured8s[1].id), '正常完成后必须 clearTimeout 清理 8000ms 定时器')
+  } finally {
+    window.setTimeout = origSetTimeout
+    window.clearTimeout = origClearTimeout
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateCheckLanguageSwitchDuringInFlight() {
+  const toasts = []
+  let pendingRelease = null
+  try {
+    stubAppInfo('1.2.0')
+    await switchI18nLanguage('zh')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+
+    // 同版场景：中文发起检查，在途切换英文后回包，toast 应使用当前英文
+    pendingRelease = holdReleaseDeferred()
+    await triggerUpdateCheck('帮助', '检查更新')
+    await waitUntil(() => releaseCalls().length === 1, 3000, '首轮 Releases 请求已发出')
+    await switchI18nLanguage('en')
+    pendingRelease.resolve('v1.2.0')
+    await waitUntil(() => toasts.length === 1, 3000, '切语言后同版回包应产出英文 toast')
+    assertEq(toasts[0], 'You are up to date', '在途切换为英文后同版提示必须使用英文')
+
+    // 失败场景：中文发起检查，在途切换英文后网络失败，toast 应使用当前英文
+    await switchI18nLanguage('zh')
+    pendingRelease = holdReleaseDeferred()
+    await triggerUpdateCheck('帮助', '检查更新')
+    await waitUntil(() => releaseCalls().length === 2, 3000, '第二轮 Releases 请求已发出')
+    await switchI18nLanguage('en')
+    pendingRelease.reject(new Error('Failed to fetch'))
+    await waitUntil(() => toasts.length === 2, 3000, '切语言后失败回包应产出英文 toast')
+    assertEq(toasts[1], 'Update check failed: Could not reach the update service. Check your network and try again.',
+      '在途切换为英文后失败提示必须使用英文')
+  } finally {
+    if (pendingRelease && !pendingRelease.done) pendingRelease.resolve('v1.2.0')
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateCheckUnmountIgnoresLateResponse() {
+  const toasts = []
+  let pendingRelease = null
+  let pendingAppInfo = null
+  try {
+    // 1. Releases 在途时卸载 TopBar，随后放行同版成功回包 -> 0 次 toast
+    stubAppInfo('1.2.0')
+    pendingRelease = holdReleaseDeferred()
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    await triggerUpdateCheck()
+    await waitUntil(() => releaseCalls().length === 1, 3000, '卸载场景 1 发出 Releases 请求')
+    unmount()
+    pendingRelease.resolve('v1.2.0')
+    await settle(3)
+    assertEq(toasts.length, 0, '卸载后 Releases 成功回包不得触发 toastMsg')
+    assert(!$('.update-modal'), '卸载后不得渲染更新弹窗')
+
+    // 2. Releases 在途时卸载 TopBar，随后放行网络失败 -> 0 次 toast
+    pendingRelease = holdReleaseDeferred()
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    await triggerUpdateCheck()
+    await waitUntil(() => releaseCalls().length === 2, 3000, '卸载场景 2 发出 Releases 请求')
+    unmount()
+    pendingRelease.reject(new Error('Failed to fetch'))
+    await settle(3)
+    assertEq(toasts.length, 0, '卸载后 Releases 失败回包不得触发 toastMsg')
+
+    // 3. /api/app-info 在途时卸载 TopBar，随后放行 -> 不再发 Releases 请求且 0 次 toast
+    net.overrides.delete(APP_INFO_PATH)
+    pendingAppInfo = holdNext(APP_INFO_PATH, 'GET')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    await triggerUpdateCheck()
+    await waitUntil(() => pendingAppInfo.call, 3000, '卸载场景 3 发出 app-info 请求')
+    const releaseCountBefore = releaseCalls().length
+    unmount()
+    pendingAppInfo.resolve({ version: '1.2.0' })
+    await settle(3)
+    assertEq(releaseCalls().length, releaseCountBefore, 'app-info 期间卸载后不得再发 Releases 请求')
+    assertEq(toasts.length, 0, 'app-info 期间卸载后不得触发 toastMsg')
+  } finally {
+    if (pendingAppInfo && !pendingAppInfo.done) pendingAppInfo.resolve({ version: '1.2.0' })
+    if (pendingRelease && !pendingRelease.done) pendingRelease.resolve('v1.2.0')
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+function holdReleaseDeferred() {
+  let resolve = null
+  let reject = null
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  const gate = { done: false, call: null }
+  respondOnce(RELEASE_PATH, (call) => { gate.call = call; return promise }, 'GET')
+  gate.resolve = (tag, status = 200) => { gate.done = true; resolve(makeResponse({ tag_name: tag }, status)) }
+  gate.reject = (error) => { gate.done = true; reject(error) }
+  return gate
+}
+async function assertCheckEntryDisabledAndNoExtraClick(kind) {
+  const items = await openTopBarHelpMenu('帮助')
+  const check = items.find((node) => (node.textContent || '').trim() === '检查更新')
+  assert(check, `${kind}：帮助菜单缺少「检查更新」`)
+  const disabled = check.disabled === true || check.getAttribute('aria-disabled') === 'true'
+  assert(disabled, `${kind}：检查进行中菜单项应 disabled，实际 ${check.outerHTML}`)
+  click(check)
+  await settle(2)
+  if ($('.topbar-dropdown')) {
+    click(topbarMenuTrigger('帮助'))
+    await waitUntil(() => !$('.topbar-dropdown'), 2000, `${kind}：关闭帮助菜单`)
+  }
+}
+async function updateCheckInFlightGuard(kind) {
+  const toasts = []
+  let pendingAppInfo = null
+  let pendingRelease = null
+  try {
+    if (kind === 'local-invalid') {
+      pendingAppInfo = holdNext(APP_INFO_PATH, 'GET')
+    } else {
+      stubAppInfo('1.2.0')
+      pendingRelease = holdReleaseDeferred()
+    }
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    await triggerUpdateCheck()
+    if (kind === 'local-invalid') {
+      await waitUntil(() => countCalls(APP_INFO_PATH) === 1 && pendingAppInfo.call, 3000, `${kind}：首次检查读取 /api/app-info`)
+      assertEq(releaseCalls().length, 0, `${kind}：本地版本还没读到时不能发 Releases 请求`)
+      await assertCheckEntryDisabledAndNoExtraClick(kind)
+      await settle(2)
+      assertEq(countCalls(APP_INFO_PATH), 1, `${kind}：重复触发不能再次读取 /api/app-info`)
+      assertEq(releaseCalls().length, 0, `${kind}：在飞期间重复触发不能发 Releases 请求`)
+      assertEq(toasts.length, 0, `${kind}：在飞期间不能提前产生提示`)
+      pendingAppInfo.resolve({ version: 'not-a-version' })
+      await waitUntil(() => toasts.length === 1, 3000, `${kind}：本地版本无效应产生一条 toast`)
+      await settle(2)
+      assertEq(toasts.length, 1, `${kind}：每轮仅展示一次结果`)
+      assertEq(toasts[0], '检查更新失败：无法读取当前版本', `${kind}：本地版本无效的提示文案`)
+      assertEq(releaseCalls().length, 0, `${kind}：本地版本无效绝不能发 Releases 请求`)
+      assertEq(countCalls(APP_INFO_PATH), 1, `${kind}：无效版本缓存后不重复读取 app-info`)
+      assert(!$('.update-modal'), `${kind}：本地版本无效不打开更新弹窗`)
+      await triggerUpdateCheck()
+      await waitUntil(() => toasts.length === 2, 3000, `${kind}：检查结束后入口恢复并能再次主动检查`)
+      await settle(2)
+      assertEq(toasts.length, 2, `${kind}：第二轮只追加一条结果`)
+      assertEq(toasts[1], '检查更新失败：无法读取当前版本', `${kind}：第二轮提示文案一致`)
+      assertEq(releaseCalls().length, 0, `${kind}：第二轮仍不发 Releases 请求`)
+      return
+    }
+    await waitUntil(() => releaseCalls().length === 1 && pendingRelease, 3000, `${kind}：首次检查发出 1 次 Releases 请求`)
+    assertEq(countCalls(APP_INFO_PATH), 1, `${kind}：检查开始只读取 1 次本地版本`)
+    await assertCheckEntryDisabledAndNoExtraClick(kind)
+    await settle(2)
+    assertEq(releaseCalls().length, 1, `${kind}：检查进行中重复触发必须被忽略，不多发请求`)
+    assertEq(countCalls(APP_INFO_PATH), 1, `${kind}：重复触发不能重读 app-info`)
+    assertEq(toasts.length, 0, `${kind}：检查结束前不能提前提示`)
+    assert(!$('.update-modal'), `${kind}：检查结束前不能先弹更新窗`)
+
+    if (kind === 'success') {
+      pendingRelease.resolve('v2.0.0')
+      const modal = await waitForUpdateModal()
+      await settle(2)
+      assertEq($$('.update-modal').length, 1, `${kind}：成功后只展示一个更新弹窗`)
+      assert((modal.querySelector('h3')?.textContent || '').includes('v2.0.0'), `${kind}：弹窗显示首轮结果版本`)
+      assertEq(toasts.length, 0, `${kind}：成功走弹窗不走 toast`)
+      await closeUpdateModal('关闭')
+      respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.1.0' } }))
+      await triggerUpdateCheck()
+      const nextModal = await waitForUpdateModal()
+      await settle(2)
+      assert((nextModal.querySelector('h3')?.textContent || '').includes('v2.1.0'), `${kind}：恢复后再次检查得到新结果`)
+      assertEq($$('.update-modal').length, 1, `${kind}：第二轮也只展示一个更新弹窗`)
+      assertEq(toasts.length, 0, `${kind}：第二轮成功仍不走 toast`)
+      assertEq(releaseCalls().length, 2, `${kind}：第二轮再发 1 次请求`)
+    } else if (kind === 'network') {
+      pendingRelease.reject(new Error('Failed to fetch'))
+      await waitUntil(() => toasts.length === 1, 3000, `${kind}：网络失败产生 toast`)
+      await settle(2)
+      assertEq(toasts.length, 1, `${kind}：每轮仅展示一次结果`)
+      assertEq(toasts[0], '检查更新失败：无法连接更新服务，请检查网络后重试。', `${kind}：网络失败提示文案`)
+      assert(!$('.update-modal'), `${kind}：网络失败不打开更新弹窗`)
+      respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v1.2.0' } }))
+      await triggerUpdateCheck()
+      await waitUntil(() => toasts.length === 2, 3000, `${kind}：检查结束后入口恢复并能再次主动检查`)
+      await settle(2)
+      assertEq(toasts.length, 2, `${kind}：第二轮只追加一条结果`)
+      assertEq(toasts[1], '已是最新版本', `${kind}：第二轮结果正常展示`)
+      assertEq(releaseCalls().length, 2, `${kind}：第二轮再发 1 次请求`)
+    } else if (kind === 'timeout') {
+      pendingRelease.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      await waitUntil(() => toasts.length === 1, 3000, `${kind}：超时产生 toast`)
+      await settle(2)
+      assertEq(toasts.length, 1, `${kind}：每轮仅展示一次结果`)
+      assertEq(toasts[0], '检查更新失败：无法连接更新服务，请检查网络后重试。', `${kind}：超时提示文案`)
+      assert(!$('.update-modal'), `${kind}：超时不打开更新弹窗`)
+      respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v1.2.0' } }))
+      await triggerUpdateCheck()
+      await waitUntil(() => toasts.length === 2, 3000, `${kind}：检查结束后入口恢复并能再次主动检查`)
+      await settle(2)
+      assertEq(toasts.length, 2, `${kind}：第二轮只追加一条结果`)
+      assertEq(toasts[1], '已是最新版本', `${kind}：第二轮结果正常展示`)
+      assertEq(releaseCalls().length, 2, `${kind}：第二轮再发 1 次请求`)
+    }
+  } finally {
+    if (pendingAppInfo && !pendingAppInfo.done) pendingAppInfo.resolve({ version: 'not-a-version' })
+    if (pendingRelease && !pendingRelease.done) pendingRelease.resolve('v1.2.0')
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
 // ============================================================
 // S02 实际 App 场景：六组意图交给 App 的 handler 之后的真实后果
 // 上面的薄夹具只证明「区块发了什么意图」；这里用真实 App 证明状态后果
@@ -2973,6 +3566,18 @@ const harness = {
     await scenario('Sidebar：没有工作库/插件/符号库/类型时正常渲染', sidebarEmptyDataRenders)
     await scenario('设置：语言走真实 i18n、深色模式按切换意图，收尾恢复 zh', settingsLanguageAndTheme)
     await scenario('顶栏帮助菜单：打开数据与日志目录文案与失败提示随语言切换', helpMenuOpensDataAndLogDirectory)
+    await scenario('顶栏关于：中英文更名预告保留旧仓库主页且无 winnow 链接', aboutRenameNoticeKeepsOldRepository)
+    await scenario('顶栏更新：旧弹窗实例延迟 openUrl 成功不得误关新实例与内联错误', updateAvailableStaleInstanceCannotCloseNewModal)
+    await scenario('顶栏更新：openUrl 在途期间防重复触发且失败后可重试', updateAvailableOpenUrlInFlightGuard)
+    await scenario('顶栏更新：打开 release 失败在弹窗内提示，中英文重译并可重试', updateAvailableReleaseFailureAndRetry)
+    await scenario('顶栏更新：首次 await 前同批次双触发仅发一次请求且不排队', updateCheckSynchronousBatchDoubleTrigger)
+    await scenario('顶栏更新：8 秒超时定时器真实触发 AbortController.abort() 并清理句柄', updateCheckTimeoutTimerAbortsFetch)
+    await scenario('顶栏更新：检查期间入口禁用，重复触发只发一次请求（成功）', () => updateCheckInFlightGuard('success'))
+    await scenario('顶栏更新：检查期间入口禁用，重复触发只发一次请求（网络失败）', () => updateCheckInFlightGuard('network'))
+    await scenario('顶栏更新：检查期间入口禁用，重复触发只发一次请求（超时）', () => updateCheckInFlightGuard('timeout'))
+    await scenario('顶栏更新：本地版本无效不发 Releases 请求，重复触发被忽略且可再次检查', () => updateCheckInFlightGuard('local-invalid'))
+    await scenario('顶栏更新：检查期间切换语言后 toast 按最新语言提示', updateCheckLanguageSwitchDuringInFlight)
+    await scenario('顶栏更新：检查期间卸载 TopBar 后静默忽略迟到回包', updateCheckUnmountIgnoresLateResponse)
     await scenario('真实 App：点类型行清掉详情并按稳定 ID 过滤', appTypeRowClearsInspectorAndFiltersById)
     await scenario('真实 App：全部保留关键词、清掉目标库/筛选/选中且只刷新一次', appAllKeepsKeywordAndClearsLibrary)
     await scenario('真实 App：问题/自动匹配清掉选中，状态栏图标发起自动匹配', appIssuesAndAutoMatchClearSelection)
@@ -2986,6 +3591,183 @@ const harness = {
     unmount()
     return { mode: 'types', results }
   },
+  nativeUpdate: (() => {
+    const state = { toasts: [], clicks: [], listener: null, openUrlGate: null, recheckGate: null, recheckCallIndex: 0, opener: null }
+    const waitFrames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    const rectOf = (node) => {
+      if (!node) return null
+      const r = node.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2, width: r.width, height: r.height }
+    }
+    const describeActive = () => {
+      const node = document.activeElement
+      if (!node) return null
+      return {
+        tag: node.tagName,
+        text: (node.textContent || '').trim(),
+        testid: node.getAttribute?.('data-testid') || '',
+        className: typeof node.className === 'string' ? node.className : '',
+        inModal: Boolean(node.closest?.('.update-modal')),
+        autofocus: Boolean(node.hasAttribute?.('data-autofocus')),
+      }
+    }
+    const snapshot = () => ({
+      modalOpen: Boolean($('.update-modal')),
+      modalTitle: $('.update-modal h3')?.textContent || '',
+      activeElement: describeActive(),
+      openUrlCalls: net.calls
+        .filter((call) => call.path === OPEN_URL_PATH && call.method === 'POST')
+        .map((call) => call.body?.url || ''),
+      modalClicks: state.clicks.filter((entry) => entry.inModal),
+      toasts: [...state.toasts],
+      recheckUrls: state.recheckGate ? net.calls.slice(state.recheckCallIndex).map((call) => call.url) : [],
+      helpTriggerRect: rectOf(topbarMenuTrigger('帮助')),
+      checkItemRect: rectOf($$('.topbar-dropdown .topbar-item').find((node) => (node.textContent || '').trim() === '检查更新')),
+      closeButtonRect: rectOf(updateModalButton('关闭')),
+    })
+    async function poll(predicate, timeoutMs, label) {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (predicate()) return true
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(`nativeUpdate 超时（${timeoutMs}ms）：${label}`)
+    }
+    return {
+      async prepare({ initialFocus = 'help-trigger', releaseTag = 'v2.0.0', holdOpenUrl = false } = {}) {
+        await this.cleanup()
+        net.calls.length = 0
+        net.unknown.length = 0
+        net.handlers.clear()
+        net.overrides.clear()
+        net.pending.length = 0
+        state.toasts.length = 0
+        state.clicks.length = 0
+        state.openUrlGate = null
+        installFetch()
+        await i18n.changeLanguage('zh')
+        globalThis.IS_REACT_ACT_ENVIRONMENT = false
+        stubAppInfo('1.2.0')
+        respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: releaseTag } }))
+        if (holdOpenUrl) {
+          state.openUrlGate = holdNext(OPEN_URL_PATH, 'POST')
+        } else {
+          respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+        }
+        state.listener = (event) => {
+          const button = event.target instanceof Element ? event.target.closest('button') : null
+          state.clicks.push({
+            text: (button?.textContent || '').trim(),
+            trusted: Boolean(event.isTrusted),
+            inModal: Boolean(event.target instanceof Element && event.target.closest('.update-modal')),
+          })
+        }
+        document.addEventListener('click', state.listener, true)
+        root = createRoot($('#root'))
+        root.render(
+          <div className="app">
+            <div id="app-modal-root" />
+            <TopBar toastMsg={(message) => { state.toasts.push(message) }} />
+            <div style={{ padding: 12, display: 'flex', gap: 8 }}>
+              <input type="text" data-testid="external-focus-input" aria-label="外部输入框" />
+              <button type="button" data-testid="external-focus-button">外部按钮</button>
+            </div>
+          </div>
+        )
+        await poll(() => Boolean(topbarMenuTrigger('帮助')), 3000, '顶栏帮助按钮已渲染')
+        await waitFrames()
+        state.opener = initialFocus === 'help-trigger'
+          ? topbarMenuTrigger('帮助')
+          : $(`[data-testid="${initialFocus === 'external-input' ? 'external-focus-input' : 'external-focus-button'}"]`)
+        state.opener.focus()
+        await waitFrames()
+        return snapshot()
+      },
+      async openModalPreservingOpener() {
+        const trigger = topbarMenuTrigger('帮助')
+        if (!trigger) throw new Error('nativeUpdate: 缺少帮助入口')
+        trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        await poll(() => $$('.topbar-dropdown .topbar-item').length > 0, 3000, '帮助菜单展开')
+        const checkItem = $$('.topbar-dropdown .topbar-item').find((node) => (node.textContent || '').trim() === '检查更新')
+        if (!checkItem) throw new Error('nativeUpdate: 缺少检查更新菜单项')
+        checkItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        return this.waitForModal()
+      },
+      async waitForDropdown() {
+        await poll(() => Boolean($$('.topbar-dropdown .topbar-item').find((node) => (node.textContent || '').trim() === '检查更新')), 3000, '帮助菜单展开')
+        await waitFrames()
+        return snapshot()
+      },
+      prepareRecheck() {
+        state.recheckCallIndex = net.calls.length
+        state.recheckGate = holdReleaseDeferred()
+      },
+      async waitForRecheck() {
+        await poll(() => Boolean(state.recheckGate?.call), 3000, '新检查请求已发出')
+        await waitFrames()
+        return snapshot()
+      },
+      async finishRecheck({ tag, status, error }) {
+        if (error === 'TimeoutError') state.recheckGate.reject(new DOMException('timed out', error))
+        else if (error) state.recheckGate.reject(new Error(error))
+        else state.recheckGate.resolve(tag, status)
+        await poll(() => state.toasts.length > 0, 3000, '新检查显示提示')
+        await waitFrames()
+        return snapshot()
+      },
+      async waitForModal() {
+        await poll(() => {
+          const view = updateModalButton('查看新版本')
+          return Boolean(view && document.activeElement === view)
+        }, 4000, '更新弹窗打开且初始焦点落在查看新版本')
+        await waitFrames()
+        return snapshot()
+      },
+      async waitForOpenUrlCalls(expectedCount) {
+        await poll(() => net.calls.filter((call) => call.path === OPEN_URL_PATH && call.method === 'POST').length >= expectedCount,
+          3000, `收到 ${expectedCount} 次 POST /api/open-url`)
+        await waitFrames()
+        return snapshot()
+      },
+      async releaseOpenUrl(payload = { ok: true }) {
+        if (state.openUrlGate && !state.openUrlGate.done) state.openUrlGate.resolve(payload)
+        await waitFrames()
+        return snapshot()
+      },
+      async waitForModalClosed() {
+        await poll(() => !$('.update-modal') && document.activeElement === state.opener,
+          4000, '更新弹窗关闭并归还焦点')
+        return snapshot()
+      },
+      async settle() {
+        await waitFrames()
+        return snapshot()
+      },
+      snapshot,
+      async cleanup() {
+        if (state.listener) {
+          document.removeEventListener('click', state.listener, true)
+          state.listener = null
+        }
+        if (state.openUrlGate && !state.openUrlGate.done) state.openUrlGate.resolve({ ok: true })
+        state.openUrlGate = null
+        if (root) {
+          const current = root
+          root = null
+          current.unmount()
+        }
+        const host = $('#root')
+        if (host) host.innerHTML = ''
+        releaseGates()
+        if (state.recheckGate && !state.recheckGate.done) state.recheckGate.resolve('v1.2.0')
+        state.recheckGate = null
+        state.opener = null
+        window.fetch = realFetch
+        globalThis.IS_REACT_ACT_ENVIRONMENT = true
+        await i18n.changeLanguage('zh')
+      },
+    }
+  })(),
 }
 window.__harness = harness
 window.__ready = true
