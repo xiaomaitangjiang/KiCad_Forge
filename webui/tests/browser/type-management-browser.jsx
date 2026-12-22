@@ -38,6 +38,7 @@ import { setLoadingCallback } from '../../src/api'
 import { symbolPageResponse, verifySelectionResponse } from './symbol-page-fixture.js'
 import { useComponentTypesQuery as useComponentTypes } from '../../src/queries/useWorkspaceQueries'
 import Sidebar from '../../src/components/Sidebar'
+import TopBar from '../../src/components/TopBar.tsx'
 import ActivityBar from '../../src/workbench/ActivityBar'
 import { buildTypeMap } from '../../src/lib/typeMetadata'
 import { PluginsPanel } from '../../src/components/settings/PluginsPanel'
@@ -1917,6 +1918,36 @@ async function sidebarEmptyDataRenders() {
 
 }
 
+// 工具页精简：保留工具入口、外观与维护按钮，不再显示数据库位置和内部路径
+function assertUtilsPaneContents(pane, copy) {
+  assert(pane, `${copy.name}工具页应渲染 .settings-utils-pane`)
+  const text = pane.textContent || ''
+  for (const label of copy.labels) {
+    assert(text.includes(label), `${copy.name}工具页应显示「${label}」，实际 ${JSON.stringify(text)}`)
+  }
+  const toolButtons = [...pane.querySelectorAll('.settings-util-tools button')]
+  assertEq(toolButtons.length, 2, `${copy.name}工具页应有两个工具入口`)
+  assert(pane.querySelector('[data-testid="settings-tool-compTypes"]'), `${copy.name}工具页应包含元件类型入口`)
+  assert(pane.querySelector('[data-testid="settings-tool-footprintMatching"]'), `${copy.name}工具页应包含封装匹配入口`)
+  const darkLabel = [...pane.querySelectorAll('label')].find((node) => (node.textContent || '').includes(copy.darkMode))
+  assert(darkLabel?.querySelector('input[type="checkbox"]'), `${copy.name}工具页应包含深色模式开关`)
+  const language = [...pane.querySelectorAll('select')].find((node) =>
+    [...node.options].some((option) => option.value === 'en'))
+  assert(language, `${copy.name}工具页应包含语言选择器`)
+  for (const buttonLabel of copy.buttons) {
+    assert([...pane.querySelectorAll('button')].some((node) => (node.textContent || '').trim() === buttonLabel),
+      `${copy.name}工具页应包含「${buttonLabel}」按钮`)
+  }
+  for (const retired of ['数据库位置', 'Database Location', 'meta.db', '%APPDATA%', 'settings.dbLocation']) {
+    assert(!text.includes(retired), `${copy.name}工具页不应包含失效内容 ${JSON.stringify(retired)}`)
+  }
+  const boxes = [...pane.querySelectorAll('.settings-util-box')]
+  assert(boxes.length > 0, `${copy.name}工具页应有设置卡片`)
+  for (const box of boxes) {
+    assert((box.textContent || '').trim().length > 0, `${copy.name}工具页的 .settings-util-box 不能为空`)
+  }
+}
+
 // 语言与主题：只在设置弹窗里；语言走真实 i18n，主题只发切换意图（finally 恢复 zh）
 async function settingsLanguageAndTheme() {
   const c = makeRecorder()
@@ -1927,6 +1958,13 @@ async function settingsLanguageAndTheme() {
       onRequestDelete={() => {}} dark={false} onToggleTheme={c.rec('onToggleTheme')} />)
     await settle(1)
     settingsTab(true)
+
+    assertUtilsPaneContents($('.settings-utils-pane'), {
+      name: '中文',
+      labels: ['工具', '外观', '深色模式', '语言', '重置数据库', '重新导入'],
+      buttons: ['重置数据库', '重新导入'],
+      darkMode: '深色模式',
+    })
 
     const darkLabel = $$('.modal label').find((node) => node.textContent.includes('深色模式'))
     assert(darkLabel, '设置里要有深色模式开关')
@@ -1944,11 +1982,79 @@ async function settingsLanguageAndTheme() {
     assertEq(i18n.language, 'en', '语言选择器真的切到 en')
     assert($$('.modal label').some((node) => node.textContent.includes('Dark Mode')),
       '设置界面文案跟着语言走')
+    assertUtilsPaneContents($('.settings-utils-pane'), {
+      name: '英文',
+      labels: ['Tools', 'Appearance', 'Dark Mode', 'Language', 'Reset Database', 'Reimport'],
+      buttons: ['Reset Database', 'Reimport'],
+      darkMode: 'Dark Mode',
+    })
     assert($('[data-testid="settings-tool-compTypes"]'), '工具页应包含元件类型入口')
     assert($('[data-testid="settings-tool-footprintMatching"]'), '工具页应包含封装匹配入口')
     assertEq($('[data-testid="settings-tool-plugins"]'), null, '工具页不应重复展示插件管理入口')
     click($('.modal .settings-util-tools button'))
     assertEq(c.names().slice(-2).join('|'), 'close|tool', '独立设置弹窗先关闭，再打开工具')
+  } finally {
+    await act(async () => { await i18n.changeLanguage('zh') })
+  }
+  await settle(1)
+  assertEq(i18n.language, 'zh', '场景收尾必须把语言恢复成 zh')
+}
+
+// 顶栏帮助菜单：日志入口改为打开数据与日志目录，菜单文案与失败提示随语言切换
+function topbarMenuTrigger(label) {
+  return $$('.topbar-trigger').find((node) => (node.textContent || '').trim() === label)
+}
+async function openTopBarHelpMenu(label) {
+  const trigger = topbarMenuTrigger(label)
+  assert(trigger, `夹具无效：顶栏没有「${label}」菜单入口`)
+  click(trigger)
+  await waitUntil(() => $$('.topbar-dropdown .topbar-item').length > 0, 3000, `顶栏「${label}」菜单展开`)
+  return $$('.topbar-dropdown .topbar-item')
+}
+async function helpMenuOpensDataAndLogDirectory() {
+  const toasts = []
+  mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+  await settle(1)
+  try {
+    const copies = [
+      { lang: 'zh', menu: '帮助', label: '打开数据与日志目录', old: '打开日志目录',
+        failure: '打开数据与日志目录失败：denied' },
+      { lang: 'en', menu: 'Help', label: 'Open Data and Log Directory', old: 'Open Log Directory',
+        failure: 'Could not open the data and log directory: denied' },
+    ]
+    for (const copy of copies) {
+      await act(async () => { await i18n.changeLanguage(copy.lang) })
+      await settle(1)
+      const items = await openTopBarHelpMenu(copy.menu)
+      const texts = items.map((node) => (node.textContent || '').trim())
+      const openLogs = items.find((node) => (node.textContent || '').trim() === copy.label)
+      assert(openLogs, `${copy.lang} 帮助菜单应显示「${copy.label}」，实际 ${JSON.stringify(texts)}`)
+      assert(!texts.some((text) => text.includes(copy.old)),
+        `${copy.lang} 帮助菜单不应再显示旧文案「${copy.old}」，实际 ${JSON.stringify(texts)}`)
+
+      const postsBefore = countPosts('/api/open-log-dir')
+      respondOnce('/api/open-log-dir', () => ({ payload: { ok: false, error: 'denied' } }), 'POST')
+      click(openLogs)
+      await waitUntil(() => countPosts('/api/open-log-dir') === postsBefore + 1, 3000,
+        `${copy.lang} 点击「${copy.label}」发出 POST /api/open-log-dir`)
+      await waitUntil(() => toasts.includes(copy.failure), 3000,
+        `${copy.lang} 打开失败提示应为「${copy.failure}」，实际 ${JSON.stringify(toasts)}`)
+    }
+
+    // 成功分支：同样发出 POST，且不产生失败提示
+    await act(async () => { await i18n.changeLanguage('zh') })
+    await settle(1)
+    const items = await openTopBarHelpMenu('帮助')
+    const okItem = items.find((node) => (node.textContent || '').trim() === '打开数据与日志目录')
+    assert(okItem, '中文帮助菜单应显示「打开数据与日志目录」')
+    const postsBefore = countPosts('/api/open-log-dir')
+    const toastsBefore = toasts.length
+    respondOnce('/api/open-log-dir', () => ({ payload: { ok: true } }), 'POST')
+    click(okItem)
+    await waitUntil(() => countPosts('/api/open-log-dir') === postsBefore + 1, 3000,
+      '点击「打开数据与日志目录」发出 POST /api/open-log-dir')
+    await settle(2)
+    assertEq(toasts.length, toastsBefore, '打开成功不显示失败提示')
   } finally {
     await act(async () => { await i18n.changeLanguage('zh') })
   }
@@ -2866,6 +2972,7 @@ const harness = {
     await scenario('活动栏：设置入口只发打开意图', sidebarSettingsEntry)
     await scenario('Sidebar：没有工作库/插件/符号库/类型时正常渲染', sidebarEmptyDataRenders)
     await scenario('设置：语言走真实 i18n、深色模式按切换意图，收尾恢复 zh', settingsLanguageAndTheme)
+    await scenario('顶栏帮助菜单：打开数据与日志目录文案与失败提示随语言切换', helpMenuOpensDataAndLogDirectory)
     await scenario('真实 App：点类型行清掉详情并按稳定 ID 过滤', appTypeRowClearsInspectorAndFiltersById)
     await scenario('真实 App：全部保留关键词、清掉目标库/筛选/选中且只刷新一次', appAllKeepsKeywordAndClearsLibrary)
     await scenario('真实 App：问题/自动匹配清掉选中，状态栏图标发起自动匹配', appIssuesAndAutoMatchClearSelection)

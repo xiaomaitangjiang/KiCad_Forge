@@ -63,7 +63,6 @@ export function UtilitiesTab({ actions, settings, onOpenTool, workspaceId, dark,
           </select>
         </div>
       </UtilBox>
-      <UtilBox title={t('settings.dbLocation')} desc="%APPDATA%/kicad_forge/meta.db" />
     </div>
   )
 }
