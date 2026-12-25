@@ -1,9 +1,10 @@
 """Offline release fixtures and public site contracts."""
+from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from scripts import build_pages as site
 from scripts import pages_release as releases
@@ -87,6 +88,47 @@ class Pages(unittest.TestCase):
         self.assertNotIn("/download/", site.downloads(None))
         self.assertIn("未附", site.notes({"history": [dict(latest, body=None)]}))
 
+    def test_collect_paginates_and_orders_recent_history(self):
+        latest = fixture(day=20)
+        # Release IDs and API order deliberately differ from publication order.
+        page1 = [
+            dict(fixture(day=18), id=900),
+            dict(fixture(day=25), draft=True),
+            latest,
+            dict(fixture(day=24), prerelease=True),
+            fixture(day=16),
+            fixture(day=14),
+        ]
+        page1.extend(dict(fixture(day=1), id=2000 + i) for i in range(100 - len(page1)))
+        page2 = [fixture(day=19), fixture(day=17), fixture(day=15), dict(latest),
+                 dict(fixture(day=26), published_at=None)]
+        with patch.object(releases, "api", side_effect=[latest, page1, page2]) as api:
+            data = releases.collect()
+        self.assertEqual(api.call_args_list, [
+            call("releases/latest"),
+            call("releases?per_page=100&page=1"),
+            call("releases?per_page=100&page=2"),
+        ])
+        self.assertEqual([entry["id"] for entry in data["history"]], [20, 19, 900, 17, 16])
+        self.assertEqual(data["latest"]["id"], latest["id"])
+
+    def test_reject_latest_outside_history(self):
+        with patch.object(releases, "api", side_effect=[fixture(), [fixture(day=2)]]):
+            with self.assertRaisesRegex(ValueError, "Inconsistent latest release"):
+                releases.collect()
+
+    def test_empty_releases(self):
+        items = [dict(fixture(day=10), draft=True), dict(fixture(day=11), prerelease=True)]
+        with patch.object(releases, "api", side_effect=[None, items]):
+            data = releases.collect()
+        self.assertEqual(data, {"latest": None, "history": []})
+
+    def test_missing_latest_with_history(self):
+        items = [dict(fixture(day=10), draft=True), fixture(), dict(fixture(day=11), prerelease=True)]
+        with patch.object(releases, "api", side_effect=[None, items]):
+            with self.assertRaisesRegex(ValueError, "Latest release unavailable"):
+                releases.collect()
+
     def test_reject_stale_snapshot_and_recover(self):
         old = releases.snapshot_key("abc", fixture())
         with self.assertRaises(ValueError):
@@ -106,6 +148,24 @@ class Pages(unittest.TestCase):
         ):
             releases.main()
             self.assertEqual(collect.call_count, 2)
+
+    def test_retry_exhaustion_propagates_and_preserves_snapshot(self):
+        snapshot = b'{"latest": null, "history": []}\n'
+        with TemporaryDirectory() as temp, chdir(temp):
+            target = Path("build/releases.json")
+            target.parent.mkdir()
+            target.write_bytes(snapshot)
+            with (
+                patch.object(releases, "collect", side_effect=RuntimeError("collector unavailable")) as collect,
+                patch.object(releases.time, "sleep"),
+                patch.object(releases.subprocess, "check_output", return_value="abc"),
+                patch.dict(releases.os.environ, {}, clear=True),
+                patch("sys.argv", ["pages_release"]),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "collector unavailable"):
+                    releases.main()
+            self.assertEqual(collect.call_count, 3)
+            self.assertEqual(target.read_bytes(), snapshot)
 
     def test_publication_gate(self):
         run = dict(head_repository={"full_name": releases.REPO}, head_branch="release", conclusion="success")
