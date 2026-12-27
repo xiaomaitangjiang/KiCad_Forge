@@ -19,7 +19,7 @@ else:
 def extract_deb(archive, extracted):
     archive = str(archive.resolve(strict=True))
     metadata = subprocess.run(["dpkg-deb", "--field", archive],
-                              check=True, capture_output=True, text=True).stdout
+                              check=True, capture_output=True, text=True, encoding="utf-8").stdout
     fields = dict(line.split(": ", 1) for line in metadata.splitlines() if ": " in line and not line.startswith(" "))
     require(fields.get("Package") == "kicad-forge" and fields.get("Architecture") == "amd64",
             "Unexpected Debian package identity or architecture")
