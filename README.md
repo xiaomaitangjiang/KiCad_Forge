@@ -14,6 +14,8 @@ Kicad_Forge 是一个现代化的元件库图形管理工具，旨在为 KiCad �
 
 [源码构建](#源码构建) · [打包与 CI](#打包与-ci)
 
+和我们一起：[QQ](https://qm.qq.com/q/b2HEpomRjy)**|**[Discord](https://discord.gg/xc868P3hUF)
+
 ![screenshot](docs/assets/screenshots/main.png)
 
 [功能](#功能) **·** [快速开始](#快速开始) **·** [下载](#下载) **·** [贡献](CONTRIBUTING.md) **·** [免责声明](docs/user/usage-notes.zh-CN.md)
@@ -39,6 +41,8 @@ Kicad_Forge 是一个现代化的元件库图形管理工具，旨在为 KiCad �
 
 匹配规则支持样本预览和数据库预览。保存规则只更新配置；点击应用后才补齐现有数据中未分类的元件，已指定的类型保持不变。普通目录导入和 LCSC 导入使用同一份已保存规则。
 
+---
+
 ## 快速开始
 
 ### 下载
@@ -54,17 +58,20 @@ Kicad_Forge 是一个现代化的元件库图形管理工具，旨在为 KiCad �
 
 三个平台的发行包均内置 Python 3.12.15 和证书库，使用内置插件无需另装 Python 或手动安装 pip 依赖。Git 插件仍需系统安装 Git，并能通过 `PATH` 找到 `git`；LCSC 在线查询和下载需要网络。
 
-### 如何使用
+---
 
-- **Windows**：运行 EXE 安装程序，或解压 ZIP 后运行 `KiCad_Forge.exe`。安装版默认安装到当前用户目录，可从开始菜单打开；桌面快捷方式为可选项。界面使用 WebView2，需要可用的 WebView2 Runtime。
+## 如何使用
+
+- **Windows**：运行 EXE 安装程序，或解压 ZIP 后运行 `KiCad_Forge.exe`。安装版默认安装到当前用户目录，可从开始菜单打开
 - **macOS**：打开 DMG，将左侧的 `KiCad Forge.app` 拖到右侧的 `Applications` 文件夹后打开；ZIP 请在 macOS 上解压，再将 `.app` 移入“应用程序”。升级时替换旧应用，首次打开的安全提示见下方 [macOS 首次打开](#macos-首次打开)。
 - **Linux**：通过系统软件安装器打开 DEB，或在终端使用 `sudo apt install ./文件名.deb`；免安装版解压后运行 `KiCad_Forge`，仍需满足系统库依赖。
 
+**注意**：在Windows安装程序里，桌面快捷方式为可选项，如需要桌面快捷方式则要勾选。界面使用 WebView2，可能需要安装 WebView2 Runtime。
 macOS、Linux 使用系统浏览器显示界面，需要可用的图形桌面环境；Linux 还需要 `xdg-open`（通常由 `xdg-utils` 提供）。
 
 首次启动会尝试检测并导入本机已安装的 KiCad 官方元件库。未检测到库或需添加第三方库时，可进入“设置 → 库路径”配置符号、封装和可选的 3D 模型目录。
 
-**注意**：符号路径支持目录或单个 `.kicad_sym` 文件；封装和 3D 模型路径必须是目录。下面是一种目录组织方式，不要求名称完全相同。
+符号路径支持目录或单个 `.kicad_sym` 文件；封装和 3D 模型路径必须是目录。下面是一种目录组织方式，不要求名称完全相同。
 
 ```text
 EXT_Internal_kicad_Lib
@@ -77,6 +84,13 @@ EXT_Internal_kicad_Lib
 ```
 
 ![setting](docs/assets/screenshots/setting.png)
+
+### 关于导入
+
+1. **寻找元件**：在立创商城浏览你喜欢的元件
+2. **复制编号**：找到你选择的器件的器件编号并复制
+3. **粘贴编号**：粘贴至侧边栏的LCSC导入插件界面中
+![import](docs/assets/LCSC.gif)
 
 ### 数据目录
 

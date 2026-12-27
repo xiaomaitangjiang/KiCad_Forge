@@ -4,13 +4,17 @@ import json
 import hashlib
 from pathlib import Path
 import plistlib
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
 from scripts.stage_distribution import REQUIRED_LICENSES
 from unittest import mock
 
+from scripts import smoke_macos
 from scripts import stage_distribution as distribution
 from scripts.prepare_packaging import write_manifest
 from scripts.package import stage_bundle
@@ -237,6 +241,50 @@ class DistributionTests(unittest.TestCase):
         self.assertIn("footprint_matching.json", stage_py)
         nsi = (repo_root / "packaging/windows/kiforge.nsi").read_text(encoding="utf-8")
         self.assertIn("footprint_matching.json", nsi)
+
+    def test_installed_app_smoke_decodes_utf8_plugin_info_under_cp1252_locale(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        app = self.root / "installed-mingw"
+        home = self.root / "isolated-home"
+        log_dir = self.root / "smoke-logs"
+        app.mkdir()
+        home.mkdir()
+        for plugin_name in ("git_version", "lcsc_import"):
+            shutil.copytree(repo_root / "plugins" / plugin_name, app / "plugins" / plugin_name)
+
+        cli_bin = app / "kiforge-cli.exe"
+        py_bin = app / "runtime/python/python.exe"
+        host_bin = app / "KiCad_Forge.exe"
+        real_popen = subprocess.Popen
+
+        class _ReachedHostLaunch(Exception):
+            pass
+
+        def fake_popen(args, *pos, **kwargs):
+            cmd = list(args)
+            if kwargs.get("text") and not kwargs.get("encoding"):
+                kwargs["encoding"] = "cp1252"
+            if cmd[0] == str(cli_bin) and cmd[1:] == ["--version"]:
+                return real_popen(
+                    [sys.executable, "-E", "-c", f"print('kiforge-cli {read_version()}')"],
+                    *pos,
+                    **kwargs,
+                )
+            if cmd[0] == str(py_bin) and "-c" in cmd:
+                return real_popen(
+                    [sys.executable, "-E", "-B", "-X", "utf8", "-c", f"print({str(py_bin)!r})"],
+                    *pos,
+                    **kwargs,
+                )
+            if cmd[0] == str(py_bin):
+                return real_popen([sys.executable, *cmd[1:]], *pos, **kwargs)
+            if cmd[0] == str(host_bin):
+                raise _ReachedHostLaunch()
+            raise AssertionError(f"Unexpected subprocess command: {cmd}")
+
+        with mock.patch.object(smoke_macos.subprocess, "Popen", side_effect=fake_popen):
+            with self.assertRaises(_ReachedHostLaunch):
+                smoke_macos.check_app(app, home, log_dir, platform="mingw")
 
 
 class BundleAndReleaseOutputTests(unittest.TestCase):
