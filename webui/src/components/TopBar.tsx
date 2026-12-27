@@ -1,13 +1,16 @@
 import Icon from '../ui/Icon.tsx'
 import AboutModal from './topbar/AboutModal.tsx'
+import UpdateAvailableModal from './topbar/UpdateAvailableModal.tsx'
 import { useNativeWindow } from './topbar/useNativeWindow.ts'
-import type { useWorkbenchLayout } from '../workbench/useWorkbenchLayout.ts'
+import type { WorkbenchController } from '../stores/workbenchStore.ts'
+import { notify } from '../stores/dialogStore.ts'
 import type { AppInfo } from '../models/workspace.ts'
 import { asApiError } from '../api.ts'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api.ts'
-import { useOverlayLayer } from '../workbench/useOverlay.ts'
+import { Menu } from '../ui/Menu.tsx'
+import { getOverlayPortalContainer } from '../ui/portal.ts'
 import { compareVersions, normalizeVersion } from '../lib/version.ts'
 import { editingRuntime } from '../editing/runtime.ts'
 import { shortcutLabel } from '../editing/command-service.ts'
@@ -19,6 +22,7 @@ interface MenuItem {
 
 const HOMEPAGE = 'https://github.com/xiaomaitangjiang/KiCad_Forge'
 const LATEST_RELEASE_API = 'https://api.github.com/repos/xiaomaitangjiang/KiCad_Forge/releases/latest'
+const UPDATE_CHECK_TIMEOUT_MS = 8000
 
 const EMPTY_STATES = {
   copy: { disabled: true, reason: 'noTarget' },
@@ -32,44 +36,39 @@ const EMPTY_STATES = {
 /// 顶栏：KIFORGE 字标 + 编辑/帮助/关于菜单。
 /// 编辑命令统一交给 editingRuntime：菜单打开前冻结目标与选区，
 /// 快捷键、菜单、对象列表右键共用同一份可用状态（ED-001/002/003）。
-export default function TopBar({ toastMsg, controller = null, editScopeKey = '' }: {toastMsg(message: string): void; controller?: ReturnType<typeof useWorkbenchLayout> | null; editScopeKey?: string}) {
-  const { t } = useTranslation()
-  const [openMenu, setOpenMenu] = useState<string | null>(null)
-  const [frozenEdit, setFrozenEdit] = useState<ReturnType<typeof editingRuntime.freeze> | null>(null)
-  const [showAbout, setShowAbout] = useState(false)
+export default function TopBar({ toastMsg = notify, controller = null, editScopeKey = '' }: {toastMsg?(message: string): void; controller?: Pick<WorkbenchController, 'layout' | 'saveState' | 'togglePrimarySidebar' | 'toggleAuxiliarySidebar' | 'toggleBottomPanel' | 'toggleCompactRows' | 'resetLayout' | 'retrySave'> | null; editScopeKey?: string}) {
+  const { t, i18n } = useTranslation()
+  const [menu, setMenu] = useState<{ id: string; scope: string; opener: HTMLElement | null; target: ReturnType<typeof editingRuntime.freeze> } | null>(null)
+  if (menu && menu.scope !== editScopeKey) setMenu(null)
+  const openMenu = menu?.id ?? null
+  const frozenEdit = menu?.target ?? null
+  const [about, setAbout] = useState<{ opener: HTMLElement | null } | null>(null)
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null)
-  const topRef = useRef<HTMLElement>(null)
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const checkingUpdatesRef = useRef(false)
+  const mountedRef = useRef(true)
+  const updateNoticeSeqRef = useRef(0)
+  const updateAbortRef = useRef<AbortController | null>(null)
+  const [updateNotice, setUpdateNotice] = useState<{ id: number; opener: HTMLElement | null; version: string; releaseUrl: string } | null>(null)
   const { nativeWindow, maximized, windowAction, onTopbarPointerDown } = useNativeWindow()
-  // 菜单也是浮层：Escape 只由栈顶处理，确认框/弹窗打开时不会连带关掉菜单。
-  const menuInStack = useOverlayLayer(() => setOpenMenu(null), Boolean(openMenu))
-
-  // 工作空间或中心页变化时 runtime 会进入新 epoch，旧快照自然失效。
-  useEffect(() => {
-    editingRuntime.setScopeKey(editScopeKey)
-    setFrozenEdit(null)
-  }, [editScopeKey])
 
   useEffect(() => {
-    if (!openMenu) return undefined
-    const onPointerDown = (event: PointerEvent) => {
-      if ((!(event.target instanceof Node) || !topRef.current?.contains(event.target))) setOpenMenu(null)
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      updateAbortRef.current?.abort()
+      updateAbortRef.current = null
     }
-    document.addEventListener('pointerdown', onPointerDown)
-    return () => document.removeEventListener('pointerdown', onPointerDown)
-  }, [openMenu])
+  }, [])
 
-  // 没有 OverlayProvider 的单独挂载场景（测试/旧入口）保留 document 回退。
-  useEffect(() => {
-    if (!openMenu || menuInStack) return undefined
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpenMenu(null) }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [openMenu, menuInStack])
+  function closeUpdateNotice(noticeId: number) {
+    setUpdateNotice((current) => (current?.id === noticeId ? null : current))
+  }
 
   async function loadAppInfo() {
     if (appInfo) return appInfo
     const info = await api.appInfo()
-    setAppInfo(info)
+    if (mountedRef.current) setAppInfo(info)
     return info
   }
 
@@ -94,23 +93,48 @@ export default function TopBar({ toastMsg, controller = null, editScopeKey = '' 
   }
 
   async function checkUpdates() {
+    if (checkingUpdatesRef.current) return
+    checkingUpdatesRef.current = true
+    setCheckingUpdates(true)
+    const opener = menu?.opener ?? (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null)
+    setUpdateNotice(null)
+    let timeoutId: ReturnType<typeof setTimeout> | null = null
+    let controller: AbortController | null = null
     try {
       const info = await loadAppInfo()
+      if (!mountedRef.current) return
       if (!info?.version || !normalizeVersion(info.version))
-        throw new Error(t('topbar.versionUnknown'))
+        throw new Error(i18n.t('topbar.versionUnknown'))
+      controller = new AbortController()
+      updateAbortRef.current = controller
+      timeoutId = setTimeout(() => {
+        controller?.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      }, UPDATE_CHECK_TIMEOUT_MS)
       const response = await fetch(LATEST_RELEASE_API, {
         headers: { Accept: 'application/vnd.github+json' },
-        signal: AbortSignal.timeout(8000),
+        signal: controller.signal,
       })
+      if (!mountedRef.current) return
       if (!response.ok) throw new Error('HTTP ' + response.status)
       const release = await response.json()
-      const latest = String(release?.tag_name || '')
-      if (!normalizeVersion(latest)) throw new Error(t('topbar.invalidRelease'))
-      if (compareVersions(latest, info.version) > 0)
-        toastMsg(t('topbar.updateAvailable', { version: latest }))
-      else
-        toastMsg(t('topbar.upToDate'))
+      if (!mountedRef.current) return
+      const latest = String(release?.tag_name || '').trim()
+      if (!normalizeVersion(latest)) throw new Error(i18n.t('topbar.invalidRelease'))
+      if (compareVersions(latest, info.version) > 0) {
+        updateNoticeSeqRef.current += 1
+        setUpdateNotice({
+          id: updateNoticeSeqRef.current,
+          opener,
+          version: latest,
+          releaseUrl: `${HOMEPAGE}/releases/tag/${encodeURIComponent(latest)}`,
+        })
+      } else {
+        toastMsg(i18n.t('topbar.upToDate'))
+      }
     } catch (cause) {
+      if (!mountedRef.current) return
       const error = asApiError(cause)
       // 网络层失败（断网/超时/代理拦截）给一句用户能读懂的提示，不再抛
       // "Failed to fetch" 这类裸错误；HTTP 状态与版本解析问题保留原始信息。
@@ -118,9 +142,14 @@ export default function TopBar({ toastMsg, controller = null, editScopeKey = '' 
       const message = String(error?.message || error || '')
       const networkFailure = error?.kind === 'network' || name === 'TimeoutError'
         || /Failed to fetch|NetworkError|Load failed|timed out|timeout/i.test(message)
-      toastMsg(t('topbar.updateFailed', {
-        error: networkFailure ? t('topbar.updateNetworkFailed') : message,
+      toastMsg(i18n.t('topbar.updateFailed', {
+        error: networkFailure ? i18n.t('topbar.updateNetworkFailed') : message,
       }))
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId)
+      if (controller && updateAbortRef.current === controller) updateAbortRef.current = null
+      checkingUpdatesRef.current = false
+      if (mountedRef.current) setCheckingUpdates(false)
     }
   }
 
@@ -135,14 +164,13 @@ export default function TopBar({ toastMsg, controller = null, editScopeKey = '' 
     return editingRuntime.freeze()
   }
 
-  function toggleMenu(menuId: string) {
-    if (openMenu === menuId) {
-      setOpenMenu(null)
-      setFrozenEdit(null)
-      return
+  function handleMenuOpenChange(menuId: string, nextOpen: boolean) {
+    if (nextOpen) {
+      const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setMenu({ id: menuId, scope: editScopeKey, opener, target: freezeForMenu() })
+    } else if (openMenu === menuId) {
+      setMenu(null)
     }
-    setFrozenEdit(freezeForMenu())
-    setOpenMenu(menuId)
   }
 
   const editStates = openMenu === 'edit' && frozenEdit
@@ -166,8 +194,7 @@ export default function TopBar({ toastMsg, controller = null, editScopeKey = '' 
 
   function runCommand(commandId: string) {
     const frozen = frozenEdit
-    setOpenMenu(null)
-    setFrozenEdit(null)
+    setMenu(null)
     editingRuntime.execute(commandId, frozen).catch((error) => {
       toastMsg(error?.message || t('topbar.failedUnknown'))
     })
@@ -216,57 +243,68 @@ export default function TopBar({ toastMsg, controller = null, editScopeKey = '' 
         { id: 'openLogs', label: t('topbar.openLogs'), run: openLogs },
         { id: 'help-separator', separator: true },
         { id: 'aboutApp', label: t('topbar.aboutApp'), run: () => {
-          setShowAbout(true)
+          setAbout({ opener: menu?.opener ?? null })
           loadAppInfo().catch(() => {})
         } },
         { id: 'homepage', label: t('topbar.homepage'), run: openHomepage },
-        { id: 'checkUpdates', label: t('topbar.checkUpdates'), run: checkUpdates },
+        { id: 'checkUpdates', label: t('topbar.checkUpdates'), disabled: checkingUpdates, run: checkUpdates },
       ],
     },
   ]
 
   function activate(item: MenuItem) {
-    setOpenMenu(null)
-    setFrozenEdit(null)
+    setMenu(null)
     Promise.resolve(item.run?.()).catch((error) => toastMsg(error.message))
   }
 
   return (
     <>
-      <header className="topbar" ref={topRef} onPointerDown={onTopbarPointerDown}>
+      <header className="topbar" onPointerDown={onTopbarPointerDown}>
         <img className="topbar-logo" src="/kiforge-wordmark.png" alt="KiCad Forge" />
         <nav className="topbar-nav">
           {menus.map((menu) => (
             <div className="topbar-menu" key={menu.id}>
-              <button type="button" className="topbar-trigger"
-                aria-haspopup="menu" aria-expanded={openMenu === menu.id}
-                onFocus={menu.id === 'edit' ? () => editingRuntime.rememberTextTarget(document.activeElement) : undefined}
-                onPointerDown={menu.id === 'edit' ? () => editingRuntime.rememberTextTarget(document.activeElement) : undefined}
-                onClick={() => toggleMenu(menu.id)}>
-                {menu.label}
-              </button>
-              {openMenu === menu.id ? (
-                <div className="topbar-dropdown" role="menu">
-                  {menu.items.map((item) => (
-                    item.separator ? (
-                      <div className="topbar-separator" role="separator" key={item.id} />
-                    ) : (
-                      <button type="button" role="menuitem" className="topbar-item" key={item.id}
-                        disabled={Boolean(item.disabled)}
-                        title={item.reason}
-                        aria-disabled={item.disabled ? true : undefined}
-                        aria-checked={item.checked === undefined ? undefined : Boolean(item.checked)}
-                        onClick={() => activate(item)}>
-                        {item.checked === undefined ? null : (
-                          <span className="topbar-check" aria-hidden="true">{item.checked ? '✓' : ''}</span>
-                        )}
-                        <span>{item.label}</span>
-                        {item.shortcut ? <span className="topbar-shortcut">{item.shortcut}</span> : null}
-                      </button>
-                    )
-                  ))}
-                </div>
-              ) : null}
+              <Menu.Root
+                open={openMenu === menu.id}
+                modal={false}
+                onOpenChange={(nextOpen) => handleMenuOpenChange(menu.id, nextOpen)}
+              >
+                <Menu.Trigger
+                  className="topbar-trigger"
+                  onFocus={menu.id === 'edit' ? () => editingRuntime.rememberTextTarget(document.activeElement) : undefined}
+                  onPointerDown={menu.id === 'edit' ? () => editingRuntime.rememberTextTarget(document.activeElement) : undefined}
+                >
+                  {menu.label}
+                </Menu.Trigger>
+                <Menu.Portal container={getOverlayPortalContainer()}>
+                  <Menu.Positioner align="start" sideOffset={4} style={{ zIndex: 300 }}>
+                    <Menu.Popup className="topbar-dropdown">
+                      {menu.items.map((item) => (
+                        item.separator ? (
+                          <Menu.Separator className="topbar-separator" key={item.id} />
+                        ) : (
+                          <Menu.Item
+                            key={item.id}
+                            nativeButton
+                            render={<button type="button" />}
+                            className="topbar-item"
+                            disabled={Boolean(item.disabled)}
+                            title={item.reason}
+                            aria-checked={item.checked === undefined ? undefined : Boolean(item.checked)}
+                            onClick={() => activate(item)}
+                          >
+                            {item.checked === undefined ? null : (
+                              <span className="topbar-check" aria-hidden="true">{item.checked ? '✓' : ''}</span>
+                            )}
+                            <span>{item.label}</span>
+                            {item.shortcut ? <span className="topbar-shortcut">{item.shortcut}</span> : null}
+                          </Menu.Item>
+                        )
+                      ))}
+                    </Menu.Popup>
+                  </Menu.Positioner>
+                </Menu.Portal>
+              </Menu.Root>
             </div>
           ))}
         </nav>
@@ -288,8 +326,24 @@ export default function TopBar({ toastMsg, controller = null, editScopeKey = '' 
         ) : null}
       </header>
 
-      {showAbout ? (
-        <AboutModal appInfo={appInfo} onClose={() => setShowAbout(false)} openHomepage={openHomepage} />
+      {about ? (
+        <AboutModal
+          opener={about.opener}
+          appInfo={appInfo}
+          onClose={() => setAbout(null)}
+          onEscape={() => openMenu ? setMenu(null) : setAbout(null)}
+          openHomepage={openHomepage}
+        />
+      ) : null}
+      {updateNotice ? (
+        <UpdateAvailableModal
+          key={updateNotice.id}
+          opener={updateNotice.opener}
+          version={updateNotice.version}
+          releaseUrl={updateNotice.releaseUrl}
+          onClose={() => closeUpdateNotice(updateNotice.id)}
+          onEscape={() => openMenu ? setMenu(null) : closeUpdateNotice(updateNotice.id)}
+        />
       ) : null}
     </>
   )

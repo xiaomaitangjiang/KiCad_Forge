@@ -71,8 +71,10 @@
 
 .modal {
   background: var(--card);
-  border-radius: 14px;
-  padding: 24px;
+  color: var(--text);
+  border: 1px solid var(--sep);
+  border-radius: 10px;
+  padding: 20px 24px;
   width: min(640px, calc(100vw - 48px));
   max-height: 80vh;
   overflow-y: auto;
@@ -87,12 +89,29 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 20px;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--sep);
 }
 .modal-header h3 {
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: -0.3px;
+  font-size: var(--fs-lg);
+  font-weight: 650;
+  letter-spacing: -0.2px;
+}
+.modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--sep);
+}
+.modal-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
 }
 .modal-close {
   width: 28px;
@@ -115,6 +134,11 @@
 .about-modal h3 { font-size: 20px; font-weight: 700; letter-spacing: -0.4px; }
 .about-version { margin-top: 4px; color: var(--text2); font-size: 12.5px; }
 .about-text { margin-top: 10px; color: var(--text2); font-size: 12.5px; line-height: 1.6; }
+.about-notice { border-top: 1px solid var(--sep); padding-top: 10px; }
 .about-path { margin-top: 8px; color: var(--text3); font-size: 11px; word-break: break-all; font-family: var(--mono); }
 .about-actions { display: flex; justify-content: center; gap: 10px; margin-top: 20px; }
 .about-actions button { padding: 8px 16px; border-radius: 7px; border: none; cursor: pointer; font: 12.5px var(--font); }
+.update-modal { width: min(430px, calc(100vw - 48px)); text-align: center; }
+.update-modal .modal-header { margin-bottom: 8px; }
+.update-error { margin: 4px 0 0; color: var(--red); font-size: 12.5px; line-height: 1.5; }
+.update-actions { margin-top: 16px; }

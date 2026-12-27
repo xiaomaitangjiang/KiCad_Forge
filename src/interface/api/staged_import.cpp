@@ -400,7 +400,8 @@ nlohmann::json component_json(const ComponentLibrary& library)
             {"is_protected", library.is_protected}};
 }
 
-util::Result<ComponentLibrary> writable_component(const storage::DbSession& session,
+template <typename SessionOrSnapshot>
+util::Result<ComponentLibrary> writable_component(const SessionOrSnapshot& session,
                                                   const std::string& id)
 {
     auto libraries = storage::ComponentLibraryRepository(session).find_all();
@@ -838,17 +839,22 @@ util::Result<nlohmann::json> list_component_symbol_libraries(storage::Database& 
     ComponentLibrary component;
     std::unordered_map<std::string, core::LibraryMeta> registered;
     {
-        auto session = db.session();
-        auto group = writable_component(session, component_id);
-        if (!group) return std::unexpected(group.error());
-        component = *group;
-        auto rows = storage::LibraryRepository(session).find_all();
-        if (!rows) return std::unexpected(rows.error());
-        for (const auto& row : *rows)
-        {
-            if (!row.source_key.empty()) registered.emplace(row.source_key, row);
-        }
-    }  // 磁盘遍历期间不占用数据库独占会话。
+        auto read_res = db.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                auto group = writable_component(snap, component_id);
+                if (!group) return std::unexpected(group.error());
+                component = *group;
+                auto rows = storage::LibraryRepository(snap).find_all();
+                if (!rows) return std::unexpected(rows.error());
+                for (const auto& row : *rows)
+                {
+                    if (!row.source_key.empty()) registered.emplace(row.source_key, row);
+                }
+                return {};
+            });
+        if (!read_res) return std::unexpected(read_res.error());
+    }  // 磁盘遍历期间不占用数据库读快照。
     auto root = component_symbol_root(component.symbol_path);
     if (!root) return std::unexpected(root.error());
     if (io::is_official_kicad_source(fs::path(storage::source_key(root->path))))
@@ -920,12 +926,142 @@ util::Result<nlohmann::json> list_component_symbol_libraries(storage::Database& 
     return result;
 }
 
+struct OperationLookup
+{
+    enum class Status
+    {
+        NotFound,
+        Replay,
+        Conflict,
+    };
+    Status status{Status::NotFound};
+    nlohmann::json replay_json;
+};
+
+util::Result<OperationLookup> lookup_operation_on_handle(sqlite3* raw_db,
+                                                         const std::string& operation_id,
+                                                         const std::string& request_digest)
+{
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT request_digest, result_json FROM import_operations WHERE id = ?1";
+    // 读不出来就必须失败：把查询错误当「没有旧记录」会放行一次本应回放的请求
+    if (sqlite3_prepare_v2(raw_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    {
+        const int ext = sqlite3_extended_errcode(raw_db);
+        return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+            "Cannot read operation log: " + std::string(sqlite3_errmsg(raw_db)), ext));
+    }
+    if (sqlite3_bind_text(stmt, 1, operation_id.c_str(), static_cast<int>(operation_id.size()),
+                          SQLITE_TRANSIENT) != SQLITE_OK)
+    {
+        const int ext = sqlite3_extended_errcode(raw_db);
+        std::string msg = sqlite3_errmsg(raw_db);
+        sqlite3_finalize(stmt);
+        return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+            "Cannot bind operation log lookup: " + msg, ext));
+    }
+    int step = sqlite3_step(stmt);
+    bool recorded_before = false;
+    std::string stored_digest;
+    std::string stored_result;
+    if (step == SQLITE_ROW)
+    {
+        // 列指针在 finalize 之后失效：先拷成 std::string
+        stored_digest = column_text_copy(stmt, 0);
+        stored_result = column_text_copy(stmt, 1);
+        recorded_before = true;
+        step = sqlite3_step(stmt);  // 主键唯一：不应再有一行
+    }
+    const int ext = (step == SQLITE_DONE) ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
+    const std::string step_msg =
+        (step == SQLITE_DONE) ? std::string{} : std::string(sqlite3_errmsg(raw_db));
+    sqlite3_finalize(stmt);
+    if (step != SQLITE_DONE)
+        return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+            "Cannot read operation log: " + step_msg, ext));
+    if (!recorded_before)
+        return OperationLookup{OperationLookup::Status::NotFound, {}};
+    if (stored_digest != request_digest)
+        return OperationLookup{OperationLookup::Status::Conflict, {}};
+    try
+    {
+        auto json = nlohmann::json::parse(stored_result.empty() ? "{}" : stored_result);
+        json["replayed"] = true;
+        return OperationLookup{OperationLookup::Status::Replay, std::move(json)};
+    }
+    catch (const std::exception& error)
+    {
+        return std::unexpected(util::Error::make<Kind::DbError>(
+            std::string("Stored operation result is not JSON: ") + error.what()));
+    }
+}
+
+bool is_pk_or_unique_conflict(int ext_rc) noexcept
+{
+    return ext_rc == SQLITE_CONSTRAINT_PRIMARYKEY || ext_rc == SQLITE_CONSTRAINT_UNIQUE ||
+           ext_rc == SQLITE_CONSTRAINT;
+}
+
+util::Result<std::optional<std::string>> get_import_operation(storage::Database& db,
+                                                              const std::string& operation_id)
+{
+    if (operation_id.empty())
+        return std::unexpected(invalid("Missing operation id"));
+    std::optional<std::string> stored;
+    auto read_res = db.with_read_snapshot(
+        [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+        {
+            sqlite3* raw_db = snap.handle();
+            sqlite3_stmt* stmt = nullptr;
+            const char* sql = "SELECT result_json FROM import_operations WHERE id = ?1";
+            if (sqlite3_prepare_v2(raw_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+            {
+                return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                    "Cannot read operation log: " + std::string(sqlite3_errmsg(raw_db)),
+                    sqlite3_extended_errcode(raw_db)));
+            }
+            const bool bound =
+                sqlite3_bind_text(stmt, 1, operation_id.c_str(),
+                                  static_cast<int>(operation_id.size()),
+                                  SQLITE_TRANSIENT) == SQLITE_OK;
+            int step = bound ? sqlite3_step(stmt) : SQLITE_ERROR;
+            if (bound && step == SQLITE_ROW)
+            {
+                stored = column_text_copy(stmt, 0);
+                step = sqlite3_step(stmt);
+            }
+            const int ext =
+                (bound && step == SQLITE_DONE) ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
+            const std::string err_msg =
+                (bound && step == SQLITE_DONE) ? std::string{} : std::string(sqlite3_errmsg(raw_db));
+            sqlite3_finalize(stmt);
+            if (!bound || step != SQLITE_DONE)
+            {
+                return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                    "Cannot read operation log: " + err_msg, ext));
+            }
+            return {};
+        });
+    if (!read_res)
+        return std::unexpected(read_res.error());
+    return stored;
+}
+
 util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                                                 const RunHooks& hooks)
 {
+    auto staged_run = db_->try_enter_staged_run();
+    if (!staged_run)
+        return std::unexpected(util::Error::make<Kind::ServiceError>(
+            "Database reset in progress; staged import rejected"));
+
     // Phase-4 task hooks: cancellation is only honoured while staging; the
     // commit gate below shares the task lock with requestCancel().
-    const auto cancelled = [&hooks]() { return hooks.cancelled && hooks.cancelled(); };
+    const auto cancelled = [&hooks, &staged_run]()
+    {
+        return (hooks.cancelled && hooks.cancelled()) ||
+               (staged_run && staged_run->cancel_requested());
+    };
     const auto cancelled_error = []
     {
         return util::Error::make<Kind::PluginError>("Task cancelled during staging");
@@ -1158,7 +1294,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
     if (footprint_mode != "reuse" && footprint_mode != "new")
         return std::unexpected(invalid("Unknown footprint mode: " + footprint_mode));
 
-    // ---- 2. 幂等：同 ID 同内容返回原结果，同 ID 不同内容拒绝 ----
+    // ---- 2. 幂等：同 ID 同内容返回原结果，同 ID 不同内容拒绝；未命中时短锁登记在途 ID ----
     // 身份由 target_identity 决定：旧模式 = 符号库 UUID（原摘要逐字节不变）；
     // 新模式 = 包 ID + 规范目标路径（首次还没有符号库 UUID 时也算得出一致的身份）。
     const std::string request_digest = io::content_digest(
@@ -1167,47 +1303,53 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
         request.footprint_id);
     const std::string operation_id =
         request.operation_id.empty() ? make_identifier() : request.operation_id;
+
+    auto lookup_operation = [&]() -> util::Result<OperationLookup>
     {
         auto session = db_->session();
-        sqlite3_stmt* stmt = nullptr;
-        const char* sql = "SELECT request_digest, result_json FROM import_operations WHERE id = ?1";
-        // 读不出来就必须失败：把查询错误当「没有旧记录」会放行一次本应回放的请求
-        if (sqlite3_prepare_v2(session.handle(), sql, -1, &stmt, nullptr) != SQLITE_OK)
-            return std::unexpected(util::Error::make<Kind::DbError>(
-                "Cannot read operation log: " + std::string(sqlite3_errmsg(session.handle()))));
-        sqlite3_bind_text(stmt, 1, operation_id.c_str(), -1, SQLITE_TRANSIENT);
-        int step = sqlite3_step(stmt);
-        bool recorded_before = false;
-        std::string stored_digest;
-        std::string stored_result;
-        if (step == SQLITE_ROW)
+        return lookup_operation_on_handle(session.handle(), operation_id, request_digest);
+    };
+
+    // (1) 先查历史记录：回放优先于新建目标存在性检查、复用校验和匹配健康检查
+    {
+        auto found_op = lookup_operation();
+        if (!found_op)
+            return std::unexpected(found_op.error());
+        if (found_op->status == OperationLookup::Status::Conflict)
+            return reject("operation_conflict", invalid("Operation id reused with different request"));
+        if (found_op->status == OperationLookup::Status::Replay)
+            return std::move(found_op->replay_json);
+    }
+
+    // (2) 仅未命中时在本次数据库打开周期共享短锁 unordered_set 登记在途 operation_id：
+    //     重复在途请求立即返回进行中、不排队；锁内不做 SQL/插件/文件操作；RAII 在所有出口移除。
+    auto inflight_guard = db_->try_claim_operation(operation_id);
+    if (!inflight_guard)
+    {
+        if (request.expected_target)
         {
-            // 列指针在 finalize 之后失效：先拷成 std::string
-            stored_digest = column_text_copy(stmt, 0);
-            stored_result = column_text_copy(stmt, 1);
-            recorded_before = true;
-            step = sqlite3_step(stmt);  // 主键唯一：不应再有一行
+            return nlohmann::json{
+                {"ok", false},
+                {"code", "operation_in_progress"},
+                {"operation_id", operation_id},
+                {"error", "Import operation is already in progress: " + operation_id},
+                {"current_target",
+                 current_target ? component_json(*current_target) : nlohmann::json(nullptr)},
+            };
         }
-        sqlite3_finalize(stmt);
-        if (step != SQLITE_DONE)
-            return std::unexpected(util::Error::make<Kind::DbError>(
-                "Cannot read operation log: " + std::string(sqlite3_errmsg(session.handle()))));
-        if (recorded_before)
-        {
-            if (stored_digest != request_digest)
-                return reject("operation_conflict", invalid("Operation id reused with different request"));
-            try
-            {
-                auto json = nlohmann::json::parse(stored_result.empty() ? "{}" : stored_result);
-                json["replayed"] = true;
-                return json;
-            }
-            catch (const std::exception& error)
-            {
-                return std::unexpected(util::Error::make<Kind::DbError>(
-                    std::string("Stored operation result is not JSON: ") + error.what()));
-            }
-        }
+        return std::unexpected(util::Error::make<Kind::ServiceError>(
+            "Import operation is already in progress: " + operation_id));
+    }
+
+    // 取得资格后再查一次历史记录才执行转换（避免前一在途者刚提交并释放登记的窗口）
+    {
+        auto found_op = lookup_operation();
+        if (!found_op)
+            return std::unexpected(found_op.error());
+        if (found_op->status == OperationLookup::Status::Conflict)
+            return reject("operation_conflict", invalid("Operation id reused with different request"));
+        if (found_op->status == OperationLookup::Status::Replay)
+            return std::move(found_op->replay_json);
     }
 
     if (request.expected_target && current_target)
@@ -1253,6 +1395,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
     core::Footprint reused;
     services::FootprintIdentity reused_identity;
     std::string reused_digest;
+    std::string reused_key;
     if (footprint_mode == "reuse")
     {
         auto session = db_->session();
@@ -1265,6 +1408,7 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             return reject("footprint_unavailable", invalid("Footprint not found: " + request.footprint_id));
         }
         reused = *found;
+        reused_key = storage::source_key(services::path_from_utf8(reused.library_path()));
         // 身份快照：提交前要确认还是用户选中的那一行（同 UUID 改名/换源也算漂移）
         reused_identity = services::capture_footprint_identity(reused);
         services::FileCheckContext files;  // 全新上下文 = fresh，不看任何缓存
@@ -1592,151 +1736,570 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                                                         : final_footprint_path.string());
 
     // ---- 6. 先看来源映射：同源且最终宿主输出一致 = no-op ----
-    // 取消 / 开始提交的原子裁决：两者共用同一把任务锁（TaskService）。取消
-    // 先发生则这里一定返回 false，绝不进入任何文件/数据库写入；提交先发生则
+    // 取消 / 开始提交的原子裁决：两者共用同一把任务锁（TaskService）与 reset 闸门。
+    // 取消先发生则这里一定返回 false，绝不进入任何文件/数据库写入；提交先发生则
     // 之后的 cancel 请求返回 not_cancelable。
     if (cancelled())
         return std::unexpected(cancelled_error());
-    if (hooks.try_enter_commit && !hooks.try_enter_commit())
-        return std::unexpected(cancelled_error());
-    if (hooks.on_phase)
-        hooks.on_phase("committing");
-    std::string footprint_id = footprint_mode == "reuse" ? request.footprint_id : "";
-    if (footprint_id.empty() && !final_footprint_path.empty())
+    if (hooks.try_enter_commit)
     {
-        // new 模式下第一遍导入已经建过行：no-op 也要能报出真实 UUID
-        auto session = db_->session();
-        auto key = storage::existing_source_key(final_footprint_path);
-        if (!key.empty())
+        if (!hooks.try_enter_commit())
+            return std::unexpected(cancelled_error());
+        // 上层 TaskService 已裁决进入不可取消的 Committing 阶段：同步标记 DB 侧 in_commit，
+        // 消除两道闸门之间的误取消窗口。
+        if (staged_run)
+            staged_run->enter_commit_forced();
+    }
+    else if (staged_run && !staged_run->try_enter_commit())
+    {
+        return std::unexpected(cancelled_error());
+    }
+
+    // 在进入 committing 阶段与任何锁内复核前，一次性采样并钉死 .kicad_mod 磁盘基线
+    // （存在性 + 摘要）；后续 noop 锁内复核与第 7 步 FileChange 共用同一基线，
+    // 绝不以漂移后的磁盘状态作为写入前提覆盖或重建文件（IP-025）。
+    bool footprint_baseline_exists = false;
+    std::string footprint_baseline_digest;
+    if (!final_footprint_path.empty())
+    {
+        std::error_code fp_ec;
+        const auto fp_st = fs::symlink_status(final_footprint_path, fp_ec);
+        if (fp_st.type() == fs::file_type::not_found)
+            fp_ec.clear();
+        if (fp_ec)
+            return std::unexpected(util::Error::make<Kind::IoError>(
+                "Cannot inspect existing footprint: " +
+                services::path_to_utf8(final_footprint_path)));
+        if (fp_st.type() != fs::file_type::not_found)
         {
-            auto existing = storage::FootprintRepository(session).find_by_source_key(key);
-            if (existing)
-                footprint_id = existing->id();
-            else if (existing.error().kind() != Kind::NotFound)
-                return std::unexpected(existing.error());  // 读失败不能当成「还没有行」
+            if (!fs::is_regular_file(fp_st))
+                return std::unexpected(invalid("Existing footprint path is not a regular file: " +
+                                               services::path_to_utf8(final_footprint_path)));
+            std::string existing_fp;
+            if (!read_file(final_footprint_path, existing_fp))
+                return std::unexpected(util::Error::make<Kind::IoError>(
+                    "Cannot read existing footprint: " +
+                    services::path_to_utf8(final_footprint_path)));
+            footprint_baseline_exists = true;
+            footprint_baseline_digest = io::content_digest(existing_fp);
         }
     }
-    // 组件库模式下符号库行还没登记（空包首次导入）时不可能有来源映射：
-    // import_sources 的目标列就是符号库 UUID。已登记行时照常查（查询失败照旧上报）。
-    const bool lookup_sources = !component_mode || !target_library_id.empty();
-    if (lookup_sources)
+    const std::string staged_footprint_digest =
+        final_footprint_path.empty() ? std::string() : io::content_digest(staged_footprint_content);
+
+    if (hooks.on_phase)
+        hooks.on_phase("committing");
+
+    std::string footprint_id = footprint_mode == "reuse" ? request.footprint_id : "";
+
+    // 先在事务外按已钉死的基线做磁盘比对：与预期宿主输出完全一致时进入 noop 锁内复核路径。
+    const bool disk_matches_expected_output = [&]() -> bool
     {
+        if (!target_exists)
+            return false;
+        if (!symbol_unchanged())
+            return false;
+        if (!reused_unchanged())
+            return false;
+        if (final_symbol_node(target_text, staged_symbol.name) != final_node)
+            return false;
+        if (!final_footprint_path.empty())
+        {
+            if (!footprint_baseline_exists || footprint_baseline_digest != staged_footprint_digest)
+                return false;
+        }
+        return true;
+    }();
+
+    const bool lookup_sources = !component_mode || !target_library_id.empty();
+    if (lookup_sources && !disk_matches_expected_output)
+    {
+        // 非磁盘 noop 路径在产生任何目录/临时文件副作用前，先校验 import_sources 可读
+        // （读失败绝不能被当成「没有旧来源」继续建目录/写盘）
         auto session = db_->session();
+        auto* raw_db = session.handle();
         sqlite3_stmt* stmt = nullptr;
         const char* sql =
             "SELECT symbol_id, symbol_name, content_digest FROM import_sources "
             "WHERE target_library_id=?1 AND provider=?2 AND external_id=?3";
-        // 查询失败 = 不知道有没有旧来源，绝不能按「没有」继续往下写：
-        // 那样异源同名保护就被一次查询错误绕过去了
-        if (sqlite3_prepare_v2(session.handle(), sql, -1, &stmt, nullptr) != SQLITE_OK)
-            return std::unexpected(util::Error::make<Kind::DbError>(
-                "Cannot read import sources: " + std::string(sqlite3_errmsg(session.handle()))));
-        sqlite3_bind_text(stmt, 1, target_library_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, request.provider.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 3, request.external_id.c_str(), -1, SQLITE_TRANSIENT);
-        int step = sqlite3_step(stmt);
-        bool mapped = false;
-        std::string mapped_symbol_id;
-        std::string mapped_symbol_name;
-        std::string previous_digest;
-        if (step == SQLITE_ROW)
+        if (sqlite3_prepare_v2(raw_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
         {
-            // 列指针必须在 finalize 之前拷出来：finalize 之后是已释放内存
-            mapped_symbol_id = column_text_copy(stmt, 0);
-            mapped_symbol_name = column_text_copy(stmt, 1);
-            previous_digest = column_text_copy(stmt, 2);
-            mapped = true;
-            step = sqlite3_step(stmt);  // 唯一约束下只可能有一行
+            const int ext = sqlite3_extended_errcode(raw_db);
+            return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                "Cannot read import sources: " + std::string(sqlite3_errmsg(raw_db)), ext));
         }
+        const bool bound =
+            sqlite3_bind_text(stmt, 1, target_library_id.c_str(), -1, SQLITE_TRANSIENT) ==
+                SQLITE_OK &&
+            sqlite3_bind_text(stmt, 2, request.provider.c_str(), -1, SQLITE_TRANSIENT) ==
+                SQLITE_OK &&
+            sqlite3_bind_text(stmt, 3, request.external_id.c_str(), -1, SQLITE_TRANSIENT) ==
+                SQLITE_OK;
+        int step = bound ? sqlite3_step(stmt) : SQLITE_ERROR;
+        if (bound && step == SQLITE_ROW)
+            step = sqlite3_step(stmt);
+        const int ext = (bound && step == SQLITE_DONE) ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
+        const std::string err_msg =
+            (bound && step == SQLITE_DONE) ? std::string{} : std::string(sqlite3_errmsg(raw_db));
         sqlite3_finalize(stmt);
-        if (step != SQLITE_DONE)
-            return std::unexpected(util::Error::make<Kind::DbError>(
-                "Cannot read import sources: " + std::string(sqlite3_errmsg(session.handle()))));
-
-        // no-op 的前置条件：同源、最终宿主输出一致，而且上次写下的东西还在
-        //   * 目标库里这个符号的节点必须还是宿主写下的那一份（被外部改写/删除就不算）
-        //   * 新模式下封装文件必须还在、内容与本次产物一致
-        //   * 数据库里的符号行与封装关联必须还在
-        bool intact = false;
-        auto check_intact = [&]() -> util::Result<bool>
+        if (!bound || step != SQLITE_DONE)
+            return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                "Cannot read import sources: " + err_msg, ext));
+    }
+    else if (lookup_sources && disk_matches_expected_output)
+    {
+        enum class NoopOutcome
         {
-            if (!mapped || previous_digest != content_digest)
-                return false;
-            if (!target_exists)
-                return false;
-            if (final_symbol_node(target_text, staged_symbol.name) != final_node)
-                return false;
-            if (!final_footprint_path.empty())
-            {
-                std::string on_disk;
-                if (!read_file(final_footprint_path, on_disk))
-                    return false;
-                if (io::content_digest(on_disk) != io::content_digest(staged_footprint_content))
-                    return false;
-            }
-            if (footprint_id.empty())
-                return false;
-            auto symbol_row = storage::SymbolRepository(session).find_by_id(mapped_symbol_id);
-            if (!symbol_row)
-            {
-                // 行不存在 = 符号已被删掉，不能算 no-op；查询错误照旧上报
-                if (symbol_row.error().kind() == Kind::NotFound)
-                    return false;
-                return std::unexpected(symbol_row.error());
-            }
-            auto link = storage::RelationshipRepository(session).find_symbol_link_rows(
-                mapped_symbol_id);
-            if (!link)
-                return std::unexpected(link.error());
-            // 完整关联必须只有目标 UUID 一条：只看首条会把「多出一条旧关联」当 no-op
-            return link->size() == 1 && link->front().footprint_id == footprint_id;
+            Committed,
+            FallthroughWrite,
+            ReplayFound,
+            OperationConflict,
+            TargetChanged,
+            SymbolChanged,
+            FootprintUnavailable,
+            FootprintChanged,
+            Error,
         };
-        auto intact_result = check_intact();
-        if (!intact_result)
-            return std::unexpected(intact_result.error());
-        intact = *intact_result;
+        NoopOutcome noop_outcome = NoopOutcome::FallthroughWrite;
+        nlohmann::json noop_json;
+        util::Error noop_err = util::Error::make<Kind::DbError>("");
 
-        if (intact)
         {
-            if (!symbol_unchanged())
-                return reject("symbol_changed", invalid("Target symbol library changed before recording the result"));
-            if (!reused_unchanged())
-                return reject("footprint_unavailable", invalid("Selected footprint changed before recording the result"));
-            // no-op 与成功返回同一组字段：调用方不用为「没重跑」写第二套解析
-            nlohmann::json result;
-            result["ok"] = true;
-            result["noop"] = true;
-            result["operation_id"] = operation_id;
-            result["lcsc_id"] = request.external_id;
-            result["symbol_id"] = mapped_symbol_id;
-            result["symbol_name"] = mapped_symbol_name;
-            result["footprint_id"] = footprint_id;
-            result["footprint_reference"] = footprint_reference;
-            result["mode"] = footprint_mode;
-            result["created_library"] = false;
-            result["warnings"] = nlohmann::json::array();
-            result["instance_id"] = storage::Database::instance_id();
-            result["data_revision"] = db_->data_version();
-            // 可回放：同一个 operation_id 再来一次拿到同样的结果。
-            // 复用当前 session：同一线程不能再开第二个（会死锁）
-            sqlite3_stmt* insert = nullptr;
-            const char* insert_sql =
-                "INSERT INTO import_operations(id,request_digest,result_json) VALUES(?1,?2,?3)";
-            if (sqlite3_prepare_v2(session.handle(), insert_sql, -1, &insert, nullptr) != SQLITE_OK)
-                return std::unexpected(util::Error::make<Kind::DbError>(
-                    "Cannot record operation: " +
-                    std::string(sqlite3_errmsg(session.handle()))));
-            std::string payload = result.dump();
-            sqlite3_bind_text(insert, 1, operation_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert, 2, request_digest.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert, 3, payload.c_str(), -1, SQLITE_TRANSIENT);
-            bool recorded = sqlite3_step(insert) == SQLITE_DONE;
-            sqlite3_finalize(insert);
-            if (!recorded)
-                return std::unexpected(
-                    util::Error::make<Kind::DbError>("Cannot record operation result"));
-            return result;
+            // 按统一锁序「文件锁 → writer」复核目标与数据库行、操作 ID 和当前版本并同事务写回放；
+            // 发现目标变化则先回滚并释放会话和文件锁，离开本作用域后再重新判断。
+            std::vector<std::string> noop_keys;
+            noop_keys.push_back(storage::source_key(services::path_from_utf8(target_symbol_path)));
+            if (!final_footprint_path.empty())
+                noop_keys.push_back(storage::source_key(final_footprint_path));
+            if (footprint_mode == "reuse" && !reused.library_path().empty())
+                noop_keys.push_back(storage::source_key(services::path_from_utf8(reused.library_path())));
+            auto noop_locks = io::acquire_source_path_locks(noop_keys);
+
+            auto borrowed = db_->borrow_writer();
+            if (!borrowed)
+                return std::unexpected(borrowed.error());
+            auto& session = *borrowed;
+            if (auto begun = session.begin(); !begun)
+                return std::unexpected(begun.error());
+
+            auto fail_and_rollback = [&](NoopOutcome outcome, util::Error err)
+            {
+                if (auto rolled = session.rollback(); !rolled)
+                {
+                    noop_outcome = NoopOutcome::Error;
+                    noop_err = rolled.error();
+                    return;
+                }
+                noop_outcome = outcome;
+                noop_err = std::move(err);
+            };
+
+            // (a) 同事务先核对 operation_id（可能由外部/并发刚好写入）
+            auto op_check =
+                lookup_operation_on_handle(session.handle(), operation_id, request_digest);
+            if (!op_check)
+            {
+                fail_and_rollback(NoopOutcome::Error, op_check.error());
+            }
+            else if (op_check->status == OperationLookup::Status::Replay)
+            {
+                if (auto rolled = session.rollback(); !rolled)
+                    return std::unexpected(rolled.error());
+                noop_outcome = NoopOutcome::ReplayFound;
+                noop_json = std::move(op_check->replay_json);
+            }
+            else if (op_check->status == OperationLookup::Status::Conflict)
+            {
+                fail_and_rollback(NoopOutcome::OperationConflict,
+                                  invalid("Operation id reused with different request"));
+            }
+            else
+            {
+                // (b) 复核目标身份、授权与磁盘摘要
+                bool target_ok = true;
+                if (selected_child)
+                {
+                    auto component = writable_component(session, target_owner);
+                    if (!component)
+                    {
+                        fail_and_rollback(NoopOutcome::TargetChanged, component.error());
+                        target_ok = false;
+                    }
+                    else if (component->symbol_path != target_symbol_configured ||
+                             component->footprint_path != target_footprint_configured ||
+                             (request.expected_target &&
+                              snapshot_of(*component) != *request.expected_target))
+                    {
+                        fail_and_rollback(NoopOutcome::TargetChanged,
+                                          invalid("Component library configuration changed before noop"));
+                        target_ok = false;
+                    }
+                    else
+                    {
+                        auto fresh_target = selected_symbol_target(component->symbol_path, request);
+                        if (!fresh_target ||
+                            storage::source_key(*fresh_target) !=
+                                storage::source_key(services::path_from_utf8(target_symbol_path)))
+                        {
+                            fail_and_rollback(NoopOutcome::SymbolChanged,
+                                              invalid("Symbol library target changed before noop"));
+                            target_ok = false;
+                        }
+                        else if (auto owner = check_symbol_library_owner(session, *fresh_target,
+                                                                         target_owner);
+                                 !owner)
+                        {
+                            fail_and_rollback(NoopOutcome::SymbolChanged, owner.error());
+                            target_ok = false;
+                        }
+                        else if (auto allowed =
+                                     io::authorize_source_write(session, *fresh_target, target_owner);
+                                 !allowed)
+                        {
+                            fail_and_rollback(NoopOutcome::TargetChanged, allowed.error());
+                            target_ok = false;
+                        }
+                    }
+                }
+                else
+                {
+                    if (!target_owner.empty())
+                    {
+                        auto component = writable_component(session, target_owner);
+                        if (!component)
+                        {
+                            fail_and_rollback(component.error().kind() == Kind::DbError
+                                                  ? NoopOutcome::Error
+                                                  : NoopOutcome::TargetChanged,
+                                              component.error());
+                            target_ok = false;
+                        }
+                        else if (request.expected_target &&
+                                 snapshot_of(*component) != *request.expected_target)
+                        {
+                            fail_and_rollback(
+                                NoopOutcome::TargetChanged,
+                                invalid("Component library configuration changed before commit"));
+                            target_ok = false;
+                        }
+                    }
+                    if (target_ok)
+                    {
+                        if (auto allowed =
+                                io::authorize_source_write(session, symbol_file, target_owner);
+                            !allowed)
+                        {
+                            fail_and_rollback(NoopOutcome::TargetChanged, allowed.error());
+                            target_ok = false;
+                        }
+                    }
+                }
+
+                if (target_ok && !symbol_unchanged())
+                {
+                    fail_and_rollback(
+                        NoopOutcome::SymbolChanged,
+                        invalid("Target symbol library changed before recording the result"));
+                    target_ok = false;
+                }
+                if (target_ok && !reused_unchanged())
+                {
+                    fail_and_rollback(
+                        NoopOutcome::FootprintUnavailable,
+                        invalid("Selected footprint changed before recording the result"));
+                    target_ok = false;
+                }
+                if (target_ok && footprint_mode == "reuse")
+                {
+                    auto fresh_fp = storage::FootprintRepository(session).find_by_id(footprint_id);
+                    if (!fresh_fp)
+                    {
+                        if (fresh_fp.error().kind() != Kind::NotFound)
+                            fail_and_rollback(NoopOutcome::Error, fresh_fp.error());
+                        else
+                            fail_and_rollback(
+                                NoopOutcome::FootprintUnavailable,
+                                invalid("Reused footprint disappeared before noop: " + footprint_id));
+                        target_ok = false;
+                    }
+                    else if (!services::same_footprint_identity(
+                                 reused_identity, services::capture_footprint_identity(*fresh_fp)))
+                    {
+                        fail_and_rollback(
+                            NoopOutcome::FootprintUnavailable,
+                            invalid("Reused footprint changed before noop: " + footprint_id));
+                        target_ok = false;
+                    }
+                }
+
+                if (target_ok && !final_footprint_path.empty())
+                {
+                    std::error_code fp_ec;
+                    const auto fp_st = fs::symlink_status(final_footprint_path, fp_ec);
+                    std::string on_disk;
+                    const bool drifted =
+                        fp_ec || !fs::is_regular_file(fp_st) ||
+                        !read_file(final_footprint_path, on_disk) ||
+                        io::content_digest(on_disk) != footprint_baseline_digest;
+                    if (drifted)
+                    {
+                        // 相对首次基线发生改写或删除：严禁降级为普通写覆盖/重建，立即回滚释锁并报冲突
+                        fail_and_rollback(
+                            NoopOutcome::FootprintChanged,
+                            invalid("Target footprint changed or was removed before commit: " +
+                                    services::path_to_utf8(final_footprint_path)));
+                        target_ok = false;
+                    }
+                }
+
+                // (c) 复核数据库行（footprint_id、import_sources、symbol、link）
+                if (target_ok)
+                {
+                    std::string verified_fp_id = footprint_id;
+                    if (verified_fp_id.empty() && !final_footprint_path.empty())
+                    {
+                        auto key = storage::existing_source_key(final_footprint_path);
+                        if (!key.empty())
+                        {
+                            auto existing =
+                                storage::FootprintRepository(session).find_by_source_key(key);
+                            if (existing)
+                                verified_fp_id = existing->id();
+                            else if (existing.error().kind() != Kind::NotFound)
+                            {
+                                fail_and_rollback(NoopOutcome::Error, existing.error());
+                                target_ok = false;
+                            }
+                        }
+                    }
+
+                    if (target_ok)
+                    {
+                        bool intact = false;
+                        std::string verified_symbol_id;
+                        std::string verified_symbol_name;
+
+                        sqlite3_stmt* stmt = nullptr;
+                        auto* raw_db = session.handle();
+                        const char* sql =
+                            "SELECT symbol_id, symbol_name, content_digest FROM import_sources "
+                            "WHERE target_library_id=?1 AND provider=?2 AND external_id=?3";
+                        if (sqlite3_prepare_v2(raw_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+                        {
+                            const int ext = sqlite3_extended_errcode(raw_db);
+                            fail_and_rollback(
+                                NoopOutcome::Error,
+                                util::Error::make_with_sqlite_code<Kind::DbError>(
+                                    "Cannot read import sources: " +
+                                        std::string(sqlite3_errmsg(raw_db)),
+                                    ext));
+                            target_ok = false;
+                        }
+                        else
+                        {
+                            const bool bound =
+                                sqlite3_bind_text(stmt, 1, target_library_id.c_str(), -1,
+                                                  SQLITE_TRANSIENT) == SQLITE_OK &&
+                                sqlite3_bind_text(stmt, 2, request.provider.c_str(), -1,
+                                                  SQLITE_TRANSIENT) == SQLITE_OK &&
+                                sqlite3_bind_text(stmt, 3, request.external_id.c_str(), -1,
+                                                  SQLITE_TRANSIENT) == SQLITE_OK;
+                            int step = bound ? sqlite3_step(stmt) : SQLITE_ERROR;
+                            bool mapped = false;
+                            std::string mapped_symbol_id;
+                            std::string mapped_symbol_name;
+                            std::string previous_digest;
+                            if (bound && step == SQLITE_ROW)
+                            {
+                                mapped_symbol_id = column_text_copy(stmt, 0);
+                                mapped_symbol_name = column_text_copy(stmt, 1);
+                                previous_digest = column_text_copy(stmt, 2);
+                                mapped = true;
+                                step = sqlite3_step(stmt);
+                            }
+                            const int ext =
+                                (bound && step == SQLITE_DONE) ? SQLITE_OK
+                                                               : sqlite3_extended_errcode(raw_db);
+                            const std::string err_msg =
+                                (bound && step == SQLITE_DONE) ? std::string{}
+                                                               : std::string(sqlite3_errmsg(raw_db));
+                            sqlite3_finalize(stmt);
+
+                            if (!bound || step != SQLITE_DONE)
+                            {
+                                fail_and_rollback(
+                                    NoopOutcome::Error,
+                                    util::Error::make_with_sqlite_code<Kind::DbError>(
+                                        "Cannot read import sources: " + err_msg, ext));
+                                target_ok = false;
+                            }
+                            else if (mapped && previous_digest == content_digest &&
+                                     !verified_fp_id.empty())
+                            {
+                                auto symbol_row =
+                                    storage::SymbolRepository(session).find_by_id(mapped_symbol_id);
+                                if (!symbol_row)
+                                {
+                                    if (symbol_row.error().kind() != Kind::NotFound)
+                                    {
+                                        fail_and_rollback(NoopOutcome::Error, symbol_row.error());
+                                        target_ok = false;
+                                    }
+                                }
+                                else
+                                {
+                                    auto link = storage::RelationshipRepository(session)
+                                                    .find_symbol_link_rows(mapped_symbol_id);
+                                    if (!link)
+                                    {
+                                        fail_and_rollback(NoopOutcome::Error, link.error());
+                                        target_ok = false;
+                                    }
+                                    else if (link->size() == 1 &&
+                                             link->front().footprint_id == verified_fp_id)
+                                    {
+                                        intact = true;
+                                        verified_symbol_id = std::move(mapped_symbol_id);
+                                        verified_symbol_name = std::move(mapped_symbol_name);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (target_ok && intact)
+                        {
+                            auto main_rev = session.current_revision();
+                            if (!main_rev)
+                            {
+                                fail_and_rollback(NoopOutcome::Error, main_rev.error());
+                            }
+                            else
+                            {
+                                nlohmann::json result;
+                                result["ok"] = true;
+                                result["noop"] = true;
+                                result["operation_id"] = operation_id;
+                                result["lcsc_id"] = request.external_id;
+                                result["symbol_id"] = verified_symbol_id;
+                                result["symbol_name"] = verified_symbol_name;
+                                result["footprint_id"] = verified_fp_id;
+                                result["footprint_reference"] = footprint_reference;
+                                result["mode"] = footprint_mode;
+                                result["created_library"] = false;
+                                result["warnings"] = nlohmann::json::array();
+                                result["instance_id"] = storage::Database::instance_id();
+                                result["data_revision"] = *main_rev;
+
+                                sqlite3_stmt* insert = nullptr;
+                                auto* raw_db = session.handle();
+                                const char* insert_sql =
+                                    "INSERT INTO import_operations(id,request_digest,result_json) "
+                                    "VALUES(?1,?2,?3)";
+                                if (sqlite3_prepare_v2(raw_db, insert_sql, -1, &insert, nullptr) !=
+                                    SQLITE_OK)
+                                {
+                                    const int ext = sqlite3_extended_errcode(raw_db);
+                                    std::string err = sqlite3_errmsg(raw_db);
+                                    fail_and_rollback(
+                                        NoopOutcome::Error,
+                                        util::Error::make_with_sqlite_code<Kind::DbError>(
+                                            "Cannot record operation: " + err, ext));
+                                }
+                                else
+                                {
+                                    std::string payload = result.dump();
+                                    const bool bound =
+                                        sqlite3_bind_text(insert, 1, operation_id.c_str(), -1,
+                                                          SQLITE_TRANSIENT) == SQLITE_OK &&
+                                        sqlite3_bind_text(insert, 2, request_digest.c_str(), -1,
+                                                          SQLITE_TRANSIENT) == SQLITE_OK &&
+                                        sqlite3_bind_text(insert, 3, payload.c_str(),
+                                                          static_cast<int>(payload.size()),
+                                                          SQLITE_TRANSIENT) == SQLITE_OK;
+                                    const int step_rc = bound ? sqlite3_step(insert) : SQLITE_ERROR;
+                                    const int changed = (bound && step_rc == SQLITE_DONE)
+                                                            ? sqlite3_changes(raw_db)
+                                                            : 0;
+                                    const bool recorded =
+                                        bound && step_rc == SQLITE_DONE && changed == 1;
+                                    const int insert_ext =
+                                        recorded ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
+                                    const std::string insert_err =
+                                        recorded
+                                            ? std::string{}
+                                            : (bound && step_rc == SQLITE_DONE
+                                                   ? ("affected " + std::to_string(changed) +
+                                                      " rows (expected 1)")
+                                                   : std::string(sqlite3_errmsg(raw_db)));
+                                    sqlite3_finalize(insert);
+                                    if (!recorded)
+                                    {
+                                        fail_and_rollback(
+                                            NoopOutcome::Error,
+                                            util::Error::make_with_sqlite_code<Kind::DbError>(
+                                                "Cannot record operation result: " + insert_err,
+                                                insert_ext));
+                                    }
+                                    else if (auto committed = session.commit(); !committed)
+                                    {
+                                        noop_outcome = NoopOutcome::Error;
+                                        noop_err = committed.error();
+                                    }
+                                    else
+                                    {
+                                        noop_outcome = NoopOutcome::Committed;
+                                        noop_json = std::move(result);
+                                    }
+                                }
+                            }
+                        }
+                        else if (target_ok && !intact)
+                        {
+                            // 锁内复核发现数据库行不再满足 noop：先回滚并释放会话与文件锁，再走普通写路径
+                            if (auto rolled = session.rollback(); !rolled)
+                            {
+                                noop_outcome = NoopOutcome::Error;
+                                noop_err = rolled.error();
+                            }
+                            else
+                            {
+                                noop_outcome = NoopOutcome::FallthroughWrite;
+                            }
+                        }
+                    }
+                }
+            }
+        }  // 释放 writer 会话与文件锁
+
+        if (noop_outcome == NoopOutcome::Committed || noop_outcome == NoopOutcome::ReplayFound)
+            return noop_json;
+        if (noop_outcome == NoopOutcome::OperationConflict)
+            return reject("operation_conflict", std::move(noop_err));
+        if (noop_outcome == NoopOutcome::TargetChanged)
+            return reject("target_changed", std::move(noop_err));
+        if (noop_outcome == NoopOutcome::SymbolChanged)
+            return reject("symbol_changed", std::move(noop_err));
+        if (noop_outcome == NoopOutcome::FootprintUnavailable)
+            return reject("footprint_unavailable", std::move(noop_err));
+        if (noop_outcome == NoopOutcome::FootprintChanged)
+            return reject("footprint_changed", std::move(noop_err));
+        if (noop_outcome == NoopOutcome::Error)
+        {
+            // 主键冲突安全收尾后重读历史记录：同摘要回放，异摘要拒绝
+            if (is_pk_or_unique_conflict(noop_err.sqlite_extended_code()) && !db_->writer_halted())
+            {
+                auto recheck = lookup_operation();
+                if (!recheck)
+                    return std::unexpected(recheck.error());
+                if (recheck->status == OperationLookup::Status::Replay)
+                    return std::move(recheck->replay_json);
+                if (recheck->status == OperationLookup::Status::Conflict)
+                    return reject("operation_conflict",
+                                  invalid("Operation id reused with different request"));
+            }
+            return std::unexpected(std::move(noop_err));
         }
+        // FallthroughWrite: 目标未漂移但 DB 行需正常写，已先回滚并释放会话和文件锁，继续第 7 步
     }
 
     // ---- 7. 一次变更提交全部文件与数据库改动 ----
@@ -1753,20 +2316,13 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                                      .owner = target_owner});
     if (!final_footprint_path.empty())
     {
-        std::error_code footprint_error;
-        bool footprint_exists =
-            fs::is_regular_file(final_footprint_path, footprint_error) && !footprint_error;
-        std::string existing_footprint;
-        if (footprint_exists && !read_file(final_footprint_path, existing_footprint))
-            return std::unexpected(
-                invalid("Cannot read the existing footprint: " + final_footprint_path.string()));
+        // 沿用第 6 步之前采样的基线（存在性 + 摘要），严禁重新采样把并发修改/删除当作新前提
         changes.push_back(io::FileChange{
             .path = final_footprint_path,
             .content = staged_footprint_content,
-            .expected_digest = footprint_exists ? io::content_digest(existing_footprint)
-                                                : std::string(),
-            .allow_missing = !footprint_exists,
-            .expected_missing = !footprint_exists,
+            .expected_digest = footprint_baseline_exists ? footprint_baseline_digest : std::string(),
+            .allow_missing = !footprint_baseline_exists,
+            .expected_missing = !footprint_baseline_exists,
             .owner = target_owner});
     }
 
@@ -1779,57 +2335,99 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
         if (auto valid = check_selected_symbol_state(
                 services::path_from_utf8(target_symbol_path), request.symbol_library_mode); !valid)
             return reject("symbol_changed", valid.error());
+
+    // 在创建目标目录与任何文件副作用之前，统一在文件锁（含复用封装只读依赖）与写会话内
+    // 复核 import_operations、目标归属/锁状态及复用封装身份，拦截并发冲突与目录副作用。
+    std::optional<OperationLookup> concurrent_op;
+    auto verify_commit_target = [&](const storage::DbSession& session,
+                                    bool after_write) -> util::Result<void>
+    {
+        if (selected_child)
+        {
+            auto component = writable_component(session, target_owner);
+            if (!component)
+                return std::unexpected(component.error());
+            if (component->symbol_path != target_symbol_configured ||
+                component->footprint_path != target_footprint_configured ||
+                (request.expected_target && snapshot_of(*component) != *request.expected_target))
+                return std::unexpected(
+                    invalid("Component library configuration changed before commit"));
+            auto fresh_target = selected_symbol_target(component->symbol_path, request);
+            if (!fresh_target)
+                return std::unexpected(fresh_target.error());
+            if (storage::source_key(*fresh_target) !=
+                storage::source_key(services::path_from_utf8(target_symbol_path)))
+                return std::unexpected(invalid("Symbol library target changed before commit"));
+            if (auto valid = check_selected_symbol_state(*fresh_target, request.symbol_library_mode,
+                                                         after_write);
+                !valid)
+                return std::unexpected(valid.error());
+            if (auto owner = check_symbol_library_owner(session, *fresh_target, target_owner);
+                !owner)
+                return std::unexpected(owner.error());
+            if (auto allowed = io::authorize_source_write(session, *fresh_target, target_owner);
+                !allowed)
+                return std::unexpected(allowed.error());
+        }
+        else if (!target_owner.empty())
+        {
+            auto component = writable_component(session, target_owner);
+            if (!component)
+                return std::unexpected(component.error());
+            if (request.expected_target && snapshot_of(*component) != *request.expected_target)
+                return std::unexpected(
+                    invalid("Component library configuration changed before commit"));
+        }
+        if (footprint_mode == "reuse")
+        {
+            auto fresh = storage::FootprintRepository(session).find_by_id(footprint_id);
+            if (!fresh)
+            {
+                if (fresh.error().kind() != Kind::NotFound)
+                    return std::unexpected(fresh.error());
+                return std::unexpected(
+                    invalid("Reused footprint disappeared before commit: " + footprint_id));
+            }
+            if (!services::same_footprint_identity(reused_identity,
+                                                   services::capture_footprint_identity(*fresh)))
+                return std::unexpected(
+                    invalid("Reused footprint changed before commit: " + footprint_id));
+            if (!reused_unchanged())
+                return std::unexpected(invalid(
+                    "Reused footprint contents changed before commit: " + footprint_id));
+            services::FileCheckContext files;
+            auto inspected = services::inspect_footprint_files(*fresh, files);
+            if (inspected.status != services::FootprintStatus::Available)
+                return std::unexpected(invalid(
+                    "Reused footprint disappeared before commit: " +
+                    std::string(services::to_string(inspected.status)) + " (" +
+                    inspected.reason + ")"));
+        }
+        return {};
+    };
+
+    auto preflight = [&](const storage::DbSession& session) -> util::Result<void>
+    {
+        auto recorded = lookup_operation_on_handle(session.handle(), operation_id, request_digest);
+        if (!recorded)
+            return std::unexpected(recorded.error());
+        if (recorded->status != OperationLookup::Status::NotFound)
+        {
+            concurrent_op = std::move(*recorded);
+            return std::unexpected(invalid("Operation already recorded"));
+        }
+        return verify_commit_target(session, /*after_write=*/false);
+    };
+
+    std::vector<std::string> dependencies;
+    if (!reused_key.empty())
+        dependencies.push_back(reused_key);
+
     auto applied = mutations.apply(
         changes, [&](storage::DbSession& session) -> util::Result<void>
         {
-            if (selected_child)
-            {
-                auto component = writable_component(session, target_owner);
-                if (!component) return std::unexpected(component.error());
-                if (component->symbol_path != target_symbol_configured ||
-                    component->footprint_path != target_footprint_configured ||
-                    (request.expected_target && snapshot_of(*component) != *request.expected_target))
-                    return std::unexpected(invalid("Component library configuration changed before commit"));
-                auto fresh_target = selected_symbol_target(component->symbol_path, request);
-                if (!fresh_target) return std::unexpected(fresh_target.error());
-                if (storage::source_key(*fresh_target) !=
-                    storage::source_key(services::path_from_utf8(target_symbol_path)))
-                    return std::unexpected(invalid("Symbol library target changed before commit"));
-                if (auto valid = check_selected_symbol_state(*fresh_target, request.symbol_library_mode,
-                                                              true); !valid)
-                    return std::unexpected(valid.error());
-                if (auto owner = check_symbol_library_owner(session, *fresh_target, target_owner); !owner)
-                    return std::unexpected(owner.error());
-                if (auto allowed = io::authorize_source_write(session, *fresh_target, target_owner); !allowed)
-                    return std::unexpected(allowed.error());
-            }
-            // 最开头就用传入的 session 复核复用行的身份与文件：
-            // 插件执行期间同 UUID 被改名/换源/挪到另一份真实文件时，写下的引用
-            // 与关联都来自旧行 —— 整次拒绝（宿主文件与事务一起回滚）。
-            if (footprint_mode == "reuse")
-            {
-                auto fresh = storage::FootprintRepository(session).find_by_id(footprint_id);
-                if (!fresh)
-                {
-                    if (fresh.error().kind() != Kind::NotFound)
-                        return std::unexpected(fresh.error());
-                    return std::unexpected(invalid(
-                        "Reused footprint disappeared before commit: " + footprint_id));
-                }
-                if (!services::same_footprint_identity(
-                        reused_identity, services::capture_footprint_identity(*fresh)))
-                    return std::unexpected(invalid(
-                        "Reused footprint changed before commit: " + footprint_id));
-                if (!reused_unchanged())
-                    return std::unexpected(invalid("Reused footprint contents changed before commit: " + footprint_id));
-                services::FileCheckContext files;
-                auto inspected = services::inspect_footprint_files(*fresh, files);
-                if (inspected.status != services::FootprintStatus::Available)
-                    return std::unexpected(invalid(
-                        "Reused footprint disappeared before commit: " +
-                        std::string(services::to_string(inspected.status)) + " (" +
-                        inspected.reason + ")"));
-            }
+            if (auto valid = verify_commit_target(session, /*after_write=*/true); !valid)
+                return valid;
 
             // 目标库行（新建的 .kicad_sym 在这里登记）
             core::LibraryMeta meta;
@@ -1981,22 +2579,35 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                     "SELECT external_id FROM import_sources "
                     "WHERE target_library_id=?1 AND provider=?2 AND symbol_id=?3";
                 // 查询失败不能当「没有冲突」：那正好绕过异源同名保护
-                if (sqlite3_prepare_v2(session.handle(), owner_sql, -1, &owner_stmt, nullptr) !=
-                    SQLITE_OK)
-                    return std::unexpected(util::Error::make<Kind::DbError>(
-                        "Cannot check the symbol source: " +
-                        std::string(sqlite3_errmsg(session.handle()))));
-                sqlite3_bind_text(owner_stmt, 1, source_library_id.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(owner_stmt, 2, request.provider.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(owner_stmt, 3, row.id().c_str(), -1, SQLITE_TRANSIENT);
-                int owner_step = sqlite3_step(owner_stmt);
-                bool conflict = owner_step == SQLITE_ROW &&
+                auto* raw_db = session.handle();
+                if (sqlite3_prepare_v2(raw_db, owner_sql, -1, &owner_stmt, nullptr) != SQLITE_OK)
+                {
+                    const int ext = sqlite3_extended_errcode(raw_db);
+                    return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                        "Cannot check the symbol source: " + std::string(sqlite3_errmsg(raw_db)),
+                        ext));
+                }
+                const bool owner_bound =
+                    sqlite3_bind_text(owner_stmt, 1, source_library_id.c_str(), -1,
+                                      SQLITE_TRANSIENT) == SQLITE_OK &&
+                    sqlite3_bind_text(owner_stmt, 2, request.provider.c_str(), -1,
+                                      SQLITE_TRANSIENT) == SQLITE_OK &&
+                    sqlite3_bind_text(owner_stmt, 3, row.id().c_str(), -1, SQLITE_TRANSIENT) ==
+                        SQLITE_OK;
+                int owner_step = owner_bound ? sqlite3_step(owner_stmt) : SQLITE_ERROR;
+                bool conflict = owner_bound && owner_step == SQLITE_ROW &&
                                 column_text_copy(owner_stmt, 0) != request.external_id;
+                const int owner_ext = (owner_bound && (owner_step == SQLITE_ROW || owner_step == SQLITE_DONE))
+                                          ? SQLITE_OK
+                                          : sqlite3_extended_errcode(raw_db);
+                const std::string owner_err =
+                    (owner_bound && (owner_step == SQLITE_ROW || owner_step == SQLITE_DONE))
+                        ? std::string{}
+                        : std::string(sqlite3_errmsg(raw_db));
                 sqlite3_finalize(owner_stmt);
-                if (owner_step != SQLITE_ROW && owner_step != SQLITE_DONE)
-                    return std::unexpected(util::Error::make<Kind::DbError>(
-                        "Cannot check the symbol source: " +
-                        std::string(sqlite3_errmsg(session.handle()))));
+                if (!owner_bound || (owner_step != SQLITE_ROW && owner_step != SQLITE_DONE))
+                    return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                        "Cannot check the symbol source: " + owner_err, owner_ext));
                 if (conflict)
                     return std::unexpected(invalid(
                         "Symbol name already imported from a different source: " + symbol_name));
@@ -2028,22 +2639,43 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
                 "ON CONFLICT(target_library_id,provider,external_id) DO UPDATE SET "
                 "symbol_id=excluded.symbol_id, symbol_name=excluded.symbol_name, "
                 "content_digest=excluded.content_digest, updated_at=datetime('now')";
-            if (sqlite3_prepare_v2(session.handle(), sql, -1, &stmt, nullptr) != SQLITE_OK)
-                return std::unexpected(
-                    util::Error::make<Kind::DbError>(sqlite3_errmsg(session.handle())));
+            auto* raw_src_db = session.handle();
+            if (sqlite3_prepare_v2(raw_src_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+            {
+                const int ext = sqlite3_extended_errcode(raw_src_db);
+                return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                    sqlite3_errmsg(raw_src_db), ext));
+            }
             std::string mapping_id = make_identifier();
-            sqlite3_bind_text(stmt, 1, mapping_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt, 2, source_library_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt, 3, request.provider.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt, 4, request.external_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt, 5, symbol_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt, 6, symbol_name.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt, 7, content_digest.c_str(), -1, SQLITE_TRANSIENT);
-            bool mapped = sqlite3_step(stmt) == SQLITE_DONE;
+            const bool src_bound =
+                sqlite3_bind_text(stmt, 1, mapping_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                sqlite3_bind_text(stmt, 2, source_library_id.c_str(), -1, SQLITE_TRANSIENT) ==
+                    SQLITE_OK &&
+                sqlite3_bind_text(stmt, 3, request.provider.c_str(), -1, SQLITE_TRANSIENT) ==
+                    SQLITE_OK &&
+                sqlite3_bind_text(stmt, 4, request.external_id.c_str(), -1, SQLITE_TRANSIENT) ==
+                    SQLITE_OK &&
+                sqlite3_bind_text(stmt, 5, symbol_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                sqlite3_bind_text(stmt, 6, symbol_name.c_str(), -1, SQLITE_TRANSIENT) ==
+                    SQLITE_OK &&
+                sqlite3_bind_text(stmt, 7, content_digest.c_str(), -1, SQLITE_TRANSIENT) ==
+                    SQLITE_OK;
+            const int src_step = src_bound ? sqlite3_step(stmt) : SQLITE_ERROR;
+            const int src_changes =
+                (src_bound && src_step == SQLITE_DONE) ? sqlite3_changes(raw_src_db) : 0;
+            const bool mapped = src_bound && src_step == SQLITE_DONE && src_changes == 1;
+            const int src_ext = mapped ? SQLITE_OK : sqlite3_extended_errcode(raw_src_db);
+            const std::string src_err = mapped ? std::string{} : std::string(sqlite3_errmsg(raw_src_db));
             sqlite3_finalize(stmt);
             if (!mapped)
-                return std::unexpected(
-                    util::Error::make<Kind::DbError>("Cannot record import source"));
+                return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                    "Cannot record import source: " + src_err, src_ext));
+
+            // 在最后一笔业务 DML 后复用同一定版逻辑，取得真实持久化版本写入
+            // result_json 和 import_operations，随后由 SourceMutationService 标记 applied 并提交。
+            auto finalized_revision = session.finalize_revision();
+            if (!finalized_revision)
+                return std::unexpected(finalized_revision.error());
 
             // 幂等结果与业务改动同一事务：要么一起成功，要么一起回滚，
             // 不允许「文件与业务已提交、操作记录静默丢掉」
@@ -2059,32 +2691,76 @@ util::Result<nlohmann::json> StagedImporter::run(const Request& raw_request,
             result["mode"] = footprint_mode;
             result["created_library"] = created_new;
             result["warnings"] = std::move(type_warnings);
-            // This branch publishes a mutation. The revision advances once in the
-            // same writing session, after this transaction successfully commits.
             result["instance_id"] = storage::Database::instance_id();
-            result["data_revision"] = db_->data_version() + 1;
+            result["data_revision"] = *finalized_revision;
             sqlite3_stmt* op_stmt = nullptr;
-            if (sqlite3_prepare_v2(session.handle(),
+            auto* raw_db = session.handle();
+            if (sqlite3_prepare_v2(raw_db,
                                    "INSERT INTO import_operations(id,request_digest,result_json) "
                                    "VALUES(?1,?2,?3)",
                                    -1, &op_stmt, nullptr) != SQLITE_OK)
-                return std::unexpected(
-                    util::Error::make<Kind::DbError>(sqlite3_errmsg(session.handle())));
+            {
+                const int ext = sqlite3_extended_errcode(raw_db);
+                return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                    sqlite3_errmsg(raw_db), ext));
+            }
             std::string payload = result.dump();
-            sqlite3_bind_text(op_stmt, 1, operation_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(op_stmt, 2, request_digest.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(op_stmt, 3, payload.c_str(), -1, SQLITE_TRANSIENT);
-            bool recorded = sqlite3_step(op_stmt) == SQLITE_DONE;
+            const bool bound =
+                sqlite3_bind_text(op_stmt, 1, operation_id.c_str(), -1, SQLITE_TRANSIENT) ==
+                    SQLITE_OK &&
+                sqlite3_bind_text(op_stmt, 2, request_digest.c_str(), -1, SQLITE_TRANSIENT) ==
+                    SQLITE_OK &&
+                sqlite3_bind_text(op_stmt, 3, payload.c_str(), static_cast<int>(payload.size()),
+                                  SQLITE_TRANSIENT) == SQLITE_OK;
+            const int step_rc = bound ? sqlite3_step(op_stmt) : SQLITE_ERROR;
+            const int changed = (bound && step_rc == SQLITE_DONE) ? sqlite3_changes(raw_db) : 0;
+            const bool recorded = bound && step_rc == SQLITE_DONE && changed == 1;
+            const int ext = recorded ? SQLITE_OK : sqlite3_extended_errcode(raw_db);
+            const std::string op_err =
+                recorded ? std::string{}
+                         : (bound && step_rc == SQLITE_DONE
+                                ? ("affected " + std::to_string(changed) + " rows (expected 1)")
+                                : std::string(sqlite3_errmsg(raw_db)));
             sqlite3_finalize(op_stmt);
+            bool op_pk_conflict = false;
             if (!recorded)
-                return std::unexpected(
-                    util::Error::make<Kind::DbError>("Cannot record operation result"));
+            {
+                op_pk_conflict = is_pk_or_unique_conflict(ext);
+                return std::unexpected(util::Error::make_with_sqlite_code<Kind::DbError>(
+                    op_pk_conflict ? ("Operation record primary key conflict: " + op_err)
+                                   : ("Cannot record operation result: " + op_err),
+                    ext));
+            }
 
             last_result = std::move(result);
             return {};
-        });
+        },
+        preflight, dependencies);
     if (!applied)
+    {
+        if (concurrent_op)
+        {
+            if (concurrent_op->status == OperationLookup::Status::Replay)
+                return std::move(concurrent_op->replay_json);
+            if (concurrent_op->status == OperationLookup::Status::Conflict)
+                return reject("operation_conflict",
+                              invalid("Operation id reused with different request"));
+        }
+        // 主键冲突时 mutations.apply 已安全回滚事务并恢复文件；绝不替代 uncertain 提交或停写错误
+        if (!db_->writer_halted() && !applied.error().uncertain() &&
+            is_pk_or_unique_conflict(applied.error().sqlite_extended_code()))
+        {
+            auto recheck = lookup_operation();
+            if (!recheck)
+                return std::unexpected(recheck.error());
+            if (recheck->status == OperationLookup::Status::Replay)
+                return std::move(recheck->replay_json);
+            if (recheck->status == OperationLookup::Status::Conflict)
+                return reject("operation_conflict",
+                              invalid("Operation id reused with different request"));
+        }
         return std::unexpected(applied.error());
+    }
 
     return last_result;  // 暂存目录由 StagingScope 清理
 }

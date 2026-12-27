@@ -23,8 +23,11 @@ export const CENTER_HOME = 'kf:symbols'
 export const CENTER_SETTINGS = 'kf:settings'
 export const CENTER_TYPES = 'kf:types'
 export const CENTER_MATCHING = 'kf:matching'
+export const CENTER_FOOTPRINT_MATCHING = 'kf:footprint-matching'
 // 内建页不来自插件清单，prune 时必须保留；它们与插件页一样可关闭、可返回。
-export const CENTER_BUILTIN_PAGES = [CENTER_HOME, CENTER_SETTINGS, CENTER_TYPES, CENTER_MATCHING]
+export const CENTER_BUILTIN_PAGES = [
+  CENTER_HOME, CENTER_SETTINGS, CENTER_TYPES, CENTER_MATCHING, CENTER_FOOTPRINT_MATCHING,
+]
 export const MAX_CENTER_TABS = 24
 export const MAX_CENTER_HISTORY = 64
 export const MAX_CENTER_GROUPS = 4

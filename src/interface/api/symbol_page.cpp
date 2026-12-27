@@ -3,6 +3,7 @@
 #include "core/db/database.h"
 #include "interface/api/footprint_status_json.h"
 #include "interface/api/symbol_summary_json.h"
+#include "interface/service/library/symbol_issues.h"
 #include "util/logger.h"
 
 #include <algorithm>
@@ -35,20 +36,49 @@ struct IssueRow
 {
     size_t index;
     Resolution resolution;
+    int severity_rank{2};
 };
 
-std::vector<IssueRow> find_issues(const Rows& rows, const services::Snapshot& snapshot,
-                                  FileCheckContext& files)
+std::string effective_issue_filter(const std::string& issue_type, bool issue_only)
 {
-    std::vector<IssueRow> issues;
+    if (!issue_type.empty())
+        return issue_type;
+    return issue_only ? "any" : "";
+}
+
+std::vector<IssueRow> filter_and_sort_snapshot(const Rows& rows, const services::Snapshot& snapshot,
+                                               FileCheckContext& files,
+                                               std::string_view issue_filter,
+                                               const std::string& sort_by, bool sort_desc)
+{
+    std::vector<IssueRow> matched;
+    matched.reserve(rows.size());
     for (size_t i = 0; i < rows.size(); ++i)
     {
         auto resolution = services::resolve_symbol(rows[i].symbol, snapshot, files);
-        if (resolution.status != services::FootprintStatus::Available ||
-            resolution.model_status != services::ModelStatus::Available)
-            issues.push_back({i, std::move(resolution)});
+        if (!issue_filter.empty() &&
+            !services::matches_symbol_issue_filter(rows[i].symbol, resolution, issue_filter))
+            continue;
+        const int rank = (sort_by == "status")
+                             ? services::symbol_issue_severity_rank(rows[i].symbol, resolution)
+                             : 2;
+        matched.push_back({i, std::move(resolution), rank});
     }
-    return issues;
+    if (sort_by == "status")
+    {
+        std::stable_sort(matched.begin(), matched.end(),
+                         [&](const IssueRow& left, const IssueRow& right) {
+                             if (left.severity_rank != right.severity_rank)
+                                 return sort_desc ? (left.severity_rank > right.severity_rank)
+                                                  : (left.severity_rank < right.severity_rank);
+                             const auto& lsym = rows[left.index].symbol;
+                             const auto& rsym = rows[right.index].symbol;
+                             if (lsym.name() != rsym.name())
+                                 return lsym.name() < rsym.name();
+                             return lsym.id() < rsym.id();
+                         });
+    }
+    return matched;
 }
 
 // The digest identifies an ordered result set, independent of the requested page.
@@ -128,13 +158,20 @@ util::Error invalid(std::string message)
 }
 }  // namespace
 
+bool is_valid_symbol_sort_by(std::string_view value)
+{
+    return value.empty() || value == "name" || value == "pins" || value == "type" ||
+           value == "footprint" || value == "mpn" || value == "status";
+}
+
 util::Result<VerifySymbolSelectionRequest> parse_verify_symbol_selection(const nlohmann::json& body)
 {
     if (!body.is_object() || !body.contains("query") || !body["query"].is_object() ||
         !body.contains("ids") || !body["ids"].is_array() || body["ids"].size() > 500)
         return std::unexpected(invalid("Expected a query object and an array of up to 500 IDs"));
     const auto& query = body["query"];
-    for (const char* key : {"q", "library", "component_library_id", "type_id"})
+    for (const char* key : {"q", "library", "component_library_id", "type_id",
+                            "issue_type", "sort_by", "sort_dir"})
     {
         if (query.contains(key) && !query[key].is_string())
             return std::unexpected(invalid(std::string(key) + " must be a string"));
@@ -143,14 +180,28 @@ util::Result<VerifySymbolSelectionRequest> parse_verify_symbol_selection(const n
         return std::unexpected(invalid("issue_only must be a boolean"));
     if (body.contains("anchor_id") && !body["anchor_id"].is_string())
         return std::unexpected(invalid("anchor_id must be a string"));
+
+    const std::string issue_type = query.value("issue_type", std::string());
+    if (!services::is_valid_symbol_issue_filter(issue_type))
+        return std::unexpected(invalid("Invalid issue_type"));
+    const std::string sort_by = query.value("sort_by", std::string("name"));
+    if (!is_valid_symbol_sort_by(sort_by))
+        return std::unexpected(invalid("Invalid sort_by"));
+    const std::string sort_dir = query.value("sort_dir", std::string("asc"));
+    if (!sort_dir.empty() && sort_dir != "asc" && sort_dir != "desc")
+        return std::unexpected(invalid("Invalid sort_dir"));
+
     VerifySymbolSelectionRequest request{
         .filter = {.keyword = query.value("q", std::string()),
                    .library_id = query.value("library", std::string()),
                    .component_library_id = query.value("component_library_id", std::string()),
-                   .type_id = query.value("type_id", std::string())},
+                   .type_id = query.value("type_id", std::string()),
+                   .sort_by = sort_by.empty() ? "name" : sort_by,
+                   .sort_desc = sort_dir == "desc"},
         .ids = {},
         .anchor_id = body.value("anchor_id", std::string()),
         .issue_only = query.value("issue_only", false),
+        .issue_type = issue_type,
     };
     for (const auto& id : body["ids"])
     {
@@ -161,98 +212,163 @@ util::Result<VerifySymbolSelectionRequest> parse_verify_symbol_selection(const n
     return request;
 }
 
-util::Result<std::shared_ptr<const services::Snapshot>> SymbolPageReader::snapshot(
-    const storage::DbSession& session, int64_t revision)
+std::shared_ptr<const services::Snapshot> SymbolPageReader::lookup_cached(
+    std::uint64_t open_epoch, std::int64_t revision) noexcept
 {
-    if (cached_revision_ != revision)
+    std::lock_guard lock(cache_mutex_);
+    if (cached_snapshot_ && cached_epoch_ == open_epoch && cached_revision_ == revision)
     {
-        auto snapshot = services::load_snapshot_light(session);
-        if (!snapshot)
-            return std::unexpected(snapshot.error());
-        cached_snapshot_ = std::make_shared<services::Snapshot>(std::move(*snapshot));
-        cached_revision_ = revision;
+        cache_hits_.fetch_add(1, std::memory_order_relaxed);
+        return cached_snapshot_;
     }
-    return cached_snapshot_;
+    return {};
+}
+
+std::shared_ptr<const services::Snapshot> SymbolPageReader::build_and_publish(
+    std::uint64_t open_epoch, std::int64_t revision, services::Snapshot raw_data)
+{
+    // 锁外且 reader 释放后建索引
+    if (before_index_build_hook_)
+        before_index_build_hook_(revision);
+    services::build_snapshot_indices(raw_data);
+    auto built = std::make_shared<const services::Snapshot>(std::move(raw_data));
+    snapshot_builds_.fetch_add(1, std::memory_order_relaxed);
+
+    // 仅当所属打开周期有效且缓存为空或版本更旧时短锁替换；
+    // 相同版本先发布者保留，晚到旧构建不覆盖新版本；旧引用在锁外释放。
+    std::shared_ptr<const services::Snapshot> dropped;
+    {
+        std::lock_guard lock(cache_mutex_);
+        if (open_epoch == db_.open_epoch())
+        {
+            const bool same_epoch = cached_snapshot_ && cached_epoch_ == open_epoch;
+            if (!cached_snapshot_ || !same_epoch || cached_revision_ < revision)
+            {
+                dropped = std::exchange(cached_snapshot_, built);
+                cached_epoch_ = open_epoch;
+                cached_revision_ = revision;
+            }
+            else if (same_epoch && cached_revision_ == revision)
+            {
+                redundant_builds_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    dropped.reset();
+    return built;
 }
 
 util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& request)
 {
     if (request.limit < 1 || request.limit > 500 || request.offset < 0)
         return std::unexpected(invalid("Invalid page limit or offset"));
+    const std::string issue_filter = effective_issue_filter(request.issue_type, request.issue_only);
+    if (!services::is_valid_symbol_issue_filter(issue_filter))
+        return std::unexpected(invalid("Invalid issue_type"));
+    const std::string sort_by = request.filter.sort_by.empty() ? "name" : request.filter.sort_by;
+    if (!is_valid_symbol_sort_by(sort_by))
+        return std::unexpected(invalid("Invalid sort_by"));
+
+    const bool snapshot_path = !issue_filter.empty() || sort_by == "status";
+    storage::SymbolQueryFilter sql_filter = request.filter;
+    sql_filter.sort_by = (sort_by == "status") ? "name" : sort_by;
+    if (sort_by == "status")
+        sql_filter.sort_desc = false;
+
     int64_t total = 0;
     int64_t offset = request.offset;
     int64_t revision = 0;
+    uint64_t open_epoch = 0;
     std::optional<int64_t> located;
     std::vector<core::Uuid> ids;
     Rows rows;
     json facets;
     std::shared_ptr<const services::Snapshot> associated;
+    std::optional<services::Snapshot> raw_snapshot;
     Clock::duration session_time{};
     const auto request_start = Clock::now();
     {
-        auto session = db_.session();
-        const auto session_start = Clock::now();
-        storage::SymbolRepository repo(session);
-        revision = db_.data_version();
-        if (request.include_facets)
-        {
-            auto result = read_facets(repo, request.filter);
-            if (!result)
-                return std::unexpected(result.error());
-            facets = std::move(*result);
-        }
-        if (!request.issue_only)
-        {
-            auto count = repo.count_summaries(request.filter);
-            if (!count)
-                return std::unexpected(count.error());
-            total = *count;
-            if (!request.locate_id.empty())
+        auto read_res = db_.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
             {
-                auto index = repo.locate_summary(request.filter, request.locate_id);
-                if (!index)
-                    return std::unexpected(index.error());
-                located = *index;
-                if (located)
-                    offset = (*located / request.limit) * request.limit;
-            }
-        }
-        if (request.issue_only || offset < total)
-        {
-            if (request.ids_only && !request.issue_only)
-            {
-                auto page = repo.page_ids(request.filter, offset, request.limit);
-                if (!page)
-                    return std::unexpected(page.error());
-                ids = std::move(*page);
-            }
-            else
-            {
-                auto page = repo.page_summaries(request.filter, request.issue_only ? 0 : offset,
-                                                 request.issue_only ? -1 : request.limit);
-                if (!page)
-                    return std::unexpected(page.error());
-                rows = std::move(*page);
-                if (!rows.empty())
+                const auto session_start = Clock::now();
+                storage::SymbolRepository repo(snap);
+                revision = snap.revision();
+                open_epoch = snap.open_epoch();
+                if (request.include_facets)
                 {
-                    auto snapshot_result = snapshot(session, revision);
-                    if (!snapshot_result)
-                        return std::unexpected(snapshot_result.error());
-                    associated = std::move(*snapshot_result);
+                    auto result = read_facets(repo, sql_filter);
+                    if (!result)
+                        return std::unexpected(result.error());
+                    facets = std::move(*result);
                 }
-            }
-        }
-        session_time = Clock::now() - session_start;
+                if (!snapshot_path)
+                {
+                    auto count = repo.count_summaries(sql_filter);
+                    if (!count)
+                        return std::unexpected(count.error());
+                    total = *count;
+                    if (!request.locate_id.empty())
+                    {
+                        auto index = repo.locate_summary(sql_filter, request.locate_id);
+                        if (!index)
+                            return std::unexpected(index.error());
+                        located = *index;
+                        if (located)
+                            offset = (*located / request.limit) * request.limit;
+                    }
+                }
+                if (snapshot_path || offset < total)
+                {
+                    if (request.ids_only && !snapshot_path)
+                    {
+                        auto page = repo.page_ids(sql_filter, offset, request.limit);
+                        if (!page)
+                            return std::unexpected(page.error());
+                        ids = std::move(*page);
+                    }
+                    else
+                    {
+                        auto page = repo.page_summaries(sql_filter, snapshot_path ? 0 : offset,
+                                                         snapshot_path ? -1 : request.limit);
+                        if (!page)
+                            return std::unexpected(page.error());
+                        rows = std::move(*page);
+                        // 空页与无需关联的纯 ID 请求绝不加载快照或建索引
+                        if (!rows.empty())
+                        {
+                            associated = lookup_cached(open_epoch, revision);
+                            if (!associated)
+                            {
+                                auto loaded = services::load_snapshot_light_data(snap);
+                                if (!loaded)
+                                    return std::unexpected(loaded.error());
+                                raw_snapshot.emplace(std::move(*loaded));
+                            }
+                        }
+                    }
+                }
+                session_time = Clock::now() - session_start;
+                return {};
+            });
+        if (!read_res)
+            return std::unexpected(read_res.error());
     }
+
+    if (!associated && raw_snapshot)
+        associated = build_and_publish(open_epoch, revision, std::move(*raw_snapshot));
 
     FileCheckContext files;
     auto items = json::array();
     json result;
-    if (request.issue_only)
+    if (snapshot_path)
     {
-        const auto issues = associated ? find_issues(rows, *associated, files) : std::vector<IssueRow>{};
-        total = static_cast<int64_t>(issues.size());
-        located = locate_issue(rows, issues, request.locate_id);
+        const auto matched = associated
+            ? filter_and_sort_snapshot(rows, *associated, files, issue_filter, sort_by,
+                                       request.filter.sort_desc)
+            : std::vector<IssueRow>{};
+        total = static_cast<int64_t>(matched.size());
+        located = locate_issue(rows, matched, request.locate_id);
         if (located)
             offset = (*located / request.limit) * request.limit;
         if (offset < total)
@@ -260,15 +376,15 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
             const auto end = offset + std::min(request.limit, total - offset);
             for (auto i = offset; i < end; ++i)
             {
-                const auto& issue = issues[static_cast<size_t>(i)];
-                const auto& row = rows[issue.index];
+                const auto& entry = matched[static_cast<size_t>(i)];
+                const auto& row = rows[entry.index];
                 if (request.ids_only)
                     ids.push_back(row.symbol.id());
                 else
-                    items.push_back(item_json(row, issue.resolution));
+                    items.push_back(item_json(row, entry.resolution));
             }
         }
-        result["result_signature"] = issue_signature(rows, issues);
+        result["result_signature"] = issue_signature(rows, matched);
     }
     else if (associated)
     {
@@ -289,8 +405,8 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
         result["facets"] = std::move(facets);
 
     using Microseconds = std::chrono::microseconds;
-    util::log_debug{}("symbols page: issue={} facets={} session_us={} total_us={} stat_calls={}",
-                      request.issue_only, request.include_facets,
+    util::log_debug{}("symbols page: issue={} sort={} desc={} facets={} session_us={} total_us={} stat_calls={}",
+                      issue_filter, sort_by, request.filter.sort_desc, request.include_facets,
                       std::chrono::duration_cast<Microseconds>(session_time).count(),
                       std::chrono::duration_cast<Microseconds>(Clock::now() - request_start).count(),
                       files.stat_calls());
@@ -299,59 +415,92 @@ util::Result<nlohmann::json> SymbolPageReader::read(const SymbolPageRequest& req
 
 util::Result<nlohmann::json> SymbolPageReader::verify(const VerifySymbolSelectionRequest& request)
 {
+    const std::string issue_filter = effective_issue_filter(request.issue_type, request.issue_only);
+    if (!services::is_valid_symbol_issue_filter(issue_filter))
+        return std::unexpected(invalid("Invalid issue_type"));
+    const std::string sort_by = request.filter.sort_by.empty() ? "name" : request.filter.sort_by;
+    if (!is_valid_symbol_sort_by(sort_by))
+        return std::unexpected(invalid("Invalid sort_by"));
+
+    const bool snapshot_path = !issue_filter.empty() || sort_by == "status";
+    storage::SymbolQueryFilter sql_filter = request.filter;
+    sql_filter.sort_by = (sort_by == "status") ? "name" : sort_by;
+    if (sort_by == "status")
+        sql_filter.sort_desc = false;
+
     Rows rows;
     std::vector<core::Uuid> matched;
     std::vector<core::Uuid> locked;
     std::optional<int64_t> anchor;
     std::shared_ptr<const services::Snapshot> associated;
-    int64_t revision;
+    std::optional<services::Snapshot> raw_snapshot;
+    int64_t revision = 0;
+    uint64_t open_epoch = 0;
     {
-        auto session = db_.session();
-        storage::SymbolRepository repo(session);
-        revision = db_.data_version();
-        if (request.issue_only)
-        {
-            auto candidates = repo.page_summaries(request.filter, 0, -1);
-            if (!candidates)
-                return std::unexpected(candidates.error());
-            rows = std::move(*candidates);
-            if (!rows.empty())
+        auto read_res = db_.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
             {
-                auto snapshot_result = snapshot(session, revision);
-                if (!snapshot_result)
-                    return std::unexpected(snapshot_result.error());
-                associated = std::move(*snapshot_result);
-            }
-        }
-        else
-        {
-            auto verified = repo.match_ids(request.filter, request.ids);
-            if (!verified)
-                return std::unexpected(verified.error());
-            for (const auto& member : *verified)
-            {
-                matched.push_back(member.id);
-                if (member.locked)
-                    locked.push_back(member.id);
-            }
-            if (!request.anchor_id.empty())
-            {
-                auto index = repo.locate_summary(request.filter, request.anchor_id);
-                if (!index)
-                    return std::unexpected(index.error());
-                anchor = *index;
-            }
-        }
+                storage::SymbolRepository repo(snap);
+                revision = snap.revision();
+                open_epoch = snap.open_epoch();
+                if (snapshot_path)
+                {
+                    auto candidates = repo.page_summaries(sql_filter, 0, -1);
+                    if (!candidates)
+                        return std::unexpected(candidates.error());
+                    rows = std::move(*candidates);
+                    if (!rows.empty())
+                    {
+                        associated = lookup_cached(open_epoch, revision);
+                        if (!associated)
+                        {
+                            auto loaded = services::load_snapshot_light_data(snap);
+                            if (!loaded)
+                                return std::unexpected(loaded.error());
+                            raw_snapshot.emplace(std::move(*loaded));
+                        }
+                    }
+                }
+                else
+                {
+                    auto verified = repo.match_ids(sql_filter, request.ids);
+                    if (!verified)
+                        return std::unexpected(verified.error());
+                    for (const auto& member : *verified)
+                    {
+                        matched.push_back(member.id);
+                        if (member.locked)
+                            locked.push_back(member.id);
+                    }
+                    if (!request.anchor_id.empty())
+                    {
+                        auto index = repo.locate_summary(sql_filter, request.anchor_id);
+                        if (!index)
+                            return std::unexpected(index.error());
+                        anchor = *index;
+                    }
+                }
+                return {};
+            });
+        if (!read_res)
+            return std::unexpected(read_res.error());
     }
+
+    if (!associated && raw_snapshot)
+        associated = build_and_publish(open_epoch, revision, std::move(*raw_snapshot));
+
     json result;
-    if (request.issue_only)
+    if (snapshot_path)
     {
         FileCheckContext files;
-        const auto issues = associated ? find_issues(rows, *associated, files) : std::vector<IssueRow>{};
+        const auto filtered = associated
+            ? filter_and_sort_snapshot(rows, *associated, files, issue_filter, sort_by,
+                                       request.filter.sort_desc)
+            : std::vector<IssueRow>{};
         const std::unordered_set wanted(request.ids.begin(), request.ids.end());
-        for (const auto& issue : issues)
+        for (const auto& entry : filtered)
         {
-            const auto& row = rows[issue.index];
+            const auto& row = rows[entry.index];
             const auto& id = row.symbol.id();
             if (wanted.contains(id))
             {
@@ -360,8 +509,8 @@ util::Result<nlohmann::json> SymbolPageReader::verify(const VerifySymbolSelectio
                     locked.push_back(id);
             }
         }
-        anchor = locate_issue(rows, issues, request.anchor_id);
-        result["result_signature"] = issue_signature(rows, issues);
+        anchor = locate_issue(rows, filtered, request.anchor_id);
+        result["result_signature"] = issue_signature(rows, filtered);
     }
     result["matched_ids"] = std::move(matched);
     result["locked_ids"] = std::move(locked);

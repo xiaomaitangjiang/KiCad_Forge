@@ -108,7 +108,9 @@ util::Result<std::unique_ptr<DomNode>> DomBuilder::parse_import(std::string_view
 static bool unused_import_child(const DomNode& parent, std::string_view type)
 {
     if (parent.type() == "symbol")
-        return type != "property" && type != "symbol" && type != "pin" && type != "extends";
+        return type != "property" && type != "symbol" && type != "pin" && type != "extends" &&
+               type != "power" && type != "in_bom" && type != "on_board" &&
+               type != "exclude_from_sim";
     if (parent.type() == "property")
         return true;
     if ((parent.type() == "footprint" || parent.type() == "module") && !parent.children().empty())

@@ -4,12 +4,62 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace kforge::storage
 {
+
+/// 严格校验 RFC 3629 UTF-8（拒绝非法的续字节、过长编码、UTF-16 代理项及超界码点）。
+inline bool is_valid_utf8(std::string_view text)
+{
+    std::size_t i = 0;
+    while (i < text.size())
+    {
+        const unsigned char b0 = static_cast<unsigned char>(text[i]);
+        if (b0 <= 0x7F)
+        {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2 && b0 <= 0xDF)
+        {
+            if (i + 1 >= text.size()) return false;
+            const unsigned char b1 = static_cast<unsigned char>(text[i + 1]);
+            if ((b1 & 0xC0) != 0x80) return false;
+            i += 2;
+            continue;
+        }
+        if (b0 >= 0xE0 && b0 <= 0xEF)
+        {
+            if (i + 2 >= text.size()) return false;
+            const unsigned char b1 = static_cast<unsigned char>(text[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 && b1 < 0xA0) return false;  // overlong
+            if (b0 == 0xED && b1 >= 0xA0) return false;  // UTF-16 surrogate
+            i += 3;
+            continue;
+        }
+        if (b0 >= 0xF0 && b0 <= 0xF4)
+        {
+            if (i + 3 >= text.size()) return false;
+            const unsigned char b1 = static_cast<unsigned char>(text[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(text[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 && b1 < 0x90) return false;  // overlong
+            if (b0 == 0xF4 && b1 > 0x8F) return false;  // > U+10FFFF
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
 
 /// 按 UTF-8 字节构造路径，避免 Windows 上窄串 std::filesystem::path 按 ANSI 代码页误解码。
 inline std::filesystem::path path_from_utf8(std::string_view utf8)
@@ -18,6 +68,23 @@ inline std::filesystem::path path_from_utf8(std::string_view utf8)
         return {};
     const auto* bytes = reinterpret_cast<const char8_t*>(utf8.data());
     return std::filesystem::path(std::u8string_view(bytes, utf8.size()));
+}
+
+/// 严格按 UTF-8 校验并构造路径：非法 UTF-8 或内嵌 NUL 返回 nullopt（供恢复日志等持久化路径使用）。
+inline std::optional<std::filesystem::path> try_path_from_utf8(std::string_view utf8)
+{
+    if (utf8.find('\0') != std::string_view::npos || !is_valid_utf8(utf8))
+        return std::nullopt;
+    return path_from_utf8(utf8);
+}
+
+/// 将 std::filesystem::path 统一编码为 UTF-8 字符串，避免 Windows 窄串 ANSI 转码丢失非 ASCII 字符。
+inline std::string path_to_utf8(const std::filesystem::path& path)
+{
+    if (path.empty())
+        return {};
+    const auto u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
 /// 规范路径。Windows 上按 ASCII 折叠大小写：逐字节对 UTF-8 调 tolower 会破坏
@@ -30,7 +97,24 @@ inline std::string source_key(const std::filesystem::path& path)
     std::error_code error;
     auto canonical = std::filesystem::weakly_canonical(path, error);
     if (error)
-        return {};
+    {
+        // Windows 上并发 ReplaceFileW 时对叶文件调 weakly_canonical 可能短暂返回共享冲突；
+        // 回退到规范化父目录 + 文件名，确保并发读/写计算出完全一致的来源锁键。
+        const auto parent = path.parent_path();
+        const auto leaf = path.filename();
+        std::error_code parent_ec;
+        if (!leaf.empty() && !parent.empty())
+        {
+            auto canon_parent = std::filesystem::weakly_canonical(parent, parent_ec);
+            if (!parent_ec)
+            {
+                canonical = canon_parent / leaf;
+                error.clear();
+            }
+        }
+        if (error)
+            return {};
+    }
     const auto u8 = canonical.generic_u8string();
     std::string text(reinterpret_cast<const char*>(u8.data()), u8.size());
 #ifdef _WIN32

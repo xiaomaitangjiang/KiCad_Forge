@@ -7,6 +7,8 @@ import type { TypeMutation } from '../models/api-requests.ts'
 
 /// 没有图标时的共享通用占位（不是「某个内置类型的图标」）
 export const TYPE_ICON_PLACEHOLDER = '○'
+/// 未分类的统一规范类型身份（与后端 Unknown 筛选契约一致）
+export const UNCLASSIFIED_TYPE_ID = 'Unknown'
 /// 图标是短文本：上限按 UTF-8 字节算（一个 emoji 可能占 4 字节以上）
 export const TYPE_ICON_MAX_BYTES = 64
 
@@ -68,6 +70,44 @@ export function typeLabelOf(map: TypeMap | undefined, id?: string, display?: str
   const meta = typeMetaOf(map, id)
   if (meta && meta.name) return meta.name
   return text(display) || text(id)
+}
+
+/// 空串、缺失或字面 Unknown 一律视为未分类。
+export function isUnclassifiedTypeId(id?: string | null) {
+  return !id || id === UNCLASSIFIED_TYPE_ID
+}
+
+/// 统一展示名：未分类（空串或 Unknown）在未自定义 Unknown 名称时显示本地化文案，
+/// 已自定义非 Unknown 名称时尊重用户自定义；其余类型与 typeLabelOf 同源。
+export function typeDisplayLabel(
+  map: TypeMap | undefined,
+  id: string | undefined | null,
+  unknownLabel: string,
+  display?: string,
+) {
+  if (isUnclassifiedTypeId(id)) {
+    const customName = typeMetaOf(map, UNCLASSIFIED_TYPE_ID)?.name
+    if (customName && customName !== UNCLASSIFIED_TYPE_ID) return customName
+    return unknownLabel
+  }
+  return typeLabelOf(map, id ?? undefined, display) || text(id)
+}
+
+/// 将后端原始类型统计中的 "" 与 "Unknown" 合并为单一 "Unknown" 项并按数量降序排列；
+/// 其余非空类型（含未登记历史 ID）保持各自独立身份。
+export function mergeUnclassifiedTypeCounts(
+  counts: readonly { type_id: string; count: number }[] | null | undefined,
+): [string, string, number][] {
+  if (!Array.isArray(counts) || counts.length === 0) return []
+  const merged = new Map<string, number>()
+  for (const item of counts) {
+    if (!item || typeof item.count !== 'number' || item.count <= 0) continue
+    const key = isUnclassifiedTypeId(item.type_id) ? UNCLASSIFIED_TYPE_ID : item.type_id
+    merged.set(key, (merged.get(key) || 0) + item.count)
+  }
+  return [...merged.entries()]
+    .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([id, count]) => [id, id, count])
 }
 
 // ---------------- 输入校验（与后端同一套规则，前端只做即时提示） ----------------

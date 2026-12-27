@@ -1,19 +1,99 @@
-/* Shared button baseline: list retry and clear-selection used bare .btn before */
-.btn {
+/* Shared button hierarchy: neutral, primary, ghost, compact, and danger variants */
+.btn,
+.btn-primary,
+.btn-ghost {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 6px 14px;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: var(--radius);
+  font: 500 var(--fs-sm) var(--font);
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.btn {
   border: 1px solid var(--sep);
-  border-radius: 6px;
   background: var(--card);
   color: var(--text);
-  font: 12px var(--font);
-  cursor: pointer;
 }
-.btn:hover { border-color: var(--accent); color: var(--accent); }
-.btn:disabled { opacity: .5; cursor: default; }
+.btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.btn:disabled { opacity: 0.5; cursor: default; }
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  border: 1px solid var(--accent);
+}
+.btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn-primary:disabled { opacity: 0.55; cursor: default; }
+
+.btn-ghost {
+  gap: 5px;
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid transparent;
+}
+.btn-ghost:hover:not(:disabled) { background: var(--accent-soft); }
+.btn-ghost:disabled { opacity: 0.5; cursor: default; }
+
+.btn-danger-outline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--danger-fg);
+  font: 500 var(--fs-sm) var(--font);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.btn-danger-outline:hover:not(:disabled) { background: var(--danger-soft); }
+.btn-danger-outline:disabled { opacity: 0.45; cursor: default; }
+
+.btn-danger-ghost {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--danger-fg);
+  font: 500 var(--fs-sm) var(--font);
+  cursor: pointer;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.btn-danger-ghost:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+.btn-danger-ghost:disabled { opacity: 0.45; cursor: default; }
+
+.btn-sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--fs-sm);
+}
+
+.btn:focus-visible,
+.btn-primary:focus-visible,
+.btn-ghost:focus-visible,
+.btn-danger-outline:focus-visible,
+.btn-danger-ghost:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
 
 /* Form controls: one focus ring and a real read-only look (ED-013).
    Selects own their ring in ui/controls.css so it stays inside clipped panes. */

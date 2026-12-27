@@ -75,6 +75,7 @@ Section "KiCad Forge" Main
   SetOutPath "$INSTDIR\config"
   File "${KFORGE_SOURCE}\config\component_types.json"
   File "${KFORGE_SOURCE}\config\component_type_matching.json"
+  File "${KFORGE_SOURCE}\config\footprint_matching.json"
   SetOutPath "$INSTDIR\plugins"
   File /r /x __pycache__ /x *.pyc /x .git /x fetched /x staging /x node_modules "${KFORGE_SOURCE}\plugins\*"
   SetOutPath "$INSTDIR\licenses"

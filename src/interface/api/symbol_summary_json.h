@@ -13,6 +13,7 @@ inline nlohmann::json symbol_summary_json(const core::Symbol& symbol, bool locke
             {"footprint", symbol.footprint()}, {"pins", symbol.pin_count()},
             {"mpn", symbol.mpn()}, {"type_id", symbol.component_type_id},
             {"type", core::TypeRegistry::instance().component_display(symbol.component_type_id)},
-            {"locked", locked}};
+            {"locked", locked}, {"is_power", symbol.is_power()},
+            {"footprint_exempt", core::is_exempt_from_footprint_check(symbol)}};
 }
 }  // namespace kforge::api

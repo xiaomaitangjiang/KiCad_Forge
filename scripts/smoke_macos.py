@@ -100,13 +100,13 @@ def check_app(app, home, log_dir, platform="macosx"):
     require(version.stdout.decode().strip() == "kiforge-cli " + read_version(), "Installed CLI version mismatch")
     result = subprocess.run([str(python), "-E", "-s", "-B", "-X", "utf8", "-c",
         "import sys,ssl,certifi; ssl.create_default_context(cafile=certifi.where()); print(sys.executable)"],
-        check=True, capture_output=True, text=True, env=env, timeout=20)
+        check=True, capture_output=True, text=True, encoding="utf-8", env=env, timeout=20)
     require(str(app) in result.stdout, "Python resolved outside the installed app")
     for plugin in (resources / "plugins").iterdir():
         if not (plugin / "manifest.json").is_file():
             continue
         result = subprocess.run([str(python), "-E", "-s", "-B", "-X", "utf8", str(plugin / "plugin.py"), "info", "{}"],
-            check=True, capture_output=True, text=True, env=env, timeout=20)
+            check=True, capture_output=True, text=True, encoding="utf-8", env=env, timeout=20)
         require(isinstance(json.loads(result.stdout), dict), "Bundled plugin did not return JSON")
     before = inventory(app)
     log_dir.mkdir(parents=True, exist_ok=True)

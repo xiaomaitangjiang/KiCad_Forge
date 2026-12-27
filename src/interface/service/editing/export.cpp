@@ -127,24 +127,30 @@ util::Result<ExportResult> export_symbols(storage::Database& db,
     std::vector<core::Symbol> symbols;
     std::unordered_map<std::string, core::LibraryMeta> libraries;
     {
-        // 只在读 DB 期间持有 session；文件读取放在锁外，避免长事务。
-        auto session = db.session();
-        storage::LibraryRepository lib_repo(session);
-        auto libs = lib_repo.find_all();
-        if (!libs)
-            return std::unexpected(libs.error());
-        for (auto& lib : *libs)
-            libraries[lib.id] = lib;
+        // 只在隔离读快照内读 DB；文件读取放在快照外。
+        auto read_res = db.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                storage::LibraryRepository lib_repo(snap);
+                auto libs = lib_repo.find_all();
+                if (!libs)
+                    return std::unexpected(libs.error());
+                for (auto& lib : *libs)
+                    libraries[lib.id] = lib;
 
-        storage::SymbolRepository sym_repo(session);
-        symbols.reserve(ordered.size());
-        for (const auto& id : ordered)
-        {
-            auto symbol = sym_repo.find_by_id(id);
-            if (!symbol)
-                return std::unexpected(symbol.error());  // NotFound 原样上报
-            symbols.push_back(std::move(*symbol));
-        }
+                storage::SymbolRepository sym_repo(snap);
+                symbols.reserve(ordered.size());
+                for (const auto& id : ordered)
+                {
+                    auto symbol = sym_repo.find_by_id(id);
+                    if (!symbol)
+                        return std::unexpected(symbol.error());  // NotFound 原样上报
+                    symbols.push_back(std::move(*symbol));
+                }
+                return {};
+            });
+        if (!read_res)
+            return std::unexpected(read_res.error());
     }
 
     // 解析库归属 + 直接选中项的 (源文件, 名称) 键：依赖插入时跳过这些键，

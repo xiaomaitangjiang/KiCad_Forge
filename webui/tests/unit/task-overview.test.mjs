@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createTaskOverview, estimateTaskBytes, MAX_TASK_OVERVIEW, MAX_TASK_OVERVIEW_BYTES, MAX_TASK_TEXT_CHARS } from '../../src/plugin-host/task-overview.ts'
+import {
+  MAX_TASK_DIAGNOSTIC_ERROR_LENGTH,
+  MAX_TASK_DIAGNOSTIC_LENGTH,
+  formatTaskDiagnosticTime,
+  formatTaskDiagnostics,
+  taskDiagnosticFields,
+} from '../../src/lib/task-diagnostics.ts'
+import { recoverTasks, resetTaskRecovery } from '../../src/plugin-host/task-recovery.ts'
 
 function fakeHandle(id, snapshot) {
   let value = snapshot
@@ -251,4 +259,158 @@ test('snapshots are frozen and clearFinished/dismiss preserve active records', a
   assert.deepEqual(overview.getSnapshot().tasks.map(task => task.id), ['active'])
   overview.dismiss('active')
   assert.equal(overview.getSnapshot().tasks.length, 0)
+})
+
+// ---------- Task Diagnostics ----------
+
+const diagnosticSample = {
+  id: 'task-42',
+  pluginId: 'com.example.git',
+  action: 'commit',
+  state: 'failed',
+  uncertain: false,
+  phase: 'write',
+  updatedAt: Date.UTC(2026, 9, 20, 8, 30, 0),
+  error: 'pre-commit hook rejected the change',
+  result: { output: 'SECRET FULL RESULT', patch: 'SECRET PATCH' },
+}
+
+test('formatTaskDiagnostics copies only the selected task identity and bounded fields', () => {
+  const text = formatTaskDiagnostics(diagnosticSample)
+  assert.match(text, /^task: task-42$/m)
+  assert.match(text, /^plugin: com\.example\.git$/m)
+  assert.match(text, /^action: commit$/m)
+  assert.match(text, /^state: failed$/m)
+  assert.match(text, /^uncertain: false$/m)
+  assert.match(text, /^phase: write$/m)
+  assert.match(text, /^time: 2026-10-20T08:30:00\.000Z$/m)
+  assert.match(text, /^error: pre-commit hook rejected the change$/m)
+  assert.equal(text.includes('SECRET'), false)
+  assert.equal(text.includes('"result"'), false)
+})
+
+test('formatTaskDiagnostics is bound to one task and never mixes in another task', () => {
+  const other = { ...diagnosticSample, id: 'task-99', pluginId: 'other.plugin', action: 'status', error: 'other failure' }
+  const first = formatTaskDiagnostics(diagnosticSample)
+  const second = formatTaskDiagnostics(other)
+  assert.equal(first.includes('task-99'), false)
+  assert.equal(first.includes('other.plugin'), false)
+  assert.equal(first.includes('other failure'), false)
+  assert.equal(second.includes('task-42'), false)
+  assert.equal(second.includes('com.example.git'), false)
+})
+
+test('uncertain is explicit, survives missing/false input, and changes the copied text', () => {
+  const base = { ...diagnosticSample, state: 'failed', error: 'write timed out' }
+  const unverified = formatTaskDiagnostics({ ...base, uncertain: true })
+  const verified = formatTaskDiagnostics({ ...base, uncertain: false })
+  assert.match(unverified, /^uncertain: true$/m)
+  assert.match(verified, /^uncertain: false$/m)
+  assert.notEqual(unverified, verified)
+  assert.equal(taskDiagnosticFields({ ...base, uncertain: true }).uncertain, true)
+  assert.equal(taskDiagnosticFields({ ...base, uncertain: false }).uncertain, false)
+  assert.equal(taskDiagnosticFields(base).uncertain, false)
+})
+
+test('long fields keep every critical line and only shorten the trailing error', () => {
+  const longError = 'e'.repeat(4000)
+  const fields = taskDiagnosticFields({ ...diagnosticSample, error: longError })
+  assert.equal(fields.error.length, MAX_TASK_DIAGNOSTIC_ERROR_LENGTH)
+  assert.equal(fields.error.endsWith('…'), true)
+
+  const text = formatTaskDiagnostics({
+    ...diagnosticSample,
+    id: 'i'.repeat(2000),
+    pluginId: 'p'.repeat(2000),
+    action: 'a'.repeat(2000),
+    phase: 'f'.repeat(2000),
+    uncertain: true,
+    error: longError,
+  })
+  assert.ok(text.length <= MAX_TASK_DIAGNOSTIC_LENGTH)
+  assert.equal(text.endsWith('…'), true)
+  for (const key of ['task', 'plugin', 'action', 'state', 'uncertain', 'phase', 'time', 'error']) {
+    assert.match(text, new RegExp(`^${key}: `, 'm'))
+  }
+  assert.match(text, /^state: failed$/m)
+  assert.match(text, /^uncertain: true$/m)
+  assert.match(text, /^error: e+…$/m)
+})
+
+test('missing values use explicit placeholders and invalid timestamps are not fabricated', () => {
+  const fields = taskDiagnosticFields({})
+  assert.deepEqual(fields, {
+    id: '', pluginId: '', action: '', state: '', uncertain: false, phase: '', time: '', error: '',
+  })
+  const text = formatTaskDiagnostics({})
+  assert.match(text, /^state: unknown$/m)
+  assert.match(text, /^uncertain: false$/m)
+  assert.match(text, /^time: -$/m)
+  assert.equal(formatTaskDiagnosticTime(0), '1970-01-01T00:00:00.000Z')
+  assert.equal(formatTaskDiagnosticTime('not-a-time'), '')
+  assert.equal(formatTaskDiagnosticTime(undefined), '')
+})
+
+// ---------- Task Recovery ----------
+
+function jsonReply(body, ok = true, status = 200) {
+  return { ok, status, async json() { return body } }
+}
+
+function waitForCondition(predicate, timeout = 3000) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now()
+    const tick = () => {
+      let value
+      try { value = predicate() } catch (error) { reject(error); return }
+      if (value) { resolve(value); return }
+      if (Date.now() - started > timeout) { reject(new Error('timeout waiting for condition')); return }
+      setTimeout(tick, 20)
+    }
+    tick()
+  })
+}
+
+test('recovery records terminal tasks and observes live ones without a second list scan', async () => {
+  resetTaskRecovery()
+  const overview = createTaskOverview()
+  const calls = { list: 0, t1: 0, t2: 0 }
+  let live = { task_id: 't2', action: 'import', state: 'running', phase: 'write' }
+  const fetchImpl = async (url) => {
+    if (url === '/api/plugins/demo.plugin/tasks') {
+      calls.list += 1
+      return jsonReply({ ok: true, tasks: [
+        live,
+        { task_id: 't1', action: 'status', state: 'succeeded', result: { output: 'first' } },
+      ] })
+    }
+    if (url === '/api/tasks/t1') { calls.t1 += 1; return jsonReply({ ok: true, task_id: 't1', action: 'status', state: 'succeeded' }) }
+    if (url === '/api/tasks/t2') {
+      calls.t2 += 1
+      if (calls.t2 >= 2) live = { ...live, state: 'succeeded', result: { output: 'second' } }
+      return jsonReply({ ok: true, ...live })
+    }
+    return jsonReply({ ok: false, error: 'unexpected ' + url }, false, 404)
+  }
+
+  await recoverTasks(['demo.plugin'], { fetchImpl, overview })
+  assert.equal(calls.list, 1)
+  assert.equal(overview.hasTask('t1'), true)
+  assert.equal(overview.hasTask('t2'), true)
+  const recovered = overview.getSnapshot().tasks.find(task => task.id === 't1')
+  assert.equal(recovered?.summary, 'first')
+  assert.equal(recovered?.state, 'succeeded')
+  assert.equal('result' in recovered, false)
+
+  const finished = await waitForCondition(() => overview.getSnapshot().tasks.find(task => task.id === 't2' && task.state === 'succeeded'))
+  assert.equal(finished.pluginId, 'demo.plugin')
+  assert.equal(finished.id, 't2')
+  assert.equal(finished.summary, 'second')
+  assert.equal('result' in finished, false)
+  assert.equal(calls.t1, 0)
+
+  await recoverTasks(['demo.plugin'], { fetchImpl, overview })
+  assert.equal(calls.list, 1)
+  assert.equal(calls.t2, 2)
+  resetTaskRecovery()
 })

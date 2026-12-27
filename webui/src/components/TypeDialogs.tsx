@@ -22,25 +22,46 @@ interface TypesProps {
   onRetryLoad?(): void
   canWrite?: boolean
   onOpenMatching?(): void
+  onClassify?(): void
   inline?: boolean
 }
-import { useState, useRef, useCallback } from 'react'
+import { useState, useRef } from 'react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
 import { useTranslation } from 'react-i18next'
 import CenterPage from '../workbench/CenterPage.tsx'
 import Icon from '../ui/Icon.tsx'
-import { TYPE_ICON_PLACEHOLDER, TYPE_ICON_MAX_BYTES, iconByteLength, normalizeColor, validateColorInput, validateIconInput, buildTypePatch, buildAddPayload, patchHasChanges, changedTypeFields } from '../lib/typeMetadata.ts'
+import { createTypeEditorSchema, type TypeEditorValues } from '../forms/schemas.ts'
+import { TYPE_ICON_PLACEHOLDER, TYPE_ICON_MAX_BYTES, normalizeColor, buildTypePatch, buildAddPayload, patchHasChanges } from '../lib/typeMetadata.ts'
 import { Modal } from './Dialog.tsx'
 
 export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, canWrite = true, blockReason = '' }: EditorProps) {
   const { t } = useTranslation()
   const editing = mode === 'edit'
-  const [name, setName] = useState(entry?.name || '')
-  const [icon, setIcon] = useState(entry?.icon || '')
-  const [color, setColor] = useState(entry?.color || '')
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
+  const [serverError, setServerError] = useState('')
   const submitLock = useRef(false)
   const savingRef = useRef(false)
+
+  const schema = createTypeEditorSchema({ editing, entry, t })
+  const {
+    register,
+    handleSubmit,
+    watch,
+    setValue,
+    clearErrors,
+    formState: { errors },
+  } = useForm<TypeEditorValues>({
+    defaultValues: {
+      name: entry?.name || '',
+      icon: entry?.icon || '',
+      color: entry?.color || '',
+    },
+    resolver: zodResolver(schema),
+  })
+
+  const icon = watch('icon')
+  const color = watch('color')
 
   const setBusy = (next: boolean) => {
     savingRef.current = next
@@ -56,44 +77,29 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
   const pickerValue = normalizeColor(color) || '#000000'
   const colorLabel = normalizeColor(color) || t('types.noColor')
   const blocked = !canWrite
+  const validationError = errors.name?.message || errors.icon?.message || errors.color?.message || ''
+  const error = serverError || validationError
 
-  async function submit() {
+  const resetErrors = () => {
+    if (serverError) setServerError('')
+    clearErrors()
+  }
+
+  const onValid = async (values: TypeEditorValues) => {
     if (submitLock.current) return
-    const trimmed = name.trim()
-    if (!trimmed) { setError(t('types.required.name')); return }
-    if (!editing) {
-      // 新增：全部字段都要过校验（没有「没动所以跳过」的余地）
-      if (validateIconInput(icon)) {
-        setError(t('types.invalid.icon', { bytes: iconByteLength(icon), max: TYPE_ICON_MAX_BYTES }))
-        return
-      }
-      if (validateColorInput(color)) { setError(t('types.invalid.color')); return }
-    } else {
-      // 编辑：只校验这次真正会写下去的字段。先按原文比出变化，再校验新值 ——
-      // 只对补丁里存在的字段做校验会让「改成非法值」被当成没改而静默丢弃。
-      const changes = changedTypeFields(entry ?? {}, { name, icon, color })
-      if ('icon' in changes && validateIconInput(changes.icon)) {
-        setError(t('types.invalid.icon', { bytes: iconByteLength(changes.icon), max: TYPE_ICON_MAX_BYTES }))
-        return
-      }
-      if ('color' in changes && validateColorInput(changes.color)) {
-        setError(t('types.invalid.color'))
-        return
-      }
-    }
     const payload = editing
-      ? buildTypePatch(entry ?? {}, { name, icon, color })
-      : buildAddPayload({ name, icon, color })
+      ? buildTypePatch(entry ?? {}, values)
+      : buildAddPayload(values)
     // 编辑没有任何字段变化：不算保存，也不发请求
     if (editing && !patchHasChanges(payload)) { onClose(); return }
     submitLock.current = true
     setBusy(true)
-    setError('')
+    setServerError('')
     try {
       const result = await onSubmit(payload)
       if (!result || result.busy) return      // 已经有写入在飞：等它，不重复提交
       if (!result.ok) {
-        setError(result.error || (result.blocked ? t('types.writeBlocked') : t('toast.failedUnknown')))
+        setServerError(result.error || (result.blocked ? t('types.writeBlocked') : t('toast.failedUnknown')))
         return
       }
       onClose()
@@ -103,14 +109,16 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
     }
   }
 
+  const submit = handleSubmit(onValid)
+
   return (
     <Modal title={editing ? t('types.editTitle', { name: entry?.name || '' }) : t('types.addTitle')}
       onClose={requestClose} onEscape={requestClose}>
-      <div className="type-form">
+      <form className="type-form" onSubmit={submit} noValidate>
         <label className="type-field">
           <span className="type-field-label">{t('types.name')}</span>
-          <input className="type-input" data-testid="type-name" value={name} disabled={saving}
-            onChange={e => { setName(e.target.value); setError('') }} />
+          <input className="kf-input type-input" data-testid="type-name" disabled={saving}
+            {...register('name', { onChange: resetErrors })} />
         </label>
 
         <div className="type-field">
@@ -121,9 +129,9 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
               style={normalizeColor(color) ? { color: normalizeColor(color) ?? undefined } : undefined}>
               {icon || TYPE_ICON_PLACEHOLDER}
             </span>
-            <input id="type-editor-icon" className="type-input" value={icon} disabled={saving}
+            <input id="type-editor-icon" className="kf-input type-input" disabled={saving}
               aria-describedby="type-editor-icon-hint" maxLength={TYPE_ICON_MAX_BYTES}
-              onChange={e => { setIcon(e.target.value); setError('') }} />
+              {...register('icon', { onChange: resetErrors })} />
           </div>
           <p id="type-editor-icon-hint" className="type-hint">
             {t('types.iconHint', { max: TYPE_ICON_MAX_BYTES })}
@@ -135,12 +143,12 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
           <div className="type-color-row">
             <input id="type-editor-color" type="color" className="type-color-input" value={pickerValue}
               disabled={saving} aria-describedby="type-editor-color-hint"
-              onChange={e => { setColor(e.target.value); setError('') }} />
+              onChange={(e) => { setValue('color', e.target.value, { shouldDirty: true }); resetErrors() }} />
             <span id="type-editor-color-hint" className="type-color-value" data-testid="type-color-value">
               {colorLabel}
             </span>
             <button type="button" className="btn-ghost" data-testid="type-clear-color" disabled={saving}
-              onClick={() => { setColor(''); setError('') }}>{t('types.clearColor')}</button>
+              onClick={() => { setValue('color', '', { shouldDirty: true }); resetErrors() }}>{t('types.clearColor')}</button>
           </div>
         </div>
 
@@ -151,15 +159,15 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
           </div>
         )}
         {error && <div className="type-error" role="alert" data-testid="type-editor-error">{error}</div>}
-      </div>
-      <div className="btn-row" style={{ marginTop: 16, display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-        <button className="btn-ghost" data-testid="type-editor-cancel" disabled={saving} onClick={requestClose}>
-          {t('types.cancel')}
-        </button>
-        <button className="btn-primary" data-testid="type-save" disabled={saving || blocked} onClick={submit}>
-          {saving ? t('types.saving') : t('types.save')}
-        </button>
-      </div>
+        <div className="btn-row type-editor-actions">
+          <button type="button" className="btn-ghost" data-testid="type-editor-cancel" disabled={saving} onClick={requestClose}>
+            {t('types.cancel')}
+          </button>
+          <button type="submit" className="btn-primary" data-testid="type-save" disabled={saving || blocked}>
+            {saving ? t('types.saving') : t('types.save')}
+          </button>
+        </div>
+      </form>
     </Modal>
   )
 }
@@ -168,7 +176,7 @@ export function TypeEditorModal({ mode, entry, onClose, onSubmit, onBusyChange, 
 export function TypeModal({
   title, items, onClose, onRemove, onSave,
   loading, loadError, stale, onRetryLoad, canWrite = true,
-  onOpenMatching, inline = false,
+  onOpenMatching, onClassify, inline = false,
 }: TypesProps) {
   const [query, setQuery] = useState('')
   const [editor, setEditor] = useState<Pick<EditorProps, "mode" | "entry"> | null>(null)   // null | { mode, entry }
@@ -187,27 +195,27 @@ export function TypeModal({
     ? (loadError ? t('types.savedRefreshFailed', { error: loadError }) : t('types.savedPendingRefresh'))
     : t('types.notWritable')
 
-  const closeEditor = useCallback(() => {
+  const closeEditor = () => {
     editorBusyRef.current = false
     setEditorBusy(false)
     setEditor(null)
-  }, [])
-  const handleEditorBusy = useCallback((busy: boolean) => {
+  }
+  const handleEditorBusy = (busy: boolean) => {
     editorBusyRef.current = busy
     setEditorBusy(busy)
-  }, [])
+  }
   // X / 遮罩：写入在飞时整体冻结（子编辑器也是这张弹窗的一部分），
   // 否则连编辑器一起关掉。Escape 只关最内层，交给下面对 onEscape 的处理。
-  const requestParentClose = useCallback(() => {
+  const requestParentClose = () => {
     if (editorBusyRef.current) return
     closeEditor()
     onClose()
-  }, [closeEditor, onClose])
-  const requestParentEscape = useCallback(() => {
+  }
+  const requestParentEscape = () => {
     if (editorBusyRef.current) return
     if (editor) { closeEditor(); return }
     onClose()
-  }, [editor, closeEditor, onClose])
+  }
 
   async function handleRemove(item: ComponentType) {
     if (writeBlocked || removeLock.current) return   // 删除期间冻结重复操作
@@ -256,7 +264,18 @@ export function TypeModal({
             onClick={() => onRetryLoad?.()}>{t('types.retryLoad')}</button>
         </div>
       )}
-      <input className="types-search" type="search" value={query}
+      <div className="types-actions">
+        {onClassify && <button className="btn-ghost" data-testid="types-auto-classify"
+          disabled={!!pendingRemove || editorBusy} onClick={onClassify}>
+          <Icon name="sparkles" size={13} /> {t('toolbar.autoClassify')}
+        </button>}
+        {onOpenMatching && <button className="btn-ghost" disabled={!!pendingRemove || editorBusy}
+          onClick={onOpenMatching}>{t('classifying.matchingRules')}</button>}
+        <button className="btn-primary btn-sm" data-testid="type-add-open"
+          disabled={!!pendingRemove || writeBlocked || editorBusy}
+          onClick={() => setEditor({ mode: 'add' })}>{t('types.add')}</button>
+      </div>
+      <input className="kf-input types-search" type="search" value={query}
         aria-label={t('types.search')} placeholder={t('types.search')}
         onChange={event => setQuery(event.target.value)}
         onKeyDown={event => {
@@ -269,7 +288,7 @@ export function TypeModal({
         {filter && list.length === 0 && <p className="matching-hint">{t('types.noSearchResults')}</p>}
         {list.map((item,i)=>(<div key={item.id || i} className="rule-item" data-testid={item.id ? `type-row-${item.id}` : undefined}>
           <span className="type-icon" aria-hidden="true"
-            style={item.color?{color:item.color,fontSize:16,width:24}:{fontSize:16,width:24}}>{item.icon||'○'}</span>
+            style={item.color ? { color: item.color } : undefined}>{item.icon||'○'}</span>
           <span className="rule-name">{item.name}</span>
           <button type="button" className="icon-btn type-edit"
               aria-label={`${t('types.edit')} ${item.name||''}`} title={t('types.edit')}
@@ -286,14 +305,7 @@ export function TypeModal({
           </button>
         </div>))}
       </div>
-      <div style={{display:'flex',gap:8,marginTop:16}}>
-        {onOpenMatching && <button className="btn-ghost" disabled={!!pendingRemove || editorBusy}
-          onClick={onOpenMatching}>{t('classifying.matchingRules')}</button>}
-        <button className="btn-primary" data-testid="type-add-open"
-          style={{padding:'6px 14px',fontSize:12}} disabled={!!pendingRemove || writeBlocked || editorBusy}
-          onClick={()=>setEditor({ mode:'add' })}>{t('types.add')}</button>
-      </div>
-      <p style={{fontSize:11,color:'var(--text2)',marginTop:8}}>{t('types.saveHint')}</p>
+      <p className="type-save-hint">{t('types.saveHint')}</p>
       {editor && (
         <TypeEditorModal mode={editor.mode} entry={editor.entry}
           onClose={closeEditor} onSubmit={handleSubmit}

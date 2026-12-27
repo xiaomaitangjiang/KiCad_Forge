@@ -10,7 +10,7 @@ interface Props {
   onCommitted?(receipt: EditReceipt, plan: EditPlan | null): void
 }
 
-import { useMemo, useRef, useState } from 'react'
+import { useMemo, useReducer, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Modal } from './Modals.ts'
 import { api } from '../api.ts'
@@ -27,20 +27,23 @@ export default function PasteTargetDialog({ intent, libraries, initialTargetId, 
   const { t } = useTranslation()
   const isMove = intent?.mode === 'move'
   const items = Array.isArray(intent?.items) ? intent.items : []
-  const candidates = useMemo(
-    () => (libraries || []).filter(lib => !lib.locked && lib.id !== 'default'),
-    [libraries],
-  )
+  const candidates = (libraries || []).filter(lib => !lib.locked && lib.id !== 'default')
   const [targetId, setTargetId] = useState(() => (
     candidates.some(lib => lib.id === initialTargetId) ? initialTargetId : (candidates[0]?.id || '')
   ))
   const [renames, setRenames] = useState<Record<string, string>>({})
-  const [conflicts, setConflicts] = useState<string[]>([])
-  const [blocking, setBlocking] = useState<(Conflict & { reason: string })[]>([])
-  const [warnings, setWarnings] = useState<string[]>([])
-  const [noop, setNoop] = useState(false)
-  const [phase, setPhase] = useState('idle')
-  const [error, setError] = useState('')
+  interface Feedback {
+    conflicts: string[]
+    blocking: (Conflict & { reason: string })[]
+    warnings: string[]
+    noop: boolean
+    phase: CommitPhase
+    error: string
+  }
+  const [{ conflicts, blocking, warnings, noop, phase, error }, updateFeedback] = useReducer(
+    (state: Feedback, patch: Partial<Feedback>) => ({ ...state, ...patch }),
+    { conflicts: [], blocking: [], warnings: [], noop: false, phase: 'idle', error: '' },
+  )
   const phaseRef = useRef('idle')
   const busy = phase !== 'idle'
   const operationIdRef = useMemo(
@@ -55,17 +58,13 @@ export default function PasteTargetDialog({ intent, libraries, initialTargetId, 
 
   function changeTarget(value: string) {
     setTargetId(value)
-    setConflicts([])
-    setBlocking([])
-    setWarnings([])
-    setNoop(false)
+    updateFeedback({ conflicts: [], blocking: [], warnings: [], noop: false, error: '' })
     setRenames({})
-    setError('')
   }
 
   function moveToPhase(next: CommitPhase) {
     phaseRef.current = next
-    setPhase(next)
+    updateFeedback({ phase: next })
   }
 
   function failureMessage(result: EditReceipt, fallbackKey: string) {
@@ -116,10 +115,8 @@ export default function PasteTargetDialog({ intent, libraries, initialTargetId, 
   function applyPlan(nextPlan: EditPlan | null) {
     const nextConflicts = isMove ? moveNameConflicts(nextPlan) : conflictNames(nextPlan)
     const nextBlocking = isMove ? blockingMoveConflicts(nextPlan) : []
-    setConflicts(nextConflicts)
-    setBlocking(nextBlocking)
-    setWarnings(Array.isArray(nextPlan?.warnings) ? nextPlan.warnings : [])
-    setNoop(Boolean(nextPlan?.noop))
+    updateFeedback({ conflicts: nextConflicts, blocking: nextBlocking, noop: Boolean(nextPlan?.noop),
+      warnings: Array.isArray(nextPlan?.warnings) ? nextPlan.warnings : [] })
     return {
       nextConflicts,
       nextBlocking,
@@ -131,26 +128,26 @@ export default function PasteTargetDialog({ intent, libraries, initialTargetId, 
   function finish(outcome: Awaited<ReturnType<typeof session.commitPlan | typeof session.submit>>) {
     if (outcome.status === 'committed') {
       moveToPhase('committed')
-      setError('')
+      updateFeedback({ error: '' })
       onCommitted?.(outcome.result, outcome.plan)
       return
     }
     if (outcome.status === 'uncertain') {
       moveToPhase('uncertain')
-      setError(t('topbar.commitUnknown'))
+      updateFeedback({ error: t('topbar.commitUnknown') })
       return
     }
     moveToPhase('idle')
-    if ('error' in outcome && outcome.error) setError(outcome.error instanceof Error ? outcome.error.message : String(outcome.error))
+    if ('error' in outcome && outcome.error) updateFeedback({ error: outcome.error instanceof Error ? outcome.error.message : String(outcome.error) })
   }
 
   async function submit() {
     if (!targetId || phaseRef.current !== 'idle') return
     if (!isMove && pasteBudgetViolation(payloadItems, renames)) {
-      setError(t('topbar.clipboardTooLarge'))
+      updateFeedback({ error: t('topbar.clipboardTooLarge') })
       return
     }
-    setError('')
+    updateFeedback({ error: '' })
     moveToPhase('preflight')
     const started = await session.submit(buildPreflightRequest())
     if (started.status !== 'preflighted') {
@@ -169,7 +166,7 @@ export default function PasteTargetDialog({ intent, libraries, initialTargetId, 
 
   async function retryCommit() {
     if (phaseRef.current !== 'uncertain') return
-    setError('')
+    updateFeedback({ error: '' })
     moveToPhase('committing')
     finish(await session.retry())
   }

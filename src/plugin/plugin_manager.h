@@ -23,7 +23,7 @@
 
 namespace kforge::plugin {
 
-/// Resource bounds for one plugin subprocess started by execute().
+/// @brief Resource bounds for one plugin subprocess started by execute().
 ///
 /// Defaults preserve the historical behaviour (120 s wall clock, 4 MiB output
 /// cap), so the pre-existing single-argument constructor keeps its old meaning.
@@ -31,28 +31,32 @@ namespace kforge::plugin {
 /// no environment variable, global and no timing hook involved.
 struct ExecutionOptions
 {
-    std::chrono::milliseconds timeout{120000};
-    std::size_t max_output_bytes{4u * 1024u * 1024u};
+    std::chrono::milliseconds timeout{120000};          ///< Wall-clock limit per execution.
+    std::size_t max_output_bytes{4u * 1024u * 1024u};   ///< Combined stdout/stderr cap.
 };
 
-/// One problem detected while scanning plugin bundles. Per-plugin failures
-/// never abort discovery; they are collected by discover() and exposed through
-/// GET /api/plugin-diagnostics.
+/// @brief One problem detected while scanning plugin bundles.
+///
+/// Per-plugin failures never abort discovery; they are collected by discover()
+/// and exposed through GET /api/plugin-diagnostics.
 struct PluginDiagnostic
 {
-    /// Stable machine code. Phase 2 emits:
+    /// @brief Stable machine code.
+    ///
+    /// Phase 2 emits:
     ///   - "manifest/invalid"      manifest cannot be parsed/validated;
     ///   - "manifest/unsupported-version"  manifestVersion is not 1 or 2;
     ///   - "plugin/duplicate-id"   a plugin id was already discovered earlier.
+    ///
     /// Codes are stable machine-readable identifiers; message carries details.
     std::string code;
     /// Manifest id; for a syntactically broken manifest the bundle directory
     /// name is used (the id is unknowable in that case).
     std::string plugin_id;
-    std::string message;  // UTF-8 human-readable detail
+    std::string message;  ///< UTF-8 human-readable detail
 };
 
-/// Manages plugin discovery, loading, lifecycle, and ZIP installation.
+/// @brief Manages plugin discovery, loading, lifecycle, and ZIP installation.
 ///
 /// Thread safety: plugin metadata (available_/loaded_/plugin_dirs_) is guarded
 /// by mutex_, the set of in-flight executions by exec_mutex_, and the "stopped"
@@ -61,29 +65,35 @@ struct PluginDiagnostic
 /// execute() call that owns the child terminates + reaps it.
 class PluginManager {
 public:
-    /// search_paths: directories to scan for plugin bundles.
-    /// execution_options: bounds applied to every plugin subprocess.
+    /// @brief Constructs a manager over explicit search paths.
+    /// @param search_paths Directories to scan for plugin bundles.
+    /// @param execution_options Bounds applied to every plugin subprocess.
+    /// @param dev_dirs Optional development plugin directories.
     explicit PluginManager(const std::vector<std::filesystem::path>& search_paths,
                            const ExecutionOptions& execution_options = ExecutionOptions{},
                            std::vector<std::filesystem::path> dev_dirs = {});
 
     ~PluginManager();
 
-    /// Create a manager over the standard search paths (bundled exe-dir plugins +
-    /// user plugins, deduplicated), run discovery, and auto-load one-click plugins.
-    /// Equivalent of the former ApiServer::init_plugins(); kept as a factory so
-    /// tests can still construct with explicit paths.
+    /// @brief Creates a manager over the standard search paths.
+    ///
+    /// Scans bundled exe-dir plugins and user plugins (deduplicated), runs
+    /// discovery, and auto-loads one-click plugins. Equivalent to the former
+    /// ApiServer::init_plugins(); kept as a factory so tests can still construct
+    /// with explicit paths.
     static std::unique_ptr<PluginManager> create_default();
     static std::unique_ptr<PluginManager> create_default(const std::vector<std::filesystem::path>& dev_dirs);
     bool is_dev_plugin(const std::string& id) const;
 
     // --- Discovery ---
 
-    /// Scan search paths for available plugins (folders with manifest.json).
-    /// No-op once shutdown_all() ran: a stopped manager never revives.
-    /// Every call clears the previous diagnostics before scanning (a rescan is
-    /// a recomputation, not an accumulation); per-plugin failures are recorded
-    /// there instead of aborting the scan.
+    /// @brief Scans search paths for available plugins.
+    ///
+    /// A plugin bundle is a folder with manifest.json. No-op once shutdown_all()
+    /// ran: a stopped manager never revives. Every call clears the previous
+    /// diagnostics before scanning (a rescan is a recomputation, not an
+    /// accumulation); per-plugin failures are recorded there instead of aborting
+    /// the scan.
     void discover();
 
     /// List all discovered plugins.
@@ -98,26 +108,31 @@ public:
 
     // --- Lifecycle ---
 
-    /// Load and initialize a plugin by ID. Fails with NotFound when the plugin
-    /// is unknown or the manager has been shut down.
+    /// @brief Loads and initializes a plugin by ID.
+    ///
+    /// Fails with NotFound when the plugin is unknown or the manager has been
+    /// shut down.
     util::Result<void> load(const std::string& plugin_id, IPluginContext* ctx);
 
     /// Unload a plugin.
     void unload(const std::string& plugin_id);
 
-    /// Cancel all in-flight executions (they terminate + reap their child
-    /// process), drop every loaded/discovered plugin, and stop the manager.
-    /// Idempotent; a stopped manager refuses discover()/load()/execute().
+    /// @brief Cancels all in-flight executions and stops the manager.
+    ///
+    /// In-flight executions terminate + reap their child process; every
+    /// loaded/discovered plugin is dropped. Idempotent; a stopped manager
+    /// refuses discover()/load()/execute().
     void shutdown_all();
 
-    /// Execute a plugin action via its manifest-defined entry point.
-    /// For Python plugins: runs "python <entry> <action> '<json_args>'" and returns JSON.
-    /// Bounded by ExecutionOptions: on timeout, cancellation, output-cap overflow
-    /// or a non-zero exit code the child (and its descendants) are terminated and
-    /// reaped before an error is returned.
-    /// external_cancelled: optional per-call cancellation predicate (task service);
-    /// it is OR-ed with shutdown_all()'s token, so the Job/process-group reaping
-    /// and every bound still apply.
+    /// @brief Executes a plugin action via its manifest-defined entry point.
+    ///
+    /// For Python plugins: runs "python <entry> <action> '<json_args>'" and
+    /// returns JSON. Bounded by ExecutionOptions: on timeout, cancellation,
+    /// output-cap overflow or a non-zero exit code the child (and its
+    /// descendants) are terminated and reaped before an error is returned.
+    /// external_cancelled: optional per-call cancellation predicate (task
+    /// service); it is OR-ed with shutdown_all()'s token, so the Job/process-group
+    /// reaping and every bound still apply.
     util::Result<std::string> execute(const std::string& plugin_id,
                                        const std::string& action,
                                        const std::string& json_args = "{}",
@@ -136,13 +151,15 @@ public:
     /// Get the directory containing a plugin's manifest + resources.
     std::filesystem::path plugin_path(const std::string& plugin_id) const;
 
-    /// Resolve a frontend asset reference (relative to the plugin's frontend
-    /// root) to an absolute regular-file path, for GET /plugin-assets/... and
-    /// tests. Returns:
+    /// @brief Resolves a frontend asset reference to an absolute file path.
+    ///
+    /// The reference is relative to the plugin's frontend root. Used by
+    /// GET /plugin-assets/... and tests. Returns:
     ///   - NotFound: unknown plugin, plugin without a frontend, or missing file;
     ///   - ValidationError: unsafe relative path (absolute/drive/backslash,
     ///     "."/".."/empty components, control characters), a symlink / junction
     ///     component, a path escaping the frontend root, or a non-regular file.
+    ///
     /// Directory traversal is checked per component and again on the canonical
     /// result, so links cannot smuggle a request outside the plugin directory.
     util::Result<std::filesystem::path> resolve_frontend_asset(

@@ -154,6 +154,13 @@ const PATHS: Record<string, ReactElement> = {
       <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
     </>
   ),
+  sparkles: (<><path d="m12 3-1.5 4.5L6 9l4.5 1.5L12 15l1.5-4.5L18 9l-4.5-1.5z"/><path d="m5 15-.8 2.2L2 18l2.2.8L5 21l.8-2.2L8 18l-2.2-.8zM19 2v4M17 4h4"/></>),
+  footprintMatch: (<><rect x="2" y="7" width="6" height="10" rx="1"/><rect x="16" y="7" width="6" height="10" rx="1"/><path d="M8 12h4m-2-2 2 2-2 2m6-2h-2"/></>),
+  layers: (<><polygon points="12 2 22 7 12 12 2 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></>),
+  shieldCheck: (<><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="8 12 11 15 16 9"/></>),
+  sortAsc: (<><path d="M8 4v16m-4-4 4 4 4-4M16 20V4m-4 4 4-4 4 4"/></>),
+  sortDesc: (<><path d="M8 20V4m-4 4 4-4 4 4M16 4v16m-4-4 4 4 4-4"/></>),
+  filter: (<polygon points="3 4 21 4 14 13 14 20 10 18 10 13 3 4"/>),
   issue: (
     <>
       <circle cx="12" cy="12" r="10" />

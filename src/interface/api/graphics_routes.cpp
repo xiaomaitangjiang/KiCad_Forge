@@ -13,9 +13,10 @@ using nlohmann::json;
 using graphics::Error;
 using services::graphics::Operation;
 
-void send(httplib::Response& response, const json& value, int status = 200) {
+void send(httplib::Response& response, const json& value, int status = 200,
+          size_t max_bytes = graphics::svg_bytes) {
     auto encoded = value.dump(-1, ' ', false, json::error_handler_t::replace);
-    if (encoded.size() > graphics::svg_bytes) graphics::over_budget("Graphics response exceeds its byte limit");
+    if (encoded.size() > max_bytes) graphics::over_budget("Graphics response exceeds its byte limit");
     response.status = status;
     response.set_header("Cache-Control", "no-store");
     response.set_header("X-Content-Type-Options", "nosniff");
@@ -80,7 +81,8 @@ json read_body(const httplib::ContentReader& reader, size_t limit, const graphic
     });
 }
 
-void respond(httplib::Response& response, const json& result, bool svg) {
+void respond(httplib::Response& response, const json& result, bool svg,
+             size_t max_bytes = graphics::svg_bytes) {
     if (result.value("ok", false) && svg) {
         response.set_header("Cache-Control", "no-store");
         response.set_header("Content-Security-Policy", "default-src 'none'; sandbox");
@@ -88,15 +90,16 @@ void respond(httplib::Response& response, const json& result, bool svg) {
         response.set_content(result.at("svg").get<std::string>(), "image/svg+xml; charset=utf-8");
         return;
     }
-    send(response, result, result.value("ok", false) ? 200 : 409);
+    send(response, result, result.value("ok", false) ? 200 : 409, max_bytes);
 }
 
 }
 
 void register_graphics_routes(httplib::Server& server, storage::Database& database) {
     auto slots = std::make_shared<Slots>(2);
-    auto post = [&](const char* path, Operation op, size_t limit = 16 * 1024 * 1024) {
-        server.Post(path, [slots, &database, op, limit](const httplib::Request& request,
+    auto post = [&](const char* path, Operation op, size_t limit = 16 * 1024 * 1024,
+                    size_t response_limit = graphics::svg_bytes) {
+        server.Post(path, [slots, &database, op, limit, response_limit](const httplib::Request& request,
                      httplib::Response& response, const httplib::ContentReader& reader) {
             bool consumed = false;
             run(response, [&] {
@@ -117,7 +120,7 @@ void register_graphics_routes(httplib::Server& server, storage::Database& databa
                 auto check = deadline(request);
                 const auto body = read_body(reader, limit, check);
                 consumed = true;
-                respond(response, services::graphics::execute(database, op, body, check), false);
+                respond(response, services::graphics::execute(database, op, body, check), false, response_limit);
             });
             if (!consumed) response.set_header("Connection", "close");
         });
@@ -128,6 +131,8 @@ void register_graphics_routes(httplib::Server& server, storage::Database& databa
     post("/api/graphics/diff/footprint", Operation::FootprintDiff);
     post("/api/graphics/diff/symbol-lib", Operation::LibraryDiff, 40 * 1024 * 1024);
     post("/api/graphics/extract-symbol", Operation::Extract, 40 * 1024 * 1024);
+    post("/api/graphics/merge/symbol-lib", Operation::LibraryMerge, 48 * 1024 * 1024,
+         graphics::library_bytes);
 
     for (const bool symbol : {true, false}) {
         server.Get(symbol ? R"(/api/symbols/([^/]+)/graphics)" : R"(/api/footprints/([^/]+)/graphics)",

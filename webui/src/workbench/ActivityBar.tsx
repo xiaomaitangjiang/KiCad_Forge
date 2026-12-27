@@ -8,6 +8,7 @@ interface Props {
 }
 import { useTranslation } from 'react-i18next'
 import Icon from '../ui/Icon.tsx'
+import { Tabs } from '../ui/Tabs.tsx'
 import { PluginContributionIcon } from '../plugin-host/slot-host.ts'
 import { WORKBENCH_WORKSPACE_VIEW } from './layout.ts'
 
@@ -18,30 +19,29 @@ import { WORKBENCH_WORKSPACE_VIEW } from './layout.ts'
 export default function ActivityBar({ activities = [], activeId, onSelect, onOpenSettings, host = null }: Props) {
   const { t } = useTranslation()
   return (
-    <div className="activitybar" role="tablist" aria-label={t('sidebar.workspaceTitle')}>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeId === WORKBENCH_WORKSPACE_VIEW}
+    <Tabs.Root
+      value={activeId}
+      orientation="vertical"
+      onValueChange={(value) => { if (typeof value === 'string') onSelect(value) }}
+      render={<Tabs.List className="activitybar" aria-label={t('sidebar.workspaceTitle')} />}
+    >
+      <Tabs.Tab
+        value={WORKBENCH_WORKSPACE_VIEW}
         className={`nav-item activity-item${activeId === WORKBENCH_WORKSPACE_VIEW ? ' selected' : ''}`}
         title={t('sidebar.workspaceTitle')}
-        onClick={() => onSelect(WORKBENCH_WORKSPACE_VIEW)}
       >
         <Icon name="allSymbols" size={14} />
         <span className="activity-label">{t('sidebar.workspaceTitle')}</span>
-      </button>
+      </Tabs.Tab>
 
-      {activities.map(entry => {
+      {activities.map((entry) => {
         const id = entry.options?.id || entry.id || ''
         return (
-          <button
+          <Tabs.Tab
             key={entry.id}
-            type="button"
-            role="tab"
-            aria-selected={activeId === id}
+            value={id}
             className={`nav-item activity-item${activeId === id ? ' selected' : ''}`}
             title={entry.options?.label || entry.id}
-            onClick={() => onSelect(id)}
           >
             <PluginContributionIcon
               host={host}
@@ -50,7 +50,7 @@ export default function ActivityBar({ activities = [], activeId, onSelect, onOpe
               fallback={<Icon name="plugin" size={14} />}
             />
             <span className="activity-label">{entry.options?.label || entry.id}</span>
-          </button>
+          </Tabs.Tab>
         )
       })}
 
@@ -65,6 +65,6 @@ export default function ActivityBar({ activities = [], activeId, onSelect, onOpe
         <Icon name="gear" size={14} />
         <span className="activity-label">{t('sidebar.settings')}</span>
       </button>
-    </div>
+    </Tabs.Root>
   )
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createSlotHost, PluginContributionIcon, SlotOutlet } from '../../src/plugin-host/slot-host.ts'
+import { declareSlot, defineSlot } from '../../packages/plugin-sdk/src/index.ts'
 
 function createHost() {
   const host = createSlotHost({
@@ -246,4 +247,101 @@ test('three-level child slots actually render through each owner scope', () => {
   assert.match(html, /id="child"/)
   assert.match(html, /id="leaf"/)
   assert.match(html, /leaf-content/)
+})
+
+test('strict slot declarations reject invalid slot names', () => {
+  assert.throws(() => declareSlot('bad name'), /Invalid slot name/)
+  assert.throws(() => defineSlot('bad/name'), /Invalid slot name/)
+})
+
+const contributionPanel = { name: 'sidebar.panel', kind: 'list' }
+const contributionIcon = (text) => ({ type: 'icon', text })
+
+test('plugin contributions get an identity independent of local ids and sibling plugins', () => {
+  const host = createHost()
+  const a = host.register(contributionPanel, { id: 'workspace', title: 'A', icon: contributionIcon('a'), render: () => null },
+    { id: 'plugin.a', version: '1.0.0' })
+  const b = host.register(contributionPanel, { id: 'workspace', title: 'B', icon: contributionIcon('b'), render: () => null },
+    { id: 'plugin.b', version: '1.0.0' })
+
+  const entries = host.entriesWithIcons(contributionPanel)
+  assert.equal(entries.length, 2)
+  assert.equal(new Set(entries.map((entry) => entry.options.id)).size, 2)
+  for (const entry of entries) {
+    assert.notEqual(entry.options.id, 'workspace')
+    assert.equal(entry.contribution.localId, 'workspace')
+  }
+  assert.deepEqual(entries.map((entry) => entry.contribution.pluginId), ['plugin.a', 'plugin.b'])
+  assert.deepEqual(entries.map((entry) => entry.icon.text), ['a', 'b'])
+
+  a()
+  const remaining = host.entriesWithIcons(contributionPanel)
+  assert.equal(remaining.length, 1)
+  assert.equal(remaining[0].contribution.pluginId, 'plugin.b')
+  assert.equal(remaining[0].icon.text, 'b')
+  b()
+})
+
+test('duplicate registration failure leaves the first contribution and icon untouched', () => {
+  const host = createHost()
+  host.register(contributionPanel, { id: 'same', icon: contributionIcon('first'), render: () => null },
+    { id: 'plugin.a', version: '1.0.0' })
+  assert.throws(() => host.register(contributionPanel, { id: 'same', icon: contributionIcon('second'), render: () => null },
+    { id: 'plugin.a', version: '1.0.0' }))
+  const entries = host.entriesWithIcons(contributionPanel)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].icon.text, 'first')
+})
+
+test('an old disposer cannot delete metadata of a newer contribution', () => {
+  const host = createHost()
+  const oldDispose = host.register(contributionPanel, { id: 'same', icon: contributionIcon('old'), render: () => null },
+    { id: 'plugin.a', version: '1.0.0' })
+  oldDispose()
+  host.register(contributionPanel, { id: 'same', icon: contributionIcon('new'), render: () => null },
+    { id: 'plugin.a', version: '1.0.0' })
+  oldDispose()
+  const entries = host.entriesWithIcons(contributionPanel)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].icon.text, 'new')
+})
+
+test('same-order contributions sort by stable identity, not registration order', () => {
+  const host = createHost()
+  host.register(contributionPanel, { id: 'z', order: 5, render: () => null }, { id: 'plugin.z', version: '1.0.0' })
+  host.register(contributionPanel, { id: 'a', order: 5, render: () => null }, { id: 'plugin.a', version: '1.0.0' })
+  host.register(contributionPanel, { id: 'm', order: 1, render: () => null }, { id: 'plugin.m', version: '1.0.0' })
+  assert.deepEqual(host.entriesWithIcons(contributionPanel).map((entry) => entry.contribution.localId), ['m', 'a', 'z'])
+})
+
+test('same-order sorting uses code units across accents, case, reverse registration and restoration', () => {
+  const ids = ['z', 'é', 'a', 'Z', 'A', 'ä']
+  const expected = ['A', 'Z', 'a', 'z', 'ä', 'é']
+  for (const input of [ids, [...ids].reverse()]) {
+    const host = createHost()
+    const disposers = new Map()
+    const register = (id) => host.register(contributionPanel, { id, order: 5, render: () => null },
+      { id: 'plugin.sort', version: '1.0.0' })
+    for (const id of input) disposers.set(id, register(id))
+    const sorted = () => host.entriesWithIcons(contributionPanel).map((entry) => entry.contribution.localId)
+    assert.deepEqual(sorted(), expected)
+    const snapshot = host.entries(contributionPanel.name)
+    assert.equal(host.entries(contributionPanel.name), snapshot)
+
+    disposers.get('A')()
+    disposers.get('é')()
+    assert.deepEqual(sorted(), expected.filter((id) => !['A', 'é'].includes(id)))
+    disposers.set('é', register('é'))
+    disposers.set('A', register('A'))
+    assert.deepEqual(sorted(), expected)
+    assert.notEqual(host.entries(contributionPanel.name), snapshot)
+    assert.equal(host.entries(contributionPanel.name), host.entries(contributionPanel.name))
+  }
+})
+
+test('contributions without an id/key are rejected before touching the registry', () => {
+  const host = createHost()
+  assert.throws(() => host.register(contributionPanel, { render: () => null }, { id: 'plugin.a', version: '1.0.0' }),
+    /id or key/i)
+  assert.equal(host.count(contributionPanel.name), 0)
 })

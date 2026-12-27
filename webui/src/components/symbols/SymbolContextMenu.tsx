@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next'
 import { editingRuntime } from '../../editing/runtime.ts'
 import { reasonLabel } from '../../editing/reasons.ts'
 import { shortcutLabel } from '../../editing/command-service.ts'
+import { AnchoredContextMenu, ContextMenuPrimitive } from '../../ui/ContextMenu.tsx'
 import { PluginEntries } from '../PluginSlot.tsx'
 
 import type { SymbolRow } from '../../models/symbol-response.ts'
@@ -19,9 +20,9 @@ const EDIT_ITEMS: EditItem[] = [
   { id: 'redo', label: 'redo', history: 'redoLabel' },
 ]
 
-type Props = Pick<TableProps, 'selection' | 'onClearSelection' | 'workspaceId' | 'onCommandResult'> & { menu: Menu; menuRef: React.RefObject<HTMLDivElement | null>; close(): void; hasEntries: boolean }
+type Props = Pick<TableProps, 'selection' | 'onClearSelection' | 'workspaceId' | 'onCommandResult'> & { menu: Menu; close(): void; hasEntries: boolean }
 
-export default function SymbolContextMenu({ selection, onClearSelection, workspaceId, onCommandResult, menu, menuRef, close, hasEntries }: Props) {
+export default function SymbolContextMenu({ selection, onClearSelection, workspaceId, onCommandResult, menu, close, hasEntries }: Props) {
   const { t } = useTranslation()
   function runMenuCommand(commandId: string) {
     const frozen = menu?.frozen
@@ -47,34 +48,40 @@ export default function SymbolContextMenu({ selection, onClearSelection, workspa
     return state.disabled ? (reasonLabel(state.reason, t) || '') : ''
   }
   return (
-    <div ref={menuRef} className="context-menu symbol-context-menu" role="menu"
-      style={{ position: 'fixed', left: menu.x, top: menu.y }}
-      onContextMenu={(event) => event.preventDefault()}>
+    <AnchoredContextMenu open x={menu.x} y={menu.y} className="context-menu symbol-context-menu" onClose={close}>
       <div className="context-menu-title">{t('topbar.edit')}</div>
-      {EDIT_ITEMS.map(item => {
+      {EDIT_ITEMS.map((item) => {
         const state = itemState(item.id)
         return (
-          <button key={item.id} type="button" role="menuitem"
+          <ContextMenuPrimitive.Item
+            key={item.id}
+            nativeButton
+            render={<button type="button" />}
+            disabled={state.disabled}
             className={`context-menu-item${state.disabled ? ' disabled' : ''}`}
-            aria-disabled={state.disabled || undefined}
             title={itemTitle(item)}
-            onClick={() => { if (!state.disabled) runMenuCommand(item.id) }}>
+            onClick={() => { if (!state.disabled) runMenuCommand(item.id) }}
+          >
             <span>{itemLabel(item)}</span>
             <span className="context-menu-shortcut">{shortcutLabel(item.id, editingRuntime.platform())}</span>
-          </button>
+          </ContextMenuPrimitive.Item>
         )
       })}
       {selection && selection.ids.length > 0 && (
-        <button type="button" role="menuitem" className="context-menu-item"
-          onClick={() => { close(); onClearSelection?.() }}>
+        <ContextMenuPrimitive.Item
+          nativeButton
+          render={<button type="button" />}
+          className="context-menu-item"
+          onClick={() => { close(); onClearSelection?.() }}
+        >
           <span>{t('app.clearSelection')}</span>
-        </button>
+        </ContextMenuPrimitive.Item>
       )}
-      {menu.symbol && hasEntries && <div className="context-menu-separator" role="separator" />}
+      {menu.symbol && hasEntries && <ContextMenuPrimitive.Separator className="context-menu-separator" />}
       {menu.symbol && hasEntries && (
         <PluginEntries slot="contextmenu.item"
           ownerProps={{ workspaceId: workspaceId || null, targetKind: 'symbol', target: menu.symbol, symbolId: menu.symbol.id }} />
       )}
-    </div>
+    </AnchoredContextMenu>
   )
 }

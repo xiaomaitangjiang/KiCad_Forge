@@ -16,7 +16,7 @@ English ~ [简体中文](../README.md)
 
 ![screenshot](assets/screenshots/main.png)
 
-[Features](#features) · [Quick Start](#quick-start) · [Download](#download) · [Contributing](../CONTRIBUTING.md) · [Important Notes](user/usage-notes.en.md)
+[Features](#features) · [Quick Start](#quick-start) · [Download](#download) · [Contributing](../CONTRIBUTING.md) · [Disclaimer](user/usage-notes.en.md)
 </div>
 
 ---
@@ -42,7 +42,7 @@ Preview matching rules against a sample or the database before applying them. Sa
 
 ### Download
 
-Download the package for your operating system and CPU architecture from the [latest release](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest). The current version, [1.1.2](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/tag/v1.1.2), provides the formats below. Older versions are available under [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases).
+Download the package for your operating system and CPU architecture from the [latest release](https://github.com/xiaomaitangjiang/KiCad_Forge/releases/latest) using the formats below. Older versions are available under [Releases](https://github.com/xiaomaitangjiang/KiCad_Forge/releases).
 
 | Platform | Recommended format | Other downloads |
 | --- | --- | --- |
@@ -318,4 +318,4 @@ Import, LCSC, editing, and workbench contracts and acceptance scenarios are in t
 
 ## Contributing
 
-Issues and PRs are welcome — workflow and code conventions in [CONTRIBUTING.md](../CONTRIBUTING.md). When filing a bug, please include a detailed description and the application's log file. "Wishful" issues are discouraged; see [Important Notes](user/usage-notes.en.md).
+Issues and PRs are welcome — workflow and code conventions in [CONTRIBUTING.md](../CONTRIBUTING.md). When filing a bug, please include a detailed description and the application's log file. "Wishful" issues are discouraged; see [Disclaimer](user/usage-notes.en.md).

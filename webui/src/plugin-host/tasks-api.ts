@@ -9,7 +9,9 @@ interface TaskWire extends Partial<TaskSnapshot> {
 type CancelReply = CancelResult & TaskWire & {task?: TaskWire; result_omitted?: boolean}
 type Provider = {pluginId: string; analyzeAction: string; importAction: string}
 type ResultMapper<T> = (value: unknown) => T
-type HandleOptions<T> = {mapResult?: ResultMapper<T>; onRelease?: () => void; events?: DesktopEventSource}
+type TimerSet = (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+type TimerClear = (id: ReturnType<typeof setTimeout> | undefined) => void
+type HandleOptions<T> = {mapResult?: ResultMapper<T>; onRelease?: () => void; events?: DesktopEventSource; setTimer?: TimerSet; clearTimer?: TimerClear}
 function isState(value: unknown): value is TaskState {
   return value === 'queued' || value === 'running' || value === 'succeeded' || value === 'failed' || value === 'cancelled'
 }
@@ -42,7 +44,7 @@ function normalizeTask<T = unknown>(dto: TaskWire, mapResult?: ResultMapper<T>) 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
 
 function createTaskHandle<T = unknown>(initial: TaskWire, fetchTask: (id: string, signal: AbortSignal) => Promise<TaskWire>,
-  cancelTask: (id: string) => Promise<CancelReply>, { mapResult, onRelease, events = desktopEvents }: HandleOptions<T> = {}) {
+  cancelTask: (id: string) => Promise<CancelReply>, { mapResult, onRelease, events = desktopEvents, setTimer = setTimeout, clearTimer = clearTimeout }: HandleOptions<T> = {}) {
   const store = createSnapshotStore(normalizeTask(initial, mapResult), { freeze: true })
   const id = store.getSnapshot().id
   const controller = new AbortController()
@@ -60,7 +62,7 @@ function createTaskHandle<T = unknown>(initial: TaskWire, fetchTask: (id: string
   if (stopped) resolveDone(store.getSnapshot())
 
   function stopReading() {
-    clearTimeout(timer)
+    clearTimer(timer)
     timer = undefined
     unsubscribe?.()
     unsubscribe = null
@@ -116,10 +118,10 @@ function createTaskHandle<T = unknown>(initial: TaskWire, fetchTask: (id: string
   function schedule(delay: number) {
     if (stopped) return
     if (reading) { reread = true; return }
-    clearTimeout(timer)
-    timer = setTimeout(poll, delay)
+    clearTimer(timer)
+    timer = setTimer(poll, delay)
     const scheduled = timer as typeof timer & {unref?(): void}
-    scheduled.unref?.()
+    scheduled?.unref?.()
   }
 
   function onEvent(event: DesktopEvent) {
@@ -208,7 +210,7 @@ function createRequest(fetchImpl: typeof fetch) {
   }
 }
 
-export function createTasksApi(pluginId: string, fetchImpl = globalThis.fetch, { events = desktopEvents }: {events?: DesktopEventSource} = {}) {
+export function createTasksApi(pluginId: string, fetchImpl = globalThis.fetch, { events = desktopEvents, setTimer, clearTimer }: {events?: DesktopEventSource; setTimer?: TimerSet; clearTimer?: TimerClear} = {}) {
   const request = createRequest(fetchImpl)
   const handles = new Set<{dispose(): void}>()
   let disposed = false
@@ -229,7 +231,7 @@ export function createTasksApi(pluginId: string, fetchImpl = globalThis.fetch, {
         { ...created, action },
         (taskId, signal) => request(`/api/tasks/${encode(taskId)}`, { signal }),
         (taskId) => request<CancelReply>(`/api/tasks/${encode(taskId)}/cancel`, { method: 'POST' }),
-        { mapResult: options.mapResult, onRelease: (): void => { handles.delete(handle) }, events },
+        { mapResult: options.mapResult, onRelease: (): void => { handles.delete(handle) }, events, setTimer, clearTimer },
       )
       // The overview observes this handle; it does not own polling or cancellation.
       taskOverview.track(pluginId, handle)

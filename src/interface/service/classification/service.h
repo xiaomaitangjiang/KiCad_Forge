@@ -55,6 +55,8 @@ public:
         std::string type_name;        // 展示名
         // ---- U04-B1：来源与决策数据 ----
         std::string symbol_id;
+        std::string library_id;
+        std::string component_library_id;
         /// 匹配状态名：matched/unmatched/conflict/input_too_long/
         /// evaluation_limit/evaluation_error；已知身份受保护时是 "protected"
         std::string status;

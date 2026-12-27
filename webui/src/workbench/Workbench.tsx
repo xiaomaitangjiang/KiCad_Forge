@@ -1,19 +1,23 @@
-import type { useWorkbenchLayout } from './useWorkbenchLayout.ts'
+import type { WorkbenchController } from '../stores/workbenchStore.ts'
 type SidebarProps = React.ComponentProps<typeof Sidebar>
 type BottomProps = React.ComponentProps<typeof BottomPanel>
 interface Props {
-  controller: ReturnType<typeof useWorkbenchLayout>
+  controller: WorkbenchController
   activities?: SidebarProps['activities']
   sidebarProps: SidebarProps
   main: React.ReactNode; inspector: React.ReactNode; statusbar: React.ReactNode
   bottomTasks?: BottomProps['tasks']; bottomProblems?: BottomProps['problems']; bottomProblemsTotal?: number | null
+  onSelectProblem?: BottomProps['onSelectProblem']
+  onRecheckProblems?: BottomProps['onRecheckProblems']
+  onFilterProblemsInList?: BottomProps['onFilterProblemsInList']
   onOpenSettings(): void
   host?: SidebarProps['host']
 }
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
 import Sidebar from '../components/Sidebar.tsx'
+import { DrawerDialog } from '../ui/Dialog.tsx'
 import ActivityBar from './ActivityBar.tsx'
 import BottomPanel from './BottomPanel.tsx'
 import {
@@ -39,11 +43,13 @@ export default function Workbench({
   bottomTasks = [],
   bottomProblems = [],
   bottomProblemsTotal = null,
+  onSelectProblem,
+  onRecheckProblems,
+  onFilterProblemsInList,
   onOpenSettings,
   host,
 }: Props) {
   const { t } = useTranslation()
-  const rootRef = useRef<HTMLDivElement>(null)
   const primaryRef = usePanelRef()
   const auxiliaryRef = usePanelRef()
   const bottomRef = usePanelRef()
@@ -58,8 +64,7 @@ export default function Workbench({
   ))
   const [drawerOpen, setDrawerOpen] = useState(false)
 
-  useEffect(() => {
-    const node = rootRef.current
+  const observeViewport = useCallback((node: HTMLDivElement | null) => {
     if (!node) return undefined
     let frame = 0
     const measure = () => {
@@ -84,103 +89,40 @@ export default function Workbench({
     }
   }, [])
 
-  const resolved = useMemo(
-    () => resolveWorkbenchLayout(controller.layout, viewportWidth, viewportHeight),
-    [controller.layout, viewportWidth, viewportHeight],
-  )
+  const resolved = resolveWorkbenchLayout(controller.layout, viewportWidth, viewportHeight)
 
-  const activityIds = useMemo(
-    () => new Set([WORKBENCH_WORKSPACE_VIEW, ...activities.map(entry => entry.options?.id || entry.id)]),
-    [activities],
-  )
+  const activityIds = new Set([WORKBENCH_WORKSPACE_VIEW, ...activities.map(entry => entry.options?.id || entry.id)])
   const savedViewId = controller.layout.primarySidebar.activeViewId
   const activeView = activityIds.has(savedViewId) ? savedViewId : WORKBENCH_WORKSPACE_VIEW
   const activeEntry = activities.find(entry => (entry.options?.id || entry.id) === activeView) || null
 
-  useEffect(() => {
-    if (savedViewId !== activeView) controller.setPrimaryActiveView(activeView)
-  }, [savedViewId, activeView, controller])
+  if (resolved.primaryVisible && drawerOpen) setDrawerOpen(false)
 
+  // defaultSize 只在挂载时生效：配置异步水合或窗口收敛后，统一把实际像素尺寸校准一次。
   useEffect(() => {
-    if (resolved.primaryVisible) setDrawerOpen(false)
-  }, [resolved.primaryVisible])
-
-  useEffect(() => {
-    if (!drawerOpen) return undefined
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setDrawerOpen(false)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [drawerOpen])
-  // 布局快捷键只在非输入控件里生效，且不拦截 Shift 组合。
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.shiftKey) return
-      const target = event.target
-      if (target instanceof Element
-        && target.closest('input, textarea, select, [contenteditable="true"]')) return
-      const key = event.key.toLowerCase()
-      if (event.altKey) {
-        if (key !== 'b') return
-        event.preventDefault()
-        controller.toggleAuxiliarySidebar()
-        return
+    const frame = requestAnimationFrame(() => {
+      const specs = [
+        [primaryRef.current, resolved.primaryVisible, resolved.primaryWidth],
+        [auxiliaryRef.current, resolved.auxiliaryVisible, resolved.auxiliaryWidth],
+        [bottomRef.current, resolved.bottomVisible, resolved.bottomHeight],
+      ] as const
+      for (const [panel, visible, target] of specs) {
+        if (!panel || !visible) continue
+        try {
+          const actual = panel.getSize().inPixels
+          if (Number.isFinite(actual) && Math.abs(actual - target) > 0.75) panel.resize(target)
+        } catch { /* 面板显隐切换的同一帧里还没注册进 Group */ }
       }
-      if (key === 'b') {
-        event.preventDefault()
-        controller.togglePrimarySidebar()
-      } else if (key === 'j') {
-        event.preventDefault()
-        controller.toggleBottomPanel()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [controller])
-
-  // defaultSize 只在挂载时生效：配置异步水合或窗口收敛后，把实际像素宽度校准一次。
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      const panel = primaryRef.current
-      if (!panel || !resolved.primaryVisible) return
-      try {
-        const actual = panel.getSize().inPixels
-        if (Number.isFinite(actual) && Math.abs(actual - resolved.primaryWidth) > 0.75) panel.resize(resolved.primaryWidth)
-      } catch { /* 面板显隐切换的同一帧里还没注册进 Group */ }
     })
     return () => cancelAnimationFrame(frame)
-  }, [primaryRef, resolved.primaryWidth, resolved.primaryVisible])
+  }, [primaryRef, auxiliaryRef, bottomRef, resolved.primaryVisible, resolved.primaryWidth,
+    resolved.auxiliaryVisible, resolved.auxiliaryWidth, resolved.bottomVisible, resolved.bottomHeight])
 
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      const panel = auxiliaryRef.current
-      if (!panel || !resolved.auxiliaryVisible) return
-      try {
-        const actual = panel.getSize().inPixels
-        if (Number.isFinite(actual) && Math.abs(actual - resolved.auxiliaryWidth) > 0.75) panel.resize(resolved.auxiliaryWidth)
-      } catch { /* 面板显隐切换的同一帧里还没注册进 Group */ }
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [auxiliaryRef, resolved.auxiliaryWidth, resolved.auxiliaryVisible])
-
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      const panel = bottomRef.current
-      if (!panel || !resolved.bottomVisible) return
-      try {
-        const actual = panel.getSize().inPixels
-        if (Number.isFinite(actual) && Math.abs(actual - resolved.bottomHeight) > 0.75) panel.resize(resolved.bottomHeight)
-      } catch { /* 面板显隐切换的同一帧里还没注册进 Group */ }
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [bottomRef, resolved.bottomHeight, resolved.bottomVisible])
-
-  const selectActivity = useCallback((viewId: string) => {
+  const selectActivity = (viewId: string) => {
     if (!controller.layout.primarySidebar.visible) controller.togglePrimarySidebar()
     if (!resolved.primaryVisible) setDrawerOpen(true)
     controller.setPrimaryActiveView(viewId)
-  }, [controller, resolved.primaryVisible])
+  }
 
   // 尺寸只在一次拖动/键盘调整结束时读 DOM 提交，拖动过程中不触发业务树重渲染。
   const persistHorizontal = useCallback(() => {
@@ -247,6 +189,9 @@ export default function Workbench({
           tasks={bottomTasks}
           problems={bottomProblems}
           totalProblems={bottomProblemsTotal}
+          onSelectProblem={onSelectProblem}
+          onRecheckProblems={onRecheckProblems}
+          onFilterProblemsInList={onFilterProblemsInList}
         />
       </Panel>
     </Group>
@@ -255,7 +200,7 @@ export default function Workbench({
   )
 
   return (
-    <div className="workbench" ref={rootRef}>
+    <div className="workbench" ref={observeViewport}>
       <div className="workbench-body">
         <ActivityBar
           activities={activities}
@@ -315,31 +260,15 @@ export default function Workbench({
         </Group>
       </div>
       {statusbar}
-      {drawerOpen && !resolved.primaryVisible && (
-        <div className="workbench-overlay">
-          <button
-            type="button"
-            className="workbench-overlay-backdrop"
-            aria-label={t('workbench.closeSidebar')}
-            onClick={() => setDrawerOpen(false)}
-          />
-          <div
-            className="workbench-overlay-panel"
-            role="dialog"
-            aria-modal="true"
-            aria-label={t('sidebar.workspaceTitle')}
-            style={{ width: Math.max(WORKBENCH_LIMITS.primary.min, Math.min(WORKBENCH_LIMITS.primary.max, resolved.primaryWidth)) }}
-          >
-            <button
-              type="button"
-              className="workbench-overlay-close"
-              aria-label={t('workbench.closeSidebar')}
-              onClick={() => setDrawerOpen(false)}
-            >×</button>
-            {sidebar}
-          </div>
-        </div>
-      )}
+      <DrawerDialog
+        open={drawerOpen && !resolved.primaryVisible}
+        title={t('sidebar.workspaceTitle')}
+        closeLabel={t('workbench.closeSidebar')}
+        width={Math.max(WORKBENCH_LIMITS.primary.min, Math.min(WORKBENCH_LIMITS.primary.max, resolved.primaryWidth))}
+        onClose={() => setDrawerOpen(false)}
+      >
+        {sidebar}
+      </DrawerDialog>
     </div>
   )
 }

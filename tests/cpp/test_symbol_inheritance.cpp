@@ -256,3 +256,70 @@ TEST_CASE("DERIVED Reference normalization follows inherited values and explicit
     CHECK(empty.reference_prefix() == "U");
     CHECK(empty.property("reference") == "");
 }
+
+TEST_CASE("Power and board flags parse, inherit, and survive import projection")
+{
+    const std::string kicad_sym = R"((kicad_symbol_lib
+      (symbol "VCC_Base" (power) (in_bom no) (on_board no)
+        (property "Reference" "#PWR"))
+      (symbol "VCC_Child" (extends "VCC_Base"))
+      (symbol "NoBoard_Base" (on_board no)
+        (property "Reference" "G"))
+      (symbol "Board_Override" (extends "NoBoard_Base") (on_board yes)
+        (property "Reference" "U"))
+      (symbol "Flag_RefOnly"
+        (property "Reference" "#FLG01"))
+      (symbol "Regular"
+        (property "Reference" "R?"))))";
+
+    auto parsed = parser::SymbolLibParser::parse_buffer(kicad_sym);
+    REQUIRE(parsed.has_value());
+    const auto& base = inherited_symbol(*parsed, "VCC_Base");
+    const auto& child = inherited_symbol(*parsed, "VCC_Child");
+    const auto& no_board = inherited_symbol(*parsed, "NoBoard_Base");
+    const auto& override_sym = inherited_symbol(*parsed, "Board_Override");
+    const auto& flag_sym = inherited_symbol(*parsed, "Flag_RefOnly");
+    const auto& regular = inherited_symbol(*parsed, "Regular");
+
+    CHECK(base.is_power());
+    CHECK(base.property("_in_bom") == "no");
+    CHECK(base.property("_on_board") == "no");
+    CHECK(core::is_exempt_from_footprint_check(base));
+
+    CHECK(child.is_power());
+    CHECK(child.property("_in_bom") == "no");
+    CHECK(child.property("_on_board") == "no");
+    CHECK(core::is_exempt_from_footprint_check(child));
+
+    CHECK_FALSE(no_board.is_power());
+    CHECK(no_board.property("_on_board") == "no");
+    CHECK(core::is_exempt_from_footprint_check(no_board));
+
+    CHECK_FALSE(override_sym.is_power());
+    CHECK(override_sym.property("_on_board") == "yes");
+    CHECK_FALSE(core::is_exempt_from_footprint_check(override_sym));
+
+    CHECK(flag_sym.is_power());
+    CHECK(flag_sym.reference_prefix() == "#FLG");
+    CHECK(core::is_exempt_from_footprint_check(flag_sym));
+
+    CHECK_FALSE(regular.is_power());
+    CHECK_FALSE(core::is_exempt_from_footprint_check(regular));
+
+    // Also verify DomBuilder::parse_import keeps power/in_bom/on_board nodes.
+    sexpr::DomBuilder builder;
+    auto projected = builder.parse_import(kicad_sym);
+    REQUIRE(projected.has_value());
+    const auto& sym_nodes = (*projected)->children();
+    REQUIRE(sym_nodes.size() == 6);
+    bool saw_power = false, saw_in_bom = false, saw_on_board = false;
+    for (const auto& c : sym_nodes[0]->children())
+    {
+        if (c->type() == "power") saw_power = true;
+        if (c->type() == "in_bom" && c->atom_value() == "no") saw_in_bom = true;
+        if (c->type() == "on_board" && c->atom_value() == "no") saw_on_board = true;
+    }
+    CHECK(saw_power);
+    CHECK(saw_in_bom);
+    CHECK(saw_on_board);
+}

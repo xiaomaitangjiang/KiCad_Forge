@@ -1,4 +1,4 @@
-import type { Direction } from './useCenterNavigation.ts'
+import type { Direction } from './center-tree.ts'
 export interface CenterTab { id: string; label: string; icon?: React.ReactNode; closable?: boolean }
 export type Breadcrumb = (string | {label: string; page?: string})[]
 interface Props {
@@ -8,6 +8,9 @@ interface Props {
   onSplit?(direction: Direction): void; onMoveNext?(): void; canSplit?: boolean; canMoveNext?: boolean
 }
 import { useTranslation } from 'react-i18next'
+import { Menu } from '../ui/Menu.tsx'
+import { getOverlayPortalContainer } from '../ui/portal.ts'
+import { Tabs } from '../ui/Tabs.tsx'
 
 // 中心区外壳：页签、面包屑和返回只处理页面身份，不持有页面业务状态。
 export default function CenterWorkspace({
@@ -19,27 +22,30 @@ export default function CenterWorkspace({
   const current = tabs.find(tab => tab.id === activeId)
   return (
     <div className="center-workspace">
-      <div className="center-tabbar" role="tablist" aria-label={t('workbench.centerTabs')}
-        data-center-group-tabbar={groupId || undefined}>
-        <button className="center-back" onClick={onBack} disabled={!canBack}
+      <Tabs.Root
+        value={activeId}
+        onValueChange={(value) => { if (typeof value === 'string') onSelect?.(value) }}
+        render={<Tabs.List className="center-tabbar" aria-label={t('workbench.centerTabs')} data-center-group-tabbar={groupId || undefined} />}
+      >
+        <button type="button" className="center-back" onClick={onBack} disabled={!canBack}
           aria-label={t('workbench.back')} title={t('workbench.back')}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
             <path d="M15 18l-6-6 6-6" />
           </svg>
         </button>
         <div className="center-tabs">
-          {tabs.map(tab => (
+          {tabs.map((tab) => (
             <div key={tab.id} className={`center-tab${tab.id === activeId ? ' active' : ''}`} draggable
               onDragStart={(event) => {
                 event.dataTransfer.setData('text/plain', tab.id)
                 event.dataTransfer.effectAllowed = 'move'
               }}>
-              <button className="center-tab-label" role="tab" aria-selected={tab.id === activeId}
-                title={tab.label} onClick={() => onSelect?.(tab.id)}>
+              <Tabs.Tab value={tab.id} className="center-tab-label" title={tab.label}
+                onClick={() => { if (tab.id === activeId) onSelect?.(tab.id) }}>
                 {tab.icon}{tab.label}
-              </button>
+              </Tabs.Tab>
               {tab.closable && (
-                <button className="center-tab-close" data-center-tab-close={tab.id}
+                <button type="button" className="center-tab-close" data-center-tab-close={tab.id}
                   aria-label={t('workbench.closeTab', { name: tab.label })}
                   title={t('workbench.closeTab', { name: tab.label })}
                   onClick={(event) => { event.stopPropagation(); onClose?.(tab.id) }}>
@@ -52,25 +58,31 @@ export default function CenterWorkspace({
           ))}
           {tabs.length === 0 && <span className="center-group-empty-label">{t('workbench.emptyGroup')}</span>}
         </div>
-        <details className="center-group-menu" data-center-group-menu={groupId || ''}>
-          <summary aria-label={t('workbench.groupMenu')} title={t('workbench.groupMenu')}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-              <circle cx="12" cy="5" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="12" cy="19" r="1" />
-            </svg>
-          </summary>
-          <div className="center-group-menu-popover" role="menu">
-            <button role="menuitem" data-center-split="row" disabled={!canSplit} onClick={() => onSplit?.('row')}>
-              {t('workbench.splitRight')}
-            </button>
-            <button role="menuitem" data-center-split="column" disabled={!canSplit} onClick={() => onSplit?.('column')}>
-              {t('workbench.splitDown')}
-            </button>
-            <button role="menuitem" data-center-move-next disabled={!canMoveNext} onClick={() => onMoveNext?.()}>
-              {t('workbench.moveToNextGroup')}
-            </button>
-          </div>
-        </details>
-      </div>
+        <div className="center-group-menu" data-center-group-menu={groupId || ''}>
+          <Menu.Root modal={false}>
+            <Menu.Trigger className="center-group-menu-trigger" aria-label={t('workbench.groupMenu')} title={t('workbench.groupMenu')}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <circle cx="12" cy="5" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="12" cy="19" r="1" />
+              </svg>
+            </Menu.Trigger>
+            <Menu.Portal container={getOverlayPortalContainer()}>
+              <Menu.Positioner align="end" sideOffset={4} style={{ zIndex: 60 }}>
+                <Menu.Popup className="center-group-menu-popover">
+                  <Menu.Item nativeButton render={<button type="button" />} data-center-split="row" disabled={!canSplit} onClick={() => onSplit?.('row')}>
+                    {t('workbench.splitRight')}
+                  </Menu.Item>
+                  <Menu.Item nativeButton render={<button type="button" />} data-center-split="column" disabled={!canSplit} onClick={() => onSplit?.('column')}>
+                    {t('workbench.splitDown')}
+                  </Menu.Item>
+                  <Menu.Item nativeButton render={<button type="button" />} data-center-move-next disabled={!canMoveNext} onClick={() => onMoveNext?.()}>
+                    {t('workbench.moveToNextGroup')}
+                  </Menu.Item>
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        </div>
+      </Tabs.Root>
       {(breadcrumb.length > 0 || breadcrumbTrailing) && (
         <nav className="center-breadcrumb" aria-label={t('workbench.breadcrumb')}>
           <div className="center-breadcrumb-trail">

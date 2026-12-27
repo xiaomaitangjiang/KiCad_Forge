@@ -28,7 +28,7 @@ REQUIRED_LICENSES = ("pcre2-LICENCE.md", "sljit-LICENSE.txt", "cpptrace-LICENSE"
                      "zstd-LICENSE", "libdwarf-LGPL-2.1.txt", "libdwarf-COPYRIGHT",
                      "libdwarf-BSD-NOTICES.txt", "THIRD_PARTY_NOTICES")
 ASSETS = ("webui", "plugins", "licenses")
-CONFIG_FILES = ("component_types.json", "component_type_matching.json")
+CONFIG_FILES = ("component_types.json", "component_type_matching.json", "footprint_matching.json")
 APP_NAME = "KiCad Forge.app"
 
 

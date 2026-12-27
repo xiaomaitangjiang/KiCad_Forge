@@ -134,6 +134,9 @@ void push_history(HistoryEntry entry);
 /// 失败、noop、选择、复制、读取不得调用；内部加锁，可与编辑提交互斥。
 void note_successful_edit();
 
+/// 与 note_successful_edit 相同，但由已持有 editing_commit_mutex() 的调用方在释放 DB/文件锁后调用。
+void note_successful_edit_locked();
+
 /// 只读快照；内部加锁。
 HistoryState history_state();
 

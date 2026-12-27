@@ -91,10 +91,79 @@
   color: var(--tag-fg, #56605f);
   white-space: nowrap;
 }
-.gf-git-badge.clean { color: var(--green, #347559); }
+.gf-git-badge.clean { color: var(--green, #347559); background: var(--ok-soft, rgba(52, 117, 89, 0.12)); }
 .gf-git-badge.dirty { color: var(--accent, #b84435); background: var(--accent-soft, #f9ece8); }
 .gf-git-badge.muted { color: var(--text2, #687176); }
-.gf-git-ahead { font-size: 10.5px; color: var(--text2, #687176); white-space: nowrap; }
+.gf-git-ahead,
+.gf-git-behind { font-size: 10.5px; color: var(--text2, #687176); white-space: nowrap; font-family: var(--mono, monospace); }
+.gf-git-onboarding {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  overflow: auto;
+  flex: 1 1 auto;
+}
+.gf-git-onboard-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  border: 1px solid var(--sep, #e2e5e1);
+  border-radius: 6px;
+  background: var(--panel, #fcfcfa);
+  min-width: 0;
+}
+.gf-git-onboard-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text, #252a2d);
+}
+.gf-git-onboard-desc {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text2, #687176);
+}
+.gf-git-field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.gf-git-input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  box-sizing: border-box;
+  background: var(--input, #fff);
+  color: var(--text, #222);
+  border: 1px solid var(--sep, #e2e5e1);
+  border-radius: 6px;
+  padding: 0 8px;
+  font: inherit;
+  font-size: 11.5px;
+}
+.gf-git-onboard-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.gf-git-notice {
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--sep, #e2e5e1);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text2, #687176);
+}
+.gf-git-notice.warn {
+  border-color: var(--gf-git-warn, #7a5518);
+  background: var(--warning-soft, rgba(160, 108, 22, 0.12));
+  color: var(--gf-git-warn, #7a5518);
+}
 .gf-git-muted { color: var(--text2, #687176); font-size: 11px; }
 
 /* Tabs double as view switch; the model owns the selection. */
@@ -549,6 +618,32 @@
   color: var(--red, #b23b2e);
   border: 1px solid var(--sep, #e2e5e1);
 }
+.gf-git-task-friendly-error {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--red, #b23b2e);
+  border-radius: var(--radius, 6px);
+  background: var(--danger-soft, rgba(178, 59, 46, 0.1));
+  font-size: 11px;
+  line-height: 1.45;
+}
+.gf-git-task-friendly-summary {
+  color: var(--red, #b23b2e);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.gf-git-task-friendly-details > summary {
+  cursor: pointer;
+  color: var(--text2, #687176);
+  font-size: 10.5px;
+  user-select: none;
+}
+.gf-git-task-friendly-details > .gf-git-task-result {
+  margin-top: 4px;
+}
 /* Uncertain writes keep the original failed result and add a read-only review
    affordance. The emphasis is amber, not an error red, because the outcome is
    unknown rather than known to have failed. */
@@ -567,8 +662,8 @@
   padding: 6px 7px 7px;
   border: 1px solid var(--gf-git-warn, #7a5518);
   border-left-width: 3px;
-  border-radius: 5px;
-  background: transparent;
+  border-radius: var(--radius, 6px);
+  background: var(--warning-soft, rgba(160, 108, 22, 0.12));
   font-size: 11px;
 }
 .gf-git-task-uncertain-title {
@@ -624,7 +719,7 @@
 .gf-git-panel button {
   min-height: 28px;
   padding: 4px 8px;
-  border-radius: 5px;
+  border-radius: var(--radius, 6px);
   border: 1px solid var(--sep, #e2e5e1);
   background: transparent;
   color: var(--text, #222);
@@ -633,16 +728,16 @@
 }
 .gf-git-panel button:hover:not(:disabled) { background: var(--hover, rgba(128, 128, 128, 0.16)); }
 .gf-git-panel button:disabled { opacity: 0.45; cursor: default; }
-.gf-git-primary {
+.gf-git-panel button.gf-git-primary {
   width: 100%;
   min-height: 32px;
-  background: var(--accent, #b84435) !important;
-  border-color: var(--accent, #b84435) !important;
-  color: var(--accent-contrast, #fff) !important;
-  font-weight: 600 !important;
-  border-radius: 6px !important;
+  background: var(--accent, #b84435);
+  border-color: var(--accent, #b84435);
+  color: var(--accent-contrast, #fff);
+  font-weight: 600;
+  border-radius: var(--radius, 6px);
 }
-.gf-git-primary:hover:not(:disabled) { background: var(--accent-hover, #a33a2d) !important; }
+.gf-git-panel button.gf-git-primary:hover:not(:disabled) { background: var(--accent-hover, #a33a2d); }
 .gf-git-actions {
   flex: 0 0 auto;
   display: grid;
@@ -682,7 +777,7 @@
 .gf-git-panel textarea:focus-visible,
 .gf-git-history-list:focus-visible,
 .gf-git-graph-scroll:focus-visible {
-  outline: 2px solid var(--accent, #b84435);
+  outline: 2px solid var(--focus-ring, var(--accent, #b84435));
   outline-offset: 1px;
 }
 .gf-git-history-list:focus-visible { outline-offset: -2px; }
@@ -824,3 +919,225 @@
 .gf-graphic-properties dd { margin: 0; overflow-wrap: anywhere; }
 .modal.gf-graphic-lightbox { width: min(1050px, 92vw); max-width: 92vw; }
 .gf-graphic-lightbox .gf-graphic-canvas, .gf-graphic-lightbox .gf-graphic-missing { height: min(55vh, 600px); }
+
+/* Header inline branch/remote controls */
+.gf-git-repo-meta { flex-wrap: wrap; }
+.gf-git-panel .gf-git-branch-select {
+  width: auto;
+  max-width: 135px;
+  min-width: 0;
+  height: 24px;
+  font-size: 11px;
+  padding: 0 22px 0 6px;
+}
+.gf-git-panel .gf-git-mini-btn {
+  min-height: 24px;
+  padding: 2px 7px;
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+.gf-git-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.gf-git-inline-form .gf-git-input { flex: 1 1 0; height: 26px; font-size: 11px; }
+.gf-git-inline-form .gf-git-remote-name-input { flex: 0 0 64px; }
+.gf-git-remote-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 7px;
+  border: 1px solid var(--sep, #e2e5e1);
+  border-radius: 6px;
+  background: var(--panel, #fcfcfa);
+  min-width: 0;
+}
+.gf-git-remote-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.gf-git-remote-list li {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+}
+.gf-git-remote-name { font-weight: 600; flex: 0 0 auto; }
+.gf-git-remote-url {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text2, #687176);
+  font-family: var(--mono, monospace);
+  font-size: 11px;
+}
+
+/* Default mode pipeline + compact actions */
+.gf-git-pipeline-status {
+  padding: 4px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  border: 1px solid var(--sep, #e2e5e1);
+  color: var(--text2, #687176);
+}
+.gf-git-pipeline-status.step-done {
+  border-color: var(--green, #347559);
+  background: var(--ok-soft, rgba(52, 117, 89, 0.12));
+  color: var(--green, #347559);
+}
+.gf-git-pipeline-status.step-error {
+  border-color: var(--red, #b23b2e);
+  background: var(--danger-soft, rgba(178, 59, 46, 0.12));
+  color: var(--red, #b23b2e);
+}
+.gf-git-actions.gf-git-default-secondary {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.gf-git-pull-group {
+  display: flex;
+  gap: 3px;
+  min-width: 0;
+}
+.gf-git-pull-group > button { flex: 1 1 0; min-width: 0; }
+.gf-git-panel .gf-git-pull-strategy {
+  flex: 0 0 auto;
+  width: 66px;
+  min-width: 0;
+  height: 28px;
+  font-size: 11px;
+  padding: 0 18px 0 4px;
+}
+.gf-git-actions .gf-git-pr-btn { grid-column: 1 / -1; }
+
+/* Conflict resolver */
+.gf-git-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+}
+.gf-git-conflict-header {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border: 1px solid var(--sep, #e2e5e1);
+  border-radius: 6px;
+  background: var(--panel, #fcfcfa);
+}
+.gf-git-conflict-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.gf-git-conflict-bulk {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.gf-git-conflict-bulk button { font-size: 11px; padding: 3px 6px; }
+.gf-git-conflict-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.gf-git-conflict-row button {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  text-align: left;
+  padding: 5px 7px;
+  background: var(--panel, #fcfcfa);
+  border: 1px solid var(--sep, #e2e5e1);
+  border-radius: var(--radius, 6px);
+  min-width: 0;
+}
+.gf-git-conflict-row button.selected {
+  border-color: var(--accent, #b84435);
+  background: var(--hover, rgba(128, 128, 128, 0.12));
+}
+.gf-git-conflict-item-main,
+.gf-git-conflict-item-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-width: 0;
+}
+.gf-git-conflict-item-name {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.gf-git-conflict-state {
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 999px;
+  white-space: nowrap;
+  background: var(--tag-bg, #eff2ee);
+  color: var(--tag-fg, #56605f);
+}
+.gf-git-conflict-state.chosen-ours,
+.gf-git-conflict-state.chosen-theirs {
+  color: var(--green, #347559);
+  background: var(--ok-soft, rgba(52, 117, 89, 0.12));
+  border: 1px solid transparent;
+}
+.gf-git-conflict-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.gf-git-conflict-text-sides {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+@container (min-width: 340px) {
+  .gf-git-conflict-text-sides { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.gf-git-conflict-side-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text2, #687176);
+  margin-bottom: 3px;
+}
+.gf-git-conflict-pickers,
+.gf-git-conflict-footer {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  min-width: 0;
+}
+.gf-git-conflict-pickers button.selected {
+  border-color: var(--accent, #b84435);
+  background: var(--accent-soft, #f9ece8);
+  color: var(--accent, #b84435);
+  font-weight: 600;
+}
+.gf-git-conflict-footer { margin-top: auto; padding-top: 4px; }

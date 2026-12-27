@@ -1,4 +1,4 @@
-// Real Edge + WebView2 E2E checks for SSE and the heartbeat during rollout.
+// Real Edge + WebView2 E2E checks for SSE and fallback heartbeats.
 import { spawn } from 'node:child_process'
 import { createWriteStream, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
@@ -256,7 +256,7 @@ async function scenario1ExternalBrowserMultiTab(sourceRoot, edgePath, resultsDir
       )
     }
 
-    // The existing heartbeat stays active while SSE is connected during rollout.
+    // SharedWorker SSE replaces periodic status polling while connected.
     // Opening the other six tabs may leave the instrumented one backgrounded.
     // Measure the foreground cadence here; freezing that tab is tested below.
     await tabs[0].cdp.send('Page.bringToFront')
@@ -264,7 +264,7 @@ async function scenario1ExternalBrowserMultiTab(sourceRoot, edgePath, resultsDir
     const statusBefore = await tabs[0].cdp.eval('window.__statusCalls')
     await sleep(2500)
     const statusAfter = await tabs[0].cdp.eval('window.__statusCalls')
-    check(statusAfter >= statusBefore + 2, `expected steady-state /api/status heartbeat, got ${statusBefore} -> ${statusAfter}`)
+    check(statusBefore > 0 && statusAfter === statusBefore, `unexpected status polling with shared SSE, got ${statusBefore} -> ${statusAfter}`)
 
     // SharedWorker uses 1 SSE slot across all 7 tabs; 3 more direct streams saturate the 4-slot cap.
     for (let i = 0; i < 3; i += 1) {
@@ -377,12 +377,13 @@ async function scenario2NoSharedWorker(sourceRoot, edgePath, resultsDir) {
     const hasSharedWorker = await tab.cdp.eval('Boolean(window.SharedWorker)')
     check(!hasSharedWorker, 'SharedWorker should be disabled in fallback scenario')
 
+    const initialCalls = await tab.cdp.eval('window.__statusCalls')
     // The heartbeat must keep the session alive past the timeout without SSE.
     await sleep(6000)
     const alive = await (await fetch(`${origin}/api/symbols?format=page&limit=1`)).json()
     check(Array.isArray(alive?.items), 'server died despite /api/status renewal')
     const statusCalls = await tab.cdp.eval('window.__statusCalls')
-    check(statusCalls >= 4, `expected recurring /api/status renewals without SharedWorker, got ${statusCalls}`)
+    check(statusCalls >= initialCalls + 4, `expected recurring /api/status renewals without SharedWorker, got ${statusCalls}`)
 
     await closeTab(edge.debugPort, tabs.pop())
     const exitCode = await waitForExit(app, 12000)
@@ -403,12 +404,12 @@ async function scenario3RealWebView2Session() {
     const { app, origin, cdp } = await launch()
     await waitFor(() => cdp.eval(`Boolean(document.querySelector('.workbench'))`), 15000, 'WebView2 workbench ready')
 
-    // The native client keeps sending the heartbeat while SSE is connected.
+    // The native client also stops polling after SSE connects.
     await sleep(1000)
     const statusBefore = await cdp.eval(`performance.getEntriesByType('resource').filter((e) => e.name.includes('/api/status')).length`)
     await sleep(2500)
     const statusAfter = await cdp.eval(`performance.getEntriesByType('resource').filter((e) => e.name.includes('/api/status')).length`)
-    check(statusAfter >= statusBefore + 2, `expected WebView2 /api/status heartbeat, got ${statusBefore} -> ${statusAfter}`)
+    check(statusBefore > 0 && statusAfter === statusBefore, `unexpected WebView2 status polling with SSE, got ${statusBefore} -> ${statusAfter}`)
 
     // Reload WebView2 page cleanly.
     await cdp.send('Page.reload')

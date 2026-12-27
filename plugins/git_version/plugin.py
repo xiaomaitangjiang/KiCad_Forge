@@ -12,8 +12,10 @@ import urllib.error
 import urllib.request
 
 from manifest import normalize_manifest, semantic_diff
+import git_ops
 
 TIMEOUT = 30  # seconds — plenty for a local git operation
+NETWORK_TIMEOUT = git_ops.NETWORK_TIMEOUT
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 MANIFEST_PATH = os.path.join(".kforge", "manifest.json")
@@ -38,11 +40,12 @@ def launch_error(returncode, stdout, stderr):
     return stderr
 
 
-def git(args, cwd=None):
+def git(args, cwd=None, timeout=TIMEOUT):
     """Run a git command and return (ok, stdout, stderr)."""
     r = subprocess.run(
         [GIT_EXECUTABLE] + args,
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT, cwd=cwd)
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, cwd=cwd, env=git_ops.git_env())
     return r.returncode == 0, r.stdout.strip(), launch_error(r.returncode, r.stdout, r.stderr.strip())
 
 
@@ -57,6 +60,8 @@ def library_dir(lib_path):
 def repo_root(lib_path):
     """Given a library file/directory, find the enclosing git repo root."""
     d = library_dir(lib_path)
+    if not os.path.isdir(d):
+        return None
     ok, out, _ = git(["rev-parse", "--show-toplevel"], cwd=d)
     return out if ok else None
 
@@ -136,13 +141,45 @@ def _semantic_diff(root, target):
 
 # ---- action handlers ----
 
-def do_init(lib_path):
+def do_init(lib_path, initial_branch="main", remote_url="", remote_name="origin"):
     d = library_dir(lib_path)
     if not os.path.isdir(d):
         return {"ok": False, "error": f"Directory not found: {d}"}
-    ok, out, err = git(["init"], cwd=d)
+
+    branch_name = (initial_branch or "main").strip() if isinstance(initial_branch, str) else "main"
+    if not branch_name:
+        branch_name = "main"
+    ok_b, clean_branch = git_ops.validate_ref_arg(branch_name, "分支名")
+    if not ok_b:
+        return {"ok": False, "code": "invalid_branch", "error": clean_branch}
+
+    clean_remote_url = ""
+    clean_remote_name = "origin"
+    if isinstance(remote_url, str) and remote_url.strip():
+        ok_u, url_or_err = git_ops.validate_remote_url(remote_url)
+        if not ok_u:
+            return {"ok": False, "code": "invalid_url", "error": url_or_err}
+        clean_remote_url = url_or_err
+        ok_rn, rn_or_err = git_ops.validate_remote_name(remote_name or "origin")
+        if not ok_rn:
+            return {"ok": False, "code": "invalid_remote", "error": rn_or_err}
+        clean_remote_name = rn_or_err
+
+    ok, out, err = git(["init", "-b", clean_branch], cwd=d)
+    if not ok:
+        ok, out, err = git(["init"], cwd=d)
+        if ok:
+            git(["symbolic-ref", "HEAD", f"refs/heads/{clean_branch}"], cwd=d)
     if not ok:
         return {"ok": False, "error": err or "git init failed"}
+
+    remote_note = ""
+    if clean_remote_url:
+        r_res = git_ops.do_remote(GIT_EXECUTABLE, d, op="add", name=clean_remote_name, url=clean_remote_url)
+        if not r_res.get("ok"):
+            r_res = git_ops.do_remote(GIT_EXECUTABLE, d, op="set_url", name=clean_remote_name, url=clean_remote_url)
+        if not r_res.get("ok"):
+            remote_note = r_res.get("error", "")
 
     manifest_ok, manifest_note = _write_manifest(d, lib_path)
 
@@ -154,6 +191,8 @@ def do_init(lib_path):
     note = ""
     if not manifest_ok:
         note = manifest_note
+    if remote_note:
+        note = f"{note}; {remote_note}".strip("; ")
     if not ok_add:
         note = f"git add failed: {err_add}"
     elif not ok_commit:
@@ -162,6 +201,8 @@ def do_init(lib_path):
                 else f"git commit failed: {err_c}")
 
     return {"ok": True, "initialized": True, "committed": ok_commit,
+            "branch": clean_branch,
+            "remotes": git_ops.list_remotes(GIT_EXECUTABLE, d),
             "output": "\n".join(x for x in (out, out_c, note) if x).strip(),
             "note": note, "manifest": manifest_ok}
 
@@ -184,10 +225,14 @@ def do_commit(lib_path, message):
 
 def do_status(lib_path):
     """Repository overview for the dialog: initialised? branch? last commit? changes?"""
+    d = library_dir(lib_path)
     root = repo_root(lib_path)
     if not root:
         return {"ok": True, "initialized": False, "root": "",
-                "branch": "", "last_commit": "", "changes": ""}
+                "branch": "", "last_commit": "", "changes": "",
+                "directory_empty": git_ops.is_directory_empty(d),
+                "remotes": [], "upstream": "", "ahead": 0, "behind": 0,
+                "in_merge": False, "in_rebase": False, "conflict_files": [], "unborn": True}
     ok_b, branch, _ = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=root)
     ok_l, last, _ = git(["log", "-1", "--oneline", "--decorate"], cwd=root)
     files = []
@@ -209,14 +254,28 @@ def do_status(lib_path):
             files.append(record)
     head, _, _ = _read_head(root)
     changed = len(files)
-    _, ahead, _ = git(["rev-list", "--count", "@{upstream}..HEAD"], cwd=root)
+    remotes = git_ops.list_remotes(GIT_EXECUTABLE, root)
+    upstream, ahead_int, behind_int = git_ops.upstream_status(GIT_EXECUTABLE, root)
+    in_merge, in_rebase, conflict_files, unborn = git_ops.repo_operation_state(GIT_EXECUTABLE, root)
+    if unborn and not ok_b:
+        ok_sym, sym, _ = git(["symbolic-ref", "--short", "HEAD"], cwd=root)
+        if ok_sym and sym:
+            branch = sym
+            ok_b = True
     return {"ok": True, "initialized": True, "root": root,
             "branch": branch if ok_b else "(detached)",
             "head_oid": head,
             "last_commit": last if ok_l else "(no commits yet)",
             "changes": f"{changed} file(s)" if changed else "clean",
             "files": files,
-            "ahead": ahead or ""}
+            "remotes": remotes,
+            "upstream": upstream,
+            "ahead": ahead_int,
+            "behind": behind_int,
+            "in_merge": in_merge,
+            "in_rebase": in_rebase,
+            "conflict_files": conflict_files,
+            "unborn": unborn}
 
 
 def do_history(lib_path):
@@ -317,7 +376,7 @@ def _git_bytes(args, cwd=None, input_bytes=None):
         process = subprocess.run(
             [GIT_EXECUTABLE, "-c", "core.quotepath=false"] + list(args),
             cwd=cwd, input=input_bytes, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, timeout=TIMEOUT)
+            stderr=subprocess.PIPE, timeout=TIMEOUT, env=git_ops.git_env())
     except FileNotFoundError:
         return -1, b"", "git executable not found"
     except subprocess.TimeoutExpired:
@@ -352,7 +411,7 @@ def _git_bytes_limited(args, cwd=None, limit=None):
     try:
         process = subprocess.Popen(
             [GIT_EXECUTABLE, "-c", "core.quotepath=false"] + list(args),
-            cwd=cwd, stdout=subprocess.PIPE, stderr=stderr_file)
+            cwd=cwd, stdout=subprocess.PIPE, stderr=stderr_file, env=git_ops.git_env())
     except FileNotFoundError:
         stderr_file.close()
         return -1, b"", "git executable not found", False
@@ -1219,7 +1278,7 @@ def _graphic_candidates(root, comparison):
                       for path in extras if path not in known], truncated
 
 
-def _graphic_http(endpoint, payload, deadline):
+def _graphic_http(endpoint, payload, deadline, max_bytes=4 * 1024 * 1024):
     base = os.environ.get("KFORGE_API_URL", "").rstrip("/")
     if not base:
         raise GitFailure("graphics_unavailable", "宿主图形 API 不可用")
@@ -1235,8 +1294,8 @@ def _graphic_http(endpoint, payload, deadline):
         except urllib.error.HTTPError as error:
             response = error
         with response:
-            data = response.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024:
+            data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
             raise GitFailure("payload_too_large", "宿主图形响应超过读取限制")
         result = json.loads(data)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
@@ -1246,6 +1305,22 @@ def _graphic_http(endpoint, payload, deadline):
         raise GitFailure(failure.get("code", "graphics_failed"),
                          failure.get("error", "宿主图形服务未返回有效结果"))
     return result
+
+
+def _merge_symbol_lib(base_content, ours_content, theirs_content, resolutions=None):
+    payload = {
+        "base_content": base_content,
+        "ours_content": ours_content,
+        "theirs_content": theirs_content,
+    }
+    if resolutions is not None:
+        payload["resolutions"] = resolutions
+    return _graphic_http(
+        "merge/symbol-lib",
+        payload,
+        time.monotonic() + 30,
+        max_bytes=GRAPHIC_LIBRARY_LIMIT,
+    )
 
 
 def _source_text(data):
@@ -1448,11 +1523,168 @@ def action_diff(args):
     return do_diff(args.get("target_library", ""))
 
 
+def action_clone(args):
+    destination = args.get("destination") or args.get("target_library", "")
+    return git_ops.do_clone(
+        GIT_EXECUTABLE,
+        args.get("url", ""),
+        destination,
+        args.get("branch", ""),
+    )
+
+
+def action_remote(args):
+    root = repo_root(args.get("target_library", ""))
+    return git_ops.do_remote(
+        GIT_EXECUTABLE,
+        root,
+        op=args.get("op", "list"),
+        name=args.get("name", ""),
+        url=args.get("url", ""),
+    )
+
+
+def action_branch(args):
+    root = repo_root(args.get("target_library", ""))
+    return git_ops.do_branch(
+        GIT_EXECUTABLE,
+        root,
+        op=args.get("op", "list"),
+        name=args.get("name", ""),
+        start_point=args.get("start_point", ""),
+        checkout=bool(args.get("checkout", True)),
+    )
+
+
+def action_fetch(args):
+    root = repo_root(args.get("target_library", ""))
+    return git_ops.do_fetch(
+        GIT_EXECUTABLE,
+        root,
+        remote=args.get("remote", ""),
+        prune=bool(args.get("prune", False)),
+    )
+
+
+def action_pull(args):
+    lib_path = args.get("target_library", "")
+    root = repo_root(lib_path)
+    return git_ops.do_pull(
+        GIT_EXECUTABLE,
+        root,
+        lib_path=lib_path,
+        strategy=args.get("strategy", "merge"),
+        remote=args.get("remote", ""),
+        branch=args.get("branch", ""),
+        manifest_path=MANIFEST_PATH,
+        write_manifest_fn=_write_manifest,
+        merge_symbol_lib_fn=_merge_symbol_lib,
+    )
+
+
+def action_push(args):
+    root = repo_root(args.get("target_library", ""))
+    return git_ops.do_push(
+        GIT_EXECUTABLE,
+        root,
+        remote=args.get("remote", ""),
+        branch=args.get("branch", ""),
+        set_upstream=bool(args.get("set_upstream", False)),
+    )
+
+
+def action_merge(args):
+    lib_path = args.get("target_library", "")
+    root = repo_root(lib_path)
+    return git_ops.do_merge(
+        GIT_EXECUTABLE,
+        root,
+        lib_path=lib_path,
+        op=args.get("op", "start"),
+        ref=args.get("ref", ""),
+        message=args.get("message", ""),
+        manifest_path=MANIFEST_PATH,
+        write_manifest_fn=_write_manifest,
+        merge_symbol_lib_fn=_merge_symbol_lib,
+    )
+
+
+def action_rebase(args):
+    lib_path = args.get("target_library", "")
+    root = repo_root(lib_path)
+    return git_ops.do_rebase(
+        GIT_EXECUTABLE,
+        root,
+        lib_path=lib_path,
+        op=args.get("op", "start"),
+        onto=args.get("onto", ""),
+        manifest_path=MANIFEST_PATH,
+        write_manifest_fn=_write_manifest,
+        merge_symbol_lib_fn=_merge_symbol_lib,
+    )
+
+
+def action_pull_request(args):
+    root = repo_root(args.get("target_library", ""))
+    return git_ops.do_pull_request(
+        GIT_EXECUTABLE,
+        root,
+        op=args.get("op", "inspect"),
+        remote=args.get("remote", ""),
+        base=args.get("base", ""),
+        head=args.get("head", ""),
+        title=args.get("title", ""),
+        body=args.get("body", ""),
+        provider=args.get("provider", "auto"),
+        custom_url_template=args.get("custom_url_template", ""),
+    )
+
+
+def action_conflict_items(args):
+    root = repo_root((args or {}).get("target_library", ""))
+    return git_ops.do_conflict_items(
+        GIT_EXECUTABLE,
+        root,
+        manifest_path=MANIFEST_PATH,
+        merge_symbol_lib_fn=_merge_symbol_lib,
+    )
+
+
+def action_conflict_source(args):
+    root = repo_root((args or {}).get("target_library", ""))
+    return git_ops.do_conflict_source(
+        GIT_EXECUTABLE,
+        root,
+        args,
+        merge_symbol_lib_fn=_merge_symbol_lib,
+    )
+
+
+def action_resolve_conflict(args):
+    lib_path = (args or {}).get("target_library", "")
+    root = repo_root(lib_path)
+    return git_ops.do_resolve_conflict(
+        GIT_EXECUTABLE,
+        root,
+        lib_path=lib_path,
+        resolutions=(args or {}).get("resolutions"),
+        choice_all=(args or {}).get("choice_all", ""),
+        manifest_path=MANIFEST_PATH,
+        write_manifest_fn=_write_manifest,
+        merge_symbol_lib_fn=_merge_symbol_lib,
+    )
+
+
 # ---- CLI entry ----
 
 ACTIONS = {
     "status": lambda args: do_status(args.get("target_library", "")),
-    "init": lambda args: do_init(args.get("target_library", "")),
+    "init": lambda args: do_init(
+        args.get("target_library", ""),
+        initial_branch=args.get("initial_branch", "main"),
+        remote_url=args.get("remote_url", ""),
+        remote_name=args.get("remote_name", "origin"),
+    ),
     "commit": lambda args: do_commit(
         args.get("target_library", ""),
         args.get("message", "KF: auto commit")),
@@ -1462,6 +1694,18 @@ ACTIONS = {
     "diff": action_diff,
     "changed_items": action_changed_items,
     "item_source": action_item_source,
+    "clone": action_clone,
+    "remote": action_remote,
+    "branch": action_branch,
+    "fetch": action_fetch,
+    "pull": action_pull,
+    "push": action_push,
+    "merge": action_merge,
+    "rebase": action_rebase,
+    "pull_request": action_pull_request,
+    "conflict_items": action_conflict_items,
+    "conflict_source": action_conflict_source,
+    "resolve_conflict": action_resolve_conflict,
 }
 
 

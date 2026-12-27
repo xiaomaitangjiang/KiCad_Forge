@@ -17,13 +17,13 @@
 
 ### 开发流程
 
-1. Fork 仓库并 clone
-2. 创建分支：`git switch -c feat/xxx main`
+1. Fork 仓库并 clone，一次性启用仓库内置 Git Hooks：`git config core.hooksPath .githooks`
+2. 按单一主题从最新 `main` 创建短期分支：`git switch -c feat/<topic> main`（允许前缀：`feat/`、`fix/`、`refactor/`、`test/`、`ci/`、`docs/`、`chore/`、`hotfix/`，详见 [分支管理与测试准入规范](docs/specs/BRANCH_AND_DELIVERY_WORKFLOW.md)）
 3. 安装依赖（见 [README 快速开始](README.md#快速开始)）
-4. 遵循下方规范提交修改
+4. 遵循下方规范提交修改（修改 `docs/specs/` 需先经明确确认并设置 `ALLOW_SPEC_EDIT=1`）
 5. Debug + Release 均通过编译
-6. 补全单元测试
-7. 提交 PR，附带清晰的改动说明
+6. 补全单元测试并通过 `python -B scripts/check_repository_layout.py` 与 `python -B scripts/check_spec_governance.py`
+7. 提交 PR，附带清晰的改动说明，合入后删除源分支
 
 ### 代码规范
 
@@ -140,12 +140,12 @@ KiCad_Forge
 
 ### Workflow
 
-1. Fork & clone
-2. Branch: `git switch -c feat/xxx main`
+1. Fork & clone, then enable repository Git hooks once: `git config core.hooksPath .githooks`
+2. Create a single-topic branch from latest `main`: `git switch -c feat/<topic> main` (allowed prefixes: `feat/`, `fix/`, `refactor/`, `test/`, `ci/`, `docs/`, `chore/`, `hotfix/`; see [BRANCH_AND_DELIVERY_WORKFLOW.md](docs/specs/BRANCH_AND_DELIVERY_WORKFLOW.md))
 3. Install dependencies (see [README Quick Start](docs/README.en.md#quick-start))
-4. Follow conventions below
-5. Both debug & release build cleanly
-6. Submit a PR with a clear description
+4. Follow conventions below (editing `docs/specs/` requires explicit approval and `ALLOW_SPEC_EDIT=1`)
+5. Both debug & release build cleanly and `python -B scripts/check_spec_governance.py` passes
+6. Submit a PR with a clear description and delete the source branch after merge
 
 ### Commit Messages
 

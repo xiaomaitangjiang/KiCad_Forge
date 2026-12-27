@@ -23,9 +23,9 @@ export default function SidebarLibraryList({ items, workspaceId, selectedId, onS
 
   // Workspace filter: show only libraries of the active component library
   // (empty workspaceId → show everything, backwards compatible)
-  const visibleLibraries = useMemo(() => (
+  const visibleLibraries = (
     workspaceId ? items.filter(l => l.component_library_id === workspaceId) : items
-  ), [items, workspaceId])
+  )
 
   const showFilter = visibleLibraries.length > FILTER_SHOW_THRESHOLD
   const filteredLibraries = useMemo(() => {

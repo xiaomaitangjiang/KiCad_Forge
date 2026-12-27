@@ -1,0 +1,30 @@
+# MrDocs configuration for the standalone, zero-dependency launcher library.
+# The driver script (scripts/generate_cpp_docs.py) regenerates the isolated
+# compilation database below build/docs/ before invoking MrDocs.
+source-root: .
+compilation-database: ../../build/docs/launcher/compile_commands.json
+
+input:
+  - include
+
+include-symbols:
+  - "launcher::**"
+
+# Internal machinery is referenced by public signatures but should not get a
+# page of its own.
+implementation-defined:
+  - "launcher::detail::**"
+
+# Hide the std::tuple_size / std::tuple_element specializations implemented
+# in detail/tagged_tuple.hpp.
+exclude-symbols:
+  - "std::**"
+
+extract-all: true
+extract-anonymous-namespaces: false
+extract-static: false
+
+legible-names: true
+
+generator: html
+output: ../../build/docs/launcher/html

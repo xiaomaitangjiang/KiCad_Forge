@@ -25,8 +25,8 @@ util::Error invalid(std::string message)
     return util::Error::make<util::Error::Kind::ValidationError>(std::move(message));
 }
 
-/// 已移除的旧类别仍可能出现在用户编辑过的匹配配置里；载入时归并到现有的
-/// 通用类别，后续保存自然会写成新 ID。
+/// 已移除的旧类别仍可能出现在用户编辑过的匹配配置里；
+/// 载入时会归并到现有的通用类别，后续保存自然会写成新 ID。
 std::string current_type_id(std::string type_id)
 {
     if (type_id == "DataConverter")
@@ -882,7 +882,12 @@ util::Result<std::uint64_t> TypeMatchingStore::save(std::string_view json,
 util::Result<std::uint64_t> TypeMatchingStore::save(const MatchingConfig& config,
                                                     std::uint64_t expected_revision)
 {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (!lock.try_lock())
+    {
+        mutex_contentions_.fetch_add(1, std::memory_order_release);
+        lock.lock();
+    }
 
     if (!load_error_.empty())
         return std::unexpected(
@@ -971,7 +976,12 @@ util::Result<std::shared_ptr<const MatchingSnapshot>> TypeMatchingStore::acquire
 {
     // 健康判定与租约登记必须在同一临界区内完成：不能在 guard 之后另开窗口登记，
     // 也不能让调用方用 current() + load_error() 两次加锁拼出一个可以穿过的检查。
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (!lock.try_lock())
+    {
+        mutex_contentions_.fetch_add(1, std::memory_order_release);
+        lock.lock();
+    }
     if (!load_error_.empty())
         return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
             "matching config has a load error; business operations cannot proceed: " + load_error_));

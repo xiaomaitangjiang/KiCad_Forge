@@ -1,4 +1,10 @@
 name: Release
+run-name: >-
+  Release · ${{
+    github.event_name == 'workflow_dispatch'
+    && format('manual {0} ({1})', inputs.dry_run && 'dry-run' || 'publish', github.ref_name)
+    || format('{0} {1}', github.event_name, github.ref_name)
+  }}
 
 on:
   push:
@@ -19,6 +25,7 @@ concurrency:
 
 jobs:
   validate:
+    name: Validate release ref and version
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -53,6 +60,9 @@ jobs:
 
       - name: Test release tag preflight
         run: python3 -B -m unittest tests.python.test_release_tag -v
+
+      - name: Check workflow and test-charter governance
+        run: python3 -B scripts/check_spec_governance.py
 
       - uses: actions/setup-node@v7
         with:
@@ -273,7 +283,7 @@ jobs:
         run: python -m compileall -q plugins
 
       - name: Test Python plugins and build helpers
-        run: python -B -m unittest tests.python.test_plugins tests.python.test_lcsc_staging tests.python.test_lcsc_workflow tests.python.test_installer tests.python.test_installer_native tests.python.test_dmg tests.python.test_macos_signing tests.python.test_macos_zip tests.python.test_deb tests.python.test_distribution tests.python.test_distribution_outputs tests.python.test_packaging_dependencies tests.python.test_runtime_assets tests.python.test_repository_layout tests.python.test_build_cleanup -v
+        run: python -B -m unittest discover -s tests/python -p "test_*.py" -v
 
       - name: Check repository layout and local links
         run: python -B scripts/check_repository_layout.py

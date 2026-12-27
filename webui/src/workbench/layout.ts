@@ -10,7 +10,7 @@ type PanelName = keyof typeof WORKBENCH_LIMITS
 // 工作台布局是纯数据：只描述区域尺寸/显隐/活动视图/中心分组，不持有 ReactNode 或业务状态。
 // 读写都经过这里，业务组件不直接拼 JSON，避免坏配置扩散到渲染层。
 
-import { createCenterNavigation, parseCenterState, serializeCenterState } from './useCenterNavigation.ts'
+import { createCenterNavigation, parseCenterState, serializeCenterState } from './center-tree.ts'
 
 export const WORKBENCH_LAYOUT_KEY = 'workbench.layout.v1'
 export const WORKBENCH_LAYOUT_VERSION = 2

@@ -25,7 +25,23 @@ enum DeclaredField : std::uint8_t
     DatasheetField = 1 << 2,
     DescriptionField = 1 << 3,
     MpnField = 1 << 4,
+    PowerField = 1 << 5,
+    InBomField = 1 << 6,
+    OnBoardField = 1 << 7,
 };
+
+bool iequals_ascii(std::string_view left, std::string_view right)
+{
+    if (left.size() != right.size())
+        return false;
+    for (size_t i = 0; i < left.size(); ++i)
+    {
+        if (std::toupper(static_cast<unsigned char>(left[i])) !=
+            std::toupper(static_cast<unsigned char>(right[i])))
+            return false;
+    }
+    return true;
+}
 }
 
 util::Result<core::Library<core::Symbol>> SymbolLibParser::parse(const std::filesystem::path& path)
@@ -118,7 +134,11 @@ util::Result<core::Library<core::Symbol>> SymbolLibParser::decode(std::string_vi
             }
         }
         if (!prefix.empty())
+        {
+            if (iequals_ascii(prefix, "#PWR") || iequals_ascii(prefix, "#FLG"))
+                sym.set_power(true);
             sym.set_reference_prefix(std::move(prefix));
+        }
     }
     return lib;
 }
@@ -131,6 +151,7 @@ util::Result<core::Symbol> SymbolLibParser::parse_symbol(const sexpr::DomNode& n
         sym.set_name(std::string(node.atom_value()));
 
     auto visit = [&](auto&& self, const sexpr::DomNode& parent) -> void {
+        const bool is_top_symbol = (&parent == &node);
         for (const auto& child : parent.children())
         {
             const auto type = child->type();
@@ -139,6 +160,21 @@ util::Result<core::Symbol> SymbolLibParser::parse_symbol(const sexpr::DomNode& n
             else if (type == "symbol") self(self, *child);
             else if (type == "extends" && child->is_atom())
                 sym.set_property("extends", std::string(child->atom_value()));
+            else if (is_top_symbol && type == "power")
+            {
+                declared_fields |= PowerField;
+                sym.set_power(true);
+            }
+            else if (is_top_symbol && type == "in_bom" && child->is_atom())
+            {
+                declared_fields |= InBomField;
+                sym.set_property("_in_bom", std::string(child->atom_value()));
+            }
+            else if (is_top_symbol && type == "on_board" && child->is_atom())
+            {
+                declared_fields |= OnBoardField;
+                sym.set_property("_on_board", std::string(child->atom_value()));
+            }
         }
     };
     visit(visit, node);
@@ -211,6 +247,17 @@ util::Result<void> SymbolLibParser::resolve_extends(
                 if (!(fields & DatasheetField)) sym.set_datasheet(base.datasheet());
                 if (!(fields & DescriptionField)) sym.set_description(base.description());
                 if (!(fields & MpnField)) sym.set_mpn(base.mpn());
+                if (!(fields & PowerField) && base.is_power()) sym.set_power(true);
+                if (!(fields & InBomField))
+                {
+                    if (const auto base_in_bom = base.property("_in_bom"))
+                        sym.set_property("_in_bom", *base_in_bom);
+                }
+                if (!(fields & OnBoardField))
+                {
+                    if (const auto base_on_board = base.property("_on_board"))
+                        sym.set_property("_on_board", *base_on_board);
+                }
 
                 for (const auto& [key, value] : base.properties())
                     if (key != "extends" && !sym.property(key))

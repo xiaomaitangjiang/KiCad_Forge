@@ -1,6 +1,5 @@
 // Tests for kforge::util logging: level mapping, formatting, and
 // source_location correctness (must point at the call site, not logger.h).
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
 #include "../src/util/logger.h"

@@ -17,23 +17,34 @@
 //   S02 接口收敛 —— Sidebar 只接六组职责对象；区块薄夹具证明「发什么意图」，
 //             实际 App 场景证明 App 的 handler 落地后的状态后果
 
-import { act, useState } from 'react'
+import { QueryClientProvider } from '@tanstack/react-query'
+import { queryClient } from '../../src/lib/queryClient.ts'
+import { useSymbolBrowserStore } from '../../src/stores/symbolBrowserStore.ts'
+import { act, StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 import i18n from '../../src/i18n'
 import '../../src/App.css'
 import App from '../../src/App'
-import { appPluginRuntime } from '../../src/plugin-host/app-host.ts'
+import { appPluginRuntime } from '../../src/plugin-host/app-host'
 import { createDefaultWorkbenchLayout, WORKBENCH_LAYOUT_KEY } from '../../src/workbench/layout.ts'
-import { viewPageKey } from '../../src/workbench/useCenterNavigation.ts'
+import FootprintMatchingRulesModal from '../../src/components/FootprintMatchingRulesModal.tsx'
+import { notify, clearToast } from '../../src/lib/notifications.ts'
+import { useWorkbenchStore } from '../../src/stores/workbenchStore.ts'
+import { viewPageKey } from '../../src/workbench/center-tree.ts'
 import { ImportingModal, SettingsModal, TypeModal } from '../../src/components/Modals'
 import { setLoadingCallback } from '../../src/api'
-import { symbolPageResponse } from './symbol-page-fixture.js'
-import { useComponentTypes } from '../../src/hooks/useComponentTypes'
+import { symbolPageResponse, verifySelectionResponse } from './symbol-page-fixture.js'
+import { useComponentTypesQuery as useComponentTypes } from '../../src/queries/useWorkspaceQueries'
 import Sidebar from '../../src/components/Sidebar'
+import TopBar from '../../src/components/TopBar.tsx'
+import AboutModal from '../../src/components/topbar/AboutModal.tsx'
 import ActivityBar from '../../src/workbench/ActivityBar'
 import { buildTypeMap } from '../../src/lib/typeMetadata'
+import { PluginsPanel } from '../../src/components/settings/PluginsPanel'
+import { createPluginLoader } from '../../src/plugin-host/loader'
+import { createSlotHost } from '../../src/plugin-host/slot-host'
 
 // ============================================================
 // 固定合成数据（全是测试字符串，不读用户库 / 数据库 / 真实配置）
@@ -88,6 +99,7 @@ function makeResponse(payload, status = 200) {
 
 const backend = {
   types: [],        // GET /api/component-types 的真实来源（写请求会改它）
+  plugins: [], pluginConfig: {}, pluginRevision: 0,
   addSeq: 0,
 }
 
@@ -172,15 +184,23 @@ function holdNext(path, method = null) {
 }
 
 function payloadFor(method, path, call) {
+  if (path === '/api/plugin-diagnostics') return { status: 200, payload: [] }
+  if (path === '/api/plugins') return { status: 200, payload: backend.plugins }
+  if (path.startsWith('/api/plugin-config/')) {
+    if (method === 'POST') backend.pluginConfig = call.body
+    return { status: 200, payload: { config: backend.pluginConfig } }
+  }
+  if (path.endsWith('/state') && method === 'POST') {
+    const plugin = backend.plugins.find(item => `/api/plugins/${item.id}/state` === path)
+    if (plugin) plugin.enabled = call.body.enabled
+    return { status: 200, payload: { enabled: call.body.enabled, revision: ++backend.pluginRevision } }
+  }
   if (method === 'POST' && path === '/api/component-types') return applyComponentWrite(call)
   if (method === 'POST' && path === '/api/package-types') return applyPackageWrite(call)
   if (path.endsWith('/binding')) return { status: 200, payload: BINDING }
   if (method === 'POST' && path === '/api/symbols/verify-selection') {
     const rows = net.overrides.get('/api/symbols')?.(call)?.payload ?? [SYMBOL, LEGACY_SYMBOL]
-    return { status: 200, payload: { matched_ids: rows.filter(row => call.body.ids.includes(row.id)).map(row => row.id),
-      anchor_index: rows.some(row => row.id === call.body.anchor_id)
-        ? rows.findIndex(row => row.id === call.body.anchor_id) : null, locked_ids: [],
-      instance_id: 'fixture', data_revision: call.symbolRevision } }
+    return { status: 200, payload: verifySelectionResponse(rows, call.body, call.symbolRevision) }
   }
   const table = {
     '/api/status': { symbols: 2, footprints: 0, models_3d: 0 },
@@ -189,10 +209,11 @@ function payloadFor(method, path, call) {
     '/api/component-libraries': [],           // 不切具体工作库，避免按归属过滤掉符号
     '/api/config': { active_component_library: '' },
     '/api/editing/history': { ok: true, can_undo: false, can_redo: false, undo: null, redo: null, entries: [] },
-    '/api/plugins': [],
+    '/api/plugins': backend.plugins,
     '/api/check': [],
     '/api/automatch': [],
     '/api/footprints/search': [],
+    '/api/footprints/libraries': [],
     '/api/models/search': [],
     '/api/component-types': backend.types,
     '/api/import-status': { importing: false, symbols: 1, footprints: 0 },
@@ -210,8 +231,9 @@ function installFetch() {
     const method = (init.method || 'GET').toUpperCase()
     let body = null
     try { body = init.body ? JSON.parse(init.body) : null } catch { body = init.body }
-    // search 一并记录：查询状态（关键词 / 目标库）只体现在 query string 上
-    const call = { path, method, body, search: url.search }
+    // search 一并记录：查询状态（关键词 / 目标库）只体现在 query string 上；
+    // url 记录完整来源，signal 透传供更新检查超时中止测试使用。
+    const call = { path, method, body, search: url.search, url: url.href, signal: init.signal || null }
     if (path === '/api/symbols') symbolRevision += 1
     call.symbolRevision = symbolRevision
     const pageResponse = (payload, status) => makeResponse(symbolPageResponse(payload, url, call.symbolRevision), status)
@@ -301,6 +323,14 @@ async function settle(times = 3) {
   }
 }
 
+/// 等两帧并让 React 消化水合：启动期工作区布局在 requestAnimationFrame 里替换中心树，
+/// 不等它落地就点击，会在慢机器上被随后的水合覆盖。
+async function settleFrame() {
+  await act(async () => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+}
+
 /// toast 自己会在 ~2.8s 后清空（真实定时器）。在场景结束前把这段时间留在 act 里，
 /// 让那次状态更新落在受控窗口内 —— 否则它会变成测试噪声，掩盖真正的报错。
 async function flushToast() {
@@ -362,6 +392,8 @@ async function mountApp() {
   await waitUntil(() => countCalls('/api/import-status') > 0 && !$('.modal-overlay'), 6000,
     'ImportingModal 在首次 2s 轮询后撤掉遮罩（GET /api/import-status）')
   await settle(2)
+  await settleFrame()
+  await settle(2)
 }
 
 // ---- 真实 useComponentTypes 的薄外壳 ----
@@ -369,11 +401,28 @@ async function mountApp() {
 // 写保护全是被测实现自己的事，外壳不复制任何规则，也不人工造状态。
 let probeState = null
 function HookProbe() {
-  probeState = useComponentTypes()
+  const types = useComponentTypes()
+  const state = {
+    compTypesLoading: useSymbolBrowserStore(s => s.compTypesLoading),
+    compTypesLoaded: useSymbolBrowserStore(s => s.compTypesLoaded),
+    compTypesError: useSymbolBrowserStore(s => s.compTypesError),
+    compTypesStale: useSymbolBrowserStore(s => s.compTypesStale),
+    mutateCompType: useSymbolBrowserStore(s => s.mutateCompType),
+    reloadCompTypes: useSymbolBrowserStore(s => s.reloadCompTypes),
+  }
+  useEffect(() => {
+    const store = useSymbolBrowserStore.getState()
+    store.activateRuntime()
+    void store.reloadCompTypes()
+    return store.deactivateRuntime
+  }, [])
+  probeState = { types, loading: state.compTypesLoading, loaded: state.compTypesLoaded,
+    stale: state.compTypesStale, error: state.compTypesError, canWrite: state.compTypesLoaded && !state.compTypesStale,
+    mutate: state.mutateCompType, reload: state.reloadCompTypes }
   return <div data-testid="hook-probe" />
 }
 async function mountProbe({ settleTimes = 2 } = {}) {
-  mount(<HookProbe />)
+  mount(<QueryClientProvider client={queryClient}><HookProbe /></QueryClientProvider>)
   await waitUntil(() => probeState && countCalls('/api/component-types') > 0, 4000,
     '真实类型 hook 发出首次读取')
   await settle(settleTimes)
@@ -413,10 +462,19 @@ function inLast(sel) { return lastModal()?.querySelector(sel) }
 function byTestId(id) { return $$(`[data-testid="${id}"]`).at(-1) }
 
 async function openToolsModal(label) {
-  const settings = activityBarItem('设置')
-  assert(settings, '夹具无效：活动栏里没有「设置」入口')
-  click(settings)
-  await waitUntil(() => $('.settings-page'), 4000, '设置页打开')
+  const clickSettings = () => {
+    const settings = activityBarItem('设置')
+    assert(settings, '夹具无效：活动栏里没有「设置」入口')
+    click(settings)
+  }
+  clickSettings()
+  if (!await waitFor(() => $('.settings-page'), 4000)) {
+    // 启动期布局水合若在点击之后才落地，会覆盖刚打开的中心页；落地后重试一次。
+    await settleFrame()
+    await settle(2)
+    clickSettings()
+    await waitUntil(() => $('.settings-page'), 4000, '设置页打开')
+  }
   const utilsTab = $('.settings-page [data-settings-tab="utils"]')
   assert(utilsTab, '夹具无效：设置页里没有「工具」页签')
   click(utilsTab)
@@ -485,6 +543,7 @@ async function delayedPluginStartup() {
   const view = { id: 'kept', title: 'Delayed plugin', render: () => <span data-delayed-view /> }
   const kept = viewPageKey('view:fixture.delayed:kept')
   const gone = viewPageKey('fixture.withdrawn')
+  layout.primarySidebar.activeViewId = "fixture.delayed"
   layout.center.groups[0].pages = [kept, gone]
   layout.center.groups[0].active = kept
   stubPath('/api/config', call => ({ payload: call.method === 'GET' ? { [WORKBENCH_LAYOUT_KEY]: JSON.stringify(layout) } : { ok: true } }))
@@ -500,12 +559,14 @@ async function delayedPluginStartup() {
   try {
     await mountApp()
     await waitUntil(() => tab(kept) && tab(gone), 3000, '布局水合后，插件发现前应保留保存的第三方页签')
+    assertEq(useWorkbenchStore.getState().layout.primarySidebar.activeViewId, 'fixture.delayed', 'retain sidebar preference during discovery')
     assertEq(countCalls(tasks), 0, '启动期间不应恢复任务')
     await act(async () => {
       dispose = appPluginRuntime.host.registerRootView(view, identity)
       release()
     })
     await waitUntil(() => tab(kept) && !tab(gone) && $('[data-delayed-view]'), 3000, '就绪后只移除已撤回的视图')
+    assertEq(useWorkbenchStore.getState().layout.primarySidebar.activeViewId, "kf:workspace", "fallback after discovery")
     assertEq(countCalls(tasks), 0, '底部关闭时不应恢复任务')
     click($('[data-testid="status-tasks"]'))
     await waitUntil(() => countCalls(tasks) === 1, 3000, '首次打开面板读取插件任务')
@@ -518,8 +579,79 @@ async function delayedPluginStartup() {
   }
 }
 
+async function footprintRuleDraftRecovery() {
+  const path = '/api/footprint-matching'
+  const config = { schema_version: 1, revision: 7, rules: [], exceptions: [], package_aliases: [],
+    settings: { min_score: 0.5, top_k_per_symbol: 4, allow_ep_pad_delta: 0, use_ki_fp_filters: true,
+      weights: { ki_fp_filter: 1, rule_match: 1, package_token: 1, pin_count_exact: 1, name_similarity: 1, same_component_library: 1 } } }
+  const initial = { config, ok: true, healthy: true, revision: 7, load_error: '' }
+  let saved = 0
+  stubPath(path, call => ({ payload: call.method === 'GET' ? initial :
+    (++saved === 1 ? { ok: false, error: 'CAS-REJECT' } : { ok: true, revision: 8 }) }))
+  mount(<QueryClientProvider client={queryClient}><FootprintMatchingRulesModal inline onClose={() => {}} toastMsg={() => {}} /></QueryClientProvider>)
+  const save = () => $('[data-testid="fp-rules-save"]')
+  await waitUntil(() => $('[data-testid="fp-rules-add-rule"]'), 3000, 'rule editor ready')
+  click($('[data-testid="fp-rules-add-rule"]'))
+  const id = $('.fp-rule-check span').textContent
+  setInput($('.fp-rule-card input[type="number"]'), '42')
+  await act(async () => { queryClient.setQueryData(['footprintMatching'], { ...initial, revision: 9 }) })
+  click(save())
+  await waitUntil(() => $('.fp-rules-error')?.textContent.includes('CAS-REJECT'), 2000, 'conflict visible')
+  assertEq(lastPost(path).body.expected_revision, 7, 'background read cannot advance draft revision')
+  assertEq(lastPost(path).body.config.rules[0].id, id, 'preserve rule ID')
+  assertEq(lastPost(path).body.config.rules[0].priority, 42, 'edited priority submitted')
+  assertEq($('.fp-rule-check span').textContent, id, 'conflict preserves draft')
+  click(save())
+  await waitUntil(() => saved === 2 && save().disabled && !$('.fp-rules-error'), 2000, 'saved draft becomes clean')
+  await settle(3)
+  assert(save().disabled, 'no duplicate submission of clean form')
+}
+
+async function strictStartup() {
+  const original = appPluginRuntime.start
+  const discoveries = []
+  const layout = createDefaultWorkbenchLayout()
+  const missing = viewPageKey('fixture.missing')
+  layout.center.groups[0].pages.push(missing)
+  layout.center.groups[0].active = missing
+  stubPath('/api/config', call => ({ payload: call.method === 'GET' ? { [WORKBENCH_LAYOUT_KEY]: JSON.stringify(layout) } : { ok: true } }))
+  appPluginRuntime.start = async manifests => { discoveries.push(await manifests) }
+  try {
+    mount(<StrictMode><App /></StrictMode>)
+    await waitUntil(() => useWorkbenchStore.getState().pluginsReady, 4000, 'plugin discovery finished')
+    await waitUntil(() => useWorkbenchStore.getState().hydrated, 3000, 'saved layout hydrated')
+    assert(!useWorkbenchStore.getState().center.groups[0].pages.includes(missing), 'empty discovery removes stale tabs')
+    assertEq(discoveries.length, 1, 'only the live app should start discovery')
+    assert(Array.isArray(discoveries[0]), 'discovery receives the active manifest list')
+    act(() => useWorkbenchStore.getState().splitGroup('row'))
+    const tab = $('.center-group[data-center-group="g1"] .center-tab-label')
+    assert(tab && useWorkbenchStore.getState().center.activeGroupId !== 'g1', 'split creates a new active group')
+    click(tab)
+    assertEq(useWorkbenchStore.getState().center.activeGroupId, 'g1', 'reselecting the same tab activates its group')
+  } finally {
+    unmount()
+    appPluginRuntime.start = original
+  }
+}
+
+async function toastLifecycle() {
+  await mountApp()
+  act(() => { notify('first'); notify('second') })
+  await waitUntil(() => $('#toast.show')?.textContent === 'second', 1500, 'latest notification wins')
+  assertEq($('#toast').getAttribute('role'), 'status', 'notification stays accessible')
+  act(() => clearToast())
+  await waitUntil(() => !$('#toast.show'), 1500, 'reset clears notification')
+  act(() => notify('timeout'))
+  await waitUntil(() => $('#toast.show')?.textContent === 'timeout', 1500, 'notification appears')
+  await flushToast()
+  assert(!$('#toast.show'), 'notification expires')
+}
+
 async function controlAppMounts() {
   await mountApp()
+  for (const path of ['/api/config', '/api/component-libraries', '/api/libraries', '/api/plugins', '/api/component-types']) {
+    assertEq(net.calls.filter(call => call.method === 'GET' && call.path === path).length, 1, 'single bootstrap read: ' + path)
+  }
   const card = symbolCard('K_TEST')
   assert(card, '夹具无效：symbols 回包后没有 K_TEST 的 .symbol-card')
   click(card)
@@ -586,21 +718,22 @@ async function inspectorShowsComponentGraphics() {
   assertEq(images().length, 0, '新符号失败后清除旧符号和封装图')
 }
 
-// 搜索浮层走统一浮层栈：Escape 只关它，并把焦点还给打开它的字段。
+// 器件设置弹窗走统一浮层栈：Escape 关闭弹窗，并把焦点还给打开它的字段。
 async function inspectorPopoverClosesOnEscape() {
   await mountApp()
   click(symbolCard('K_TEST'))
   await waitUntil(() => $('.inspector h4')?.textContent === 'K_TEST', 4000, 'Inspector 显示选中的 K_TEST')
   await waitUntil(() => countCalls(`/api/symbols/${SYMBOL.id}/binding`) > 0, 4000, 'Inspector 拉取符号绑定')
   const field = $('[data-testid="fp-state-unassigned"]')
-  assert(field, '夹具无效：未分配封装应渲染 p-state 字段')
+  assert(field, '夹具无效：未分配封装应渲染 fp-state 字段')
+  field.focus()
   click(field)
-  await waitUntil(() => $('.search-popover'), 4000, '点封装字段打开搜索浮层')
-  assert(document.activeElement?.classList.contains('search-popover-input'),
-    `搜索浮层打开后焦点在输入框（实际：${document.activeElement?.tagName}.${document.activeElement?.className}）`)
+  await waitUntil(() => $('.symbol-settings-modal'), 4000, '点封装字段打开器件设置弹窗')
+  await waitUntil(() => document.activeElement?.classList.contains('modal-search'),
+    4000, `器件设置打开后焦点在搜索框（实际：${document.activeElement?.tagName}.${document.activeElement?.className}）`)
   pressEscape()
-  await waitUntil(() => !$('.search-popover'), 4000, 'Escape 关闭搜索浮层')
-  assertEq(document.activeElement, field, '关闭后焦点回到打开浮层的字段')
+  await waitUntil(() => !$('.symbol-settings-modal'), 4000, 'Escape 关闭器件设置弹窗')
+  assertEq(document.activeElement, field, '关闭后焦点回到打开弹窗的字段')
 }
 
 // 红：Sidebar 类型行应显示类型配置里的 icon（当前走内置 TYPE_ICONS[id] || '○'）
@@ -1449,8 +1582,9 @@ function makeRecorder() {
 // 组与组之间不串数据。形状与 App 调用处一致。
 const wsGroup = (o = {}) => ({ items: [], selectedId: '', onSelect: () => {}, ...o })
 const navGroup = (o = {}) => ({ activeAll: false, activeIssues: false, allCount: 0, issuesCount: 0,
-  matchesCount: 0, onSelectAll: null, onSelectIssues: () => {}, onAutoMatch: () => {}, ...o })
-const typesGroup = (o = {}) => ({ items: [], metadata: buildTypeMap([]), selectedId: '', onSelect: () => {}, ...o })
+  onSelectAll: null, onSelectIssues: () => {}, onAutoMatch: () => {}, ...o })
+const typesGroup = (o = {}) => ({ items: [], scopeKey: '', metadata: buildTypeMap([]), selectedId: '',
+  unclassifiedCount: 0, onSelect: () => {}, onClassify: () => {}, onOpenTypes: () => {}, ...o })
 const libsGroup = (o = {}) => ({ items: [], workspaceId: '', selectedId: '',
   onSelect: () => {}, onDeleteRequest: () => {}, ...o })
 function sidebarProps(overrides = {}) {
@@ -1719,7 +1853,7 @@ async function sidebarNavigationIntents() {
   const c = makeRecorder()
   mountSidebar({
     navigation: navGroup({
-      activeAll: true, allCount: 7, issuesCount: 3, matchesCount: 2,
+      activeAll: true, allCount: 7, issuesCount: 3,
       onSelectAll: c.rec('onSelectAll'), onSelectIssues: c.rec('onSelectIssues'),
       onAutoMatch: c.rec('onAutoMatch'),
     }),
@@ -1727,7 +1861,7 @@ async function sidebarNavigationIntents() {
   await settle(1)
   assertEq(sidebarNavItem('全部元件').querySelector('.badge').textContent, '7', '全部徽标显示元件总数')
   assertEq(sidebarNavItem('问题').querySelector('.badge').textContent, '3', '问题徽标显示问题数')
-  assertEq(sidebarNavItem('匹配').querySelector('.badge').textContent, '2', '匹配徽标显示匹配数')
+  assertEq(sidebarNavItem('匹配'), undefined, '匹配导航入口已移除')
   assert(sidebarNavItem('全部元件').classList.contains('active'),
     '没有筛选也没有问题筛选时「全部」高亮')
   assert(!sidebarNavItem('问题').classList.contains('active'), '未开问题筛选时问题行不高亮')
@@ -1740,9 +1874,6 @@ async function sidebarNavigationIntents() {
   await settle(1)
   assertEq(c.names().slice(1).join('|'), 'onSelectIssues', '「问题」只发一个意图')
 
-  click(sidebarNavItem('匹配'))
-  await settle(1)
-  assertEq(c.names().slice(2).join('|'), 'onAutoMatch', '「匹配」只发一个意图')
 
   // onSelectAll 可缺省：没有它时其余两个意图照发，不能崩
   rerenderSidebar({
@@ -1751,7 +1882,7 @@ async function sidebarNavigationIntents() {
   await settle(1)
   click(sidebarNavItem('全部元件'))
   await settle(1)
-  assertEq(c.names().slice(3).join('|'), '', '没有 onSelectAll 时点击仍不报错，也不发别的意图')
+  assertEq(c.names().slice(2).join('|'), '', '没有 onSelectAll 时点击仍不报错，也不发别的意图')
 
   // 问题筛选打开时问题行高亮（沿用原有 active 条件，本轮只做结构拆分）
   rerenderSidebar({ navigation: navGroup({ activeIssues: true, issuesCount: 1 }) })
@@ -1789,6 +1920,36 @@ async function sidebarEmptyDataRenders() {
 
 }
 
+// 工具页精简：保留工具入口、外观与维护按钮，不再显示数据库位置和内部路径
+function assertUtilsPaneContents(pane, copy) {
+  assert(pane, `${copy.name}工具页应渲染 .settings-utils-pane`)
+  const text = pane.textContent || ''
+  for (const label of copy.labels) {
+    assert(text.includes(label), `${copy.name}工具页应显示「${label}」，实际 ${JSON.stringify(text)}`)
+  }
+  const toolButtons = [...pane.querySelectorAll('.settings-util-tools button')]
+  assertEq(toolButtons.length, 2, `${copy.name}工具页应有两个工具入口`)
+  assert(pane.querySelector('[data-testid="settings-tool-compTypes"]'), `${copy.name}工具页应包含元件类型入口`)
+  assert(pane.querySelector('[data-testid="settings-tool-footprintMatching"]'), `${copy.name}工具页应包含封装匹配入口`)
+  const darkLabel = [...pane.querySelectorAll('label')].find((node) => (node.textContent || '').includes(copy.darkMode))
+  assert(darkLabel?.querySelector('input[type="checkbox"]'), `${copy.name}工具页应包含深色模式开关`)
+  const language = [...pane.querySelectorAll('select')].find((node) =>
+    [...node.options].some((option) => option.value === 'en'))
+  assert(language, `${copy.name}工具页应包含语言选择器`)
+  for (const buttonLabel of copy.buttons) {
+    assert([...pane.querySelectorAll('button')].some((node) => (node.textContent || '').trim() === buttonLabel),
+      `${copy.name}工具页应包含「${buttonLabel}」按钮`)
+  }
+  for (const retired of ['数据库位置', 'Database Location', 'meta.db', '%APPDATA%', 'settings.dbLocation']) {
+    assert(!text.includes(retired), `${copy.name}工具页不应包含失效内容 ${JSON.stringify(retired)}`)
+  }
+  const boxes = [...pane.querySelectorAll('.settings-util-box')]
+  assert(boxes.length > 0, `${copy.name}工具页应有设置卡片`)
+  for (const box of boxes) {
+    assert((box.textContent || '').trim().length > 0, `${copy.name}工具页的 .settings-util-box 不能为空`)
+  }
+}
+
 // 语言与主题：只在设置弹窗里；语言走真实 i18n，主题只发切换意图（finally 恢复 zh）
 async function settingsLanguageAndTheme() {
   const c = makeRecorder()
@@ -1799,6 +1960,13 @@ async function settingsLanguageAndTheme() {
       onRequestDelete={() => {}} dark={false} onToggleTheme={c.rec('onToggleTheme')} />)
     await settle(1)
     settingsTab(true)
+
+    assertUtilsPaneContents($('.settings-utils-pane'), {
+      name: '中文',
+      labels: ['工具', '外观', '深色模式', '语言', '重置数据库', '重新导入'],
+      buttons: ['重置数据库', '重新导入'],
+      darkMode: '深色模式',
+    })
 
     const darkLabel = $$('.modal label').find((node) => node.textContent.includes('深色模式'))
     assert(darkLabel, '设置里要有深色模式开关')
@@ -1816,6 +1984,15 @@ async function settingsLanguageAndTheme() {
     assertEq(i18n.language, 'en', '语言选择器真的切到 en')
     assert($$('.modal label').some((node) => node.textContent.includes('Dark Mode')),
       '设置界面文案跟着语言走')
+    assertUtilsPaneContents($('.settings-utils-pane'), {
+      name: '英文',
+      labels: ['Tools', 'Appearance', 'Dark Mode', 'Language', 'Reset Database', 'Reimport'],
+      buttons: ['Reset Database', 'Reimport'],
+      darkMode: 'Dark Mode',
+    })
+    assert($('[data-testid="settings-tool-compTypes"]'), '工具页应包含元件类型入口')
+    assert($('[data-testid="settings-tool-footprintMatching"]'), '工具页应包含封装匹配入口')
+    assertEq($('[data-testid="settings-tool-plugins"]'), null, '工具页不应重复展示插件管理入口')
     click($('.modal .settings-util-tools button'))
     assertEq(c.names().slice(-2).join('|'), 'close|tool', '独立设置弹窗先关闭，再打开工具')
   } finally {
@@ -1823,6 +2000,659 @@ async function settingsLanguageAndTheme() {
   }
   await settle(1)
   assertEq(i18n.language, 'zh', '场景收尾必须把语言恢复成 zh')
+}
+
+// 顶栏帮助菜单：日志入口改为打开数据与日志目录，菜单文案与失败提示随语言切换
+function topbarMenuTrigger(label) {
+  return $$('.topbar-trigger').find((node) => (node.textContent || '').trim() === label)
+}
+async function openTopBarHelpMenu(label) {
+  const trigger = topbarMenuTrigger(label)
+  assert(trigger, `夹具无效：顶栏没有「${label}」菜单入口`)
+  click(trigger)
+  await waitUntil(() => $$('.topbar-dropdown .topbar-item').length > 0, 3000, `顶栏「${label}」菜单展开`)
+  return $$('.topbar-dropdown .topbar-item')
+}
+async function helpMenuOpensDataAndLogDirectory() {
+  const toasts = []
+  mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+  await settle(1)
+  try {
+    const copies = [
+      { lang: 'zh', menu: '帮助', label: '打开数据与日志目录', old: '打开日志目录',
+        failure: '打开数据与日志目录失败：denied' },
+      { lang: 'en', menu: 'Help', label: 'Open Data and Log Directory', old: 'Open Log Directory',
+        failure: 'Could not open the data and log directory: denied' },
+    ]
+    for (const copy of copies) {
+      await act(async () => { await i18n.changeLanguage(copy.lang) })
+      await settle(1)
+      const items = await openTopBarHelpMenu(copy.menu)
+      const texts = items.map((node) => (node.textContent || '').trim())
+      const openLogs = items.find((node) => (node.textContent || '').trim() === copy.label)
+      assert(openLogs, `${copy.lang} 帮助菜单应显示「${copy.label}」，实际 ${JSON.stringify(texts)}`)
+      assert(!texts.some((text) => text.includes(copy.old)),
+        `${copy.lang} 帮助菜单不应再显示旧文案「${copy.old}」，实际 ${JSON.stringify(texts)}`)
+
+      const postsBefore = countPosts('/api/open-log-dir')
+      respondOnce('/api/open-log-dir', () => ({ payload: { ok: false, error: 'denied' } }), 'POST')
+      click(openLogs)
+      await waitUntil(() => countPosts('/api/open-log-dir') === postsBefore + 1, 3000,
+        `${copy.lang} 点击「${copy.label}」发出 POST /api/open-log-dir`)
+      await waitUntil(() => toasts.includes(copy.failure), 3000,
+        `${copy.lang} 打开失败提示应为「${copy.failure}」，实际 ${JSON.stringify(toasts)}`)
+    }
+
+    // 成功分支：同样发出 POST，且不产生失败提示
+    await act(async () => { await i18n.changeLanguage('zh') })
+    await settle(1)
+    const items = await openTopBarHelpMenu('帮助')
+    const okItem = items.find((node) => (node.textContent || '').trim() === '打开数据与日志目录')
+    assert(okItem, '中文帮助菜单应显示「打开数据与日志目录」')
+    const postsBefore = countPosts('/api/open-log-dir')
+    const toastsBefore = toasts.length
+    respondOnce('/api/open-log-dir', () => ({ payload: { ok: true } }), 'POST')
+    click(okItem)
+    await waitUntil(() => countPosts('/api/open-log-dir') === postsBefore + 1, 3000,
+      '点击「打开数据与日志目录」发出 POST /api/open-log-dir')
+    await settle(2)
+    assertEq(toasts.length, toastsBefore, '打开成功不显示失败提示')
+  } finally {
+    await act(async () => { await i18n.changeLanguage('zh') })
+  }
+  await settle(1)
+  assertEq(i18n.language, 'zh', '场景收尾必须把语言恢复成 zh')
+}
+
+// 顶栏更新检查：AboutModal 更名预告、发现新版本弹窗、失败重试及重复触发保护。
+const RELEASE_PATH = '/repos/xiaomaitangjiang/KiCad_Forge/releases/latest'
+const RELEASE_API_URL = 'https://api.github.com/repos/xiaomaitangjiang/KiCad_Forge/releases/latest'
+const OLD_HOMEPAGE = 'https://github.com/xiaomaitangjiang/KiCad_Forge'
+const APP_INFO_PATH = '/api/app-info'
+const OPEN_URL_PATH = '/api/open-url'
+const ZH_RENAME_NOTICE = 'KiCad Forge 将从 2.0.0 起更名为 Winnow。项目会在原仓库继续维护。你可以继续通过「帮助 → 检查更新」查找新版本。'
+const EN_RENAME_NOTICE = 'Starting with version 2.0.0, KiCad Forge will be called Winnow. Development will continue in the same repository. Use Help → Check for Updates to find new releases.'
+
+function stubAppInfo(version) {
+  stubPath(APP_INFO_PATH, () => ({ status: 200, payload: { version } }))
+}
+function releaseCalls() { return net.calls.filter((call) => call.url === RELEASE_API_URL) }
+async function switchI18nLanguage(lang) {
+  await act(async () => { await i18n.changeLanguage(lang) })
+  await settle(1)
+}
+function focusTopBarMenuTrigger(label) {
+  const trigger = topbarMenuTrigger(label)
+  assert(trigger, `夹具无效：顶栏没有「${label}」菜单入口`)
+  trigger.focus()
+  assertEq(document.activeElement, trigger, `顶栏「${label}」入口应获得焦点`)
+  return trigger
+}
+async function openTopBarMenuForCheck(menuLabel = '帮助', itemLabel = '检查更新') {
+  const trigger = focusTopBarMenuTrigger(menuLabel)
+  click(trigger)
+  await waitUntil(() => $$('.topbar-dropdown .topbar-item').length > 0, 3000, `顶栏「${menuLabel}」菜单展开`)
+  const items = $$('.topbar-dropdown .topbar-item')
+  const item = items.find((node) => (node.textContent || '').trim() === itemLabel)
+  assert(item, `顶栏「${menuLabel}」菜单缺少「${itemLabel}」，实际 ${JSON.stringify(items.map((node) => (node.textContent || '').trim()))}`)
+  return { trigger, item }
+}
+async function triggerUpdateCheck(menuLabel = '帮助', itemLabel = '检查更新') {
+  const { trigger, item } = await openTopBarMenuForCheck(menuLabel, itemLabel)
+  click(item)
+  // 让点击触发的首个微任务（读取已缓存 appInfo 后立刻失败/发请求）也落在 act 窗口内
+  await act(async () => { await Promise.resolve() })
+  return trigger
+}
+function updateModalButton(label) {
+  const modal = $('.update-modal')
+  if (!modal) return null
+  return [...modal.querySelectorAll('button')].find((button) => (button.textContent || '').trim() === label) || null
+}
+async function waitForUpdateModal(ms = 4000) {
+  await waitUntil(() => $('.update-modal'), ms, '更新弹窗应打开')
+  return $('.update-modal')
+}
+async function closeUpdateModal(label = '关闭') {
+  const button = updateModalButton(label)
+  assert(button, `更新弹窗缺少「${label}」按钮`)
+  click(button)
+  await waitUntil(() => !$('.update-modal'), 3000, '更新弹窗应关闭')
+}
+
+async function aboutRenameNoticeKeepsOldRepository() {
+  try {
+    await switchI18nLanguage('zh')
+    mount(<AboutModal opener={null} appInfo={{ version: '1.2.0' }} onClose={() => {}} onEscape={() => {}} openHomepage={() => {}} />)
+    await settle(1)
+    let modal = $('.about-modal')
+    assert(modal, '夹具无效：直接挂载真实 AboutModal 应渲染 .about-modal')
+    assert((modal.textContent || '').includes(ZH_RENAME_NOTICE), `中文关于弹窗应包含更名预告，实际 ${JSON.stringify(modal.textContent)}`)
+    assertEq(modal.querySelector('.about-version')?.textContent, '版本 1.2.0', '关于弹窗仍显示当前版本')
+    assert(!$$('.about-modal a[href*="winnow" i]').length, '中文关于弹窗不得提供 winnow 仓库链接')
+    assert(!$$('.about-modal a, .about-modal button').some((node) => /winnow/i.test(node.textContent || '')), '中文关于弹窗不得提供文案为 Winnow 的可点击入口')
+    await switchI18nLanguage('en')
+    modal = $('.about-modal')
+    assert(modal, '切换英文后关于弹窗仍存在')
+    assert((modal.textContent || '').includes(EN_RENAME_NOTICE), `英文关于弹窗应包含更名预告，实际 ${JSON.stringify(modal.textContent)}`)
+    assert(!$$('.about-modal a[href*="winnow" i]').length, '英文关于弹窗不得提供 winnow 仓库链接')
+    assert(!$$('.about-modal a, .about-modal button').some((node) => /winnow/i.test(node.textContent || '')), '英文关于弹窗不得提供文案为 Winnow 的可点击入口')
+    const toasts = []
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    assertEq($('.topbar-logo')?.getAttribute('alt'), 'KiCad Forge', '顶栏保留 KiCad Forge 品牌')
+    const copies = [
+      { lang: 'zh', menu: '帮助', about: '关于 KiCad Forge', notice: ZH_RENAME_NOTICE, homepage: '项目主页' },
+      { lang: 'en', menu: 'Help', about: 'About KiCad Forge', notice: EN_RENAME_NOTICE, homepage: 'Project Homepage' },
+    ]
+    for (const copy of copies) {
+      await switchI18nLanguage(copy.lang)
+      const items = await openTopBarHelpMenu(copy.menu)
+      const aboutItem = items.find((node) => (node.textContent || '').trim() === copy.about)
+      assert(aboutItem, `${copy.lang} 帮助菜单仍显示「${copy.about}」`)
+      click(aboutItem)
+      await waitUntil(() => $('.about-modal')?.textContent?.includes(copy.notice),
+        3000, `${copy.lang} 真实顶栏关于弹窗显示更名预告`)
+      assertEq($('.about-modal .about-logo')?.getAttribute('alt'), 'KiCad Forge', '关于弹窗保留 KiCad Forge 字标')
+      assert(!$$('.about-modal a[href*="winnow" i]').length, '顶栏关于弹窗不渲染 winnow 链接')
+      const homepage = $$('.about-modal button').find((button) => (button.textContent || '').trim() === copy.homepage)
+      assert(homepage, `${copy.lang} 关于弹窗保留「${copy.homepage}」按钮`)
+      const before = countPosts(OPEN_URL_PATH)
+      respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+      click(homepage)
+      await waitUntil(() => countPosts(OPEN_URL_PATH) === before + 1, 3000, '项目主页按钮发出 POST /api/open-url')
+      assertEq(lastPost(OPEN_URL_PATH)?.body?.url, OLD_HOMEPAGE, '项目主页仍打开 KiCad_Forge 旧仓库')
+      assertEq(toasts.length, 0, '打开旧仓库主页成功不提示失败')
+      pressEscape()
+      await waitUntil(() => !$('.about-modal'), 3000, 'Escape 关闭关于弹窗')
+    }
+  } finally {
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateAvailableStaleInstanceCannotCloseNewModal() {
+  const toasts = []
+  try {
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+
+    // 实例 A：打开 v2.0.0 更新弹窗并挂起 openUrl
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0' } }))
+    await triggerUpdateCheck()
+    await waitForUpdateModal()
+    const gateA = holdNext(OPEN_URL_PATH, 'POST')
+    const viewA = updateModalButton('查看新版本')
+    assert(viewA, '实例 A 应有「查看新版本」按钮')
+    click(viewA)
+    await waitUntil(() => gateA.call, 3000, '实例 A 发出 POST /api/open-url 并挂起')
+    assertEq(gateA.call?.body?.url, `${OLD_HOMEPAGE}/releases/tag/v2.0.0`, '实例 A 打开对应 release URL')
+
+    // Escape 关闭实例 A，随后同版本重查打开实例 B
+    pressEscape()
+    await waitUntil(() => !$('.update-modal'), 3000, 'Escape 应关闭实例 A')
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0' } }))
+    await triggerUpdateCheck()
+    await waitForUpdateModal()
+
+    // 实例 B：openUrl 返回失败并在弹窗内展示错误
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: false, error: 'denied-b' } }), 'POST')
+    const viewB = updateModalButton('查看新版本')
+    assert(viewB, '实例 B 应有「查看新版本」按钮')
+    click(viewB)
+    await waitUntil(() => $('.update-modal [role="alert"]')?.textContent === '打开新版本页面失败：denied-b',
+      3000, '实例 B 应在弹窗内显示失败原因')
+
+    // 放行旧实例 A 的成功回包：绝不能误关实例 B 或清掉实例 B 的错误/重试界面
+    gateA.resolve({ ok: true })
+    await settle(3)
+    assert($('.update-modal'), '旧实例 A 成功回包后实例 B 必须继续保持打开')
+    assertEq($('.update-modal [role="alert"]')?.textContent, '打开新版本页面失败：denied-b',
+      '旧实例 A 回包不能清除实例 B 的内联错误')
+    assert(updateModalButton('查看新版本') && updateModalButton('关闭'),
+      '旧实例 A 回包后实例 B 必须保留操作按钮')
+    assertEq(toasts.length, 0, '弹窗路径不应产生额外 toast')
+
+    // 点实例 B 重试成功并正常关闭
+    const postsBeforeRetry = countPosts(OPEN_URL_PATH)
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+    click(updateModalButton('查看新版本'))
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === postsBeforeRetry + 1, 3000, '实例 B 重试发出 POST /api/open-url')
+    await waitUntil(() => !$('.update-modal'), 3000, '实例 B 重试成功后应正常关闭弹窗')
+  } finally {
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateAvailableOpenUrlInFlightGuard() {
+  const toasts = []
+  try {
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0' } }))
+    await triggerUpdateCheck()
+    await waitForUpdateModal()
+
+    const gate = holdNext(OPEN_URL_PATH, 'POST')
+    const view = updateModalButton('查看新版本')
+    const close = updateModalButton('关闭')
+    assert(view && close, '更新弹窗应有「查看新版本」与「关闭」按钮')
+    // 同批次连续双击 + 在途再次点击：同步 openingRef 必须只发出 1 次 POST /api/open-url
+    act(() => {
+      view.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      view.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await waitUntil(() => gate.call, 3000, '首次点击应发出 POST /api/open-url 并挂起')
+    click(view)
+    await settle(2)
+    assertEq(countPosts(OPEN_URL_PATH), 1, 'openUrl 在途期间连续点击只允许发出 1 次请求')
+    assert($('.update-modal') && updateModalButton('查看新版本') && updateModalButton('关闭'),
+      'openUrl 在途期间不隐藏操作按钮')
+    assertEq(updateModalButton('关闭')?.disabled, false, 'openUrl 在途期间关闭按钮仍随时可用')
+
+    // 放行失败后自动解锁，可直接重试成功
+    gate.resolve({ ok: false, error: 'busy' })
+    await waitUntil(() => $('.update-modal [role="alert"]')?.textContent === '打开新版本页面失败：busy',
+      3000, '首个请求失败后显示内联错误')
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+    click(updateModalButton('查看新版本'))
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === 2, 3000, '失败后重试应发出第 2 次 POST /api/open-url')
+    await waitUntil(() => !$('.update-modal'), 3000, '重试成功后应关闭弹窗')
+    assertEq(toasts.length, 0, '弹窗内打开失败与重试均不走 toast')
+  } finally {
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateAvailableReleaseFailureAndRetry() {
+  const toasts = []
+  try {
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0' } }))
+    await triggerUpdateCheck()
+    await waitForUpdateModal()
+    const view = updateModalButton('查看新版本')
+    assert(view, '更新弹窗应有「查看新版本」')
+    const beforeFail1 = countPosts(OPEN_URL_PATH)
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: false, error: 'denied' } }), 'POST')
+    click(view)
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === beforeFail1 + 1, 3000, '打开失败场景发出 POST /api/open-url')
+    assertEq(lastPost(OPEN_URL_PATH)?.body?.url, `${OLD_HOMEPAGE}/releases/tag/v2.0.0`, '失败场景仍请求正确 release URL')
+    await waitUntil(() => $('.update-modal [role="alert"]')?.textContent === '打开新版本页面失败：denied', 3000, '中文界面应在弹窗内给出失败原因')
+    assert($('.update-modal'), '打开失败后弹窗必须保留')
+    assert(updateModalButton('查看新版本') && updateModalButton('关闭'), '打开失败后操作按钮必须保留')
+    assertEq(toasts.length, 0, '弹窗内失败不应再走 toast')
+
+    await switchI18nLanguage('en')
+    await waitUntil(() => $('.update-modal [role="alert"]')?.textContent === 'Could not open the release page: denied', 3000, '英文界面应即时重译内联失败原因')
+    assert(updateModalButton('View release') && updateModalButton('Close'), '英文界面仍保留两个操作按钮')
+    const beforeFail2 = countPosts(OPEN_URL_PATH)
+    respondOnce(OPEN_URL_PATH, () => { throw new Error('offline') }, 'POST')
+    click(updateModalButton('View release'))
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === beforeFail2 + 1, 3000, '重试异常场景发出 POST /api/open-url')
+    await waitUntil(() => ($('.update-modal [role="alert"]')?.textContent || '').includes('Network error'), 3000, '接口抛异常时弹窗内显示解析后的原因')
+    assert(!($('.update-modal [role="alert"]')?.textContent || '').includes('denied'), '重试后不能残留上一次错误')
+    assert($('.update-modal') && updateModalButton('View release') && updateModalButton('Close'), '异常后弹窗和按钮仍在')
+    assertEq(toasts.length, 0, '异常失败也不额外走 toast')
+
+    const gate = holdNext(OPEN_URL_PATH, 'POST')
+    const beforeRetry = countPosts(OPEN_URL_PATH)
+    click(updateModalButton('View release'))
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === beforeRetry + 1 && gate.call, 3000, '重试成功场景发出 POST /api/open-url')
+    assertEq($('.update-modal [role="alert"]'), null, '点击重试后应立即清掉旧错误')
+    assert($('.update-modal') && updateModalButton('View release'), '等待重试期间弹窗和操作按钮仍在')
+    assertEq(gate.call?.body?.url, `${OLD_HOMEPAGE}/releases/tag/v2.0.0`, '重试打开同一个 release URL')
+    gate.resolve({ ok: true })
+    await settle(2)
+    await waitUntil(() => !$('.update-modal'), 3000, '重试成功后应关闭更新弹窗')
+    assertEq($('.update-modal [role="alert"]'), null, '成功后不能残留内联错误')
+
+    await switchI18nLanguage('zh')
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.0.0-rc/1' } }))
+    await triggerUpdateCheck()
+    const modal = await waitForUpdateModal()
+    assert((modal.querySelector('h3')?.textContent || '').includes('v2.0.0-rc/1'), '目标版本应显示 release tag')
+    assertEq($('.update-modal [role="alert"]'), null, '新的更新弹窗不能残留旧错误')
+    const viewEncoded = updateModalButton('查看新版本')
+    assert(viewEncoded, '编码场景更新弹窗应有「查看新版本」')
+    const beforeEncoded = countPosts(OPEN_URL_PATH)
+    respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+    click(viewEncoded)
+    await waitUntil(() => countPosts(OPEN_URL_PATH) === beforeEncoded + 1, 3000, '编码场景发出 POST /api/open-url')
+    assertEq(lastPost(OPEN_URL_PATH)?.body?.url, `${OLD_HOMEPAGE}/releases/tag/v2.0.0-rc%2F1`, 'tag 必须按单个路径段编码')
+    await waitUntil(() => !$('.update-modal'), 3000, '编码场景成功后关闭弹窗')
+    assertEq(net.calls.filter((call) => /winnow/i.test(call.url || '')).length, 0, '更新流程绝不能请求 winnow 仓库')
+  } finally {
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateCheckSynchronousBatchDoubleTrigger() {
+  const toasts = []
+  let pendingAppInfo = null
+  let pendingRelease = null
+  try {
+    // 场景 1：首次 await（/api/app-info）之前同批次双触发，同步 ref 必须挡住第二次
+    pendingAppInfo = holdNext(APP_INFO_PATH, 'GET')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    const { item: firstItem } = await openTopBarMenuForCheck()
+    act(() => {
+      firstItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      firstItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await waitUntil(() => countCalls(APP_INFO_PATH) === 1 && pendingAppInfo.call, 3000, '同批双触发仅发 1 次 app-info')
+    await settle(2)
+    assertEq(countCalls(APP_INFO_PATH), 1, '首次 await 前同批双触发不得发第 2 次 app-info')
+    assertEq(releaseCalls().length, 0, 'app-info 未返回前不发 Releases 请求')
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v1.2.0' } }))
+    pendingAppInfo.resolve({ version: '1.2.0' })
+    await waitUntil(() => toasts.length === 1, 3000, '第一轮检查完成并提示已是最新版本')
+    await settle(2)
+    assertEq(releaseCalls().length, 1, '第一轮仅发 1 次 Releases 请求且不排队')
+    assertEq(toasts.length, 1, '第一轮只产生 1 条 toast')
+
+    // 场景 2：appInfo 已缓存时，在首个微任务/fetch 之前同批次双触发，仍只发 1 次 Releases 请求
+    pendingRelease = holdReleaseDeferred()
+    const { item: secondItem } = await openTopBarMenuForCheck()
+    act(() => {
+      secondItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      secondItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await waitUntil(() => releaseCalls().length === 2, 3000, '已缓存 appInfo 后同批双触发进入单次 Releases 请求')
+    await settle(2)
+    assertEq(releaseCalls().length, 2, '已缓存 appInfo 时同批双触发只允许新增 1 次 Releases 请求')
+    pendingRelease.resolve('v1.2.0')
+    await waitUntil(() => toasts.length === 2, 3000, '第二轮检查完成')
+    await settle(2)
+    assertEq(releaseCalls().length, 2, '第二轮结束后没有排队请求')
+    assertEq(toasts.length, 2, '第二轮只追加 1 条 toast')
+  } finally {
+    if (pendingAppInfo && !pendingAppInfo.done) pendingAppInfo.resolve({ version: '1.2.0' })
+    if (pendingRelease && !pendingRelease.done) pendingRelease.resolve('v1.2.0')
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateCheckTimeoutTimerAbortsFetch() {
+  const toasts = []
+  const origSetTimeout = window.setTimeout
+  const origClearTimeout = window.clearTimeout
+  const captured8s = []
+  const clearedIds = new Set()
+  let nextSyntheticId = 900001
+  window.setTimeout = (fn, delay, ...args) => {
+    if (delay === 8000 && typeof fn === 'function') {
+      const id = nextSyntheticId++
+      captured8s.push({ id, fn: () => fn(...args), delay })
+      return id
+    }
+    return origSetTimeout.call(window, fn, delay, ...args)
+  }
+  window.clearTimeout = (id) => {
+    clearedIds.add(id)
+    if (typeof id === 'number' && id >= 900001) return
+    origClearTimeout.call(window, id)
+  }
+  try {
+    stubAppInfo('1.2.0')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+
+    let seenSignal = null
+    respondOnce(RELEASE_PATH, (call) => new Promise((_resolve, reject) => {
+      seenSignal = call.signal
+      if (call.signal?.aborted) {
+        reject(call.signal.reason)
+        return
+      }
+      call.signal?.addEventListener('abort', () => {
+        reject(call.signal.reason)
+      }, { once: true })
+    }), 'GET')
+
+    await triggerUpdateCheck()
+    await waitUntil(() => seenSignal && captured8s.length === 1, 3000, '应注册 8000ms 超时定时器并把 AbortSignal 传给 fetch')
+    assertEq(captured8s[0].delay, 8000, '更新检查超时定时器必须为 8000ms')
+    assertEq(seenSignal.aborted, false, '定时器触发前 AbortSignal 尚未中止')
+
+    act(() => { captured8s[0].fn() })
+    await waitUntil(() => toasts.length === 1, 3000, '8000ms 超时回调应中止 fetch 并提示网络超时')
+    assertEq(seenSignal.aborted, true, '8000ms 定时器必须真实触发 AbortController.abort()')
+    assertEq(seenSignal.reason?.name, 'TimeoutError', '中止原因应为 TimeoutError')
+    assertEq(toasts[0], '检查更新失败：无法连接更新服务，请检查网络后重试。', '超时中止应展示网络错误提示')
+    assert(clearedIds.has(captured8s[0].id), 'finally 应清理超时定时器句柄')
+
+    // 正常返回时也必须清理 8000ms 定时器
+    respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v1.2.0' } }))
+    await triggerUpdateCheck()
+    await waitUntil(() => toasts.length === 2, 3000, '恢复后正常检查应成功返回')
+    assertEq(captured8s.length, 2, '第二轮检查也注册 8000ms 定时器')
+    assert(clearedIds.has(captured8s[1].id), '正常完成后必须 clearTimeout 清理 8000ms 定时器')
+  } finally {
+    window.setTimeout = origSetTimeout
+    window.clearTimeout = origClearTimeout
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateCheckLanguageSwitchDuringInFlight() {
+  const toasts = []
+  let pendingRelease = null
+  try {
+    stubAppInfo('1.2.0')
+    await switchI18nLanguage('zh')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+
+    // 同版场景：中文发起检查，在途切换英文后回包，toast 应使用当前英文
+    pendingRelease = holdReleaseDeferred()
+    await triggerUpdateCheck('帮助', '检查更新')
+    await waitUntil(() => releaseCalls().length === 1, 3000, '首轮 Releases 请求已发出')
+    await switchI18nLanguage('en')
+    pendingRelease.resolve('v1.2.0')
+    await waitUntil(() => toasts.length === 1, 3000, '切语言后同版回包应产出英文 toast')
+    assertEq(toasts[0], 'You are up to date', '在途切换为英文后同版提示必须使用英文')
+
+    // 失败场景：中文发起检查，在途切换英文后网络失败，toast 应使用当前英文
+    await switchI18nLanguage('zh')
+    pendingRelease = holdReleaseDeferred()
+    await triggerUpdateCheck('帮助', '检查更新')
+    await waitUntil(() => releaseCalls().length === 2, 3000, '第二轮 Releases 请求已发出')
+    await switchI18nLanguage('en')
+    pendingRelease.reject(new Error('Failed to fetch'))
+    await waitUntil(() => toasts.length === 2, 3000, '切语言后失败回包应产出英文 toast')
+    assertEq(toasts[1], 'Update check failed: Could not reach the update service. Check your network and try again.',
+      '在途切换为英文后失败提示必须使用英文')
+  } finally {
+    if (pendingRelease && !pendingRelease.done) pendingRelease.resolve('v1.2.0')
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+async function updateCheckUnmountIgnoresLateResponse() {
+  const toasts = []
+  let pendingRelease = null
+  let pendingAppInfo = null
+  try {
+    // 1. Releases 在途时卸载 TopBar，随后放行同版成功回包 -> 0 次 toast
+    stubAppInfo('1.2.0')
+    pendingRelease = holdReleaseDeferred()
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    await triggerUpdateCheck()
+    await waitUntil(() => releaseCalls().length === 1, 3000, '卸载场景 1 发出 Releases 请求')
+    unmount()
+    pendingRelease.resolve('v1.2.0')
+    await settle(3)
+    assertEq(toasts.length, 0, '卸载后 Releases 成功回包不得触发 toastMsg')
+    assert(!$('.update-modal'), '卸载后不得渲染更新弹窗')
+
+    // 2. Releases 在途时卸载 TopBar，随后放行网络失败 -> 0 次 toast
+    pendingRelease = holdReleaseDeferred()
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    await triggerUpdateCheck()
+    await waitUntil(() => releaseCalls().length === 2, 3000, '卸载场景 2 发出 Releases 请求')
+    unmount()
+    pendingRelease.reject(new Error('Failed to fetch'))
+    await settle(3)
+    assertEq(toasts.length, 0, '卸载后 Releases 失败回包不得触发 toastMsg')
+
+    // 3. /api/app-info 在途时卸载 TopBar，随后放行 -> 不再发 Releases 请求且 0 次 toast
+    net.overrides.delete(APP_INFO_PATH)
+    pendingAppInfo = holdNext(APP_INFO_PATH, 'GET')
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    await triggerUpdateCheck()
+    await waitUntil(() => pendingAppInfo.call, 3000, '卸载场景 3 发出 app-info 请求')
+    const releaseCountBefore = releaseCalls().length
+    unmount()
+    pendingAppInfo.resolve({ version: '1.2.0' })
+    await settle(3)
+    assertEq(releaseCalls().length, releaseCountBefore, 'app-info 期间卸载后不得再发 Releases 请求')
+    assertEq(toasts.length, 0, 'app-info 期间卸载后不得触发 toastMsg')
+  } finally {
+    if (pendingAppInfo && !pendingAppInfo.done) pendingAppInfo.resolve({ version: '1.2.0' })
+    if (pendingRelease && !pendingRelease.done) pendingRelease.resolve('v1.2.0')
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
+}
+
+function holdReleaseDeferred() {
+  let resolve = null
+  let reject = null
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  const gate = { done: false, call: null }
+  respondOnce(RELEASE_PATH, (call) => { gate.call = call; return promise }, 'GET')
+  gate.resolve = (tag, status = 200) => { gate.done = true; resolve(makeResponse({ tag_name: tag }, status)) }
+  gate.reject = (error) => { gate.done = true; reject(error) }
+  return gate
+}
+async function assertCheckEntryDisabledAndNoExtraClick(kind) {
+  const items = await openTopBarHelpMenu('帮助')
+  const check = items.find((node) => (node.textContent || '').trim() === '检查更新')
+  assert(check, `${kind}：帮助菜单缺少「检查更新」`)
+  const disabled = check.disabled === true || check.getAttribute('aria-disabled') === 'true'
+  assert(disabled, `${kind}：检查进行中菜单项应 disabled，实际 ${check.outerHTML}`)
+  click(check)
+  await settle(2)
+  if ($('.topbar-dropdown')) {
+    click(topbarMenuTrigger('帮助'))
+    await waitUntil(() => !$('.topbar-dropdown'), 2000, `${kind}：关闭帮助菜单`)
+  }
+}
+async function updateCheckInFlightGuard(kind) {
+  const toasts = []
+  let pendingAppInfo = null
+  let pendingRelease = null
+  try {
+    if (kind === 'local-invalid') {
+      pendingAppInfo = holdNext(APP_INFO_PATH, 'GET')
+    } else {
+      stubAppInfo('1.2.0')
+      pendingRelease = holdReleaseDeferred()
+    }
+    mount(<TopBar toastMsg={(message) => { toasts.push(message) }} />)
+    await settle(1)
+    await triggerUpdateCheck()
+    if (kind === 'local-invalid') {
+      await waitUntil(() => countCalls(APP_INFO_PATH) === 1 && pendingAppInfo.call, 3000, `${kind}：首次检查读取 /api/app-info`)
+      assertEq(releaseCalls().length, 0, `${kind}：本地版本还没读到时不能发 Releases 请求`)
+      await assertCheckEntryDisabledAndNoExtraClick(kind)
+      await settle(2)
+      assertEq(countCalls(APP_INFO_PATH), 1, `${kind}：重复触发不能再次读取 /api/app-info`)
+      assertEq(releaseCalls().length, 0, `${kind}：在飞期间重复触发不能发 Releases 请求`)
+      assertEq(toasts.length, 0, `${kind}：在飞期间不能提前产生提示`)
+      pendingAppInfo.resolve({ version: 'not-a-version' })
+      await waitUntil(() => toasts.length === 1, 3000, `${kind}：本地版本无效应产生一条 toast`)
+      await settle(2)
+      assertEq(toasts.length, 1, `${kind}：每轮仅展示一次结果`)
+      assertEq(toasts[0], '检查更新失败：无法读取当前版本', `${kind}：本地版本无效的提示文案`)
+      assertEq(releaseCalls().length, 0, `${kind}：本地版本无效绝不能发 Releases 请求`)
+      assertEq(countCalls(APP_INFO_PATH), 1, `${kind}：无效版本缓存后不重复读取 app-info`)
+      assert(!$('.update-modal'), `${kind}：本地版本无效不打开更新弹窗`)
+      await triggerUpdateCheck()
+      await waitUntil(() => toasts.length === 2, 3000, `${kind}：检查结束后入口恢复并能再次主动检查`)
+      await settle(2)
+      assertEq(toasts.length, 2, `${kind}：第二轮只追加一条结果`)
+      assertEq(toasts[1], '检查更新失败：无法读取当前版本', `${kind}：第二轮提示文案一致`)
+      assertEq(releaseCalls().length, 0, `${kind}：第二轮仍不发 Releases 请求`)
+      return
+    }
+    await waitUntil(() => releaseCalls().length === 1 && pendingRelease, 3000, `${kind}：首次检查发出 1 次 Releases 请求`)
+    assertEq(countCalls(APP_INFO_PATH), 1, `${kind}：检查开始只读取 1 次本地版本`)
+    await assertCheckEntryDisabledAndNoExtraClick(kind)
+    await settle(2)
+    assertEq(releaseCalls().length, 1, `${kind}：检查进行中重复触发必须被忽略，不多发请求`)
+    assertEq(countCalls(APP_INFO_PATH), 1, `${kind}：重复触发不能重读 app-info`)
+    assertEq(toasts.length, 0, `${kind}：检查结束前不能提前提示`)
+    assert(!$('.update-modal'), `${kind}：检查结束前不能先弹更新窗`)
+
+    if (kind === 'success') {
+      pendingRelease.resolve('v2.0.0')
+      const modal = await waitForUpdateModal()
+      await settle(2)
+      assertEq($$('.update-modal').length, 1, `${kind}：成功后只展示一个更新弹窗`)
+      assert((modal.querySelector('h3')?.textContent || '').includes('v2.0.0'), `${kind}：弹窗显示首轮结果版本`)
+      assertEq(toasts.length, 0, `${kind}：成功走弹窗不走 toast`)
+      await closeUpdateModal('关闭')
+      respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v2.1.0' } }))
+      await triggerUpdateCheck()
+      const nextModal = await waitForUpdateModal()
+      await settle(2)
+      assert((nextModal.querySelector('h3')?.textContent || '').includes('v2.1.0'), `${kind}：恢复后再次检查得到新结果`)
+      assertEq($$('.update-modal').length, 1, `${kind}：第二轮也只展示一个更新弹窗`)
+      assertEq(toasts.length, 0, `${kind}：第二轮成功仍不走 toast`)
+      assertEq(releaseCalls().length, 2, `${kind}：第二轮再发 1 次请求`)
+    } else if (kind === 'network') {
+      pendingRelease.reject(new Error('Failed to fetch'))
+      await waitUntil(() => toasts.length === 1, 3000, `${kind}：网络失败产生 toast`)
+      await settle(2)
+      assertEq(toasts.length, 1, `${kind}：每轮仅展示一次结果`)
+      assertEq(toasts[0], '检查更新失败：无法连接更新服务，请检查网络后重试。', `${kind}：网络失败提示文案`)
+      assert(!$('.update-modal'), `${kind}：网络失败不打开更新弹窗`)
+      respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v1.2.0' } }))
+      await triggerUpdateCheck()
+      await waitUntil(() => toasts.length === 2, 3000, `${kind}：检查结束后入口恢复并能再次主动检查`)
+      await settle(2)
+      assertEq(toasts.length, 2, `${kind}：第二轮只追加一条结果`)
+      assertEq(toasts[1], '已是最新版本', `${kind}：第二轮结果正常展示`)
+      assertEq(releaseCalls().length, 2, `${kind}：第二轮再发 1 次请求`)
+    } else if (kind === 'timeout') {
+      pendingRelease.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      await waitUntil(() => toasts.length === 1, 3000, `${kind}：超时产生 toast`)
+      await settle(2)
+      assertEq(toasts.length, 1, `${kind}：每轮仅展示一次结果`)
+      assertEq(toasts[0], '检查更新失败：无法连接更新服务，请检查网络后重试。', `${kind}：超时提示文案`)
+      assert(!$('.update-modal'), `${kind}：超时不打开更新弹窗`)
+      respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: 'v1.2.0' } }))
+      await triggerUpdateCheck()
+      await waitUntil(() => toasts.length === 2, 3000, `${kind}：检查结束后入口恢复并能再次主动检查`)
+      await settle(2)
+      assertEq(toasts.length, 2, `${kind}：第二轮只追加一条结果`)
+      assertEq(toasts[1], '已是最新版本', `${kind}：第二轮结果正常展示`)
+      assertEq(releaseCalls().length, 2, `${kind}：第二轮再发 1 次请求`)
+    }
+  } finally {
+    if (pendingAppInfo && !pendingAppInfo.done) pendingAppInfo.resolve({ version: 'not-a-version' })
+    if (pendingRelease && !pendingRelease.done) pendingRelease.resolve('v1.2.0')
+    await switchI18nLanguage('zh')
+  }
+  assertEq(i18n.language, 'zh', '场景收尾必须恢复 zh')
 }
 
 // ============================================================
@@ -1911,17 +2741,17 @@ async function appIssuesAndAutoMatchClearSelection() {
   click(symbolCard('K_TEST'))
   await waitUntil(() => $('.inspector h4')?.textContent === 'K_TEST', 4000, '重新选中 K_TEST')
   const matchesBefore = countCalls('/api/automatch')
-  click(sidebarNavItem('匹配'))
-  await waitUntil(() => countCalls('/api/automatch') > matchesBefore, 4000, '「匹配」真的发起了自动匹配')
-  assertEq($('.inspector h4'), null, '「匹配」清掉选中')
+  click(byTestId('status-automatch'))
+  await waitUntil(() => countCalls('/api/automatch') > matchesBefore, 4000, '状态栏图标真的发起了自动匹配')
+  assert(!$('.inspector h4'), '「自动匹配」清掉选中')
 }
 
 /// 自动匹配是全量启发式计算：首屏不能无条件发起，只有用户点「匹配」才发
 async function appAutoMatchIsLazyOnMount() {
   await mountApp()
   assertEq(countCalls('/api/automatch'), 0, '首屏不自动发起自动匹配')
-  click(sidebarNavItem('匹配'))
-  await waitUntil(() => countCalls('/api/automatch') === 1, 4000, '点击「匹配」才发起一次自动匹配')
+  click(byTestId('status-automatch'))
+  await waitUntil(() => countCalls('/api/automatch') === 1, 4000, '点击状态栏图标才发起一次自动匹配')
 }
 
 /// 设置入口：先读配置，再开弹窗（顺序与语义都在 App 的 handler 里）
@@ -1935,6 +2765,154 @@ async function appSettingsEntryLoadsConfigThenOpens() {
   assert(close, '设置页签要有可关闭入口')
   click(close)
   await waitUntil(() => !$('.settings-page'), 4000, '关闭设置页签')
+}
+
+async function sidebarUnclassifiedClassification() {
+  const c = makeRecorder()
+  mountSidebar({ types: typesGroup({ unclassifiedCount: 3,
+    onSelectUnclassified: c.rec('onSelectUnclassified'),
+    onClassify: c.rec('onClassify'), onOpenTypes: c.rec('onOpenTypes') }) })
+  await settle(1)
+  const pill = byTestId('unclassified-count')
+  assert(pill && pill.tagName === 'BUTTON', '未分类徽标是独立按钮')
+  assertEq(pill.textContent.replace(/\s+/g, ' ').trim(), '未分类 3', '标题胶囊显示未分类文字与数量')
+  assert(!$('.sidebar-types .section-count'), '有未分类时不并排显示裸类型总数')
+  click(pill)
+  assertEq(c.names().join('|'), 'onSelectUnclassified', '点未分类胶囊进入查看未分类，不触发自动分类')
+  click(sidebarTypeTitle())
+  await settle(1)
+  assert(byTestId('unclassified-hint'), '展开显示未分类引导')
+  assertEq(c.names().join('|'), 'onSelectUnclassified', '展开绝不触发分类或写库')
+  click(byTestId('classify-now'))
+  assertEq(c.names().join('|'), 'onSelectUnclassified|onClassify', '立即分类只调用范围确认回调')
+  click(byTestId('dismiss-unclassified-hint'))
+  assert(!byTestId('unclassified-hint'), '当前会话可关闭引导')
+  click(byTestId('sidebar-open-types'))
+  assertEq(c.names().join('|'), 'onSelectUnclassified|onClassify|onOpenTypes', '齿轮打开类型管理')
+  rerenderSidebar({ types: typesGroup({ unclassifiedCount: 0 }) })
+  await settle(1)
+  assert(!byTestId('unclassified-hint'), '零未分类不显示引导')
+  assert(!byTestId('unclassified-count'), '零未分类不显示胶囊')
+  assert($('.sidebar-types .section-count'), '零未分类恢复显示类型总数')
+}
+
+async function appUnclassifiedCountMergesEmptyAndUnknown() {
+  const uNull = { ...clone(SYMBOL), id: 'u-null', library_id: 'lib-a', name: 'SamePart', type_id: '', type: '', footprint_status: 'available', model_status: 'available' }
+  const uEmpty = { ...clone(SYMBOL), id: 'u-empty', library_id: 'lib-b', name: 'SamePart', type_id: '', type: '', footprint_status: 'unassigned', model_status: 'unassigned' }
+  const uUnknown = { ...clone(SYMBOL), id: 'u-unknown', library_id: 'lib-b', name: 'ZUnknown', type_id: 'Unknown', type: 'Unknown', footprint_status: 'available', model_status: 'available' }
+  const knownRes = { ...clone(SYMBOL), id: 'k-res', library_id: 'lib-a', name: 'R1', type_id: 'Resistor', type: 'Resistor', footprint_status: 'unassigned', model_status: 'unassigned' }
+  const legacyRow = { ...clone(LEGACY_SYMBOL), id: 'k-legacy', library_id: 'lib-a', footprint_status: 'available', model_status: 'available' }
+  stubPath('/api/libraries', () => ({ payload: [
+    { id: 'lib-a', name: 'SubA', component_library_id: '' },
+    { id: 'lib-b', name: 'SubB', component_library_id: '' },
+  ] }))
+  stubPath('/api/symbols', () => ({ payload: [uNull, uEmpty, uUnknown, knownRes, legacyRow] }))
+  await mountApp()
+
+  const pill = byTestId('unclassified-count')
+  assertEq(pill?.textContent.replace(/\s+/g, ' ').trim(), '未分类 3', '未分类胶囊合并 NULL/空串/Unknown 共 3 项')
+  assert(!$('.sidebar-types .section-count'), '有未分类时不并排显示裸类型总数')
+
+  // Verify narrow sidebar (216px) wraps cleanly in both zh and en without clipping
+  const sidebarEl = $('.sidebar')
+  const prevWidth = sidebarEl.style.width
+  sidebarEl.style.width = '216px'
+  await settle(2)
+  assert(sidebarEl.scrollWidth <= sidebarEl.clientWidth + 1, '216px 窄栏中文未分类胶囊不横向溢出')
+  await act(async () => { await i18n.changeLanguage('en') })
+  await settle(2)
+  assertEq(byTestId('unclassified-count')?.textContent.replace(/\s+/g, ' ').trim(), 'Unclassified 3', '英文胶囊本地化为 Unclassified 3')
+  assert(sidebarEl.scrollWidth <= sidebarEl.clientWidth + 1, '216px 窄栏英文未分类胶囊自动折行无溢出')
+  await act(async () => { await i18n.changeLanguage('zh') })
+  sidebarEl.style.width = prevWidth
+  await settle(2)
+
+  // Toolbar dropdown merges empty + Unknown into a single localized option
+  const toolbarTypeSelect = byTestId('toolbar-type-filter')
+  const unknownOpts = [...toolbarTypeSelect.options].filter(opt => opt.value === 'Unknown' || opt.textContent.includes('未分类'))
+  assertEq(unknownOpts.length, 1, '工具栏下拉框合并为单一未分类项')
+  assertEq(unknownOpts[0].textContent, '未分类', '工具栏未分类项已本地化')
+
+  // Enable status filter (footprint_unassigned), then click unclassified pill -> clears issue_type and lists all 3 UUIDs
+  const issueSelect = byTestId('toolbar-issue-filter')
+  setSelect(issueSelect, 'footprint_unassigned')
+  await waitUntil(() => $$('.symbol-card').length === 2, 4000, '开启封装未分配筛选后仅显示 2 项')
+  click(byTestId('unclassified-count'))
+  await waitUntil(() => $$('.symbol-card').length === 3, 4000, '点未分类胶囊清除问题筛选并列出全部 3 个未分类元件')
+  assertEq(byTestId('toolbar-issue-filter').value, '', '工具栏状态下拉框同步清空')
+  assertEq(byTestId('toolbar-type-filter').value, 'Unknown', '工具栏类型下拉框同步为 Unknown')
+  assertEq($$('.symbol-card').map(node => node.dataset.symbolId).join(','), 'u-null,u-empty,u-unknown', '列表逐项 UUID 与 3 条未分类数据集一致')
+  assert(byTestId('toolbar-filters')?.textContent.includes('未分类'), '筛选 chip 显示本地化未分类标签')
+  assert(!byTestId('toolbar-filters')?.querySelector('[data-filter-kind="issues"]'), '状态筛选 chip 已清除')
+
+  // Enable 'ok' status filter, then expand sidebar and click merged Unknown row -> also clears 'ok'
+  setSelect(issueSelect, 'ok')
+  await waitUntil(() => $$('.symbol-card').length === 2, 4000, '未分类 + 正常状态仅余 2 项')
+  click(sidebarTypeTitle())
+  await settle(1)
+  const unknownRows = $$('.sidebar-type-list [data-type-id="Unknown"]')
+  assertEq(unknownRows.length, 1, '侧栏类型列表合并为单条 Unknown 行')
+  assertEq(unknownRows[0].querySelector('.nav-item-label')?.textContent, '未分类', '侧栏未分类行本地化显示')
+  click(unknownRows[0])
+  await waitUntil(() => $$('.symbol-card').length === 3, 4000, '点击侧栏未分类行清除正常状态筛选并列出 3 条')
+  assertEq(byTestId('toolbar-issue-filter').value, '', '正常状态筛选已清除')
+
+  // Selecting a normal type (Resistor) preserves active status filter
+  setSelect(issueSelect, 'ok')
+  await waitUntil(() => byTestId('toolbar-issue-filter').value === 'ok', 4000, '状态切回正常')
+  const resRow = $('.sidebar-type-list [data-type-id="Resistor"]')
+  click(resRow)
+  await waitUntil(() => byTestId('toolbar-type-filter').value === 'Resistor', 4000, '切到普通类型 Resistor')
+  assertEq(byTestId('toolbar-issue-filter').value, 'ok', '选择普通类型保留状态筛选组合')
+  assertEq($$('.symbol-card').length, 0, 'Resistor 且状态为 ok 时准确返回 0 条')
+}
+
+async function pluginSettingsAndSwitch() {
+  backend.plugins = [{ id: 'fixture.config', name: 'Fixture Config', version: '1.0.0', enabled: true, revision: 0,
+    engines: { sdk: '^1.0.0' },
+    config: { type: 'object', properties: {
+      enabled: { type: 'boolean', title: 'Enabled option', title_zh: '启用选项', title_en: 'Enabled option', default: false },
+      mode: {
+        type: 'string',
+        title: 'Mode',
+        title_zh: '运行模式',
+        title_en: 'Run mode',
+        enum: ['safe', 'fast'],
+        enumLabels: { safe: { zh: '安全模式', en: 'Safe' }, fast: { zh: '快速模式', en: 'Fast' } },
+        default: 'safe',
+      },
+    } },
+    frontend: { entry_url: '/tests/fixtures/plugin-settings.js', version: '1.0.0' } }]
+  const host = createSlotHost({ additionalSlots: [{ name: 'settings.section', kind: 'list' }] })
+  host.registerShell()
+  const loader = createPluginLoader({ host, fetchImpl: (...args) => window.fetch(...args) })
+  await loader.loadAll()
+  mount(<PluginsPanel plugins={backend.plugins} loader={loader} host={host} settings={{}}
+    onTogglePlugin={plugin => loader.setEnabled(plugin.id, plugin.enabled === false)} />)
+  await settle(2)
+  const toggle = byTestId('plugin-toggle-fixture.config')
+  assertEq(toggle.getAttribute('role'), 'switch', '开关有 switch 语义')
+  assertEq(toggle.getAttribute('aria-checked'), 'true', '启用状态可访问')
+  const openSettings = byTestId('plugin-open-settings-fixture.config')
+  assert(openSettings, `插件有设置入口；卡片=${byTestId('plugin-card-fixture.config')?.outerHTML}；快照=${JSON.stringify(appPluginRuntime.loader.getSnapshot())}；请求=${JSON.stringify(net.calls.filter(call => call.path.includes('plugin')).map(call => call.path))}`)
+  click(openSettings)
+  await waitUntil(() => byTestId('plugin-config-enabled'), 4000, 'schema 设置表单已展开')
+  const settingsBody = byTestId('plugin-settings-fixture.config')
+  assert((settingsBody?.textContent || '').includes('启用选项'), 'schema 布尔字段在中文下显示 title_zh')
+  assert((settingsBody?.textContent || '').includes('安全模式'), 'schema 枚举选项在中文下显示 enumLabels.zh')
+  assert((settingsBody?.textContent || '').includes('custom plugin settings'), 'schema 与自定义 settings.section 必须共存渲染')
+  await act(async () => { byTestId('plugin-config-enabled').click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  await settle(2)
+  assertEq(lastPost('/api/plugin-config/fixture.config').body.enabled, true, '设置通过配置 API 持久化')
+  assertEq(globalThis.__pluginConfigSeen.enabled, true, '运行中插件实时收到配置订阅')
+  assertEq(backend.pluginConfig.mode, 'safe', '保留未修改字段')
+  await act(async () => { byTestId('plugin-toggle-fixture.config').click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  await settle(2)
+  assertEq(byTestId('plugin-toggle-fixture.config').getAttribute('aria-checked'), 'false', '停用开关同步')
+  assertEq(loader.getSnapshot().find(item => item.id === 'fixture.config').status, 'disabled', '运行态已停用')
+  assert(loader.hasSettingsSection('fixture.config'), '停用后仍保留自定义设置归属')
+  assert(loader.getSettingsEntry('fixture.config'), '停用后仍可打开已发现的自定义设置')
+  await act(async () => { await loader.dispose() })
 }
 
 // ============================================================
@@ -2000,10 +2978,10 @@ async function selectedRefreshFailurePreservesSelection() {
 async function selectedRefreshIgnoresOlderResult() {
   await selectedRefreshSetup()
   const old = holdNext('/api/symbols', 'GET')
-  setInput($('.toolbar input'), 'old')
+  setInput($('.toolbar input'), 'K_')
   await waitUntil(() => old.call, 4000, '旧 GET 已挂起')
   respondOnce('/api/symbols', () => ({ status: 200, payload: [retyped(SYMBOL), clone(LEGACY_SYMBOL)] }), 'GET')
-  setInput($('.toolbar input'), 'new')
+  setInput($('.toolbar input'), 'K_TEST')
   await waitUntil(() => symbolCard(SYMBOL.name)?.querySelector('.type-tag')?.textContent === RESISTOR.name, 4000, '新 GET 已发布')
   old.resolve([clone(SYMBOL), clone(LEGACY_SYMBOL)])
   await settle(3)
@@ -2472,6 +3450,7 @@ async function finish() {
 
 function resetBackend() {
   backend.types = [clone(RELAY), clone(RESISTOR)]
+  backend.plugins = []; backend.pluginConfig = {}; backend.pluginRevision = 0
   backend.addSeq = 0
 }
 
@@ -2487,7 +3466,7 @@ async function scenario(name, fn) {
   try {
     await fn()
   } catch (cause) {
-    error = String(cause?.message || cause)   // 业务断言照实记为红，不吞
+    error = String(cause?.stack || cause)   // 业务断言照实记为红，不吞
   }
   for (const note of await finish()) {
     error = error ? `${error} ｜ 收尾：${note}` : `收尾失败：${note}`
@@ -2530,11 +3509,15 @@ const harness = {
     await scenario('导入进度：未知扫描总量不显示/0，只显示已处理文件数', importingUnknownTotalIsNotZeroTotal)
     await scenario('导入进度：SSE连接停用轮询、推送更新并支持断线回退轮询', importingUsesSseAndFallsBack)
     if (onlyImportProgress) return { mode: 'types', results }
+    await scenario('插件：schema 设置持久化、实时订阅与停用开关', pluginSettingsAndSwitch)
+    await scenario('footprint rule draft recovery', footprintRuleDraftRecovery)
+    await scenario('strict startup and group activation', strictStartup)
+    await scenario('toast lifecycle', toastLifecycle)
     await scenario('延迟插件启动保留已保存页签并在面板打开时恢复任务', delayedPluginStartup)
     await scenario('绿控制：真实 App 挂载并显示 K_TEST 卡片与 Inspector', controlAppMounts)
     await scenario('Inspector：单击元件就显示分页已检查的状态，并自动更新绑定结果', inspectorShowsCheckedPageStatus)
     await scenario('Inspector：显示符号与封装图，并隔离选中元件的预览', inspectorShowsComponentGraphics)
-    await scenario('Inspector：搜索浮层 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
+    await scenario('Inspector：器件设置弹窗 Escape 关闭并把焦点还给字段', inspectorPopoverClosesOnEscape)
     await scenario('红：Sidebar 类型行应使用类型配置图标', sidebarUsesConfiguredIcon)
     await scenario('红：Inspector 图标应使用类型配置图标', inspectorUsesConfiguredIcon)
     await scenario('红：App 启动应加载元件类型表', appLoadsComponentTypesOnStart)
@@ -2576,14 +3559,29 @@ const harness = {
     await scenario('Sidebar：53 个类型在短窗内独立滚动和搜索', sidebarLargeTypeListScrolls)
     await scenario('Sidebar：真实 App 延迟类型筛选时保留侧栏位置及全部类型计数', sidebarKeepsScrollDuringTypeRefresh)
     await scenario('Sidebar：库行点击选中，删除只请求删除且不触发选中', sidebarLibraryRowSelectAndDelete)
-    await scenario('Sidebar：全部/问题/匹配各发一个意图，可选 onSelectAll 与徽标', sidebarNavigationIntents)
+    await scenario('Sidebar：全部/问题各发一个意图，匹配入口已移除', sidebarNavigationIntents)
+    await scenario('Sidebar：展开不写库，立即分类复用回调，零计数隐藏引导', sidebarUnclassifiedClassification)
+    await scenario('Sidebar：未分类计数合并空类型与 Unknown', appUnclassifiedCountMergesEmptyAndUnknown)
     await scenario('活动栏：设置入口只发打开意图', sidebarSettingsEntry)
     await scenario('Sidebar：没有工作库/插件/符号库/类型时正常渲染', sidebarEmptyDataRenders)
     await scenario('设置：语言走真实 i18n、深色模式按切换意图，收尾恢复 zh', settingsLanguageAndTheme)
+    await scenario('顶栏帮助菜单：打开数据与日志目录文案与失败提示随语言切换', helpMenuOpensDataAndLogDirectory)
+    await scenario('顶栏关于：中英文更名预告保留旧仓库主页且无 winnow 链接', aboutRenameNoticeKeepsOldRepository)
+    await scenario('顶栏更新：旧弹窗实例延迟 openUrl 成功不得误关新实例与内联错误', updateAvailableStaleInstanceCannotCloseNewModal)
+    await scenario('顶栏更新：openUrl 在途期间防重复触发且失败后可重试', updateAvailableOpenUrlInFlightGuard)
+    await scenario('顶栏更新：打开 release 失败在弹窗内提示，中英文重译并可重试', updateAvailableReleaseFailureAndRetry)
+    await scenario('顶栏更新：首次 await 前同批次双触发仅发一次请求且不排队', updateCheckSynchronousBatchDoubleTrigger)
+    await scenario('顶栏更新：8 秒超时定时器真实触发 AbortController.abort() 并清理句柄', updateCheckTimeoutTimerAbortsFetch)
+    await scenario('顶栏更新：检查期间入口禁用，重复触发只发一次请求（成功）', () => updateCheckInFlightGuard('success'))
+    await scenario('顶栏更新：检查期间入口禁用，重复触发只发一次请求（网络失败）', () => updateCheckInFlightGuard('network'))
+    await scenario('顶栏更新：检查期间入口禁用，重复触发只发一次请求（超时）', () => updateCheckInFlightGuard('timeout'))
+    await scenario('顶栏更新：本地版本无效不发 Releases 请求，重复触发被忽略且可再次检查', () => updateCheckInFlightGuard('local-invalid'))
+    await scenario('顶栏更新：检查期间切换语言后 toast 按最新语言提示', updateCheckLanguageSwitchDuringInFlight)
+    await scenario('顶栏更新：检查期间卸载 TopBar 后静默忽略迟到回包', updateCheckUnmountIgnoresLateResponse)
     await scenario('真实 App：点类型行清掉详情并按稳定 ID 过滤', appTypeRowClearsInspectorAndFiltersById)
     await scenario('真实 App：全部保留关键词、清掉目标库/筛选/选中且只刷新一次', appAllKeepsKeywordAndClearsLibrary)
-    await scenario('真实 App：问题/匹配都清掉选中，匹配真的发起自动匹配', appIssuesAndAutoMatchClearSelection)
-    await scenario('真实 App：自动匹配不在首屏发起，点击「匹配」才请求', appAutoMatchIsLazyOnMount)
+    await scenario('真实 App：问题/自动匹配清掉选中，状态栏图标发起自动匹配', appIssuesAndAutoMatchClearSelection)
+    await scenario('真实 App：自动匹配不在首屏发起，点击状态栏图标才请求', appAutoMatchIsLazyOnMount)
     await scenario('真实 App：设置入口先读配置再开弹窗', appSettingsEntryLoadsConfigThenOpens)
     await scenario('U04 真实 App：同 UUID 实际类型刷新同步卡片、Sidebar 和 Inspector', selectedRefreshPublishesNewType)
     await scenario('U04 真实 App：等待期间选 B，刷新保留 B 并更新 B 的类型', selectedRefreshKeepsLatestSelection)
@@ -2593,6 +3591,183 @@ const harness = {
     unmount()
     return { mode: 'types', results }
   },
+  nativeUpdate: (() => {
+    const state = { toasts: [], clicks: [], listener: null, openUrlGate: null, recheckGate: null, recheckCallIndex: 0, opener: null }
+    const waitFrames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    const rectOf = (node) => {
+      if (!node) return null
+      const r = node.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2, width: r.width, height: r.height }
+    }
+    const describeActive = () => {
+      const node = document.activeElement
+      if (!node) return null
+      return {
+        tag: node.tagName,
+        text: (node.textContent || '').trim(),
+        testid: node.getAttribute?.('data-testid') || '',
+        className: typeof node.className === 'string' ? node.className : '',
+        inModal: Boolean(node.closest?.('.update-modal')),
+        autofocus: Boolean(node.hasAttribute?.('data-autofocus')),
+      }
+    }
+    const snapshot = () => ({
+      modalOpen: Boolean($('.update-modal')),
+      modalTitle: $('.update-modal h3')?.textContent || '',
+      activeElement: describeActive(),
+      openUrlCalls: net.calls
+        .filter((call) => call.path === OPEN_URL_PATH && call.method === 'POST')
+        .map((call) => call.body?.url || ''),
+      modalClicks: state.clicks.filter((entry) => entry.inModal),
+      toasts: [...state.toasts],
+      recheckUrls: state.recheckGate ? net.calls.slice(state.recheckCallIndex).map((call) => call.url) : [],
+      helpTriggerRect: rectOf(topbarMenuTrigger('帮助')),
+      checkItemRect: rectOf($$('.topbar-dropdown .topbar-item').find((node) => (node.textContent || '').trim() === '检查更新')),
+      closeButtonRect: rectOf(updateModalButton('关闭')),
+    })
+    async function poll(predicate, timeoutMs, label) {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (predicate()) return true
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(`nativeUpdate 超时（${timeoutMs}ms）：${label}`)
+    }
+    return {
+      async prepare({ initialFocus = 'help-trigger', releaseTag = 'v2.0.0', holdOpenUrl = false } = {}) {
+        await this.cleanup()
+        net.calls.length = 0
+        net.unknown.length = 0
+        net.handlers.clear()
+        net.overrides.clear()
+        net.pending.length = 0
+        state.toasts.length = 0
+        state.clicks.length = 0
+        state.openUrlGate = null
+        installFetch()
+        await i18n.changeLanguage('zh')
+        globalThis.IS_REACT_ACT_ENVIRONMENT = false
+        stubAppInfo('1.2.0')
+        respondOnce(RELEASE_PATH, () => ({ payload: { tag_name: releaseTag } }))
+        if (holdOpenUrl) {
+          state.openUrlGate = holdNext(OPEN_URL_PATH, 'POST')
+        } else {
+          respondOnce(OPEN_URL_PATH, () => ({ payload: { ok: true } }), 'POST')
+        }
+        state.listener = (event) => {
+          const button = event.target instanceof Element ? event.target.closest('button') : null
+          state.clicks.push({
+            text: (button?.textContent || '').trim(),
+            trusted: Boolean(event.isTrusted),
+            inModal: Boolean(event.target instanceof Element && event.target.closest('.update-modal')),
+          })
+        }
+        document.addEventListener('click', state.listener, true)
+        root = createRoot($('#root'))
+        root.render(
+          <div className="app">
+            <div id="app-modal-root" />
+            <TopBar toastMsg={(message) => { state.toasts.push(message) }} />
+            <div style={{ padding: 12, display: 'flex', gap: 8 }}>
+              <input type="text" data-testid="external-focus-input" aria-label="外部输入框" />
+              <button type="button" data-testid="external-focus-button">外部按钮</button>
+            </div>
+          </div>
+        )
+        await poll(() => Boolean(topbarMenuTrigger('帮助')), 3000, '顶栏帮助按钮已渲染')
+        await waitFrames()
+        state.opener = initialFocus === 'help-trigger'
+          ? topbarMenuTrigger('帮助')
+          : $(`[data-testid="${initialFocus === 'external-input' ? 'external-focus-input' : 'external-focus-button'}"]`)
+        state.opener.focus()
+        await waitFrames()
+        return snapshot()
+      },
+      async openModalPreservingOpener() {
+        const trigger = topbarMenuTrigger('帮助')
+        if (!trigger) throw new Error('nativeUpdate: 缺少帮助入口')
+        trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        await poll(() => $$('.topbar-dropdown .topbar-item').length > 0, 3000, '帮助菜单展开')
+        const checkItem = $$('.topbar-dropdown .topbar-item').find((node) => (node.textContent || '').trim() === '检查更新')
+        if (!checkItem) throw new Error('nativeUpdate: 缺少检查更新菜单项')
+        checkItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        return this.waitForModal()
+      },
+      async waitForDropdown() {
+        await poll(() => Boolean($$('.topbar-dropdown .topbar-item').find((node) => (node.textContent || '').trim() === '检查更新')), 3000, '帮助菜单展开')
+        await waitFrames()
+        return snapshot()
+      },
+      prepareRecheck() {
+        state.recheckCallIndex = net.calls.length
+        state.recheckGate = holdReleaseDeferred()
+      },
+      async waitForRecheck() {
+        await poll(() => Boolean(state.recheckGate?.call), 3000, '新检查请求已发出')
+        await waitFrames()
+        return snapshot()
+      },
+      async finishRecheck({ tag, status, error }) {
+        if (error === 'TimeoutError') state.recheckGate.reject(new DOMException('timed out', error))
+        else if (error) state.recheckGate.reject(new Error(error))
+        else state.recheckGate.resolve(tag, status)
+        await poll(() => state.toasts.length > 0, 3000, '新检查显示提示')
+        await waitFrames()
+        return snapshot()
+      },
+      async waitForModal() {
+        await poll(() => {
+          const view = updateModalButton('查看新版本')
+          return Boolean(view && document.activeElement === view)
+        }, 4000, '更新弹窗打开且初始焦点落在查看新版本')
+        await waitFrames()
+        return snapshot()
+      },
+      async waitForOpenUrlCalls(expectedCount) {
+        await poll(() => net.calls.filter((call) => call.path === OPEN_URL_PATH && call.method === 'POST').length >= expectedCount,
+          3000, `收到 ${expectedCount} 次 POST /api/open-url`)
+        await waitFrames()
+        return snapshot()
+      },
+      async releaseOpenUrl(payload = { ok: true }) {
+        if (state.openUrlGate && !state.openUrlGate.done) state.openUrlGate.resolve(payload)
+        await waitFrames()
+        return snapshot()
+      },
+      async waitForModalClosed() {
+        await poll(() => !$('.update-modal') && document.activeElement === state.opener,
+          4000, '更新弹窗关闭并归还焦点')
+        return snapshot()
+      },
+      async settle() {
+        await waitFrames()
+        return snapshot()
+      },
+      snapshot,
+      async cleanup() {
+        if (state.listener) {
+          document.removeEventListener('click', state.listener, true)
+          state.listener = null
+        }
+        if (state.openUrlGate && !state.openUrlGate.done) state.openUrlGate.resolve({ ok: true })
+        state.openUrlGate = null
+        if (root) {
+          const current = root
+          root = null
+          current.unmount()
+        }
+        const host = $('#root')
+        if (host) host.innerHTML = ''
+        releaseGates()
+        if (state.recheckGate && !state.recheckGate.done) state.recheckGate.resolve('v1.2.0')
+        state.recheckGate = null
+        state.opener = null
+        window.fetch = realFetch
+        globalThis.IS_REACT_ACT_ENVIRONMENT = true
+        await i18n.changeLanguage('zh')
+      },
+    }
+  })(),
 }
 window.__harness = harness
 window.__ready = true

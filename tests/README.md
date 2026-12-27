@@ -11,19 +11,17 @@ xmake test -v
 if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
 ```
 
-- `test_launcher`：依赖注入、约束、错误定位、失败清理、移动和析构。
-- `test_service_startup`：临时 SQLite 数据库、日志先于 DB 初始化、DB 失败后跳过后续服务、未启动的导入管理器安全停止、依赖先释放而 DB 后关闭。API 使用测试桩，不启动 HTTP/WebView。
-- `test_data_integrity`：JSON 持久化与失败保留、属性值精确修改、封装绑定与事务回滚、增量/强制导入、取消后重启、KF ID 写回保护。仅使用临时数据库和合成 KiCad 文件。
-- `test_logger`：级别、格式化和调用点位置；退出用例时恢复原默认 logger。
-- `test_plugin_manager`：每用例独立插件目录；两个依赖真实应用安装路径的 smoke 用例默认跳过，可用 `--no-skip` 显式运行。
-- `test_symbol_hash`：现有符号哈希回归。
-- `test_app_window`：实际编译当前平台窗口的构造和左值/右值心跳回调，运行时只构造、关闭未打开的窗口，不启动 GUI。
+- `test_unit`：日志级别/调用点、平台与路径工具、符号哈希、图形渲染与 AST、未打开窗口构造与关闭、JSON 配置持久化、S-expr 属性精确替换。
+- `test_runtime`：插件目录发现与启停隔离、TaskService 准入/取消/回收/并发关停。
+- `test_launcher_standalone`：独立 `libs/launcher` 依赖注入、约束、失败清理与移动语义。
+- `test_data_integrity`：服务启动顺序（`test_service_startup.cpp`）、封装绑定与事务回滚、增量/强制导入、取消后重启、LCSC 暂存与子库、分类匹配与源修改恢复（拆分为 `workflows_{binding,mutation,lcsc,classifier,import}.cpp` 五个并行 TU，及 `test_import_contract.cpp`、`test_symbol_inheritance.cpp`、`test_graphics_service.cpp`、`test_public_queries.cpp`、`test_library_manifest.cpp`、`test_editing_commands.cpp`）。仅使用临时数据库和合成 KiCad 文件。
 - `test_matching_regex_raii`：Linux/Windows 的 PCRE2 编译上下文分配失败及释放检查；macOS 不注册这项 GNU 链接器专用测试。
-- `bench_import`：性能基准，不属于本轮单元测试。
+- `test_stacktrace` / `test_cli_diagnostics`：堆栈与 CLI 崩溃诊断回归。
+- `bench_import` / `audit_kicad_official`：按需构建的性能基准与 KiCad 官方库全量规则手工审计（默认不构建）。
 
-派生符号回归已纳入 `test_data_integrity`，可用 `test_data_integrity.exe --test-case="DERIVED*"` 定向运行。解析用例位于 `test_symbol_inheritance.cpp`，覆盖前向多级继承、属性覆盖与显式空值、缺失/循环/重复父关系及深链；`test_library_workflows.cpp` 另验证继承字段进入真实导入、分类、封装关联与重导 KF/Pre 链。行为约束见 [IC-007/IC-008](../docs/specs/IMPORT_CORE.md#来源与身份)。
+派生符号回归已纳入 `test_data_integrity`，可用 `test_data_integrity.exe --test-case="DERIVED*"` 定向运行。解析用例位于 `test_symbol_inheritance.cpp`，覆盖前向多级继承、属性覆盖与显式空值、缺失/循环/重复父关系及深链；`workflows_import.cpp` 另验证继承字段进入真实导入、分类、封装关联与重导 KF/Pre 链。行为约束见 [IC-007/IC-008](../docs/specs/IMPORT_CORE.md#来源与身份)。
 
-检查顺序依赖时可运行 `xmake run test_launcher --order-by=rand --rand-seed=42`，其他测试目标同样支持。
+检查顺序依赖时可运行 `xmake run test_unit --order-by=rand --rand-seed=42`，其他测试目标同样支持。
 
 生命周期约定：
 
@@ -35,13 +33,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
 
 P1 的文件与数据库一致性测试覆盖可捕获的 I/O、SQL 和提交失败。未覆盖进程断电恢复、外部程序同时修改源文件，也没有对文件系统和 SQLite 作跨系统原子提交保证。
 
-插件进程参数、超时、取消和输出边界由 `test_plugin_manager` 覆盖；Python 插件、打包和前端浏览器回归命令见 [CI 构建说明](../docs/development/ci.md)。浏览器测试使用本机 Edge 和隔离夹具，不代表应用内 WebView2 与原生文件选择器已通过桌面验收。
+插件进程参数、超时、取消和输出边界由 `test_runtime` 覆盖；Python 插件、打包和前端浏览器回归命令见 [CI 构建说明](../docs/development/ci.md)。浏览器测试使用本机 Edge 和隔离夹具，不代表应用内 WebView2 与原生文件选择器已通过桌面验收。
 
 `scripts/smoke_test.py` 在临时复制的便携包中检查真实 HTTP 启停、匹配配置恢复和 SQLite 完整性，并将数据库路径设为目录，验证启动失败严格以退出码 1 结束。它使用 `--no-auto-import`，跳过本机元件库自动扫描。
 
-`python -B -m unittest tests.python.test_runtime_assets -v` 检查构建资源刷新：缺少源文件、复制失败或输出存在链接/目录联接时，在清理前拒绝操作，保留源码、旧输出和 `data/`。用例只在临时目录中创建资源与重定向。
-
-`python -B -m unittest tests.python.test_repository_layout -v` 检查目录规则和本地链接检查器本身；`python -B scripts/check_repository_layout.py` 是 CI 入口，拦截生成物回流、旧迁移路径、大小写碰撞和失效的 Markdown/HTML/CSS 本地引用。AgentDocs 属于本地忽略资料，不进入公开 CI 的链接检查。
+`python -B -m unittest discover -s tests/python -p "test_*.py" -v` 统一运行全部 Python 回归模块（含 `test_lcsc_plugin`、`test_distribution`、`test_windows_installer`、`test_macos_packaging`、`test_dmg`、`test_deb`、`test_release_tag`、`test_runtime_assets`、`test_packaging_dependencies`、`test_build_cleanup`）；`python -B scripts/check_repository_layout.py` 是目录规则与本地链接 CI 入口，拦截生成物回流、旧迁移路径、大小写碰撞和失效的 Markdown/HTML/CSS 本地引用。AgentDocs 属于本地忽略资料，不进入公开 CI 的链接检查。
 
 `python -B -m unittest tests.python.test_build_cleanup -v` 检查 `scripts/clean_build.py` 的预览/应用边界：`--apply` 必须显式指定类别，`all` 不能与其他类别混用，未知类别不删除；`packages`/`snapshot` 只接受 `scripts/clean_build_manifest.json` 中逐项核准且指纹匹配的条目，未知包/zip/快照保留；拒绝 build 之外、build 根、`ci-dist` 根、`mingw`、依赖及其祖先，build 根、候选根和祖先的符号链接/目录联接拒绝，候选内部链接只摘除本身。链接判断同时覆盖 POSIX `S_ISLNK` 和 Windows reparse 属性；POSIX 用真实符号链接，Windows 用 junction 模拟 POSIX stat。默认执行 `python scripts/clean_build.py` 只打印清单；`--apply --yes --categories cache` 才会删除。
 

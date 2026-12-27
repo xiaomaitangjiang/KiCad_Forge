@@ -577,14 +577,19 @@ Result<void> precheck_history_capacity(const HistoryEntry& entry)
     return {};
 }
 
-void note_successful_edit()
+void note_successful_edit_locked()
 {
-    std::lock_guard lock(editing_commit_mutex());
     // 一次新的成功编辑会让 redo 分支失效；历史指针保持在当前位置，
     // 之后的 undo 只回退到这次编辑之前（ED-054）。
     if (g_cursor < g_entries.size())
         g_entries.erase(g_entries.begin() + static_cast<std::ptrdiff_t>(g_cursor),
                         g_entries.end());
+}
+
+void note_successful_edit()
+{
+    std::lock_guard lock(editing_commit_mutex());
+    note_successful_edit_locked();
 }
 
 void push_history(HistoryEntry entry)

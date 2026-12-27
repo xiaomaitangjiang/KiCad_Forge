@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -358,6 +359,25 @@ class GraphHistoryTest(unittest.TestCase):
         self.assertEqual(self.repo.status(), status_before)
         self.assertEqual(self.repo.head(), head_before)
         self.assertEqual(self.repo.refs(), refs_before)
+
+    def test_manifest_actions_and_cli_unknown_action(self):
+        manifest_path = os.path.join(PLUGIN_DIR, "manifest.json")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        declared = {action["id"] for action in manifest["python"]["actions"]}
+        self.assertLessEqual(declared, set(plugin.ACTIONS))
+        self.assertIs(plugin.ACTIONS["history"], plugin.action_history)
+        self.assertIs(plugin.ACTIONS["commit_detail"], plugin.action_commit_detail)
+        self.assertIs(plugin.ACTIONS["commit_file"], plugin.action_commit_file)
+
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        unknown = subprocess.run(
+            [sys.executable, os.path.join(PLUGIN_DIR, "plugin.py"), "does_not_exist", "{}"],
+            cwd=PLUGIN_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(unknown.returncode, 1)
+        self.assertFalse(json.loads(unknown.stdout)["ok"])
 
 
 if __name__ == "__main__":

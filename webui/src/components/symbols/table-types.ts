@@ -1,5 +1,5 @@
 import type { ObjectSelection } from '../../editing/selection-model.ts';
-import type { SymbolRow } from '../../models/symbol-response.ts';
+import type { SymbolRow, SymbolSortBy, SymbolSortDir } from '../../models/symbol-response.ts';
 import type { TypeMap } from '../../lib/typeMetadata.ts';
 export interface ScrollRequest { id: string; index?: number | null; seq?: number }
 export interface TableProps {
@@ -18,6 +18,9 @@ export interface TableProps {
   issueFilter?: boolean
   hasLibraryFilter?: boolean
   search?: string
+  sortBy?: SymbolSortBy
+  sortDir?: SymbolSortDir
+  onToggleSort?(col: SymbolSortBy): void
   compact?: boolean
   typeMap?: TypeMap
   workspaceId?: string

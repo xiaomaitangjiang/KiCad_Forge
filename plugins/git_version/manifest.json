@@ -10,6 +10,54 @@
   "capabilities": ["tool"],
   "one_click": true,
   "engines": { "kiforge": "^1.0.0", "sdk": "^1.1.0" },
+  "config": {
+    "type": "object",
+    "properties": {
+      "developerMode": {
+        "type": "boolean",
+        "title": "Developer Mode",
+        "title_zh": "开发者模式",
+        "title_en": "Developer Mode",
+        "default": false
+      },
+      "enablePullRequest": {
+        "type": "boolean",
+        "title": "Enable Pull Request",
+        "title_zh": "启用 Pull Request",
+        "title_en": "Enable Pull Request",
+        "default": false
+      },
+      "defaultRemote": {
+        "type": "string",
+        "title": "Default Remote",
+        "title_zh": "默认远程仓库",
+        "title_en": "Default Remote",
+        "default": "origin"
+      },
+      "prProvider": {
+        "type": "string",
+        "title": "Pull Request Platform",
+        "title_zh": "Pull Request 平台",
+        "title_en": "Pull Request Platform",
+        "enum": ["auto", "github", "gitlab", "gitea", "custom"],
+        "enumLabels": {
+          "auto": { "zh": "自动识别", "en": "Auto" },
+          "github": "GitHub",
+          "gitlab": "GitLab",
+          "gitea": "Gitea",
+          "custom": { "zh": "自定义", "en": "Custom" }
+        },
+        "default": "auto"
+      },
+      "customPrUrlTemplate": {
+        "type": "string",
+        "title": "Custom PR URL Template",
+        "title_zh": "自定义 PR 链接模板",
+        "title_en": "Custom PR URL Template",
+        "default": ""
+      }
+    }
+  },
   "python": {
     "entry": "plugin.py",
     "actions": [
@@ -99,6 +147,116 @@
         "auto_args": ["target_library"],
         "cancelable": true,
         "button": { "show": false, "style": "both", "location": "sidebar", "tooltip": "Show unstaged changes" }
+      },
+      {
+        "id": "clone",
+        "name": "Git Clone",
+        "description": "Clone a remote Git repository into an empty directory.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": true,
+        "button": { "show": false }
+      },
+      {
+        "id": "remote",
+        "name": "Git Remote",
+        "description": "List, add, update, or remove Git remotes.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": false,
+        "button": { "show": false }
+      },
+      {
+        "id": "branch",
+        "name": "Git Branch",
+        "description": "List, create, or switch local Git branches.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": false,
+        "button": { "show": false }
+      },
+      {
+        "id": "fetch",
+        "name": "Git Fetch",
+        "description": "Fetch remote updates without changing the working tree.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": true,
+        "button": { "show": false }
+      },
+      {
+        "id": "pull",
+        "name": "Git Pull",
+        "description": "Pull remote changes using merge or rebase.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": false,
+        "button": { "show": false }
+      },
+      {
+        "id": "push",
+        "name": "Git Push",
+        "description": "Push local commits to the remote repository.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": false,
+        "button": { "show": false }
+      },
+      {
+        "id": "merge",
+        "name": "Git Merge",
+        "description": "Merge a branch or upstream ref, continue, or abort.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": false,
+        "button": { "show": false }
+      },
+      {
+        "id": "rebase",
+        "name": "Git Rebase",
+        "description": "Rebase current branch onto a target ref, continue, skip, or abort.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": false,
+        "button": { "show": false }
+      },
+      {
+        "id": "pull_request",
+        "name": "Pull Request",
+        "description": "Inspect or create a Pull Request / Merge Request.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": false,
+        "button": { "show": false }
+      },
+      {
+        "id": "conflict_items",
+        "name": "Conflict Items",
+        "description": "Inspect unresolved merge/rebase conflicts at symbol/footprint level.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": true,
+        "result_retention": "short_read",
+        "button": { "show": false }
+      },
+      {
+        "id": "conflict_source",
+        "name": "Conflict Source",
+        "description": "Read ours/theirs source content for a conflicted item.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": true,
+        "result_retention": "short_read",
+        "button": { "show": false }
+      },
+      {
+        "id": "resolve_conflict",
+        "name": "Resolve Conflict",
+        "description": "Resolve symbol, footprint, or file conflicts and stage results.",
+        "trigger": "hidden",
+        "auto_args": ["target_library"],
+        "cancelable": false,
+        "button": { "show": false }
       }
     ]
   },

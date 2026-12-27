@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useReducer, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api.ts'
 import { desktopEvents } from '../lib/desktopEvents.ts'
@@ -27,28 +27,30 @@ function validImportStatus(value: unknown): value is ImportStatus {
   return true
 }
 
-export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): void; events?: typeof desktopEvents}) {
+export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(observedImport: boolean): void; events?: typeof desktopEvents}) {
   const { t } = useTranslation()
-  const [progress, setProgress] = useState<Progress | null>(null)
-  const [error, setError] = useState<ImportProblem | null>(null)
-  const [hidden, setHidden] = useState(false)
+  interface View { progress: Progress | null; error: ImportProblem | null; hidden: boolean }
+  const [{ progress, error, hidden }, update] = useReducer(
+    (state: View, patch: Partial<View>) => ({ ...state, ...patch }),
+    { progress: null, error: null, hidden: false },
+  )
   const latestOnDone = useRef(onDone)
   latestOnDone.current = onDone
 
   useEffect(() => {
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
+    let observedImport = false
     let reading = false
     let reread = false
     let generation = 0
     const controller = new AbortController()
     function adopt(status: ImportStatus) {
-      if (status.progress) setProgress(status.progress)
-      setError(null)
-      if (status.importing) return
+      update(status.progress ? { progress: status.progress, error: null } : { error: null })
+      if (status.importing) { observedImport = true; return }
       stop()
-      setHidden(true)
-      latestOnDone.current?.()
+      update({ hidden: true })
+      latestOnDone.current?.(observedImport || Boolean(status.progress))
     }
     async function read() {
       if (!active) return
@@ -73,7 +75,7 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): v
       }
       reading = false
       if (active && current === generation) {
-        if (problem) setError(problem)
+        if (problem) update({ error: problem })
         else if (validImportStatus(status)) adopt(status)
       }
       if (!active) return
@@ -90,6 +92,7 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): v
         if (!validImportStatus(status)) return
         generation += 1
         if (reading) reread = true
+        observedImport = true
         adopt(status)
       }
     })
@@ -106,7 +109,7 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): v
   if (hidden) return null
 
   return (
-    <Modal title={t('app.importingTitle')} onClose={() => setHidden(true)}>
+    <Modal title={t('app.importingTitle')} onClose={() => update({ hidden: true })}>
       <div className="import-progress" style={{textAlign:'center',padding:20}}>
         <p style={{fontSize:14,color:'var(--text2)',marginBottom:16}}>
           {t('app.importingHint')}
@@ -135,66 +138,77 @@ export function ImportingModal({ onDone, events = desktopEvents }: {onDone?(): v
   )
 }
 
-// ---- Create Library Modal ----
-export function CreateLibraryModal({ onClose, loadLibraries, toastMsg }: {onClose(): void; loadLibraries(): void; toastMsg(message: string): void}) {
-  const [name, setName] = useState('')
-  const [symPath, setSymPath] = useState('')
-  const [fpPath, setFpPath] = useState('')
-  const { t } = useTranslation()
+import { useMemo } from 'react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { createSymbolLibrarySchema, type CreateSymbolLibraryValues } from '../forms/schemas.ts'
+import { notify } from '../stores/dialogStore.ts'
 
-  async function browse(setter: (value: string) => void) {
+// ---- Create Library Modal ----
+export function CreateLibraryModal({ onClose, loadLibraries, toastMsg = notify }: {onClose(): void; loadLibraries(): void; toastMsg?(message: string): void}) {
+  const { t } = useTranslation()
+  const requiredMsg = t('toast.required', { label: t('settings.libName') })
+  const schema = useMemo(() => createSymbolLibrarySchema(requiredMsg), [requiredMsg])
+  const { register, handleSubmit, setValue } = useForm<CreateSymbolLibraryValues>({
+    defaultValues: { name: '', symbol_path: '', footprint_path: '' },
+    resolver: zodResolver(schema),
+  })
+
+  async function browse(field: 'symbol_path' | 'footprint_path') {
     try {
       const r = await api.pickFolder()
-      if (r?.path) setter(r.path)
+      if (r?.path) setValue(field, r.path, { shouldDirty: true })
     } catch (error) {
       toastMsg(t('settings.browseFailed', { error: error instanceof Error ? error.message : t('toast.failedUnknown') }))
     }
   }
 
-  async function create() {
-    if (!name.trim()) { toastMsg(t('toast.required', { label: t('settings.libName') })); return }
-    const r = await api.createLibrary(name.trim())
+  async function onValid(values: CreateSymbolLibraryValues) {
+    const trimmed = values.name.trim()
+    const r = await api.createLibrary(trimmed)
     if (r?.ok) {
-      toastMsg(t('toast.added', { name: name.trim() })); loadLibraries(); onClose()
+      toastMsg(t('toast.added', { name: trimmed })); loadLibraries(); onClose()
     } else toastMsg(r?.error || t('toast.failedUnknown'))
+  }
+
+  function onInvalid(errors: { name?: { message?: string } }) {
+    toastMsg(errors.name?.message || requiredMsg)
   }
 
   return (
     <Modal title={t('sidebar.newLibrary')} onClose={onClose}>
-      <div className="form-group">
-        <label>{t('settings.libName')} *</label>
-        <input value={name} onChange={e => setName(e.target.value)} autoFocus
-          placeholder={t('settings.namePlaceholder')}
-          onKeyDown={e => { if (e.key === 'Enter') create() }} />
-      </div>
-      <div className="form-group">
-        <label>{t('settings.symbolPath')}</label>
-        <div className="settings-path-field">
-          <input value={symPath} onChange={e => setSymPath(e.target.value)} className="is-mono"
-            placeholder="D:\KiCad\Symbols" />
-          <button type="button" className="btn btn-sm settings-browse-btn"
-            onClick={() => browse(setSymPath)}>
-            <Icon name="folder" size={13} />
-            <span>{t('settings.browse')}</span>
-          </button>
+      <form onSubmit={handleSubmit(onValid, onInvalid)} noValidate>
+        <div className="form-group">
+          <label>{t('settings.libName')} *</label>
+          <input autoFocus placeholder={t('settings.namePlaceholder')} {...register('name')} />
         </div>
-      </div>
-      <div className="form-group">
-        <label>{t('settings.footprintPath')}</label>
-        <div className="settings-path-field">
-          <input value={fpPath} onChange={e => setFpPath(e.target.value)} className="is-mono"
-            placeholder="D:\KiCad\Footprints" />
-          <button type="button" className="btn btn-sm settings-browse-btn"
-            onClick={() => browse(setFpPath)}>
-            <Icon name="folder" size={13} />
-            <span>{t('settings.browse')}</span>
-          </button>
+        <div className="form-group">
+          <label>{t('settings.symbolPath')}</label>
+          <div className="settings-path-field">
+            <input className="is-mono" placeholder="D:\KiCad\Symbols" {...register('symbol_path')} />
+            <button type="button" className="btn btn-sm settings-browse-btn"
+              onClick={() => browse('symbol_path')}>
+              <Icon name="folder" size={13} />
+              <span>{t('settings.browse')}</span>
+            </button>
+          </div>
         </div>
-      </div>
-      <div className="btn-row">
-        <button type="button" className="btn-ghost" onClick={onClose}>{t('plugin.cancel')}</button>
-        <button type="button" className="btn-primary" onClick={create}>{t('types.add')}</button>
-      </div>
+        <div className="form-group">
+          <label>{t('settings.footprintPath')}</label>
+          <div className="settings-path-field">
+            <input className="is-mono" placeholder="D:\KiCad\Footprints" {...register('footprint_path')} />
+            <button type="button" className="btn btn-sm settings-browse-btn"
+              onClick={() => browse('footprint_path')}>
+              <Icon name="folder" size={13} />
+              <span>{t('settings.browse')}</span>
+            </button>
+          </div>
+        </div>
+        <div className="btn-row">
+          <button type="button" className="btn-ghost" onClick={onClose}>{t('plugin.cancel')}</button>
+          <button type="submit" className="btn-primary">{t('types.add')}</button>
+        </div>
+      </form>
     </Modal>
   )
 }

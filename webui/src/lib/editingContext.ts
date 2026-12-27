@@ -31,7 +31,7 @@ const TEXT_INPUT_TYPES = new Set([
   '', 'text', 'search', 'url', 'tel', 'password', 'email', 'number',
 ])
 
-const DIALOG_SELECTOR = '.modal[role="dialog"]'
+const DIALOG_SELECTOR = '.modal[role="dialog"], .modal[role="alertdialog"]'
 
 function hasDom() {
   return typeof document !== 'undefined' && document !== null

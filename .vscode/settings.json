@@ -1,3 +1,8 @@
 {
-    "lldb.executable": "C:\\Program Files\\LLVM\\bin\\lldb.exe"
+    "lldb.executable": "C:\\Program Files\\LLVM\\bin\\lldb.exe",
+    "clangd.arguments": ["--compile-commands-dir=.", "--clang-tidy=false"],
+    "xmake.compileCommandsDirectory": ".",
+    "xmake.compileCommandsBackend": "clangd",
+    "xmake.autoGenerateCompileCommands": "disabled",
+    "cmake.sourceDirectory": "${workspaceFolder}/libs/launcher"
 }

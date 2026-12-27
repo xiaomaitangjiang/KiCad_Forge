@@ -40,7 +40,63 @@
       "license": "MIT",
       "license_file": "resources/licenses/react-resizable-panels-LICENSE",
       "license_sha256": "a8f1e0280bf14adcf5d017547db85eb5c3bac0feb1690ca98650874002eaa8ea"
+    },
+    "zustand": {
+      "version": "5.1.0",
+      "resolved": "https://registry.npmjs.org/zustand/-/zustand-5.1.0.tgz",
+      "integrity": "sha512-ciJZlP48M1PTQbVQq81CGVFxHTLpZNrFjKqwjtCU34AWuXTZT/jrF3p9+fI84Cf1eSCMLapxqBy/SNTfwOBuqA==",
+      "license": "MIT",
+      "license_file": "resources/licenses/zustand-LICENSE",
+      "license_sha256": "c1e6e266563517467b1bf874817d23e426f3149252bd7d42758cd697514b8417"
+    },
+    "@tanstack/react-query": {
+      "version": "5.108.7",
+      "resolved": "https://registry.npmjs.org/@tanstack/react-query/-/react-query-5.108.7.tgz",
+      "integrity": "sha512-vM3UWn7Q+0GYWrYl3ijwJMr6M77tbZfxNZjnsgT2yYAbr3D5jL7JqfLS/yWCICeAc3TWLCIvshTxH0i3+vqL5A==",
+      "license": "MIT",
+      "license_file": "resources/licenses/tanstack-react-query-LICENSE",
+      "license_sha256": "a405ee70c632bb938acb7ac5f210e814409b3760ea9d2329d8ed8ffcfd11a0e7"
+    },
+    "@base-ui/react": {
+      "version": "1.9.0",
+      "resolved": "https://registry.npmjs.org/@base-ui/react/-/react-1.9.0.tgz",
+      "integrity": "sha512-S8CSYosASBKtpL8SWUfS78rFElfLijiCgA7oHOK22jCJ95FULsYyKwBNFOgudt0RA+/7yNc7F81bOvQnRgbBiQ==",
+      "license": "MIT",
+      "license_file": "resources/licenses/base-ui-react-LICENSE",
+      "license_sha256": "07fc1b39d69d14bc7d40482a628f47226258eb01265db68ae684944b916beb2a"
+    },
+    "@tanstack/react-virtual": {
+      "version": "3.14.34",
+      "resolved": "https://registry.npmjs.org/@tanstack/react-virtual/-/react-virtual-3.14.34.tgz",
+      "integrity": "sha512-RxK8QJ84ZEiJvsH0Mcxkd2QvTDKkUpVxzlYj3cLm9pzjnkdKx79467YytZcNzA7hns6mjMuSHKsoMweQ0SNusA==",
+      "license": "MIT",
+      "license_file": "resources/licenses/tanstack-react-virtual-LICENSE",
+      "license_sha256": "a405ee70c632bb938acb7ac5f210e814409b3760ea9d2329d8ed8ffcfd11a0e7"
+    },
+    "react-hook-form": {
+      "version": "7.93.0",
+      "resolved": "https://registry.npmjs.org/react-hook-form/-/react-hook-form-7.93.0.tgz",
+      "integrity": "sha512-2SOCGeOwo6l9e9ztFj43WaqfxHYmum0hPtESqbfLxMJVdcDtHk6SU0Jp5ErBDNYilCO6hRJeMu79cqZuMQAhsA==",
+      "license": "MIT",
+      "license_file": "resources/licenses/react-hook-form-LICENSE",
+      "license_sha256": "e8eeb472f0a5889c2c51625b86a3f9b8630680adb9f49a125352e2e426392780"
+    },
+    "@hookform/resolvers": {
+      "version": "7.0.13",
+      "resolved": "https://registry.npmjs.org/@hookform/resolvers/-/resolvers-7.0.13.tgz",
+      "integrity": "sha512-iENtifcixV7urLY4uH6icSmqafR5s3yrjjGpqJ9lCtM6tJBS3UM/SfIHaUeLW6lAr3CBa6g36laNQHe+wVHzlA==",
+      "license": "MIT",
+      "license_file": "resources/licenses/hookform-resolvers-LICENSE",
+      "license_sha256": "e8eeb472f0a5889c2c51625b86a3f9b8630680adb9f49a125352e2e426392780"
+    },
+    "zod": {
+      "version": "4.6.7",
+      "resolved": "https://registry.npmjs.org/zod/-/zod-4.6.7.tgz",
+      "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==",
+      "license": "MIT",
+      "license_file": "resources/licenses/zod-LICENSE",
+      "license_sha256": "3f1189b28e3866e0d979968d466b78f813f76827cfdca1fbb124cc0a5c8841f8"
     }
   },
-  "generated_at": "2026-10-19T07:26:08.541Z"
+  "generated_at": "2026-12-11T11:20:57.903Z"
 }

@@ -17,7 +17,8 @@ function labelDistinctScopes(scopes: (SymbolScope & { id: string; source?: strin
 
 export function useSymbolScope(packages: ComponentLibrary[], libraries: SymbolLibrary[], activePackageId: string | null, t: (key: string) => string, activeLibraryId = '') {
   const [selection, setSelection] = useState<string | null>(null)
-  const all = { key: 'all', label: t('matching.allLibraries'), params: {} }
+  const allLabel = t('matching.allLibraries')
+  const all = useMemo<SymbolScope>(() => ({ key: 'all', label: allLabel, params: {} }), [allLabel])
   const { packageScopes, libraryScopes } = useMemo(() => {
     const packageNames = new Map(packages.map(pkg => [pkg.id, pkg.name]))
     return {

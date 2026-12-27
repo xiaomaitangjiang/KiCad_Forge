@@ -69,6 +69,7 @@ struct TaskService::Task
     std::atomic<int> revision{0};
     std::atomic<bool> worker_completed{false};
     bool initial_cancelable{false};
+    bool blocks_db_reset{false};
     std::uint64_t sequence{0};
 };
 
@@ -259,7 +260,8 @@ bool TaskService::persist_enabled(const std::string& plugin_id, bool enabled)
 
 SubmitReply TaskService::submit(const std::string& plugin_id, const std::string& action,
                                 bool cancelable, Runner runner,
-                                std::optional<std::string> client_request_id, bool short_read_result)
+                                std::optional<std::string> client_request_id, bool short_read_result,
+                                bool blocks_db_reset)
 {
     SubmitReply reply;
     if (!runner)
@@ -289,6 +291,12 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
         {
             reply.code = "stopped";
             reply.error = "Task service is stopped";
+            return reply;
+        }
+        if (blocks_db_reset && reset_paused_)
+        {
+            reply.code = "reset_in_progress";
+            reply.error = "Database reset in progress";
             return reply;
         }
         const auto& state = plugin_state_locked(plugin_id);
@@ -325,6 +333,7 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
         task->record.created_at_ms = now_ms();
         task->record.client_request_id = std::move(client_request_id);
         task->initial_cancelable = cancelable;
+        task->blocks_db_reset = blocks_db_reset;
         task->sequence = next_sequence_++;
 
         // Allocate the ownership slot before starting a thread. No vector growth
@@ -363,6 +372,8 @@ SubmitReply TaskService::submit(const std::string& plugin_id, const std::string&
                 {
                     std::lock_guard lock(mutex_);
                     task->worker_completed.store(true, std::memory_order_release);
+                    evict_terminal_locked();
+                    evict_short_results_locked();
                 }
                 finished_cv_.notify_all();
             };
@@ -419,15 +430,28 @@ void TaskService::reap_completed_workers()
 void TaskService::run_task(std::shared_ptr<Task> task, Runner runner)
 {
     std::optional<TaskUpdate> update;
+    bool cancelled_before_start = false;
     {
         std::lock_guard lock(mutex_);
         if (!task_state_is_terminal(task->record.state))
         {
-            task->record.state = TaskState::Running;
-            task->record.started_at_ms = now_ms();
-            task->record.phase = TaskPhase::None;
-            update = capture_update(task->record);
+            if (task->record.cancel_requested && task->record.cancelable)
+            {
+                cancelled_before_start = true;
+            }
+            else
+            {
+                task->record.state = TaskState::Running;
+                task->record.started_at_ms = now_ms();
+                task->record.phase = TaskPhase::None;
+                update = capture_update(task->record);
+            }
         }
+    }
+    if (cancelled_before_start)
+    {
+        finish(task, TaskState::Cancelled, std::nullopt, "Task cancelled before start", false);
+        return;
     }
     if (update)
         notify_update(*update);
@@ -519,7 +543,23 @@ void TaskService::evict_terminal_locked()
         auto oldest = tasks_.end();
         for (auto it = tasks_.begin(); it != tasks_.end(); ++it)
         {
-            if (!task_state_is_terminal(it->second->record.state))
+            if (!task_state_is_terminal(it->second->record.state) ||
+                !it->second->worker_completed.load(std::memory_order_acquire))
+                continue;
+            // 最新 max_retained 条终态记录不得因旧任务终态回调未返回而被误淘汰
+            std::size_t newer_terminal = 0;
+            for (const auto& [other_id, other] : tasks_)
+            {
+                if (!task_state_is_terminal(other->record.state))
+                    continue;
+                if (other->record.finished_at_ms > it->second->record.finished_at_ms ||
+                    (other->record.finished_at_ms == it->second->record.finished_at_ms &&
+                     other->sequence > it->second->sequence))
+                {
+                    ++newer_terminal;
+                }
+            }
+            if (newer_terminal < limits_.max_retained)
                 continue;
             if (oldest == tasks_.end() ||
                 it->second->record.finished_at_ms < oldest->second->record.finished_at_ms ||
@@ -530,7 +570,7 @@ void TaskService::evict_terminal_locked()
             }
         }
         if (oldest == tasks_.end())
-            break;  // only running tasks left — never evict them
+            break;  // only running tasks or unfinished terminal callbacks left — never evict them
         short_result_bytes_ -= oldest->second->result_bytes;
         tasks_.erase(oldest);
         --terminal_count_;
@@ -777,6 +817,93 @@ PluginStateReply TaskService::set_plugin_enabled(const std::string& plugin_id, b
     for (const auto& update : updates)
         notify_update(update);
     return reply;
+}
+
+bool TaskService::begin_reset_drain(std::optional<std::chrono::milliseconds> timeout)
+{
+    if (!timeout)
+        return begin_reset_drain_until(std::nullopt);
+    return begin_reset_drain_until(std::chrono::steady_clock::now() + *timeout);
+}
+
+bool TaskService::begin_reset_drain_until(
+    std::optional<std::chrono::steady_clock::time_point> deadline)
+{
+    std::vector<std::shared_ptr<Task>> pending;
+    std::vector<TaskUpdate> updates;
+    bool acquired_pause = false;
+    struct PauseRollbackGuard
+    {
+        TaskService* self;
+        bool* active;
+        ~PauseRollbackGuard() noexcept
+        {
+            if (*active)
+                self->end_reset_drain();
+        }
+    } rollback_guard{this, &acquired_pause};
+
+    {
+        std::lock_guard lock(mutex_);
+        if (reset_paused_)
+            return false;
+        // 在翻转 reset_paused_ 前完成容器预留，并由 noexcept PauseRollbackGuard 兜底异常恢复
+        pending.reserve(tasks_.size());
+        updates.reserve(tasks_.size());
+        reset_paused_ = true;
+        acquired_pause = true;
+        for (auto& [task_id, task] : tasks_)
+        {
+            if (!task->blocks_db_reset)
+                continue;
+            const bool done = task_state_is_terminal(task->record.state) &&
+                              task->worker_completed.load(std::memory_order_acquire);
+            if (done)
+                continue;
+            pending.push_back(task);
+            if (!task_state_is_terminal(task->record.state) &&
+                task->record.cancelable &&
+                task->record.phase != TaskPhase::Committing &&
+                !task->record.cancel_requested)
+            {
+                task->record.cancel_requested = true;
+                task->cancel_flag.store(true, std::memory_order_release);
+                updates.push_back(capture_update(task->record));
+            }
+        }
+    }
+    for (const auto& update : updates)
+        notify_update(update);
+
+    auto all_done = [&pending]()
+    {
+        for (const auto& task : pending)
+        {
+            if (!task_state_is_terminal(task->record.state) ||
+                !task->worker_completed.load(std::memory_order_acquire))
+                return false;
+        }
+        return true;
+    };
+
+    std::unique_lock lock(mutex_);
+    if (deadline)
+    {
+        if (!finished_cv_.wait_until(lock, *deadline, all_done))
+            return false;  // PauseRollbackGuard 析构恢复 reset_paused_ 并唤醒等待者
+    }
+    else
+    {
+        finished_cv_.wait(lock, all_done);
+    }
+    acquired_pause = false;  // 排空成功，保持 reset_paused_ 直到 end_reset_drain()
+    return true;
+}
+
+void TaskService::end_reset_drain() noexcept
+{
+    std::lock_guard lock(mutex_);
+    reset_paused_ = false;
 }
 
 void TaskService::shutdown_all()

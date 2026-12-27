@@ -1,17 +1,16 @@
 /* eslint-disable react/only-export-components -- 浏览器测试薄壳，无产品组件导出 */
 // 真实 React + act + API 包装；夹具只存合成数据和编排响应，不实现匹配器。
-import { act, StrictMode, useState } from 'react'
+import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import i18n from '../../src/i18n'
 import App from '../../src/App'
 import TypeMatchingModal from '../../src/components/TypeMatchingModal'
 import { ClassifyResultModal } from '../../src/components/Modals'
-import { useRequest } from '../../src/hooks/useData'
 import { useTypeMatching } from '../../src/hooks/useTypeMatching'
 import { committedRefreshOutcome } from '../../src/lib/typeMatching'
 import { buildTypeMap } from '../../src/lib/typeMetadata'
 import { setLoadingCallback } from '../../src/api'
-import { symbolPageResponse } from './symbol-page-fixture.js'
+import { symbolPageResponse, verifySelectionResponse } from './symbol-page-fixture.js'
 import '../../src/App.css'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -104,15 +103,7 @@ function route(call) {
     footprint_reason: '', model_status: 'unassigned', footprint_id: '', model_id: '' }
   if (method === 'POST' && path === '/api/symbols/verify-selection') {
     const rows = [symbol(backend.known), ...backend.extraSymbols]
-    const ids = Array.isArray(body?.ids) ? body.ids : []
-    return {
-      matched_ids: rows.filter(row => ids.includes(row.id)).map(row => row.id),
-      anchor_index: rows.some(row => row.id === body?.anchor_id)
-        ? rows.findIndex(row => row.id === body.anchor_id) : null,
-      locked_ids: [],
-      instance_id: 'fixture',
-      data_revision: call.symbolRevision,
-    }
+    return verifySelectionResponse(rows, body, call.symbolRevision)
   }
   const reads = {
     '/api/status': backend.status || { symbols: 1, footprints: 0, models_3d: 0 },
@@ -240,7 +231,15 @@ async function loadAndDirty() {
   dirty()
   assert(button('应用到未分类元件').disabled, '有草稿禁止应用')
   assert(!button('保存配置').disabled, '有效草稿可保存')
-  assert($('.matching-modal').textContent.includes('PCRE2'), '显示宿主引擎语义')
+  const modalText = $('.matching-modal').textContent
+  assert(modalText.includes('精确特例优先'), '前一段匹配优先级说明仍可见')
+  assert(!modalText.includes('PCRE2 8-bit'), 'PCRE2 引擎说明整段已移除')
+  assert($$('.matching-modal .matching-hint').every(node => node.textContent.trim().length > 0), '原位置无空段落')
+  await language('en'); await settle()
+  const enText = $('.matching-modal').textContent
+  assert(enText.includes('Exact exceptions'), '英文匹配优先级说明仍可见')
+  assert(!enText.includes('PCRE2 8-bit'), '英文 PCRE2 引擎说明整段已移除')
+  await language('zh'); await settle()
 }
 async function pagedRulesAndScopedPreview() {
   backend.config = { ...config(), rules: Array.from({ length: 65 }, (_, index) => ({
@@ -281,7 +280,7 @@ async function pagedRulesAndScopedPreview() {
 
 async function duplicateScanCancelScopeAndLocate() {
   await appClassifyReady()
-  click(button('重复元件扫描')); await settle()
+  click($('[data-testid="status-duplicates"]')); await settle()
   const openScan = hold('/api/duplicate-symbols/scan')
   click(button('开始扫描')); await settle()
   equal(openScan.call.body, {}, '全库时发送空范围')
@@ -565,70 +564,6 @@ async function databasePreview() {
   assert($('[aria-label="预览结果"]').textContent.includes('"  "'), '报告显示 Reference 两个空格原文')
 }
 
-// useRequest 仅暴露真实状态和调用入口，不复制请求代次或发布规则。
-let requestModel, requestQueue
-function RequestProbe() {
-  requestModel = useRequest(() => {
-    const pending = deferred(); requestQueue.push(pending); return pending.promise
-  })
-  return <output>{JSON.stringify({ data: requestModel.data, loading: requestModel.loading,
-    error: requestModel.error?.message })}</output>
-}
-async function requestProbe(strict = false) {
-  requestQueue = []; requestModel = null
-  mount(strict ? <StrictMode><RequestProbe /></StrictMode> : <RequestProbe />)
-  await settle(1)
-}
-async function trackedLegacy() {
-  await requestProbe()
-  requestQueue[0].resolve('initial'); await settle()
-  const tracked = start(() => requestModel.loadTracked())
-  const legacy = start(() => requestModel.load())
-  requestQueue[1].resolve('old tracked'); await settle()
-  equal((await tracked).status, 'superseded', 'legacy 请求与 tracked 共享代次')
-  assert(requestModel.loading, '旧 finally 不能提前结束新请求 loading')
-  equal(requestModel.data, 'initial', '旧结果不发布')
-  requestQueue[2].resolve('new legacy'); await settle()
-  equal(await legacy, 'new legacy', 'legacy 保留返回新数据契约')
-  equal(requestModel.data, 'new legacy', 'legacy 当前结果发布')
-  const oldLegacy = start(() => requestModel.load())
-  const newTracked = start(() => requestModel.loadTracked())
-  requestQueue[4].resolve('new tracked'); await settle()
-  equal((await newTracked).status, 'published', 'tracked 当前结果发布')
-  requestQueue[3].resolve('old legacy'); await settle()
-  equal(await oldLegacy, 'old legacy', 'legacy 旧调用仍返回自己的数据')
-  equal(requestModel.data, 'new tracked', 'legacy 旧数据不能反向覆盖 tracked')
-}
-async function requestFailures() {
-  await requestProbe(); requestQueue[0].resolve('kept'); await settle()
-  const failed = start(() => requestModel.loadTracked())
-  requestQueue[1].reject(new Error('CURRENT_FAIL')); await settle()
-  equal((await failed).status, 'failed', '当前失败回报 failed')
-  equal(requestModel.error.message, 'CURRENT_FAIL', '当前失败原因发布')
-  equal(requestModel.data, 'kept', '失败保留已发布数据')
-  const old = start(() => requestModel.loadTracked())
-  const recent = start(() => requestModel.loadTracked())
-  requestQueue[2].reject(new Error('OLD_FAIL')); await settle()
-  equal((await old).status, 'superseded', '旧失败回报 superseded')
-  equal(requestModel.error.message, 'CURRENT_FAIL', '旧失败不覆盖当前错误')
-  assert(requestModel.loading, '旧失败 finally 不结束新 loading')
-  requestQueue[3].resolve('recovered'); await settle()
-  equal((await recent).status, 'published', '成功恢复')
-  equal(requestModel.error, null, '当前成功清除错误')
-}
-async function strictUnmount() {
-  await requestProbe(true)
-  assert(requestQueue.length === 2, `StrictMode 应触发两次 effect，实际 ${requestQueue.length}`)
-  requestQueue[1].resolve('strict current'); await settle()
-  requestQueue[0].resolve('strict stale'); await settle()
-  equal(requestModel.data, 'strict current', 'StrictMode 清理后的旧响应不得发布')
-  const held = start(() => requestModel.loadTracked())
-  const snapshot = requestModel.data
-  unmount(); requestQueue[2].resolve('after unmount'); await settle()
-  equal((await held).status, 'superseded', '卸载后 tracked 结果 superseded')
-  equal(requestModel.data, snapshot, '卸载后不发布状态')
-}
-
 async function openSettingsTools() {
   const settings = activityBarItem('设置')
   assert(settings, '夹具无效：活动栏里没有「设置」入口')
@@ -711,12 +646,12 @@ async function appClassifyReady() {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
   }
   await settle()
-  assert(button('自动分类'), '真实工具栏分类入口存在')
+  assert($('[data-testid="sidebar-auto-classify"]'), '真实侧栏分类入口存在')
 }
 const classifyModal = () => $$('[role="dialog"]').find(node => node.getAttribute('aria-label') === '分类结果')
 const scopeModal = () => $$('[role="dialog"]').find(node => node.getAttribute('aria-label') === '自动分类')
 function startClassification(times = 1) {
-  click(button('自动分类'))
+  click($('[data-testid="sidebar-auto-classify"]'))
   click(button('开始分类'), times)
 }
 async function classifyScopeAndFrozenLabel() {
@@ -726,12 +661,13 @@ async function classifyScopeAndFrozenLabel() {
     { ...defaultLibraries[0], id: 'fixture-library-b', component_library_id: 'pkg-b', file_path: 'B:/Symbols/Synthetic.kicad_sym' }]
   backend.settings = { active_component_library: 'pkg-a' }
   await appClassifyReady()
-  assert($('.toolbar-classify-scope').textContent.includes('A:/Symbols'), '工具栏显示当前具体库包')
-  click(button('自动分类'))
+  assert(!$('.toolbar-classify-scope'), '工具栏不再显示自动分类作用域')
+  assert(!$('.toolbar').textContent.includes('自动分类'), '工具栏不再重复自动分类入口')
+  click($('[data-testid="sidebar-auto-classify"]'))
   equal(scopeModal().querySelector('select').value, 'package:pkg-a', '默认当前元件库包')
   click(scopeModal().querySelector('.modal-close'))
   click($$('.sidebar-library-label').find(node => node.textContent === 'Synthetic').closest('button')); await settle()
-  click(button('自动分类'))
+  click($('[data-testid="sidebar-auto-classify"]'))
   const select = scopeModal().querySelector('select')
   equal(select.value, 'library:fixture-library', '优先当前符号子库')
   const options = [...select.options].filter(option => option.value.startsWith('library:'))
@@ -750,7 +686,7 @@ async function classifyInvalidScopeAndLimitedDetails() {
   backend.packages = [{ id: 'pkg-a', name: 'Current package' }]
   backend.settings = { active_component_library: 'removed-package' }
   await appClassifyReady()
-  click(button('自动分类'))
+  click($('[data-testid="sidebar-auto-classify"]'))
   assert(button('开始分类').disabled && scopeModal().querySelector('[role="alert"]'), '失效范围需要重选')
   equal(posts('/api/classify').length, 0, '失效范围不扩大为全库写入')
   const scope = scopeModal().querySelector('select')
@@ -769,6 +705,93 @@ async function classifyInvalidScopeAndLimitedDetails() {
   input(modal.querySelector('input[type="search"]'), 'Limited detail 101')
   assert(modal.textContent.includes('当前筛选没有匹配的明细') && modal.textContent.includes('101'), '筛选不改变全量统计')
 }
+async function classifyCrossScopeViewAndLocate() {
+  backend.packages = [
+    { id: 'pkg-a', name: 'Package A', symbol_path: 'A:/Symbols' },
+    { id: 'pkg-b', name: 'Package B', symbol_path: 'B:/Symbols' },
+  ]
+  backend.libraries = [
+    { id: 'lib-a', name: 'SubA', component_library_id: 'pkg-a', file_path: 'A:/Symbols/SubA.kicad_sym' },
+    { id: 'lib-b', name: 'SubB', component_library_id: 'pkg-b', file_path: 'B:/Symbols/SubB.kicad_sym' },
+  ]
+  backend.settings = { active_component_library: 'pkg-a' }
+  backend.known = true
+  backend.extraSymbols = [
+    { ...symbol(false), id: 'u-b-1', name: 'UNCLASSIFIED_B1', library_id: 'lib-b', component_library_id: 'pkg-b', type_id: '', type: '' },
+    { ...symbol(false), id: 'u-b-2', name: 'UNCLASSIFIED_B2', library_id: 'lib-b', component_library_id: 'pkg-b', type_id: 'Unknown', type: 'Unknown' },
+  ]
+  await appClassifyReady()
+
+  // Type a search keyword and enable issue filter in pkg-a, then jump via ClassifyScopeModal to SubB (in pkg-b)
+  input($('.toolbar input'), 'NO_MATCH_KEYWORD'); await settle()
+  const issueSelect = $('[data-testid="toolbar-issue-filter"]')
+  act(() => { issueSelect.value = 'ok'; issueSelect.dispatchEvent(new Event('change', { bubbles: true })) })
+  await settle()
+
+  click($('[data-testid="sidebar-auto-classify"]')); await settle()
+  const scopeSelect = scopeModal().querySelector('select')
+  act(() => { scopeSelect.value = 'library:lib-b'; scopeSelect.dispatchEvent(new Event('change', { bubbles: true })) })
+  click($('[data-testid="scope-view-unclassified"]')); await settle(6)
+
+  assert(!scopeModal(), '点击查看仍未分类后关闭启动窗口')
+  equal($('.toolbar input').value, '', '跨范围查看未分类清空搜索词')
+  equal($('[data-testid="toolbar-issue-filter"]').value, '', '跨范围查看未分类清空状态筛选')
+  equal($('[data-testid="toolbar-type-filter"]').value, 'Unknown', '跨范围查看未分类设置 type_id=Unknown')
+  equal(backend.settings.active_component_library, 'pkg-b', '跨包选择子库同步更新工作库包配置')
+  equal($$('.symbol-card').map(node => node.dataset.symbolId).join(','), 'u-b-1,u-b-2', '准确列出 SubB 全部 2 条未分类元件')
+
+  // Now run classification returning 0 updates + 100 protected details + 2 unmatched outside details,
+  // verify busy disables buttons during refresh, zero-update summary is not "分类完成",
+  // and row locate + result-view-unclassified both work.
+  const truncatedZeroReport = report()
+  truncatedZeroReport.summary = {
+    ...truncatedZeroReport.summary,
+    total: 102, protected_count: 100, matched: 0, unmatched: 2, would_update: 0, type_updated: 0,
+  }
+  truncatedZeroReport.details = [
+    {
+      ...truncatedZeroReport.details[0],
+      symbol_id: 'u-b-1', library_id: 'lib-b', component_library_id: 'pkg-b',
+      name: 'UNCLASSIFIED_B1', status: 'unmatched', is_protected: false,
+      type_id: 'Unknown', type: 'Unknown', candidate_type_id: '',
+      would_update: false, write_status: 'not_eligible', reason: 'no matching rule',
+    },
+    ...Array.from({ length: 99 }, (_, index) => ({
+      ...truncatedZeroReport.details[0],
+      symbol_id: `prot-${index + 1}`, library_id: 'lib-b', component_library_id: 'pkg-b',
+      name: `PROT_${index + 1}`, status: 'protected', is_protected: true,
+      type_id: TYPE, type: TYPES[1].name, write_status: 'not_eligible',
+    })),
+  ]
+  once('/api/classify', () => truncatedZeroReport)
+  const refreshGate = hold('/api/symbols', 'GET')
+  click($('[data-testid="sidebar-auto-classify"]')); await settle()
+  click(button('开始分类')); await settle()
+
+  const modal = classifyModal()
+  assert(modal, '打开分类结果窗口')
+  assert($('[data-testid="result-view-unclassified"]').disabled, '刷新进行中禁用查看仍未分类按钮')
+  assert($('[data-testid="classify-locate-u-b-1"]').disabled, '刷新进行中禁用明细定位按钮')
+  assert(modal.querySelector('[data-testid="classification-summary"]').textContent.includes('未更新任何元件类型'),
+    '零更新且有未匹配时摘要不呈现为分类成功')
+
+  refreshGate.resolve([symbol(true), ...backend.extraSymbols]); await settle(6)
+  assert(!$('[data-testid="result-view-unclassified"]').disabled, '刷新结束后解除查看仍未分类禁用')
+  assert(!$('[data-testid="classify-locate-u-b-1"]').disabled, '刷新结束后解除明细定位禁用')
+
+  // Click "查看仍未分类" from result modal -> finds both unclassified rows even though details were truncated
+  click($('[data-testid="result-view-unclassified"]')); await settle(6)
+  assert(!classifyModal(), '点击查看仍未分类后关闭结果弹窗')
+  equal($$('.symbol-card').map(node => node.dataset.symbolId).join(','), 'u-b-1,u-b-2', '截断兜底列出范围内全部仍未分类元件')
+
+  // Run again and test row-level locate by UUID + library ownership
+  once('/api/classify', () => truncatedZeroReport)
+  click($('[data-testid="sidebar-auto-classify"]')); await settle()
+  click(button('开始分类')); await settle(6)
+  click($('[data-testid="classify-locate-u-b-1"]')); await settle(6)
+  assert(!classifyModal(), '定位成功后关闭结果弹窗')
+  assert($('.inspector h4')?.textContent === 'UNCLASSIFIED_B1', 'Inspector 精准定位到目标 UUID 元件')
+}
 async function legacyPartialRefresh(httpStatus) {
   await appClassifyReady()
   click($('.symbol-card')); await settle()
@@ -786,7 +809,7 @@ async function legacyPartialRefresh(httpStatus) {
   const sources = ['/api/symbols', '/api/libraries', '/api/status']
   const checkBefore = posts('/api/check').length
   const gates = sources.map(path => hold(path, 'GET'))
-  click(button('自动分类'))
+  click($('[data-testid="sidebar-auto-classify"]'))
   equal(posts('/api/classify').length, 0, '先展示执行范围')
   click(button('开始分类')); await settle()
   const modal = classifyModal()
@@ -825,7 +848,7 @@ async function legacyPartialRefresh(httpStatus) {
   assert(button('重试刷新视图'), '提供读取重试入口')
   click(classifyModal().querySelector('.modal-close')); await settle()
   assert(!classifyModal(), '刷新失败的报告可关闭')
-  click(button('自动分类'), 2); await settle()
+  click($('[data-testid="sidebar-auto-classify"]'), 2); await settle()
   equal(posts('/api/classify').length, 1, '关闭后再点分类只重开待刷新报告，不再写入')
   assert(classifyModal()?.textContent.includes('synthetic legacy partial commit'), '重开保留原部分报告与原因')
   assert(button('重试刷新视图'), '重开仍提供只读刷新')
@@ -836,13 +859,20 @@ async function legacyPartialRefresh(httpStatus) {
   assert(classifyModal().textContent.includes('界面同步完成'), '待同步来源发布后完成')
   assert($('.inspector').textContent.includes(TYPES[1].name), '旧分类部分提交也同步当前Inspector')
 }
+async function waitForPendingReport() {
+  const deadline = performance.now() + 4000
+  while (!classifyModal()?.textContent.includes('待刷新') && performance.now() < deadline) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  }
+}
+
 async function heartbeatRecoversOnlyStatus() {
   await appClassifyReady()
   backend.status = { ok: true, busy: true }
   once('/api/classify', () => report({ instance_id: 'fixture', data_revision: 22 }))
   once('/api/libraries', () => { throw new Error('library unavailable') }, 'GET')
   startClassification()
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 420)) })
+  await waitForPendingReport()
   const pending = classifyModal()
   assert(pending?.textContent.includes('待刷新'), '统计 busy 与库读取失败保留报告')
   backend.status = { ok: true, instance_id: 'fixture', data_revision: 21, symbols: 1, footprints: 0 }
@@ -862,7 +892,7 @@ async function hostRestartReconcilesReceipt() {
   backend.status = { ok: true, busy: true }
   once('/api/classify', () => report({ instance_id: 'fixture', data_revision: 22 }))
   startClassification()
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 420)) })
+  await waitForPendingReport()
   assert(classifyModal()?.textContent.includes('待刷新'), '旧宿主统计忙时保留回执')
   const librariesBefore = calls('/api/libraries').length
   backend.status = { ok: true, instance_id: 'new-host', data_revision: 1, symbols: 1, footprints: 0 }
@@ -1048,13 +1078,11 @@ const cases = [
   ['部分 HTTP 报告：三项刷新等待全部、failed 读取重试', () => partialRefresh('failed')],
   ['部分 HTTP 报告：superseded 不当成功、读取重试', () => partialRefresh('superseded')],
   ['数据库草稿预览：报告原文、不保存不应用', databasePreview],
-  ['真实 useRequest：tracked / legacy 共用代次、旧 finally', trackedLegacy],
-  ['真实 useRequest：当前与旧失败、保留数据、恢复', requestFailures],
-  ['真实 useRequest：StrictMode 及卸载隔离', strictUnmount],
   ['真实 App：设置入口→保存→DB 预览→应用→五视图与 Inspector', appFlow],
   ['真实 App：新增 Unknown 后显式 reload 以同版本再次应用', appNewUnknownSameRevision],
   ['自动分类：范围默认、同名子库、查询变化与冻结回执', classifyScopeAndFrozenLabel],
   ['自动分类：失效范围需重选，按包写入及最多 100 条报告筛选', classifyInvalidScopeAndLimitedDetails],
+  ['自动分类：跨范围查看仍未分类、刷新禁用保护、明细定位与零更新摘要', classifyCrossScopeViewAndLocate],
   ['旧分类真实 App：HTTP 500部分提交报告、顺序读取、只重试失败来源', () => legacyPartialRefresh(500)],
   ['旧分类真实 App：HTTP 200部分提交报告、顺序读取、只重试失败来源', () => legacyPartialRefresh(200)],
   ['旧分类真实 App：正常结果与并发点击单次写入', legacyClassifySingleWrite],

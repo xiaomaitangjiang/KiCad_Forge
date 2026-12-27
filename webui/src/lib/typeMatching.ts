@@ -1,4 +1,5 @@
 import type { TypeMap } from './typeMetadata.ts'
+import type { LibraryScope } from '../models/api-requests.ts'
 import type { ClassificationRow } from '../models/workspace.ts'
 
 export type MatchKind = 'rules' | 'exceptions'
@@ -19,7 +20,8 @@ export interface SamplePreview {
   type_id: string; reason: string; structured_evidence: Evidence[]
 }
 export interface MatchingReport {
-  mode?: 'database'; ok: boolean; error?: string; scopeLabel?: string
+  mode?: 'database'; ok: boolean; error?: string
+  scopeKey?: string; scopeLabel?: string; scopeParams?: LibraryScope
   summary: Record<string, number> & {total: number; matched: number}
   details: (Partial<ClassificationRow> & { status: string; name: string; structured_evidence: Evidence[]; sample?: Record<string, string> })[]
   instance_id?: string; data_revision?: number

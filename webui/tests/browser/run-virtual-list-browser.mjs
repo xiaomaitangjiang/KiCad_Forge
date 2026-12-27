@@ -59,7 +59,11 @@ async function main() {
       resolve: { dedupe: ['react', 'react-dom'] },
       optimizeDeps: {
         entries: ['tests/browser/virtual-list-browser.html'],
-        include: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
+        include: [
+          'react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime',
+          '@tanstack/react-virtual', '@base-ui/react/menu',
+          'use-sync-external-store/shim', 'use-sync-external-store/shim/with-selector',
+        ],
       },
       server: { host: '127.0.0.1', port: 0, strictPort: false },
       logLevel: 'silent',

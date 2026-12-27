@@ -110,3 +110,104 @@ export function describeTaskOutcome(
     ],
   }
 }
+
+export interface DefaultModeErrorSummary {
+  /** Concise human-friendly summary for default (non-developer) mode. */
+  summary: string
+  /** Original raw error text for optional expandable diagnostics (empty if redundant). */
+  detail: string
+}
+
+/**
+ * Translate common Git failure outputs into concise, actionable default-mode
+ * messages while keeping the original text behind a collapsible detail block.
+ * Uncertain writes are never rewritten here (FW-027).
+ */
+export function summarizeDefaultModeError(
+  task: TaskOutcomeSource | null | undefined,
+  language: TaskOutcomeLanguage,
+): DefaultModeErrorSummary | null {
+  const source = task && typeof task === 'object' ? task : null
+  if (!source || source.uncertain === true) return null
+  if (asText(source.state) !== 'failed') return null
+  const result = source.result && typeof source.result === 'object'
+    ? source.result as Record<string, unknown>
+    : null
+  const code = asText(result?.code).toLowerCase()
+  const error = asText(source.error) || asText(result?.error)
+  const output = asText(result?.output)
+  const raw = [error, output].filter((part) => part !== '').join('\n').trim()
+  if (!raw) return null
+
+  const zh = language === 'zh'
+  const pick = (zhText: string, enText: string): DefaultModeErrorSummary => ({
+    summary: zh ? zhText : enText,
+    detail: raw,
+  })
+
+  if (code === 'rejected_non_ff' || /non-fast-forward|fetch first|\[rejected\]/i.test(raw)) {
+    return pick(
+      '远程有新的提交，请先点击 Fetch 和 Merge 合并后再推送。',
+      'The remote has newer commits. Fetch and merge first, then push again.',
+    )
+  }
+  if (code === 'no_remote' || /no configured push destination|does not appear to be a git repository|no such remote/i.test(raw)) {
+    return pick(
+      '当前仓库尚未关联远程仓库，请先点击「远程」添加仓库地址。',
+      'No remote repository is configured. Open Remotes to add a remote URL first.',
+    )
+  }
+  if (/no upstream branch|has no upstream/i.test(raw)) {
+    return pick(
+      '当前分支尚未关联远程分支，请先设置远程分支后再操作。',
+      'The current branch has no upstream branch configured.',
+    )
+  }
+  if (code === 'destination_not_empty' || /not an empty directory|already exists and is not an empty/i.test(raw)) {
+    return pick(
+      '目标目录不为空，请选择一个空目录后再克隆。',
+      'The target folder is not empty. Choose an empty folder to clone into.',
+    )
+  }
+  if (code === 'not_initialized' || /not a git repository/i.test(raw)) {
+    return pick(
+      '当前目录尚未初始化 Git 仓库。',
+      'This folder is not a Git repository yet.',
+    )
+  }
+  if (code === 'git_unavailable' || /未找到\s*git|git.*not found/i.test(raw)) {
+    return pick(
+      '未检测到 Git 工具，请确认系统已安装 Git 并重启应用。',
+      'Git is not available. Make sure Git is installed and restart the app.',
+    )
+  }
+  if (code === 'timeout' || /timed out|超时/i.test(raw)) {
+    return pick(
+      'Git 操作超时，请检查网络或代理设置后重试。',
+      'The Git operation timed out. Check your network or proxy settings and try again.',
+    )
+  }
+  if (
+    code === 'auth_failed'
+    || /authentication failed|could not read username|could not read password|permission denied|publickey|invalid username or token|access denied|\b401\b|\b403\b/i.test(raw)
+  ) {
+    return pick(
+      '身份验证或仓库权限失败，请检查凭据、SSH 密钥或访问权限。',
+      'Authentication or repository permission failed. Check your credentials, SSH key, or access rights.',
+    )
+  }
+  if (/could not resolve host|unable to access|failed to connect|network is unreachable|connection refused|connection reset|ssl|tls/i.test(raw)) {
+    return pick(
+      '无法连接远程仓库，请检查网络、代理或仓库地址是否正确。',
+      'Could not reach the remote repository. Check your network, proxy, or repository URL.',
+    )
+  }
+
+  if (!raw.includes('\n') && raw.length <= 120 && !/^(fatal|error|hint):/i.test(raw)) {
+    return { summary: raw, detail: '' }
+  }
+  return pick(
+    '操作未完成，请展开查看详细错误信息。',
+    'The operation did not complete. Expand details to inspect the error.',
+  )
+}

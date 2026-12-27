@@ -152,14 +152,23 @@ std::optional<std::string> digest_at(const std::filesystem::path& path)
 util::Result<void> check_duplicate_scan(storage::Database& db, const DuplicateScan& scan,
     const ScanCancelled& cancelled)
 {
-    if (db.data_version() != scan.data_revision) return std::unexpected(stale_scan());
+    auto rev_before = db.with_read_snapshot(
+        [](const storage::ReadSnapshot& snap) -> util::Result<std::int64_t> {
+            return snap.revision();
+        });
+    if (!rev_before) return std::unexpected(rev_before.error());
+    if (*rev_before != scan.data_revision) return std::unexpected(stale_scan());
     for (const auto& [path, digest] : scan.file_digests)
     {
         if (cancelled && cancelled()) return std::unexpected(cancelled_scan());
         if (digest_at(path) != digest) return std::unexpected(stale_scan());
     }
-    auto session = db.session();
-    if (db.data_version() != scan.data_revision) return std::unexpected(stale_scan());
+    auto rev_after = db.with_read_snapshot(
+        [](const storage::ReadSnapshot& snap) -> util::Result<std::int64_t> {
+            return snap.revision();
+        });
+    if (!rev_after) return std::unexpected(rev_after.error());
+    if (*rev_after != scan.data_revision) return std::unexpected(stale_scan());
     return {};
 }
 
@@ -169,9 +178,15 @@ util::Result<DuplicateScan> scan_duplicate_symbols(storage::Database& db,
     DuplicateScan scan;
     scan.scope = scope;
     {
-        auto session = db.session();
-        if (auto valid = scope.validate(session); !valid) return std::unexpected(valid.error());
-        scan.data_revision = db.data_version();
+        auto init = db.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                if (auto valid = scope.validate(snap); !valid)
+                    return std::unexpected(valid.error());
+                scan.data_revision = snap.revision();
+                return {};
+            });
+        if (!init) return std::unexpected(init.error());
     }
     constexpr std::size_t batch_size = 500;
     std::string after;
@@ -179,13 +194,17 @@ util::Result<DuplicateScan> scan_duplicate_symbols(storage::Database& db,
     {
         if (cancelled && cancelled()) return std::unexpected(cancelled_scan());
         std::vector<Row> page;
-        {
-            auto session = db.session();
-            if (db.data_version() != scan.data_revision) return std::unexpected(stale_scan());
-            auto read = storage::SymbolRepository(session).duplicate_scan_rows(scope, after, batch_size);
-            if (!read) return std::unexpected(read.error());
-            page = std::move(*read);
-        }
+        auto batch_res = db.with_read_snapshot(
+            [&](const storage::ReadSnapshot& snap) -> util::Result<void>
+            {
+                if (snap.revision() != scan.data_revision)
+                    return std::unexpected(stale_scan());
+                auto read = storage::SymbolRepository(snap).duplicate_scan_rows(scope, after, batch_size);
+                if (!read) return std::unexpected(read.error());
+                page = std::move(*read);
+                return {};
+            });
+        if (!batch_res) return std::unexpected(batch_res.error());
         if (page.size() == batch_size) after = page.back().id;
         scan.rows.insert(scan.rows.end(), std::make_move_iterator(page.begin()),
                          std::make_move_iterator(page.end()));

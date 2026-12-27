@@ -23,7 +23,7 @@ export function LibraryPathsTab({ actions, compLibraries }: { actions: SettingsA
       {compLibraries.map(lib => (
         <div key={lib.id} className={`settings-lib-card${editingId === lib.id ? ' is-editing' : ''}`}>
           {editingId === lib.id ? (
-            <LibraryEditForm actions={actions} isNew={false} />
+            <LibraryEditForm key={lib.id} actions={actions} isNew={false} />
           ) : (
             <>
               <div className="settings-lib-head">
@@ -96,7 +96,7 @@ export function LibraryPathsTab({ actions, compLibraries }: { actions: SettingsA
 
       {/* "Add New Library" button or inline form */}
       {editingId === 'new' ? (
-        <LibraryEditForm actions={actions} isNew />
+        <LibraryEditForm key="new" actions={actions} isNew />
       ) : (
         <button type="button" className="settings-add-lib-btn"
           onClick={startNew}>

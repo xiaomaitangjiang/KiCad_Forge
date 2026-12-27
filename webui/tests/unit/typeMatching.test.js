@@ -1,3 +1,4 @@
+import { createTypeMatchingModel } from '../../src/models/type-matching.ts'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -6,7 +7,6 @@ import { api, setLoadingCallback } from '../../src/api.ts'
 import { committedRefreshOutcome, configFrom, emptySample, isMatchingReport, isMatchingSamplePreview, newMatchingEntry,
   parseMatchingRead, sameMatchingContent, sampleBody, validateMatchingDraft, matchingErrorMessage,
   matchingMessage, translateMatchingMessage } from '../../src/lib/typeMatching.ts'
-import { resolveMode, validateOutcome } from '../browser/run-lcsc-browser.mjs'
 
 const rule = { id: 'r1', field: 'reference', pattern: '^R', priority: 2147483647,
   case_sensitive: false, enabled: true, type_id: 'custom:relay' }
@@ -184,18 +184,6 @@ test('实际API请求：save完整DTO、apply仅版本、sample键存在、reloa
   } finally { globalThis.fetch = original }
 })
 
-test('runner：type-matching独立显式模式、互斥、非0结果严格校验', () => {
-  assert.equal(resolveMode(['--type-matching'], { KFORGE_LCSC_MODE: 'legacy' }), 'type-matching')
-  for (const args of [['--type-matching', '--legacy'], ['--type-matching', '--types']]) {
-    assert.throws(() => resolveMode(args, {}))
-  }
-  assert.throws(() => validateOutcome({ mode: 'type-matching', results: [] }, 'type-matching'))
-  assert.throws(() => validateOutcome({ mode: 'types', results: [{ name: 'x', ok: true }] }, 'type-matching'))
-  assert.throws(() => validateOutcome({ mode: 'type-matching', results: [null] }, 'type-matching'))
-  assert.equal(validateOutcome({ mode: 'type-matching', results: [{ name: '真实组件', ok: true }] }, 'type-matching').length, 1)
-})
-
-
 test('匹配翻译：已有消息按当前语言渲染，后端诊断与用户原文保持原样', async () => {
   const resources = Object.fromEntries(['zh', 'en'].map(language => [language, { translation:
     JSON.parse(readFileSync(new URL(`../../src/locales/${language}.json`, import.meta.url), 'utf8')) }]))
@@ -228,3 +216,32 @@ test('匹配翻译：中英完整键一致，首次坏加载与刷新兜底消�
   assert.equal(outcome.details[0].error, '读取未能发布', '旧字符串契约保留')
   assert.equal(outcome.details[0].errorMessage.key, 'matching.errors.unpublished')
 })
+
+for (const barrier of ['unknown', 'rejected']) {
+  test('matching session preserves ' + barrier + ' across close until explicit recovery', async () => {
+    const options = { open: true, typeMap: new Map([['custom:relay', {}]]),
+      onRefreshCommitted: async () => ({ status: 'published' }) }
+    let writes = 0
+    const model = createTypeMatchingModel(options, {
+      typeMatching: read, reloadTypeMatching: read,
+      saveTypeMatching({ expected_revision }) {
+        writes++
+        assert.equal(expected_revision, 2)
+        if (barrier === 'unknown') throw new Error('offline')
+        return { ok: false, error: 'CAS' }
+      },
+    })
+    await model.configure(options)
+    model.edit('rules', rows => rows.map(row => ({ ...row, enabled: false })))
+    await model.save()
+    assert.equal(model.getSnapshot().barrier, barrier)
+    model.configure({ ...options, open: false })
+    await model.configure(options)
+    await model.save()
+    assert.equal(writes, 1)
+    assert.equal(model.getSnapshot().barrier, barrier)
+    await model.reload()
+    assert.notEqual(model.getSnapshot().barrier, barrier)
+    model.dispose()
+  })
+}

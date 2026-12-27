@@ -18,6 +18,41 @@ function fakeFetch(handler) {
   return { fetchImpl, calls }
 }
 
+function fakeClock() {
+  let now = 0
+  let nextId = 1
+  const timers = new Map()
+  return {
+    setTimer(fn, delay = 0) {
+      const id = nextId++
+      timers.set(id, { at: now + Math.max(0, delay), fn })
+      return id
+    },
+    clearTimer(id) {
+      if (id !== undefined) timers.delete(id)
+    },
+    async advance(ms) {
+      const target = now + ms
+      while (true) {
+        await Promise.resolve()
+        await new Promise(resolve => setImmediate(resolve))
+        let earliest = null
+        for (const [id, entry] of timers) {
+          if (entry.at <= target && (!earliest || entry.at < earliest.entry.at)) {
+            earliest = { id, entry }
+          }
+        }
+        if (!earliest) break
+        timers.delete(earliest.id)
+        now = earliest.entry.at
+        earliest.entry.fn()
+      }
+      now = target
+      await new Promise(resolve => setImmediate(resolve))
+    },
+  }
+}
+
 test('a terminal short read cancel receipt fetches its result before ending the subscription', async (t) => {
   let cancelled = false
   const events = { isConnected: () => true, subscribe: () => () => {} }
@@ -53,6 +88,7 @@ test('an evicted short read task settles and reports result expiry', async (t) =
 })
 
 test('SSE reconciles early task events and reads the complete terminal result', async (t) => {
+  const clock = fakeClock()
   let listener
   const events = { isConnected: () => true, subscribe(fn) { listener = fn; return () => { listener = null } } }
   let complete = false, failOnce = true
@@ -63,17 +99,18 @@ test('SSE reconciles early task events and reads the complete terminal result', 
       ? { task_id: 'sse-task', state: 'succeeded', result: { ok: true }, event_revision: 3 }
       : { task_id: 'sse-task', state: 'running', event_revision: 2 } }
   })
-  const tasks = createTasksApi('owner', fetchImpl, { events })
+  const tasks = createTasksApi('owner', fetchImpl, { events, setTimer: clock.setTimer, clearTimer: clock.clearTimer })
   t.after(() => tasks.dispose())
   const handle = await tasks.run('import', {})
-  await new Promise(resolve => setTimeout(resolve, 320))
+  await clock.advance(320)
   assert.equal(handle.getSnapshot().state, 'running')
   assert.equal(calls.length, 2, 'healthy SSE does not keep polling after the one reconciliation')
   complete = true
   listener({ type: 'task.updated', data: { task_id: 'sse-task', state: 'succeeded', revision: 3 } })
-  await new Promise(resolve => setTimeout(resolve, 25))
+  await clock.advance(25)
   assert.equal(handle.getSnapshot().state, 'running', 'terminal summary must not release the handle')
-  const terminal = await Promise.race([handle.done, new Promise(resolve => setTimeout(() => resolve(null), 2000))])
+  await clock.advance(1000)
+  const terminal = await handle.done
   assert.equal(terminal?.state, 'succeeded')
   assert.deepEqual(terminal.result, { ok: true })
   assert.equal(listener, null)
@@ -97,6 +134,7 @@ test('SSE reconciles an early terminal task even when event raced ahead of POST 
 })
 
 test('SSE disconnect falls back to 250ms polling and reconnect reconciles missed terminal result', async (t) => {
+  const clock = fakeClock()
   let listener
   let connected = true
   const events = { isConnected: () => connected, subscribe(fn) { listener = fn; return () => { listener = null } } }
@@ -110,19 +148,20 @@ test('SSE disconnect falls back to 250ms polling and reconnect reconciles missed
         : { task_id: 'drop-task', state: 'running', event_revision: 1 },
     }
   })
-  const tasks = createTasksApi('owner', fetchImpl, { events })
+  const tasks = createTasksApi('owner', fetchImpl, { events, setTimer: clock.setTimer, clearTimer: clock.clearTimer })
   t.after(() => tasks.dispose())
   const handle = await tasks.run('import', {})
-  await new Promise(resolve => setTimeout(resolve, 60))
+  await clock.advance(60)
   const beforeDisconnect = calls.length
   connected = false
   listener({ type: 'disconnected' })
-  await new Promise(resolve => setTimeout(resolve, 560))
+  await clock.advance(560)
   assert.ok(calls.length > beforeDisconnect + 1, 'disconnected SSE must fall back to 250ms polling')
   serverState = 'succeeded'
   connected = true
   listener({ type: 'connected' })
-  const terminal = await Promise.race([handle.done, new Promise(resolve => setTimeout(() => resolve(null), 1000))])
+  await clock.advance(10)
+  const terminal = await handle.done
   assert.equal(terminal?.state, 'succeeded')
   assert.deepEqual(terminal?.result, { ok: true, recovered: true })
   assert.equal(listener, null)
@@ -273,6 +312,11 @@ test('imports analyze selects the provider and normalizes the real Python respon
   await fixture.tasks.run('status')
   assert.equal(JSON.parse(fixture.calls.at(-1).options.body).plugin_id, 'community.consumer',
     'Imports provider selection cannot change the caller tasks identity')
+  const aliasAnalysis = await fixture.imports.analyze({ provider: 'lcsc', externalId: 'C1' })
+  assert.equal(aliasAnalysis.externalId, 'C123')
+  const aliasBody = JSON.parse(fixture.calls.at(-1).options.body)
+  assert.equal(aliasBody.plugin_id, provider)
+  assert.equal(aliasBody.args.lcsc_id, 'C1')
 })
 
 for (const symbolLibraryChoice of [{ mode: 'new', name: 'Device' }, { mode: 'existing', path: 'sub/Device.kicad_sym' }]) {

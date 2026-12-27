@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next'
 import { footprintView, modelIsUsable } from '../../lib/footprintStatus.ts'
-import { typeColorOf, typeLabelOf } from '../../lib/typeMetadata.ts'
+import { isUnclassifiedTypeId, typeColorOf, typeDisplayLabel } from '../../lib/typeMetadata.ts'
 import { isSelected } from '../../editing/selection-model.ts'
 import { PluginSlot } from '../PluginSlot.tsx'
 import Icon from '../../ui/Icon.tsx'
@@ -21,12 +21,15 @@ export default function SymbolCardRow({ s, index, selection, pendingCutIds, type
   const { t } = useTranslation()
   const fp = footprintView(s)
   const hasModel = modelIsUsable(s)
-  const status = !fp.available
-    ? { cls: fp.tone === 'ok' ? 'warn' : fp.tone, key: fp.labelKey }
-    : hasModel
-      ? { cls: 'ok', key: 'symbolStatus.ok' }
-      : { cls: 'warn', key: 'symbolStatus.noModel' }
-  const reason = fp.reasonKey ? ` (${t(fp.reasonKey)})` : ''
+  const exempt = s.footprint_exempt === true
+  const status = exempt
+    ? { cls: 'ok', key: 'symbolStatus.exempt', dataStatus: 'exempt' }
+    : !fp.available
+      ? { cls: fp.tone === 'ok' ? 'warn' : fp.tone, key: fp.labelKey, dataStatus: fp.status }
+      : hasModel
+        ? { cls: 'ok', key: 'symbolStatus.ok', dataStatus: fp.status }
+        : { cls: 'warn', key: 'symbolStatus.noModel', dataStatus: fp.status }
+  const reason = !exempt && fp.reasonKey ? ` (${t(fp.reasonKey)})` : ''
   const selected = isSelected(selection, s.id)
   const active = selection?.activeId === s.id
   // ED-020：selected 是集合，active 是当前对象；集合里的非活动项用
@@ -36,11 +39,8 @@ export default function SymbolCardRow({ s, index, selection, pendingCutIds, type
     (pendingCut ? ' pending-cut' : '')
 
   const rawTypeId = s.type_id || s.type || ''
-  const isUnclassified = !rawTypeId || rawTypeId === 'Unknown'
-  const resolvedLabel = typeLabelOf(typeMap, rawTypeId, s.type)
-  const typeText = isUnclassified
-    ? (resolvedLabel && resolvedLabel !== 'Unknown' ? resolvedLabel : t('app.typeUnknown'))
-    : resolvedLabel
+  const isUnclassified = isUnclassifiedTypeId(rawTypeId)
+  const typeText = typeDisplayLabel(typeMap, rawTypeId, t('app.typeUnknown'), s.type)
   const typeColor = isUnclassified ? '' : typeColorOf(typeMap, rawTypeId)
   const fpRef = fp.reference || ''
   const fpClass = `symbol-fp-cell${!fpRef ? ' is-empty' : (fp.tone === 'bad' ? ' is-bad' : '')}`
@@ -56,7 +56,7 @@ export default function SymbolCardRow({ s, index, selection, pendingCutIds, type
       onKeyDown={(event) => handleRowKeyDown(event, s, index)}>
       <span className={`symbol-status ${status.cls === 'bad' ? 'bad' : status.cls}`}
         data-testid={`symbol-status-${s.id}`}
-        data-status={fp.status}
+        data-status={status.dataStatus}
         title={`${t(status.key)}${reason}`} />
       <div className="symbol-main">
         <div className="symbol-name">{s.name}</div>

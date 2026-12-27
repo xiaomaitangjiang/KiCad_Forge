@@ -1,0 +1,46 @@
+# MrDocs configuration for the internal kforge::* C++ core modules.
+# Phase 0-2 intentionally cover only the five core modules below; the
+# interface, platform, and CLI layers can be added in Phase 3.
+#
+# Paths in this file are resolved relative to docs/mrdocs/.
+source-root: ../..
+compilation-database: ../../build/docs/kforge/compile_commands.json
+
+input:
+  - ../../src/core
+  - ../../src/classifier
+  - ../../src/correspondence
+  - ../../src/plugin
+  - ../../src/util
+
+exclude:
+  - ../../src/third_party
+
+file-patterns:
+  - "*.h"
+  - "*.hpp"
+
+include-symbols:
+  - "kforge::**"
+
+exclude-symbols:
+  - "*::testing::**"
+  - "httplib::**"
+  - "std::**"
+
+# Implementation helpers stay out of the reference pages while remaining
+# linkable from public signatures. The literal namespace patterns also tag
+# every child symbol; MrDocs 0.8.0 does not apply the trailing "::**" form to
+# nested namespace scopes reliably.
+implementation-defined:
+  - "kforge::classifier::detail"
+  - "kforge::util::detail"
+
+extract-all: true
+extract-anonymous-namespaces: false
+extract-static: false
+
+legible-names: true
+
+generator: html
+output: ../../build/docs/kforge/html

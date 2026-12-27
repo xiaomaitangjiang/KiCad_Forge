@@ -89,6 +89,11 @@ private:
     classifier::TypeMatchingStore* matching_store_ = nullptr;
 };
 
+/// 只读查询历史暂存操作记录（独立 WAL reader 快照）；未命中返回 std::nullopt，
+/// 数据库错误原样返回，绝不执行任何转换或写入。
+util::Result<std::optional<std::string>> get_import_operation(storage::Database& db,
+                                                              const std::string& operation_id);
+
 /// HTTP 请求体 → Request 的解析结果。旧前端在 footprint_choice 里给 library/name，
 /// 需要查库才能定位封装 UUID，所以这一段留给调用方（routes）在解析之后做。
 struct StagedRequestFields

@@ -6,15 +6,18 @@ import SymbolSelectionBar from './symbols/SymbolSelectionBar.tsx'
 import SymbolTableEmptyState from './symbols/SymbolTableEmptyState.tsx'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { editingRuntime } from '../editing/runtime.ts'
 import { isSelected } from '../editing/selection-model.ts'
 import { usePluginEntries } from '../hooks/usePluginEntries.ts'
-import { useOverlayLayer } from '../workbench/useOverlay.ts'
-import {
-ROW_HEIGHT_COMPACT,ROW_HEIGHT_DEFAULT,VIRTUAL_OVERSCAN,VIRTUAL_ROW_THRESHOLD,useVirtualRows,
-} from './useVirtualRows.ts'
 
-import type { SymbolRow } from '../models/symbol-response.ts'
+import type { SymbolRow, SymbolSortBy } from '../models/symbol-response.ts'
+
+const VIRTUAL_ROW_THRESHOLD = 200
+const ROW_HEIGHT_DEFAULT = 40
+const ROW_HEIGHT_COMPACT = 32
+const VIRTUAL_OVERSCAN = 10
+const STICKY_HEADER_HEIGHT = 32
 
 function escapeAttrValue(value: string) {
   const str = String(value)
@@ -29,13 +32,13 @@ function escapeAttrValue(value: string) {
 // 当前排序连续选择；右键菜单与顶栏共用同一命令服务与可用状态。
 export default function SymbolTable({
   symbols = [], pagination, selection, onSelect, onClearSelection, filter, issueFilter,
-  hasLibraryFilter = false, search = '', compact = false,
+  hasLibraryFilter = false, search = '', sortBy = 'name', sortDir = 'asc', onToggleSort,
+  compact = false,
   typeMap, workspaceId, libraryNames, pendingCutIds, loading, error, onRetry, onCommandResult,
   onOpenSettings, onClearFilters, onClearSearch, scrollRequest = null,
 }: TableProps) {
   const { t } = useTranslation()
   const [menu, setMenu] = useState<Menu | null>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const pendingFocusIndexRef = useRef<number | null>(null)
   const lastScrollRequest = useRef<ScrollRequest | null>(null)
@@ -53,33 +56,57 @@ export default function SymbolTable({
   const snapshotEpoch = pagination?.snapshotEpoch
   const queryKey = pagination?.key
   const rowHeight = compact ? ROW_HEIGHT_COMPACT : ROW_HEIGHT_DEFAULT
+  const virtualized = total > VIRTUAL_ROW_THRESHOLD
 
-  const {
-    virtualized, startIndex, endIndex, topSpacer, totalHeight, scrollToIndex,
-  } = useVirtualRows({
-    containerRef: contentRef,
-    totalCount: total,
-    rowHeight,
+  const rowVirtualizer = useVirtualizer({
+    count: virtualized ? total : 0,
+    getScrollElement: () => contentRef.current,
+    estimateSize: () => rowHeight,
     overscan: VIRTUAL_OVERSCAN,
-    threshold: VIRTUAL_ROW_THRESHOLD,
-    stickyHeaderHeight: 32,
+    scrollPaddingStart: STICKY_HEADER_HEIGHT,
+    initialRect: { width: 800, height: 600 },
   })
 
-  useOverlayLayer(() => setMenu(null), Boolean(menu))
+  useEffect(() => {
+    rowVirtualizer.measure()
+  }, [rowVirtualizer, rowHeight])
+
+  const virtualItems = virtualized ? rowVirtualizer.getVirtualItems() : []
+  const startIndex = virtualized
+    ? (virtualItems.length > 0 ? virtualItems[0].index : 0)
+    : 0
+  const endIndex = virtualized
+    ? (virtualItems.length > 0 ? virtualItems[virtualItems.length - 1].index + 1 : Math.min(total, 40))
+    : total
+  const topSpacer = virtualized && virtualItems.length > 0 ? virtualItems[0].start : 0
+  const totalHeight = virtualized ? rowVirtualizer.getTotalSize() : total * rowHeight
+
+  const scrollToIndex = useCallback((index: number, { align = 'auto' }: { align?: 'auto' | 'center' } = {}) => {
+    if (total === 0) return
+    const clamped = Math.max(0, Math.min(total - 1, Math.floor(index)))
+    if (virtualized) {
+      rowVirtualizer.scrollToIndex(clamped, { align })
+      return
+    }
+    const el = contentRef.current
+    if (!el) return
+    const itemTop = clamped * rowHeight
+    const itemBottom = itemTop + rowHeight
+    const usable = Math.max(rowHeight, el.clientHeight - STICKY_HEADER_HEIGHT)
+    if (align === 'center') {
+      el.scrollTop = Math.max(0, Math.round(itemTop - (usable - rowHeight) / 2))
+    } else if (itemTop < el.scrollTop) {
+      el.scrollTop = itemTop
+    } else if (itemBottom > el.scrollTop + usable) {
+      el.scrollTop = Math.max(0, itemBottom - usable)
+    }
+  }, [total, virtualized, rowVirtualizer, rowHeight])
 
   useEffect(() => {
     if (!menu) return undefined
-    const closeOnOutside = (event: PointerEvent) => {
-      if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) return
-      setMenu(null)
-    }
     const closeOnScroll = () => setMenu(null)
-    document.addEventListener('pointerdown', closeOnOutside, true)
     window.addEventListener('scroll', closeOnScroll, true)
-    return () => {
-      document.removeEventListener('pointerdown', closeOnOutside, true)
-      window.removeEventListener('scroll', closeOnScroll, true)
-    }
+    return () => window.removeEventListener('scroll', closeOnScroll, true)
   }, [menu])
 
   useEffect(() => {
@@ -93,18 +120,17 @@ export default function SymbolTable({
 
   // 键盘索引导航到未加载行时，先滚动和补页，渲染后再落焦。
   useEffect(() => {
-    const index = pendingFocusIndexRef.current
-    const targetId = index === null ? null : rowAt(index)?.id
-    if (!targetId || !contentRef.current) return
-    const node = contentRef.current.querySelector<HTMLElement>(`[data-symbol-id="${escapeAttrValue(targetId)}"]`)
-    if (node) {
-      pendingFocusIndexRef.current = null
-      node.focus({ preventScroll: true })
+    const pending = pendingFocusIndexRef.current
+    const focusId = pending === null ? null : rowAt(pending)?.id
+    if (focusId && contentRef.current) {
+      const node = contentRef.current.querySelector<HTMLElement>(`[data-symbol-id="${escapeAttrValue(focusId)}"]`)
+      if (node) {
+        pendingFocusIndexRef.current = null
+        node.focus({ preventScroll: true })
+      }
     }
-  }, [startIndex, endIndex, filtered, rowAt])
 
-  // 外部定位请求（如提交后刷新定位到新建/移动符号）：按 UUID 找索引并滚动到可视区。
-  useEffect(() => {
+    // 外部定位请求（如提交后刷新定位到新建/移动符号）：按 UUID 找索引并滚动到可视区。
     const targetId = scrollRequest?.id
     if (!targetId || lastScrollRequest.current === scrollRequest) return
     const index = scrollRequest.index ?? filtered.findIndex(item => item.id === targetId)
@@ -112,7 +138,7 @@ export default function SymbolTable({
       lastScrollRequest.current = scrollRequest
       scrollToIndex(index, { align: 'center' })
     }
-  }, [scrollRequest, filtered, scrollToIndex])
+  }, [startIndex, endIndex, rowAt, scrollRequest, filtered, scrollToIndex])
 
   function selectFromEvent(event: React.MouseEvent | React.KeyboardEvent, symbol: SymbolRow, index: number) {
     const mode = event.shiftKey ? 'range' : ((event.ctrlKey || event.metaKey) ? 'toggle' : 'single')
@@ -220,6 +246,28 @@ export default function SymbolTable({
       openContextMenu={openContextMenu} handleRowKeyDown={handleRowKeyDown} />
   }
 
+  const renderSortHead = (col: SymbolSortBy, label: React.ReactNode, className?: string, title?: string) => {
+    const active = sortBy === col
+    const ariaSort = active ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'
+    const indicator = active ? (sortDir === 'desc' ? ' ↓' : ' ↑') : ''
+    if (!onToggleSort) {
+      return <span className={className} title={title}>{label}</span>
+    }
+    return (
+      <button
+        type="button"
+        className={`symbol-head-sort${className ? ` ${className}` : ''}${active ? ' is-sorted' : ''}`}
+        data-testid={`symbol-sort-col-${col}`}
+        aria-sort={ariaSort}
+        title={title}
+        onClick={() => onToggleSort(col)}
+      >
+        {label}
+        {indicator ? <span className="symbol-sort-arrow" aria-hidden="true">{indicator}</span> : null}
+      </button>
+    )
+  }
+
   return (
     <div className="symbol-table-shell" data-editing-domain="symbols" onContextMenu={openBlankContextMenu}>
       {error && onRetry && (
@@ -237,12 +285,10 @@ export default function SymbolTable({
         <div className={listClasses} role="group" aria-label={t('app.symbols')}
           data-virtualized={virtualized ? 'true' : 'false'}>
           <div className="symbol-list-head">
-            <span title={t('symbolStatus.legendTooltip')}>
-              <span className="symbol-status-head-dot" aria-hidden="true" />
-            </span>
-            <span>{t('app.columnName')}</span>
-            <span className="symbol-col-fp">{t('app.columnFootprint')}</span>
-            <span className="symbol-col-type">{t('app.columnType')}</span>
+            {renderSortHead('status', <span className="symbol-status-head-dot" aria-hidden="true" />, 'symbol-col-status', t('symbolStatus.legendTooltip'))}
+            {renderSortHead('name', t('app.columnName'), 'symbol-col-main')}
+            {renderSortHead('footprint', t('app.columnFootprint'), 'symbol-col-fp')}
+            {renderSortHead('type', t('app.columnType'), 'symbol-col-type')}
             {showAccessory ? <span>{t('app.columnRelation')}</span> : null}
           </div>
           {virtualized ? (
@@ -260,7 +306,7 @@ export default function SymbolTable({
         <SymbolContextMenu
           close={() => setMenu(null)} hasEntries={menuEntries.length > 0} selection={selection}
           onClearSelection={onClearSelection} workspaceId={workspaceId}
-          onCommandResult={onCommandResult} menu={menu} menuRef={menuRef} />
+          onCommandResult={onCommandResult} menu={menu} />
       )}
     </div>
   )

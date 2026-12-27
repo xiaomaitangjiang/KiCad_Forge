@@ -6,10 +6,13 @@
 #include "interface/api/import_progress_throttle.h"
 #include "interface/api/graphics_routes.h"
 #include "interface/api/routes.h"
+#include "interface/api/symbol_page.h"
+#include "interface/api/footprint_matching.h"
 #include "interface/api/type_matching.h"
 #include "interface/service/classification/service.h"
 #include "interface/service/correspondence/service.h"
 #include "interface/service/editing/history.h"
+#include "interface/service/library/binding.h"
 #include "interface/service/library/service.h"
 #include "plugin/plugin_manager.h"
 #include "plugin/task_service.h"
@@ -31,13 +34,6 @@ using json = nlohmann::json;
 
 namespace kforge::api
 {
-
-// Implemented in routes.cpp. Declared here because routes.h is outside this
-// change's write scope; ApiServer owns the TaskService and hands it to the
-// route group before the HTTP server starts.
-void register_plugin_task_routes(httplib::Server& srv, plugin::TaskService* tasks,
-                                 plugin::PluginManager* plugins, storage::Database& db,
-                                 util::ConfigStore* config);
 
 namespace
 {
@@ -124,9 +120,10 @@ ApiServer::~ApiServer()
 // ---- Launcher 服务接口 ----
 util::Result<void> ApiServer::build(storage::DbService& db, util::ConfigStore& cfg,
                                     plugin::PluginManager& plugins, ImportManager& imports,
-                                    TypeMatchingStartup& type_matching)
+                                    TypeMatchingStartup& type_matching,
+                                    FootprintMatchingStartup& footprint_matching)
 {
-    return init(db, &cfg, &plugins, &imports, &type_matching);
+    return init(db, &cfg, &plugins, &imports, &type_matching, &footprint_matching);
 }
 
 util::Result<void> ApiServer::destroy()
@@ -137,7 +134,8 @@ util::Result<void> ApiServer::destroy()
 
 util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cfg,
                                    plugin::PluginManager* plugins, ImportManager* imports,
-                                   const TypeMatchingStartup* type_matching)
+                                   const TypeMatchingStartup* type_matching,
+                                   const FootprintMatchingStartup* footprint_matching)
 {
     closed_.store(false, std::memory_order_release);
     db_ = db.db.get();
@@ -145,6 +143,13 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
     plugins_ = plugins;
     import_manager_ = imports;
     type_matching_ = type_matching;
+    footprint_matching_ = footprint_matching;
+
+    // 绑定服务、分页读取器与状态计数缓存全部归本次打开的 ApiServer 所有，
+    // 重开创建新实例，旧请求无法访问新缓存。
+    status_counts_.reset();
+    binding_manager_ = std::make_shared<services::SymbolBindingManager>(*db_);
+    symbol_page_reader_ = std::make_shared<SymbolPageReader>(*db_);
 
     // TaskService owns async plugin actions and admission; it is created before
     // route registration so handlers can be wired to the same instance.
@@ -168,6 +173,8 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
             events->publish("data.changed", {{"instance_id", storage::Database::instance_id()},
                                              {"data_revision", revision}}, "data.changed");
     });
+    if (import_manager_)
+        import_manager_->attach_task_service(tasks_.get());
     if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
         orchestrator->set_progress_observer([hub, throttle = std::make_shared<ImportProgressThrottle>()](
                                                 const auto& progress, bool importing)
@@ -238,30 +245,27 @@ util::Result<void> ApiServer::init(storage::DbService& db, util::ConfigStore* cf
             }
         });
 
-    // port 0 = auto-assign
+    // 先完成端口绑定再拉起监听线程并等待就绪，避免启动后立即 shutdown 漏掉 Server::stop()
     if (port_ == 0)
     {
         port_ = srv_->bind_to_any_port("127.0.0.1");
-        if (port_ < 0)
-        {
-            kforge::util::log_error{}("Failed to bind to any port");
-            return std::unexpected(
-                kforge::util::Error::make<kforge::util::Error::Kind::ServiceError>("bind failed"));
-        }
-        thread_ = std::make_unique<std::thread>(
-            [this]()
-            {
-                srv_->listen_after_bind();
-            });
     }
-    else
+    else if (!srv_->bind_to_port("127.0.0.1", port_))
     {
-        thread_ = std::make_unique<std::thread>(
-            [this]()
-            {
-                srv_->listen("127.0.0.1", port_);
-            });
+        port_ = -1;
     }
+    if (port_ < 0)
+    {
+        kforge::util::log_error{}("Failed to bind server port");
+        return std::unexpected(
+            kforge::util::Error::make<kforge::util::Error::Kind::ServiceError>("bind failed"));
+    }
+    thread_ = std::make_unique<std::thread>(
+        [this]()
+        {
+            srv_->listen_after_bind();
+        });
+    srv_->wait_until_ready();
     kforge::util::log_info{}("Server bound to 127.0.0.1:{}", port_);
 
     // Expose the host API to plugin subprocesses (search APIs etc.)
@@ -279,7 +283,8 @@ void ApiServer::wait()
         thread_->join();
     }
 }
-// 停 HTTP 服务与线程；依赖的导入/插件由各自服务销毁（此处仅作为 ApiServer 依赖的连带停止）
+// 停机顺序：先停接新请求（同时通知 SSE 与导入取消以唤醒在途处理器）→ 等待 HTTP 线程退出 →
+// 停止任务、插件与全部导入并等待退出 → 释放本实例缓存/服务与 reader → 最后由 DbService 释放 writer。
 void ApiServer::shutdown()
 {
     // Claim cleanup once, while Launcher still owns the dependent services.
@@ -292,23 +297,10 @@ void ApiServer::shutdown()
         db_->set_data_observer(nullptr);
     if (auto* orchestrator = import_manager_ ? import_manager_->orchestrator() : nullptr)
         orchestrator->set_progress_observer(nullptr);
+    if (import_manager_)
+        import_manager_->request_shutdown_cancel();
 
-    // Close admission and converge all tasks while the service is still alive;
-    // HTTP handlers may still be reading task snapshots here.
-    if (tasks_)
-    {
-        try
-        {
-            tasks_->shutdown_all();
-        }
-        catch (const std::exception& e)
-        {
-            kforge::util::log_error{}("Task service shutdown error: {}", e.what());
-        }
-    }
-
-    // Stop HTTP before dropping plugin/task services: no route may observe a
-    // released object through the file-local dependency bridges.
+    // 1. 先停接新 HTTP 请求并等待在途 HTTP 调用退出（不持工作线程所需的锁）
     kforge::util::log_info{}("Shutdown: stopping HTTP server...");
     if (srv_)
     {
@@ -333,6 +325,19 @@ void ApiServer::shutdown()
         thread_.reset();
     }
 
+    // 2. 停止任务、插件与全部导入（后台/手动/目录），等待全部在途及排队调用退出
+    if (tasks_)
+    {
+        try
+        {
+            tasks_->shutdown_all();
+        }
+        catch (const std::exception& e)
+        {
+            kforge::util::log_error{}("Task service shutdown error: {}", e.what());
+        }
+    }
+
     kforge::util::log_info{}("Shutdown: stopping plugins...");
     if (plugins_)
     {
@@ -350,13 +355,19 @@ void ApiServer::shutdown()
         }
     }
 
-    // HTTP workers are gone and no route can acquire the task service now.
-    tasks_.reset();
-
     if (import_manager_)
     {
-        import_manager_->stop_async();
+        import_manager_->attach_task_service(nullptr);
+        import_manager_->stop_all_and_close();
     }
+
+    // 3. 释放本实例拥有的服务与缓存，再关闭独立 reader（最后由 DbService 释放 writer 长期语句与连接）
+    tasks_.reset();
+    binding_manager_.reset();
+    symbol_page_reader_.reset();
+    status_counts_.reset();
+    if (db_)
+        db_->close_reader();
 }
 
 void ApiServer::touch_heartbeat()
@@ -428,7 +439,7 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
 {
     // ---- Route groups (extracted to src/api/routes.cpp) ----
     register_library_routes(*srv_, *db_);
-    register_symbol_routes(*srv_, *db_);
+    register_symbol_routes(*srv_, *db_, binding_manager_, symbol_page_reader_);
     register_library_manifest_routes(*srv_, *db_);
     register_graphics_routes(*srv_, *db_);
     register_plugin_routes(*srv_, plugins_, *db_);
@@ -511,43 +522,236 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
               });
 
     srv_->Post("/api/check",
-              [this](const httplib::Request&, httplib::Response& r)
+              [this](const httplib::Request& req, httplib::Response& r)
               {
+                  services::CheckOptions options;
+                  if (!req.body.empty())
+                  {
+                      auto body = json::parse(req.body, nullptr, false);
+                      if (body.is_discarded() || !body.is_object())
+                      {
+                          r.status = 400;
+                          r.set_content(json{{"error", "Expected JSON object"}}.dump(),
+                                        "application/json");
+                          return;
+                      }
+                      if (body.contains("component_library_id") && !body["component_library_id"].is_null())
+                      {
+                          if (!body["component_library_id"].is_string())
+                          {
+                              r.status = 400;
+                              r.set_content(json{{"error", "component_library_id must be a string"}}.dump(),
+                                            "application/json");
+                              return;
+                          }
+                          options.component_library_id = body["component_library_id"].get<std::string>();
+                      }
+                      if (body.contains("library_id") && !body["library_id"].is_null())
+                      {
+                          if (!body["library_id"].is_string())
+                          {
+                              r.status = 400;
+                              r.set_content(json{{"error", "library_id must be a string"}}.dump(),
+                                            "application/json");
+                              return;
+                          }
+                          options.library_id = body["library_id"].get<std::string>();
+                      }
+                      if (body.contains("include_orphans"))
+                      {
+                          if (!body["include_orphans"].is_boolean())
+                          {
+                              r.status = 400;
+                              r.set_content(json{{"error", "include_orphans must be a boolean"}}.dump(),
+                                            "application/json");
+                              return;
+                          }
+                          options.include_orphans = body["include_orphans"].get<bool>();
+                      }
+                  }
+
                   services::CorrespondenceService svc(db_);
-                  auto issues = svc.check_all();
-                  json arr = json::array();
+                  auto issues = svc.check_all(options);
                   if (!issues)
                   {
-                      r.status = 500;
+                      r.status = issues.error().kind() == util::Error::Kind::ValidationError ? 400 : 500;
                       r.set_content(json{{"error", issues.error().format_message()}}.dump(),
                                     "application/json");
                       return;
                   }
+                  auto severity_wire = [](correspondence::Issue::Severity sev) -> const char* {
+                      switch (sev) {
+                          case correspondence::Issue::Severity::Error: return "error";
+                          case correspondence::Issue::Severity::Warning: return "warning";
+                          case correspondence::Issue::Severity::Info: return "info";
+                          default: return "warning";
+                      }
+                  };
+                  json arr = json::array();
                   for (const auto& issue : *issues)
-                      arr.push_back({{"symbol", issue.entity_name}, {"issue", issue.message},
-                                     {"severity", issue_severity_to_string(issue.severity)}});
+                  {
+                      const std::string symbol_id = issue.entity_kind == "symbol" ? issue.entity_id : "";
+                      const std::string issue_id = issue.issue_code + ":" + issue.entity_id;
+                      arr.push_back({
+                          {"id", issue_id},
+                          {"entity_kind", issue.entity_kind},
+                          {"symbol_id", symbol_id},
+                          {"symbol", issue.entity_name},
+                          {"library_id", issue.library_id},
+                          {"library_name", issue.library_name},
+                          {"component_library_id", issue.component_library_id},
+                          {"issue_type", issue.issue_code},
+                          {"severity", severity_wire(issue.severity)},
+                          {"issue", issue.message},
+                          {"suggested_fix", issue.suggested_fix},
+                      });
+                  }
                   r.set_content(arr.dump(), "application/json");
               });
 
-    srv_->Post("/api/automatch",
-              [this](const httplib::Request&, httplib::Response& r)
+    const auto make_fp_ctx = [this]() -> std::optional<FootprintMatchingContext> {
+        if (!footprint_matching_ || !footprint_matching_->store) return std::nullopt;
+        return FootprintMatchingContext{
+            *db_, *footprint_matching_->store,
+            footprint_matching_->configured_path, footprint_matching_->seed_path,
+        };
+    };
+
+    srv_->Get("/api/footprint-matching",
+              [make_fp_ctx](const httplib::Request&, httplib::Response& r)
               {
-                  services::CorrespondenceService svc(db_);
-                  auto sug = svc.suggest_matches();
-                  json arr = json::array();
-                  if (!sug)
+                  auto ctx = make_fp_ctx();
+                  if (!ctx)
                   {
                       r.status = 500;
+                      r.set_content(json{{"ok", false}, {"error", "Footprint matching not configured"}}.dump(),
+                                    "application/json");
+                      return;
+                  }
+                  r.set_content(footprint_matching_get(*ctx).dump(), "application/json");
+              });
+
+    srv_->Post("/api/footprint-matching",
+               [make_fp_ctx](const httplib::Request& req, httplib::Response& r)
+               {
+                   auto ctx = make_fp_ctx();
+                   if (!ctx)
+                   {
+                       r.status = 500;
+                       r.set_content(json{{"ok", false}, {"error", "Footprint matching not configured"}}.dump(),
+                                     "application/json");
+                       return;
+                   }
+                   auto body = json::parse(req.body, nullptr, false);
+                   if (body.is_discarded())
+                   {
+                       r.status = 400;
+                       r.set_content(json{{"ok", false}, {"error", "Invalid JSON body"}}.dump(),
+                                     "application/json");
+                       return;
+                   }
+                   auto [status, payload] = footprint_matching_save(*ctx, body);
+                   r.status = status;
+                   r.set_content(payload.dump(), "application/json");
+               });
+
+    srv_->Post("/api/footprint-matching/reload",
+               [make_fp_ctx](const httplib::Request&, httplib::Response& r)
+               {
+                   auto ctx = make_fp_ctx();
+                   if (!ctx)
+                   {
+                       r.status = 500;
+                       r.set_content(json{{"ok", false}, {"error", "Footprint matching not configured"}}.dump(),
+                                     "application/json");
+                       return;
+                   }
+                   auto [status, payload] = footprint_matching_reload(*ctx);
+                   r.status = status;
+                   r.set_content(payload.dump(), "application/json");
+               });
+
+    srv_->Post("/api/footprint-matching/preview",
+               [make_fp_ctx](const httplib::Request& req, httplib::Response& r)
+               {
+                   auto ctx = make_fp_ctx();
+                   if (!ctx)
+                   {
+                       r.status = 500;
+                       r.set_content(json{{"ok", false}, {"error", "Footprint matching not configured"}}.dump(),
+                                     "application/json");
+                       return;
+                   }
+                   auto body = json::parse(req.body.empty() ? "{}" : req.body, nullptr, false);
+                   if (body.is_discarded())
+                   {
+                       r.status = 400;
+                       r.set_content(json{{"ok", false}, {"error", "Invalid JSON body"}}.dump(),
+                                     "application/json");
+                       return;
+                   }
+                   auto [status, payload] = footprint_matching_preview(*ctx, body);
+                   r.status = status;
+                   r.set_content(payload.dump(), "application/json");
+               });
+
+    srv_->Post("/api/automatch",
+              [this](const httplib::Request& req, httplib::Response& r)
+              {
+                  services::AutoMatchOptions opts;
+                  if (!req.body.empty())
+                  {
+                      auto body = json::parse(req.body, nullptr, false);
+                      if (body.is_discarded() || !body.is_object())
+                      {
+                          r.status = 400;
+                          r.set_content(json{{"error", "Expected JSON object"}}.dump(),
+                                        "application/json");
+                          return;
+                      }
+                      if (body.contains("component_library_id") && body["component_library_id"].is_string())
+                          opts.component_library_id = body["component_library_id"].get<std::string>();
+                      if (body.contains("library_id") && body["library_id"].is_string())
+                          opts.library_id = body["library_id"].get<std::string>();
+                      if (body.contains("limit") && body["limit"].is_number_integer())
+                          opts.limit = static_cast<std::size_t>(std::clamp(body["limit"].get<int>(), 1, 1000));
+                      if (body.contains("min_score") && body["min_score"].is_number())
+                          opts.min_score = std::clamp(body["min_score"].get<double>(), 0.0, 1.0);
+                  }
+
+                  std::shared_ptr<const correspondence::FootprintMatchingSnapshot> snap;
+                  if (footprint_matching_ && footprint_matching_->store)
+                      snap = footprint_matching_->store->current_snapshot();
+
+                  services::CorrespondenceService svc(db_);
+                  auto sug = svc.suggest_matches(opts, snap.get());
+                  if (!sug)
+                  {
+                      r.status = sug.error().kind() == util::Error::Kind::ValidationError ? 400 : 500;
                       r.set_content(json{{"error", sug.error().format_message()}}.dump(),
                                     "application/json");
                       return;
                   }
-                  const auto count = std::min<std::size_t>(50, sug->size());
-                  for (std::size_t i = 0; i < count; ++i)
+                  json arr = json::array();
+                  for (const auto& match : *sug)
                   {
-                      const auto& match = (*sug)[i];
-                      arr.push_back({{"symbol", match.symbol_name}, {"footprint", match.footprint_name},
-                                     {"score", static_cast<int>(match.score * 100)}});
+                      arr.push_back({
+                          {"symbol_id", match.symbol_id},
+                          {"symbol", match.symbol_name},
+                          {"library_id", match.library_id},
+                          {"library_name", match.library_name},
+                          {"component_library_id", match.component_library_id},
+                          {"pin_count", match.pin_count},
+                          {"footprint_id", match.footprint_id},
+                          {"footprint", match.footprint_name},
+                          {"footprint_ref", match.footprint_ref},
+                          {"pad_count", match.pad_count},
+                          {"score", static_cast<int>(match.score * 100.0 + 0.5)},
+                          {"matched_rule_id", match.matched_rule_id},
+                          {"reasons", match.reasons},
+                          {"footprint_status", match.footprint_status},
+                          {"locked", match.locked},
+                      });
                   }
                   r.set_content(arr.dump(), "application/json");
               });
@@ -557,8 +761,12 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
               [this](const httplib::Request& req, httplib::Response& r)
               {
                   auto id = req.matches[1];
+                  std::shared_ptr<const correspondence::FootprintMatchingSnapshot> snap;
+                  if (footprint_matching_ && footprint_matching_->store)
+                      snap = footprint_matching_->store->current_snapshot();
+
                   services::CorrespondenceService svc(db_);
-                  auto sug = svc.suggest_matches_for(id, 10);
+                  auto sug = svc.suggest_matches_for(id, 10, snap.get());
                   if (!sug)
                   {
                       r.status = sug.error().kind() == util::Error::Kind::NotFound ? 404 : 500;
@@ -567,16 +775,18 @@ void ApiServer::setup_routes()  // NOLINT(readability-function-cognitive-complex
                       return;
                   }
                   json arr = json::array();
-                  if (sug)
+                  for (const auto& s : *sug)
                   {
-                      for (auto& s : *sug)
-                      {
-                          json m;
-                          m["footprint_id"] = s.footprint_id;
-                          m["footprint"] = s.footprint_name;
-                          m["score"] = (int) (s.score * 100);
-                          arr.push_back(m);
-                      }
+                      arr.push_back({
+                          {"footprint_id", s.footprint_id},
+                          {"footprint", s.footprint_name},
+                          {"footprint_ref", s.footprint_ref},
+                          {"pad_count", s.pad_count},
+                          {"score", static_cast<int>(s.score * 100.0 + 0.5)},
+                          {"matched_rule_id", s.matched_rule_id},
+                          {"reasons", s.reasons},
+                          {"footprint_status", s.footprint_status},
+                      });
                   }
                   r.set_content(arr.dump(), "application/json");
               });

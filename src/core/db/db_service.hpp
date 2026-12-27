@@ -4,6 +4,7 @@
 
 #include "core/db/database.h"
 #include "core/db/db_session.h"
+#include "core/db/source_key.h"
 #include "core/io/source_mutation.h"
 #include "util/error.h"
 #include "util/logger.h"
@@ -25,10 +26,13 @@ struct DbService
     DbService(DbService&&) = default;
     DbService& operator=(DbService&&) = delete;
 
-    // Launcher build：打开 DB；失败时 logger 已 init，可 log_error
+    // Launcher build：打开 DB 并执行启动期源文件恢复；任一步失败均中止启动，
+    // 保留原因与恢复材料，不开放 HTTP 或自动导入。
     kforge::util::Result<void> build()
     {
-        auto r = Database::open(path);
+        const std::filesystem::path target =
+            (path == ":memory:") ? std::filesystem::path(":memory:") : path_from_utf8(path);
+        auto r = Database::open(target);
         if (!r)
         {
             kforge::util::log_error{}("Database open failed: {}", r.error().format_message());
@@ -38,8 +42,44 @@ struct DbService
         kforge::util::log_info{}("Database opened: {}", path);
 
         // 开放 HTTP 与导入之前先把上次未走完的源文件变更收尾（A05）
-        kforge::io::SourceMutationService mutations(*db);
-        (void) mutations.recover();
+        kforge::io::RecoveryReport report;
+        try
+        {
+            kforge::io::SourceMutationService mutations(*db);
+            report = mutations.recover();
+        }
+        catch (const std::exception& e)
+        {
+            kforge::util::log_error{}("Database startup recovery threw exception: {}", e.what());
+            db.reset();
+            return std::unexpected(kforge::util::Error::make<kforge::util::Error::Kind::ServiceError>(
+                std::string("Source mutation recovery exception: ") + e.what()));
+        }
+        catch (...)
+        {
+            kforge::util::log_error{}("Database startup recovery threw unknown exception");
+            db.reset();
+            return std::unexpected(kforge::util::Error::make<kforge::util::Error::Kind::ServiceError>(
+                "Source mutation recovery threw unknown exception"));
+        }
+
+        if (report.conflicts > 0)
+        {
+            std::string detail;
+            for (const auto& message : report.messages)
+            {
+                if (!detail.empty()) detail += "; ";
+                detail += message;
+            }
+            if (detail.empty())
+                detail = "unresolved source mutation conflicts (" +
+                         std::to_string(report.conflicts) + ")";
+            kforge::util::log_error{}("Database startup recovery failed ({} conflicts): {}",
+                                      report.conflicts, detail);
+            db.reset();
+            return std::unexpected(kforge::util::Error::make<kforge::util::Error::Kind::ServiceError>(
+                "Source mutation recovery failed: " + detail));
+        }
         return {};
     }
 

@@ -36,10 +36,6 @@
 .statusbar-button:hover { background: var(--hover); color: var(--text); }
 .statusbar-link { color: var(--accent); padding: 1px 5px; }
 .statusbar-link:hover { background: var(--accent-soft); color: var(--accent); }
-.statusbar-library-counts {
-  margin-left: auto;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--text2);
-}
+.statusbar-tools { display: inline-flex; gap: 2px; margin-left: auto; flex-shrink: 0; }
+.statusbar-tool { padding: 3px 5px; }
+.statusbar-tool:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }

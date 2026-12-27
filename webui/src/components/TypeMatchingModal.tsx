@@ -202,8 +202,6 @@ export default function TypeMatchingModal({ open, onClose, types, typeMap, onRef
   return <Frame title={t('matching.title')} className={inline ? 'matching-page matching-modal' : 'matching-modal'} onClose={close}>
     <p className="matching-scope">{t('matching.scope')}</p>
     <p className="matching-hint">{t('matching.orderHint')}</p>
-    <p className="matching-hint">{t('matching.engineHint', {
-      pattern: model.limits?.max_pattern_bytes ?? 512, source: model.limits?.max_source_field_bytes ?? 4096 })}</p>
     <div className="matching-toolbar"><span>{t('matching.savedRevision', { revision: model.saved?.revision ?? t('matching.unread') })}{model.dirty ? ` · ${t('matching.dirty')}` : ''}</span>
       <button className="btn-ghost" disabled={frozen || model.loading}
         onClick={retryConfig ? model.retryRead : model.reload}>{t(retryConfig ? 'matching.retryRead' : 'matching.reload')}</button>
