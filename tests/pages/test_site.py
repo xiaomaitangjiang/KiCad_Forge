@@ -19,7 +19,7 @@ def fixture(version="1.2.0", day=9):
     return dict(tag_name=tag, id=day, published_at=f"2026-12-{day:02d}T12:00:00Z",
                 draft=False, prerelease=False, html_url=f"{releases.BASE}/tag/{tag}",
                 body="<script>bad()</script>", assets=[
-                    dict(id=i, name=name, state="uploaded", size=42,
+                    dict(id=i, name=name, state="uploaded", size=38_100_000 + i * 1_000_000,
                          browser_download_url=f"{releases.BASE}/download/{tag}/{name}")
                     for i, name in enumerate(names)])
 
@@ -34,6 +34,9 @@ class Pages(unittest.TestCase):
                 page = (out / "index.html").read_text(encoding="utf8")
                 self.assertEqual(page.count(f"/download/v{version}/"), 7)
                 self.assertIn(item["published_at"][:10], page)
+                for asset in item["assets"][:6]:
+                    self.assertIn(asset["browser_download_url"], page)
+                    self.assertIn(f'{asset["size"] / 1_000_000:.1f} MB', page)
                 self.assertNotIn("symbols-macos", page)
                 self.assertNotIn("C403697", page)
                 guide = (out / "guide.html").read_text(encoding="utf8")

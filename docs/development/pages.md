@@ -4,8 +4,9 @@
 
 ## 维护内容
 
-- 首页编辑 site/index.tmpl，公共导航见 site/layout.tmpl。版本与日期取 GitHub 最新正式发布。更新日志按发布时间列出最近五个正式版本，按纯文本显示发布说明。
-- 编辑[快速上手](../user/quick-start.zh-CN.md)时同步核对适用版本。保留六个二级标题的顺序，对应 library、find、lcsc、verify、git、remote。操作步骤使用三级标题。截图使用 docs/assets/screenshots 内的相对 PNG 路径，提交前检查隐私信息。图标取 resources/icons/app.ico。
+- 首页编辑 site/index.tmpl，下载区见 site/downloads.tmpl，公共导航见 site/layout.tmpl。版本与日期取 GitHub 最新正式发布。更新日志按发布时间列出最近五个正式版本，按纯文本显示发布说明。
+- 编辑[快速上手](../user/quick-start.zh-CN.md)时同步核对适用版本。保留六个二级标题的顺序，对应 library、find、lcsc、verify、git、remote。操作步骤使用三级标题。截图使用 docs/assets/screenshots 内的相对 PNG 路径，提交前检查隐私信息。图标取 resources/icons/app.ico，字标复用 webui/public/kiforge-wordmark.png。
+- 首页的 site/home.js 在本地识别平台。浏览器明确提供架构和位数后，Windows x64 优先 EXE，macOS 按 Apple Silicon 或 Intel 选择 DMG，Linux x64 由用户选择格式。只知道系统时把对应系统排在前面，移动端或系统未知时列出全部平台。脚本不可用时下载入口指向对应的 GitHub Release。
 - 新增下载格式时先核对 scripts/verify_distributions.py 和实际发布附件，再更新 scripts/build_pages.py 的 FORMATS、tests/pages/test_site.py 的独立样本及浏览器断言。校验文件和每个列出的下载都必须精确匹配。
 - 只有构建环境使用 MIT 许可的 markdown-it-py 和 mdurl。更新依赖需核查许可证、公告与 wheel 哈希，同步 site/requirements.txt。禁用原始 HTML，输出仅接受本地文件和 GitHub HTTPS 链接。
 
