@@ -19,9 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "site"
 SCREENSHOTS = ROOT / "docs/assets/screenshots"
 FORMATS = {
-    "Windows": [("mingw-x86_64", "exe", "x64 · EXE"), ("mingw-x86_64", "zip", "ZIP 免安装")],
+    "Windows": [("mingw-x86_64", "exe", "安装包 .exe"), ("mingw-x86_64", "zip", "免安装 .zip")],
     "macOS": [("macosx-arm64", "dmg", "Apple Silicon"), ("macosx-x86_64", "dmg", "Intel")],
-    "Linux": [("linux-x86_64", "deb", "x64 · DEB"), ("linux-x86_64", "tar.gz", "x64 tar.gz")],
+    "Linux": [("linux-x86_64", "deb", "Debian / Ubuntu"), ("linux-x86_64", "tar.gz", "通用 .tar.gz")],
 }
 
 
@@ -40,11 +40,11 @@ def packages(release):
         if (item["size"] <= 0 or item["state"] != "uploaded"
                 or url != f"{BASE}/download/{tag}/{name}"):
             raise ValueError(f"{tag}: invalid asset {name}")
-        return url
+        return item
 
     groups = {}
     for system, entries in FORMATS.items():
-        groups[system] = [(label, asset(f"KiCad_Forge-{platform}-{version}.{ext}"))
+        groups[system] = [(label, platform, asset(f"KiCad_Forge-{platform}-{version}.{ext}"))
                           for platform, ext, label in entries]
     return groups, asset("SHA256SUMS.txt")
 
@@ -55,11 +55,18 @@ def downloads(release):
     groups, checksum = packages(release)
     rows = []
     for system, entries in groups.items():
-        links = "".join(f'<a href="{url}">{label}</a>' for label, url in entries)
-        rows.append(f'<article><h2>{system}</h2>{links}</article>')
-    return (f'<div class="systems">{"".join(rows)}</div>'
-            f'<div class="actions">下载 {release["tag_name"]} · {escape(release["published_at"][:10])}'
-            f' <a href="{checksum}">SHA256 校验文件</a> <a href="releases.html">更新日志</a></div>')
+        kind = "DMG" if system == "macOS" else "x64"
+        rows.append(f'<section data-os="{system}"><h3>{system} <small>{kind}</small></h3><div>')
+        for label, platform, asset in entries:
+            size = f'{asset["size"] / 1_000_000:.1f} MB'
+            rows.append(f'<a href="{asset["browser_download_url"]}" data-target="{platform}" '
+                        f'data-size="{size}" title="{size}">{label}'
+                        '<svg aria-hidden="true"><use href="#arrow"/></svg></a>')
+        rows.append('</div></section>')
+    template = Template((SITE / "downloads.tmpl").read_text(encoding="utf8"))
+    return template.substitute(version=release["tag_name"], date=escape(release["published_at"][:10]),
+                               release=f'{BASE}/tag/{release["tag_name"]}', history=BASE,
+                               checksum=checksum["browser_download_url"], rows="\n".join(rows))
 
 
 def notes(data):
@@ -165,15 +172,20 @@ def build(data, out):
     layout = Template((SITE / "layout.tmpl").read_text(encoding="utf8"))
     home = Template((SITE / "index.tmpl").read_text(encoding="utf8"))
     shutil.copyfile(ROOT / "resources/icons/app.ico", out / "app.ico")
-    shutil.copyfile(SITE / "style.css", out / "style.css")
+    shutil.copyfile(ROOT / "webui/public/kiforge-wordmark.png", out / "kiforge-wordmark.png")
+    for filename in ("style.css", "home.js"):
+        shutil.copyfile(SITE / filename, out / filename)
+    chip = (SITE / "chip.svg").read_text(encoding="utf8")
     shutil.copyfile(SCREENSHOTS / "main.png", out / "workbench.png")
+    links = [("index.html#download", "下载安装"), ("guide.html", "快速上手"), ("releases.html", "更新日志")]
     for filename, title, content in [
-        ("index", "KiCad_Forge — KiCad 元件库管理器", home.substitute(downloads=downloads(data["latest"]))),
+        ("index", "KiCad 元件库管理器", home.substitute(chip=chip, downloads=downloads(data["latest"]))),
         ("guide", "快速上手", guide(out)),
         ("releases", "更新日志", notes(data)),
     ]:
-        nav = '<a href="index.html#download">下载安装</a>' if filename == "guide" else '<a href="guide.html">快速上手</a>'
-        html = layout.substitute(title=title, kind="home" if filename == "index" else "guide",
+        nav = "".join(f'<a href="{url}">{label}</a>' for url, label in links
+                      if not url.startswith(filename + "."))
+        html = layout.substitute(title=title, kind="home wrap" if filename == "index" else "guide",
                                  navigation=nav, content=content)
         (out / (filename + ".html")).write_text(html, encoding="utf8", newline="\n")
     validate(out)

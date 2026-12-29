@@ -1,0 +1,17 @@
+<div class="buttons">
+<a class="action primary" id="direct" hidden>
+<svg class="win" viewBox="0 0 18 18" aria-hidden="true" style="fill:currentColor;stroke:none"><path d="M1 2.9 7.6 2v6.4H1zM8.6 1.85 17 .65V8.4H8.6zM1 9.45h6.6v6.45L1 15zM8.6 9.45H17v7.8l-8.4-1.2z"/></svg>
+<svg class="mac" aria-hidden="true"><use href="#arrow"/></svg>
+<span>下载 Windows 版</span></a>
+<a href="$release" class="action primary" id="select" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#arrow"/></svg>
+<span>下载安装包</span>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+</div>
+<p class="meta"><span title="发布于 $date">$version</span><span id="info">Windows / macOS / Linux</span></p>
+<dialog id="packages" aria-labelledby="choose">
+<div class="head"><h2 id="choose">下载 KIForge <small>$version</small></h2><button class="close" autofocus aria-label="关闭"><svg aria-hidden="true"><use href="#cross"/></svg></button></div>
+<div id="systems">
+$rows
+</div>
+<div class="extras"><a href="$checksum">SHA256 校验文件</a><a href="$history">历史版本</a></div>
+</dialog>

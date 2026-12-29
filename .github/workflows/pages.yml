@@ -11,6 +11,7 @@ on:
       - 'docs/user/quick-start.zh-CN.md'
       - 'docs/assets/screenshots/**'
       - 'resources/icons/app.ico'
+      - 'webui/public/kiforge-wordmark.png'
       - '.github/workflows/pages*.yml'
   push:
     branches: [main]

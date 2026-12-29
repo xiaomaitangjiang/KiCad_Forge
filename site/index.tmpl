@@ -1,6 +1,16 @@
-<section id="download">
-<h1>Winnow <span>KiCad 元件库管理器</span></h1>
-<p>跨库搜索符号，检查封装和 3D 模型关联，按立创编号导入新元件。</p>
+<svg width="0" height="0" style="position:absolute;width:0;height:0" aria-hidden="true">
+<symbol id="arrow" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+<symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+</svg>
+<section class="hero" id="download">
+$chip
+<h1>KiCad 元件库管理器</h1>
+<p class="intro">跨库查找符号，核对封装与 3D 模型。<br>输入立创编号，将元件导入本地库。</p>
 $downloads
 </section>
-<a class="screen" href="workbench.png"><img src="workbench.png" width="2560" height="1440" alt="KiCad_Forge 工作台，左侧按库筛选，中间搜索元件，右侧查看属性。点击放大。"></a>
+<a class="preview" href="workbench.png" aria-label="放大查看 KIForge 工作台" aria-haspopup="dialog"><img src="workbench.png" width="2560" height="1380" alt="KIForge 工作台，左侧是元件库，中间是元件列表，右侧是属性面板"></a>
+<dialog id="zoom" aria-labelledby="workbench">
+<div class="head"><h2 id="workbench">KIForge 工作台</h2><button class="close" autofocus aria-label="关闭"><svg aria-hidden="true"><use href="#cross"/></svg></button></div>
+<div class="viewer" tabindex="0"><img src="workbench.png" alt="KIForge 全部元件页" title="点击切换原图大小"></div>
+</dialog>
+<script src="home.js" defer></script>
