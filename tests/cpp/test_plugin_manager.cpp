@@ -2,6 +2,7 @@
 // shutdown idempotency, multi-path merge, and the create_default() factory.
 #include <doctest/doctest.h>
 
+#include "core/filesystem/path.h"
 #include "../src/plugin/plugin_manager.h"
 #include "../src/util/platform.h"
 #include "../support/test_environment.h"
@@ -1485,4 +1486,128 @@ TEST_CASE_FIXTURE(Fixture, "discovery records diagnostics for bad manifests, unk
 
     pm.shutdown_all();
     CHECK(pm.diagnostics().empty());
+}
+
+TEST_CASE_FIXTURE(Fixture,
+                  "FILES-STL P0 unicode and invalid UTF-8 plugin paths keep discovery, assets and action validation stable")
+{
+    const auto scan = g_tmp / fs::path(u8"插件目录");
+    const auto plugin_dir = scan / fs::path(u8"网络插件");
+    write_file(plugin_dir / "manifest.json", R"({
+      "id": "web",
+      "name": "中文插件",
+      "version": "1.0.0",
+      "frontend": { "root": "dist", "entry": "index.js", "styles": ["样式.css"] }
+    })");
+    write_file(plugin_dir / "dist" / "index.js", "console.log('ok');\n");
+    write_file(plugin_dir / "dist" / fs::path(u8"样式.css"), "body {}\n");
+    write_file(plugin_dir / "dist" / fs::path(u8"中文资源.js"), "export const x = 1;\n");
+
+    kforge::plugin::PluginManager pm(std::vector<fs::path>{scan});
+    pm.discover();
+    const auto avail = pm.available_plugins();
+    REQUIRE_EQ(avail.size(), 1u);
+    CHECK_EQ(avail.front().id, "web");
+    CHECK_EQ(avail.front().name, "中文插件");
+    CHECK(pm.plugin_path("web") == plugin_dir);
+
+    auto entry = pm.resolve_frontend_asset("web", "index.js");
+    REQUIRE(entry.has_value());
+    CHECK(fs::equivalent(*entry, plugin_dir / "dist" / "index.js"));
+    auto style = pm.resolve_frontend_asset("web", std::string("样式.css"));
+    REQUIRE(style.has_value());
+    CHECK(fs::equivalent(*style, plugin_dir / "dist" / fs::path(u8"样式.css")));
+    auto resource = pm.resolve_frontend_asset("web", std::string("中文资源.js"));
+    REQUIRE(resource.has_value());
+    CHECK(fs::equivalent(*resource, plugin_dir / "dist" / fs::path(u8"中文资源.js")));
+
+    // Malformed UTF-8 asset requests must return an error rather than crash.
+    const std::string bad_relative = std::string("bad") + "\xC3\x28" + ".js";
+    auto invalid_asset = pm.resolve_frontend_asset("web", bad_relative);
+    CHECK_FALSE(invalid_asset.has_value());
+    if (!invalid_asset)
+    {
+        CHECK_FALSE(invalid_asset.error().message().empty());
+#ifdef _WIN32
+        CHECK(kind_is(invalid_asset.error(), kforge::util::Error::Kind::IoError));
+#endif
+    }
+
+    // Action validation happens before plugin lookup and requires no python runtime.
+    auto bad_action = pm.execute("web", std::string(1, '\xFF'), "{}");
+    CHECK_FALSE(bad_action.has_value());
+    if (!bad_action)
+    {
+        CHECK(kind_is(bad_action.error(), kforge::util::Error::Kind::ValidationError));
+        CHECK(bad_action.error().message().find("Invalid action") != std::string::npos);
+    }
+
+    // A manifest containing invalid UTF-8 bytes becomes a diagnostic, not a crash.
+    const auto bad_scan = g_tmp / fs::path(u8"损坏清单");
+    write_file(bad_scan / "broken" / "manifest.json",
+               std::string(R"({"id":"broken","name":")") + "\xFF" + "\"}");
+    kforge::plugin::PluginManager bad_pm(std::vector<fs::path>{bad_scan});
+    bad_pm.discover();
+    CHECK(bad_pm.available_plugins().empty());
+    bool saw_invalid = false;
+    for (const auto& diagnostic : bad_pm.diagnostics())
+    {
+        CHECK_FALSE(diagnostic.message.empty());
+        if (diagnostic.code == "manifest/invalid")
+        {
+            saw_invalid = true;
+            CHECK_EQ(diagnostic.plugin_id, "broken");
+        }
+    }
+    CHECK(saw_invalid);
+    bad_pm.shutdown_all();
+    pm.shutdown_all();
+}
+
+TEST_CASE_FIXTURE(Fixture,
+                  "FILES-STL P1 unicode plugin paths and assets agree with files path helpers")
+{
+    namespace files = kforge::files;
+
+    const auto scan = g_tmp / fs::path(u8"路径插件目录");
+    const auto plugin_dir = scan / fs::path(u8"中文路径插件");
+    write_file(plugin_dir / "manifest.json", R"({
+      "id": "pathplug",
+      "name": "路径插件",
+      "version": "1.0.0",
+      "frontend": { "root": "dist", "entry": "index.js" }
+    })");
+    write_file(plugin_dir / "dist" / "index.js", "console.log('path');\n");
+    write_file(plugin_dir / "dist" / fs::path(u8"资源.js"), "export const ok = 1;\n");
+
+    kforge::plugin::PluginManager pm(std::vector<fs::path>{scan});
+    pm.discover();
+    const auto avail = pm.available_plugins();
+    REQUIRE_EQ(avail.size(), 1u);
+    CHECK_EQ(avail.front().id, "pathplug");
+
+    const auto reported = pm.plugin_path("pathplug");
+    CHECK_EQ(files::path_to_utf8(reported), files::path_to_utf8(plugin_dir));
+    const auto recreated = files::path_from_utf8(files::path_to_utf8(plugin_dir));
+    CHECK_EQ(files::path_to_utf8(reported), files::path_to_utf8(recreated));
+    CHECK_EQ(files::source_key(reported), files::source_key(plugin_dir));
+    CHECK_EQ(files::existing_source_key(plugin_dir / "manifest.json"),
+             files::source_key(plugin_dir / "manifest.json"));
+
+    auto entry = pm.resolve_frontend_asset("pathplug", "index.js");
+    REQUIRE(entry.has_value());
+    CHECK(fs::equivalent(*entry, plugin_dir / "dist" / "index.js"));
+    auto resource = pm.resolve_frontend_asset("pathplug", std::string("资源.js"));
+    REQUIRE(resource.has_value());
+    CHECK(fs::equivalent(*resource, plugin_dir / "dist" / fs::path(u8"资源.js")));
+
+    const std::string bad_relative = std::string("bad") + "\xC3\x28" + ".js";
+    CHECK_FALSE(files::try_path_from_utf8(bad_relative).has_value());
+    auto invalid = pm.resolve_frontend_asset("pathplug", bad_relative);
+    CHECK_FALSE(invalid.has_value());
+#ifdef _WIN32
+    if (!invalid)
+        CHECK(kind_is(invalid.error(), kforge::util::Error::Kind::IoError));
+#endif
+    pm.shutdown_all();
 }

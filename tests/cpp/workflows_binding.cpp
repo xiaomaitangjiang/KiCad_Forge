@@ -1,4 +1,7 @@
+#include "core/filesystem/path.h"
 #include "workflows_fixture.h"
+#include <string_view>
+#include <type_traits>
 
 TEST_CASE_FIXTURE(LibraryFixture, "binding updates source DB reference and relationship together")
 {
@@ -3029,4 +3032,268 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE2 R6 SymbolBindingManager lazy catalog, 
     CHECK(other_res->empty());
 
     phase1_check_db_healthy(*db);
+}
+
+TEST_CASE("FILES-STL P0 services path adapters and FileCheckContext cache keep their signatures and behavior")
+{
+    static_assert(std::is_same_v<decltype(&services::path_from_utf8),
+                                 fs::path (*)(const std::string&)>);
+    static_assert(std::is_same_v<decltype(&services::path_to_utf8),
+                                 std::string (*)(const fs::path&)>);
+    fs::path (*from_utf8)(const std::string&) = &services::path_from_utf8;
+    std::string (*to_utf8)(const fs::path&) = &services::path_to_utf8;
+    CHECK(from_utf8("").empty());
+    CHECK(to_utf8(fs::path{}).empty());
+    const std::string utf8_text = "中文 路径/器件.kicad_sym";
+    CHECK(to_utf8(from_utf8(utf8_text)) == utf8_text);
+
+    test_support::TempDirectory temp;
+    const auto dir = temp.path() / fs::path(u8"封装库.pretty");
+    const auto fp = dir / fs::path(u8"我的封装.kicad_mod");
+    write(fp, "(footprint \"我的封装\" (layer \"F.Cu\"))");
+
+    services::FileCheckContext files;
+    auto first = files.check(fp);
+    CHECK(first.exists);
+    CHECK(first.regular_file);
+    CHECK_FALSE(first.directory);
+    CHECK_FALSE(first.failed);
+    CHECK_FALSE(first.canonical.empty());
+    CHECK_EQ(files.stat_calls(), 1u);
+
+    auto second = files.check(fp);
+    CHECK(second.exists);
+    CHECK(second.regular_file);
+    CHECK(second.canonical == first.canonical);
+    CHECK_EQ(files.stat_calls(), 1u);
+
+    // Alternate spelling of the same file hits the canonical cache without another stat.
+    auto alias = dir / "." / fp.filename();
+    auto via_alias = files.check(alias);
+    CHECK(via_alias.regular_file);
+    CHECK(via_alias.canonical == first.canonical);
+    CHECK_EQ(files.stat_calls(), 1u);
+
+    auto refreshed = files.check(fp, true);
+    CHECK(refreshed.regular_file);
+    CHECK_EQ(files.stat_calls(), 2u);
+
+    auto missing = files.check(dir / fs::path(u8"不存在.kicad_mod"));
+    CHECK_FALSE(missing.exists);
+    CHECK_FALSE(missing.regular_file);
+    CHECK_FALSE(missing.directory);
+    CHECK_FALSE(missing.failed);
+    CHECK_EQ(files.stat_calls(), 3u);
+    auto missing_again = files.check(dir / fs::path(u8"不存在.kicad_mod"));
+    CHECK_FALSE(missing_again.exists);
+    CHECK_EQ(files.stat_calls(), 3u);
+
+    auto directory = files.check(dir);
+    CHECK(directory.exists);
+    CHECK(directory.directory);
+    CHECK_FALSE(directory.regular_file);
+    CHECK_FALSE(directory.failed);
+    CHECK_EQ(files.stat_calls(), 4u);
+
+    auto empty = files.check(fs::path{});
+    CHECK_FALSE(empty.exists);
+    CHECK_EQ(files.stat_calls(), 4u);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "FILES-STL P0 binding uses Chinese source paths and rolls back on missing footprint or source")
+{
+    const auto root = temp.path() / fs::path(u8"绑定库");
+    const auto sym_dir = root / fs::path(u8"符号");
+    const auto fp_dir = root / fs::path(u8"封装");
+    const auto sym_file = sym_dir / fs::path(u8"器件.kicad_sym");
+    const auto fp_file = fp_dir / fs::path(u8"我的封装.kicad_mod");
+    write(sym_file,
+          R"((kicad_symbol_lib (version 20231120)
+  (symbol "R" (property "Reference" "R") (property "Footprint" "Pkg:Old"))))");
+    write(fp_file, R"((footprint "我的封装" (layer "F.Cu")))");
+
+    std::string sym_id;
+    std::string fp_id;
+    {
+        auto session = db->session();
+        storage::ComponentLibraryRepository::ComponentLibrary group;
+        group.name = "中文组";
+        group.symbol_path = storage::path_to_utf8(sym_dir);
+        group.footprint_path = storage::path_to_utf8(fp_dir);
+        auto inserted_group = storage::ComponentLibraryRepository(session).insert(group);
+        REQUIRE(inserted_group.has_value());
+
+        core::LibraryMeta meta;
+        meta.name = storage::path_to_utf8(sym_file.stem());
+        meta.file_path = sym_file;
+        meta.component_library_id = inserted_group->id;
+        auto library = storage::LibraryRepository(session).insert(meta);
+        REQUIRE(library.has_value());
+
+        core::Symbol sym;
+        sym.set_name("R");
+        sym.set_library_id(library->id);
+        sym.set_footprint("Pkg:Old");
+        auto inserted_sym = storage::SymbolRepository(session).insert(sym);
+        REQUIRE(inserted_sym.has_value());
+        sym_id = inserted_sym->id();
+
+        core::Footprint fp;
+        fp.set_name("我的封装");
+        fp.set_library_path(storage::path_to_utf8(fp_file));
+        fp.set_footprint_lib_name("我的封装");
+        auto inserted_fp = storage::FootprintRepository(session).insert(fp);
+        REQUIRE(inserted_fp.has_value());
+        fp_id = inserted_fp->id();
+    }
+
+    services::SymbolBindingManager manager(*db);
+    auto assigned = manager.assign_footprint(sym_id, fp_id);
+    if (!assigned)
+        MESSAGE("assign failed: ", assigned.error().format_message());
+    REQUIRE(assigned.has_value());
+
+    const std::string updated = read(sym_file);
+    CHECK(updated.find("我的封装:我的封装") != std::string::npos);
+    {
+        auto parsed = parser::SymbolLibParser::parse(sym_file);
+        REQUIRE(parsed.has_value());
+        REQUIRE(parsed->items.size() == 1);
+        CHECK(parsed->items.front().footprint() == "我的封装:我的封装");
+        auto session = db->session();
+        auto row = storage::SymbolRepository(session).find_by_id(sym_id);
+        REQUIRE(row.has_value());
+        CHECK(row->footprint() == "我的封装:我的封装");
+    }
+    auto binding = manager.get(sym_id);
+    REQUIRE(binding.has_value());
+    CHECK(binding->footprint_id == fp_id);
+
+    // Unknown footprint id leaves source bytes and previous binding untouched.
+    auto unknown = manager.assign_footprint(sym_id, "missing-footprint-id");
+    CHECK_FALSE(unknown.has_value());
+    CHECK(read(sym_file) == updated);
+    CHECK(manager.get(sym_id)->footprint_id == fp_id);
+
+    // Registered footprint whose source file is missing fails and preserves everything.
+    std::string missing_fp_id;
+    {
+        auto session = db->session();
+        core::Footprint fp;
+        fp.set_name("缺失封装");
+        fp.set_library_path(storage::path_to_utf8(fp_dir / fs::path(u8"缺失.kicad_mod")));
+        fp.set_footprint_lib_name("缺失封装");
+        auto inserted = storage::FootprintRepository(session).insert(fp);
+        REQUIRE(inserted.has_value());
+        missing_fp_id = inserted->id();
+    }
+    auto missing_source = manager.assign_footprint(sym_id, missing_fp_id);
+    CHECK_FALSE(missing_source.has_value());
+    CHECK(read(sym_file) == updated);
+    CHECK(manager.get(sym_id)->footprint_id == fp_id);
+}
+
+TEST_CASE("FILES-STL P1 services path adapters agree with files path helpers byte for byte")
+{
+    namespace files = kforge::files;
+    static_assert(std::is_same_v<decltype(&files::path_from_utf8),
+                                 fs::path (*)(std::string_view)>);
+    static_assert(std::is_same_v<decltype(&files::path_to_utf8),
+                                 std::string (*)(const fs::path&)>);
+
+    const std::vector<std::string> samples{
+        "",
+        "ascii/path.kicad_sym",
+        "中文 路径/器件.KiCad_Sym",
+    };
+    for (const auto& sample : samples)
+    {
+        CAPTURE(sample);
+        const auto from_services = services::path_from_utf8(sample);
+        const auto from_files = files::path_from_utf8(sample);
+        CHECK_EQ(files::path_to_utf8(from_services), services::path_to_utf8(from_services));
+        CHECK_EQ(files::path_to_utf8(from_services), services::path_to_utf8(from_files));
+        CHECK_EQ(files::path_to_utf8(from_files), services::path_to_utf8(from_files));
+        CHECK_EQ(services::path_to_utf8(from_files), files::path_to_utf8(from_services));
+    }
+
+    CHECK(files::is_valid_utf8("中文 路径/器件.KiCad_Sym"));
+    CHECK_FALSE(files::is_valid_utf8("\xC3\x28"));
+    CHECK_FALSE(files::try_path_from_utf8("\xC3\x28").has_value());
+    CHECK_FALSE(files::try_path_from_utf8(std::string("a\0b", 3)).has_value());
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "FILES-STL P1 binding path parity and Chinese rollback stay unchanged with files path helpers")
+{
+    namespace files = kforge::files;
+
+    const auto root = temp.path() / fs::path(u8"适配库");
+    const auto sym_dir = root / fs::path(u8"符号");
+    const auto fp_dir = root / fs::path(u8"封装");
+    const auto sym_file = sym_dir / fs::path(u8"器件.kicad_sym");
+    const auto fp_file = fp_dir / fs::path(u8"我的封装.kicad_mod");
+    write(sym_file,
+          R"((kicad_symbol_lib (version 20231120)
+  (symbol "R" (property "Reference" "R") (property "Footprint" "Pkg:Old"))))");
+    write(fp_file, R"((footprint "我的封装" (layer "F.Cu")))");
+
+    // Adapters agree on the real Chinese path and its source key/containment.
+    const std::string path_utf8 = storage::path_to_utf8(sym_file);
+    CHECK_EQ(files::path_to_utf8(services::path_from_utf8(path_utf8)),
+             services::path_to_utf8(files::path_from_utf8(path_utf8)));
+    CHECK_EQ(files::source_key(sym_file), storage::source_key(sym_file));
+    CHECK_EQ(files::existing_source_key(sym_file), storage::existing_source_key(sym_file));
+    CHECK(files::path_belongs_to(sym_file, sym_dir));
+    CHECK_FALSE(files::path_belongs_to(root / fs::path(u8"适配库2") / "x.kicad_sym", sym_dir));
+
+    std::string sym_id;
+    std::string fp_id;
+    {
+        auto session = db->session();
+        storage::ComponentLibraryRepository::ComponentLibrary group;
+        group.name = "适配组";
+        group.symbol_path = storage::path_to_utf8(sym_dir);
+        group.footprint_path = storage::path_to_utf8(fp_dir);
+        auto inserted_group = storage::ComponentLibraryRepository(session).insert(group);
+        REQUIRE(inserted_group.has_value());
+
+        core::LibraryMeta meta;
+        meta.name = storage::path_to_utf8(sym_file.stem());
+        meta.file_path = sym_file;
+        meta.component_library_id = inserted_group->id;
+        auto library = storage::LibraryRepository(session).insert(meta);
+        REQUIRE(library.has_value());
+
+        core::Symbol sym;
+        sym.set_name("R");
+        sym.set_library_id(library->id);
+        sym.set_footprint("Pkg:Old");
+        auto inserted_sym = storage::SymbolRepository(session).insert(sym);
+        REQUIRE(inserted_sym.has_value());
+        sym_id = inserted_sym->id();
+
+        core::Footprint fp;
+        fp.set_name("我的封装");
+        fp.set_library_path(storage::path_to_utf8(fp_file));
+        fp.set_footprint_lib_name("我的封装");
+        auto inserted_fp = storage::FootprintRepository(session).insert(fp);
+        REQUIRE(inserted_fp.has_value());
+        fp_id = inserted_fp->id();
+    }
+
+    services::SymbolBindingManager manager(*db);
+    auto assigned = manager.assign_footprint(sym_id, fp_id);
+    if (!assigned)
+        MESSAGE("assign failed: ", assigned.error().format_message());
+    REQUIRE(assigned.has_value());
+    const std::string updated = read(sym_file);
+    CHECK(updated.find("我的封装:我的封装") != std::string::npos);
+    CHECK_EQ(manager.get(sym_id)->footprint_id, fp_id);
+
+    auto failed = manager.assign_footprint(sym_id, "missing-footprint-id");
+    CHECK_FALSE(failed.has_value());
+    CHECK(read(sym_file) == updated);
+    CHECK_EQ(manager.get(sym_id)->footprint_id, fp_id);
 }

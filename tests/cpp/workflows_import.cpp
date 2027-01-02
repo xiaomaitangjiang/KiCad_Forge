@@ -1,3 +1,6 @@
+#include "core/filesystem/digest.h"
+#include "core/filesystem/identity.h"
+#include "core/filesystem/path.h"
 #include "workflows_fixture.h"
 #include "core/io/sexpr/path_util.h"
 
@@ -8387,5 +8390,409 @@ TEST_CASE_FIXTURE(
     CHECK(mtimes_after_forced.at(sym_key) > mtimes_after_cold.at(sym_key));
     CHECK(mtimes_after_forced.at(fp_key) > mtimes_after_cold.at(fp_key));
     CHECK(mtimes_after_forced.at(model_key) > mtimes_after_cold.at(model_key));
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "FILES-STL P0 legacy import keeps independent copies, dedupes hardlinks and preserves UUIDs on force")
+{
+    const auto root = temp.path() / fs::path(u8"模型导入");
+    const auto a = root / "a.step";
+    const auto b = root / "b.step";
+    const auto alias = root / "alias.step";
+    write(a, "solid same");
+    write(b, "solid same");
+    std::error_code link_ec;
+    fs::create_hard_link(a, alias, link_ec);
+    REQUIRE_FALSE(link_ec);
+    REQUIRE(fs::equivalent(a, alias));
+
+    auto run = [&](bool force)
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store, force);
+        return pipe | services::models_from{storage::path_to_utf8(root)} | services::execute;
+    };
+
+    const auto first = run(false);
+    if (!first.ok())
+        for (const auto& error : first.errors)
+            MESSAGE(error);
+    REQUIRE(first.ok());
+    CHECK_EQ(first.models_3d, 2);
+    CHECK_EQ(count_rows(*db, "models_3d"), 2);
+    CHECK_EQ(u04b1_imported_files(*db), 2);
+    const auto snapshots = u04b1_imported_map(*db);
+    CHECK(snapshots.contains(storage::path_to_utf8(b)));
+    const bool has_a = snapshots.contains(storage::path_to_utf8(a));
+    const bool has_alias = snapshots.contains(storage::path_to_utf8(alias));
+    CHECK(has_a != has_alias);
+
+    std::string retained_filename;
+    std::string retained_id;
+    {
+        auto session = db->session();
+        auto all = storage::Model3DRepository(session).find_all();
+        REQUIRE(all.has_value());
+        REQUIRE(all->size() == 2);
+        for (const auto& model : *all)
+        {
+            if (model.file_path().filename() == "b.step")
+                continue;
+            retained_filename = storage::path_to_utf8(model.file_path().filename());
+            retained_id = model.id();
+        }
+    }
+    REQUIRE_FALSE(retained_id.empty());
+    REQUIRE((retained_filename == "a.step" || retained_filename == "alias.step"));
+    CHECK((retained_filename == "a.step" ? has_a : has_alias));
+    CHECK(snapshots.contains(storage::path_to_utf8(root / retained_filename)));
+
+    const auto forced = run(true);
+    if (!forced.ok())
+        for (const auto& error : forced.errors)
+            MESSAGE(error);
+    REQUIRE(forced.ok());
+    CHECK_EQ(forced.models_3d, 2);
+    CHECK_EQ(count_rows(*db, "models_3d"), 2);
+    {
+        auto session = db->session();
+        auto stored = storage::Model3DRepository(session).find_by_id(retained_id);
+        REQUIRE(stored.has_value());
+        CHECK(stored->file_path().filename() == retained_filename);
+    }
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "FILES-STL P0 legacy import reports progress, failures, cancellation and unchanged skips")
+{
+    SUBCASE("phase ordering and committed counts")
+    {
+        const auto sym_dir = temp.path() / "p0_syms";
+        const auto sym_file = sym_dir / "Parts.kicad_sym";
+        write(sym_file,
+              R"((kicad_symbol_lib (version 20231120) (symbol "Q" (property "Reference" "Q"))))");
+        const auto fp_dir = temp.path() / "P0Pkg.pretty";
+        const auto fp_file = fp_dir / "Part.kicad_mod";
+        write(fp_file, "(footprint \"Part\" (layer \"F.Cu\"))");
+        const auto model_dir = temp.path() / "p0_models";
+        write(model_dir / "Part.step", "solid");
+
+        struct Event
+        {
+            std::string phase;
+            int completed;
+            int total;
+        };
+        std::vector<Event> events;
+        auto run = [&]
+        {
+            services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+            pipe | services::progress{[&](const std::string& phase, int completed, int total)
+                                      { events.push_back({phase, completed, total}); }};
+            return pipe | services::symbols_from{storage::path_to_utf8(sym_dir), ""} |
+                   services::footprints_from{storage::path_to_utf8(fp_dir)} |
+                   services::models_from{storage::path_to_utf8(model_dir)} | services::execute;
+        };
+        auto index_of = [&](std::string_view phase, int completed) -> int
+        {
+            for (int i = 0; i < static_cast<int>(events.size()); ++i)
+                if (events[i].phase == phase && events[i].completed == completed)
+                    return i;
+            return -1;
+        };
+        const auto cold = run();
+        if (!cold.ok())
+            for (const auto& error : cold.errors)
+                MESSAGE(error);
+        REQUIRE(cold.ok());
+        CHECK(cold.symbols == 1);
+        CHECK(cold.footprints == 1);
+        CHECK(cold.models_3d == 1);
+        CHECK_EQ(count_rows(*db, "symbols"), 1);
+        CHECK_EQ(count_rows(*db, "footprints"), 1);
+        CHECK_EQ(count_rows(*db, "models_3d"), 1);
+        CHECK_EQ(u04b1_imported_files(*db), 3);
+
+        const int parse = index_of("symbols_parse", 1);
+        const int import = index_of("symbols_import", 1);
+        const int fp_parse = index_of("footprints_parse", 1);
+        const int fp_write = index_of("footprints", 1);
+        const int models = index_of("models", 1);
+        const int linking = index_of("linking", 0);
+        REQUIRE(parse >= 0);
+        REQUIRE(import >= 0);
+        REQUIRE(fp_parse >= 0);
+        REQUIRE(fp_write >= 0);
+        REQUIRE(models >= 0);
+        REQUIRE(linking >= 0);
+        CHECK(parse < import);
+        CHECK(fp_parse < fp_write);
+        CHECK(import < linking);
+        CHECK(fp_write < linking);
+        CHECK(models < linking);
+        CHECK_EQ(events.front().phase, "scanning");
+        REQUIRE_FALSE(events.empty());
+        CHECK_EQ(events.back().phase, "done");
+
+        // Warm re-import skips every unchanged source without rewriting rows.
+        events.clear();
+        const auto rev_before = db->data_version();
+        const auto warm = run();
+        REQUIRE(warm.ok());
+        CHECK(warm.symbols == 0);
+        CHECK(warm.footprints == 0);
+        CHECK(warm.models_3d == 0);
+        CHECK_EQ(warm.skipped, 2);
+        CHECK_EQ(db->data_version(), rev_before);
+        REQUIRE_FALSE(events.empty());
+        CHECK_EQ(events.back().phase, "done");
+        phase3_check_db_clean(*db);
+    }
+
+    SUBCASE("good and bad symbol libraries surface bounded failure details")
+    {
+        const auto good_dir = temp.path() / "p0_good_syms";
+        write(good_dir / "Good.kicad_sym",
+              R"((kicad_symbol_lib (version 20231120) (symbol "GoodPart" (property "Reference" "U"))))");
+        const auto bad_dir = temp.path() / "p0_bad_syms";
+        write(bad_dir / "Broken.kicad_sym", "(");
+
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        const auto result = pipe | services::symbols_from{storage::path_to_utf8(good_dir), ""} |
+                            services::symbols_from{storage::path_to_utf8(bad_dir), ""} |
+                            services::execute;
+        CHECK_FALSE(result.ok());
+        CHECK_EQ(result.failed_files, 1u);
+        CHECK_EQ(result.symbols, 1);
+        CHECK_EQ(count_rows(*db, "symbols"), 1);
+        REQUIRE_FALSE(result.errors.empty());
+        bool names_bad_file = false;
+        for (const auto& error : result.errors)
+            if (error.find("Broken") != std::string::npos)
+                names_bad_file = true;
+        CHECK(names_bad_file);
+        phase3_check_db_clean(*db);
+    }
+
+    SUBCASE("cancellation stops before committing and reports cancelled terminal state")
+    {
+        std::atomic<bool> cancel{false};
+        std::vector<std::string> phases;
+        const auto rev_before = db->data_version();
+        services::ImportPipeline pipe(*db, &cancel, false, &matching_store);
+        pipe | services::progress{[&](const std::string& phase, int completed, int)
+                                  {
+                                      phases.push_back(phase);
+                                      if (phase == "symbols_parse" && completed == 1)
+                                          cancel.store(true);
+                                  }};
+        const auto result = pipe | services::symbols_from{file.parent_path().string(), ""} |
+                            services::execute;
+        CHECK(cancel.load());
+        CHECK(result.symbols == 0);
+        CHECK_EQ(count_rows(*db, "symbols"), 0);
+        CHECK_EQ(u04b1_imported_files(*db), 0);
+        REQUIRE_FALSE(phases.empty());
+        CHECK_EQ(phases.back(), "cancelled");
+        CHECK_EQ(db->data_version(), rev_before);
+    }
+
+    SUBCASE("same-stamp same-length footprint rewrite rolls back and retry succeeds")
+    {
+        const auto dir = temp.path() / "P0SameStamp.pretty";
+        const auto path = dir / "One.kicad_mod";
+        write(path, "(footprint One)");
+        const auto stamp = fs::last_write_time(path);
+
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        pipe | services::progress{[&](const std::string& phase, int completed, int)
+                                  {
+                                      if (phase == "footprints_parse" && completed == 1)
+                                      {
+                                          std::ofstream out(path, std::ios::binary);
+                                          out << "(footprint Two)";
+                                          out.close();
+                                          fs::last_write_time(path, stamp);
+                                      }
+                                  }};
+        const auto stale =
+            pipe | services::footprints_from{storage::path_to_utf8(dir)} | services::execute;
+        CHECK_FALSE(stale.ok());
+        CHECK_EQ(stale.failed_files, 1u);
+        CHECK_EQ(count_rows(*db, "footprints"), 0);
+        CHECK_EQ(u04b1_imported_files(*db), 0);
+
+        services::ImportPipeline retry(*db, nullptr, false, &matching_store);
+        const auto recovered =
+            retry | services::footprints_from{storage::path_to_utf8(dir)} | services::execute;
+        REQUIRE(recovered.ok());
+        CHECK_EQ(audit_scalar_int(*db, "SELECT COUNT(*) FROM footprints WHERE name='Two'"), 1);
+        phase3_check_db_clean(*db);
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "FILES-STL P0 legacy warm reimport skips unchanged sources without opening them for read")
+{
+    const auto sym_dir = temp.path() / "p0_unchanged_syms";
+    const auto sym_file = sym_dir / "Stable.kicad_sym";
+    write(sym_file,
+          R"((kicad_symbol_lib (version 20231120) (symbol "Stable" (property "Reference" "U"))))");
+    const auto fp_dir = temp.path() / "P0Unchanged.pretty";
+    const auto fp_file = fp_dir / "Stable.kicad_mod";
+    write(fp_file, "(footprint \"Stable\" (layer \"F.Cu\"))");
+    const auto model_dir = temp.path() / "p0_unchanged_models";
+    const auto model_file = model_dir / "Stable.step";
+    write(model_file, "solid stable");
+
+    auto run = [&]
+    {
+        services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+        return pipe | services::symbols_from{storage::path_to_utf8(sym_dir), ""} |
+               services::footprints_from{storage::path_to_utf8(fp_dir)} |
+               services::models_from{storage::path_to_utf8(model_dir)} | services::execute;
+    };
+    const auto cold = run();
+    if (!cold.ok())
+        for (const auto& error : cold.errors)
+            MESSAGE(error);
+    REQUIRE(cold.ok());
+    CHECK_EQ(cold.symbols, 1);
+    CHECK_EQ(cold.footprints, 1);
+    CHECK_EQ(cold.models_3d, 1);
+    REQUIRE_EQ(u04b1_imported_files(*db), 3);
+
+#ifdef _WIN32
+    // Exclusive handles make every on-disk read fail; an unchanged source must only
+    // be stat'ed. This proves warm re-import never re-reads or re-digests the file.
+    auto open_exclusive = [](const fs::path& path) -> HANDLE
+    {
+        return ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    HANDLE sym_handle = open_exclusive(sym_file);
+    HANDLE fp_handle = open_exclusive(fp_file);
+    HANDLE model_handle = open_exclusive(model_file);
+    REQUIRE(sym_handle != INVALID_HANDLE_VALUE);
+    REQUIRE(fp_handle != INVALID_HANDLE_VALUE);
+    REQUIRE(model_handle != INVALID_HANDLE_VALUE);
+    auto close_all = [&]
+    {
+        if (sym_handle != INVALID_HANDLE_VALUE)
+            ::CloseHandle(sym_handle);
+        if (fp_handle != INVALID_HANDLE_VALUE)
+            ::CloseHandle(fp_handle);
+        if (model_handle != INVALID_HANDLE_VALUE)
+            ::CloseHandle(model_handle);
+        sym_handle = fp_handle = model_handle = INVALID_HANDLE_VALUE;
+    };
+    // Sanity: the selected paths really are unreadable through a normal ifstream.
+    {
+        std::ifstream probe(sym_file, std::ios::binary);
+        CHECK_FALSE(probe.is_open());
+    }
+    const auto warm = run();
+    close_all();
+    if (!warm.ok())
+        for (const auto& error : warm.errors)
+            MESSAGE(error);
+    REQUIRE(warm.ok());
+    CHECK_EQ(warm.symbols, 0);
+    CHECK_EQ(warm.footprints, 0);
+    CHECK_EQ(warm.models_3d, 0);
+    CHECK_EQ(warm.skipped, 2);
+#else
+    const auto warm = run();
+    REQUIRE(warm.ok());
+    CHECK_EQ(warm.symbols, 0);
+    CHECK_EQ(warm.footprints, 0);
+    CHECK_EQ(warm.models_3d, 0);
+    CHECK_EQ(warm.skipped, 2);
+#endif
+    phase3_check_db_clean(*db);
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "FILES-STL P1 import snapshot keys, identities and digests agree with files helpers")
+{
+    namespace files = kforge::files;
+
+    const auto sym_dir = temp.path() / fs::path(u8"导入符号库");
+    const auto sym_file = sym_dir / fs::path(u8"器件.kicad_sym");
+    write(sym_file,
+          R"((kicad_symbol_lib (version 20231120)
+  (symbol "P1导入器件" (property "Reference" "U") (property "Footprint" "封装:封装"))))");
+    const auto fp_dir = temp.path() / fs::path(u8"导入封装库.pretty");
+    const auto fp_file = fp_dir / fs::path(u8"封装.kicad_mod");
+    write(fp_file, R"((footprint "封装" (layer "F.Cu")))");
+    const auto model_dir = temp.path() / fs::path(u8"导入模型库");
+    const auto model_file = model_dir / fs::path(u8"模型.step");
+    write(model_file, "solid 模型内容");
+
+    services::ImportPipeline pipe(*db, nullptr, false, &matching_store);
+    const auto result = pipe | services::symbols_from{storage::path_to_utf8(sym_dir), ""} |
+                         services::footprints_from{storage::path_to_utf8(fp_dir)} |
+                         services::models_from{storage::path_to_utf8(model_dir)} |
+                         services::execute;
+    if (!result.ok())
+        for (const auto& error : result.errors)
+            MESSAGE(error);
+    REQUIRE(result.ok());
+    CHECK_EQ(result.symbols, 1);
+    CHECK_EQ(result.footprints, 1);
+    CHECK_EQ(result.models_3d, 1);
+
+    const auto snapshots = u04b1_imported_map(*db);
+    REQUIRE_EQ(snapshots.size(), 3u);
+    for (const auto& path : {sym_file, fp_file, model_file})
+    {
+        const auto expected_key = files::source_key(path);
+        CHECK_FALSE(expected_key.empty());
+        bool found = false;
+        for (const auto& [key, stamp] : snapshots)
+        {
+            (void)stamp;
+            CHECK(files::is_valid_utf8(key));
+            auto parsed_key = files::try_path_from_utf8(key);
+            REQUIRE(parsed_key.has_value());
+            if (files::source_key(*parsed_key) == expected_key)
+                found = true;
+        }
+        CHECK(found);
+
+        auto identity = files::query_file_identity(path);
+        REQUIRE(identity.has_value());
+        auto digest = files::file_content_digest(path, fs::file_size(path));
+        REQUIRE(digest.has_value());
+        CHECK_EQ(*digest, files::content_digest(read(path)));
+    }
+
+    // Imported rows keep physical locations that agree with the files helpers.
+    {
+        auto session = db->session();
+        auto models = storage::Model3DRepository(session).find_all();
+        REQUIRE(models.has_value());
+        REQUIRE_EQ(models->size(), 1u);
+        CHECK(files::query_file_identity(models->front().file_path()).has_value());
+        CHECK_EQ(files::source_key(models->front().file_path()), files::source_key(model_file));
+        auto fps = storage::FootprintRepository(session).find_all();
+        REQUIRE(fps.has_value());
+        REQUIRE_EQ(fps->size(), 1u);
+        CHECK_EQ(files::source_key(files::path_from_utf8(fps->front().library_path())),
+                 files::source_key(fp_file));
+    }
+
+    // A hardlink to the imported model shares identity but keeps its own path key.
+    const auto model_alias = model_dir / fs::path(u8"模型别名.step");
+    std::error_code link_ec;
+    fs::create_hard_link(model_file, model_alias, link_ec);
+    REQUIRE_FALSE(link_ec);
+    auto original_identity = files::query_file_identity(model_file);
+    auto alias_identity = files::query_file_identity(model_alias);
+    REQUIRE(original_identity.has_value());
+    REQUIRE(alias_identity.has_value());
+    CHECK(*original_identity == *alias_identity);
+    CHECK(files::source_key(model_alias) != files::source_key(model_file));
     phase3_check_db_clean(*db);
 }

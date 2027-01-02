@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 
+#include "core/filesystem/path.h"
 #include "util/error.h"
 
 namespace kforge::services
@@ -44,7 +45,7 @@ inline util::Result<LibrarySourcePath> validate_library_source_path(
         return std::unexpected(util::Error::make<Kind::ValidationError>(message + ": " + root));
     };
     if (root.empty()) return invalid(label + " path is empty");
-    const fs::path path(std::u8string(root.begin(), root.end()));
+    const fs::path path = files::path_from_utf8(root);
     const bool symbol_file = has_library_extension(path, ".kicad_sym");
     const bool footprint_file = has_library_extension(path, ".kicad_mod");
     const std::string footprint_error = symbol_file

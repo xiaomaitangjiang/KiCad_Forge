@@ -11,6 +11,7 @@
 
 #include "util/result.h"
 #include "classifier/type_matching.h"
+#include "core/filesystem/identity.h"
 #include "core/model/symbol.h"
 #include "core/model/footprint.h"
 #include "core/model/model_3d.h"
@@ -221,23 +222,8 @@ private:
     };
     util::Result<std::optional<ParsedFootprint>> parse_footprint_file(const std::filesystem::path& path);
 
-    struct FileIdentity
-    {
-        std::uint64_t device = 0;
-        std::uint64_t inode_hi = 0;
-        std::uint64_t inode_lo = 0;
-        bool operator==(const FileIdentity&) const = default;
-    };
-    struct FileIdentityHash
-    {
-        std::size_t operator()(const FileIdentity& id) const noexcept
-        {
-            std::size_t h = std::hash<std::uint64_t>{}(id.device);
-            h ^= std::hash<std::uint64_t>{}(id.inode_hi) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-            h ^= std::hash<std::uint64_t>{}(id.inode_lo) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-            return h;
-        }
-    };
+    using FileIdentity = files::FileIdentity;
+    using FileIdentityHash = files::FileIdentityHash;
     struct ModelPool
     {
         struct Entry

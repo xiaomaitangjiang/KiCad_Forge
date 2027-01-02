@@ -7,6 +7,7 @@
 
 #include "core/db/db_session.h"
 #include "core/db/source_key.h"
+#include "core/filesystem/path.h"
 
 namespace kforge::services
 {
@@ -257,17 +258,12 @@ const char* to_string(ModelStatus status)
 
 std::filesystem::path path_from_utf8(const std::string& utf8)
 {
-    if (utf8.empty())
-    {
-        return {};
-    }
-    const auto* bytes = reinterpret_cast<const char8_t*>(utf8.data());
-    return std::filesystem::path(std::u8string_view(bytes, utf8.size()));
+    return files::path_from_utf8(utf8);
 }
 
 std::string path_to_utf8(const std::filesystem::path& path)
 {
-    return to_utf8(path.u8string());
+    return files::path_to_utf8(path);
 }
 
 // ---------------------------------------------------------------- 身份
