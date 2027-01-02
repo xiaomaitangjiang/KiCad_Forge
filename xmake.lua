@@ -182,6 +182,10 @@ local function internal_static_lib(name, configure)
     target_end()
 end
 
+internal_static_lib("kforge_files", function ()
+    add_files("src/core/filesystem/**.cpp")
+end)
+
 internal_static_lib("kforge_util", function ()
     add_files("src/util/config_store.cpp", "src/util/stacktrace.cpp")
     add_packages("cpptrace", {public = true})
@@ -193,6 +197,7 @@ end)
 
 internal_static_lib("kforge_sexpr", function ()
     add_files("src/core/io/sexpr/**.cpp")
+    add_deps("kforge_files", {public = true})
 end)
 
 internal_static_lib("kforge_graphics", function ()
@@ -216,6 +221,7 @@ end)
 internal_static_lib("kforge_storage", function ()
     add_files("src/core/db/**.cpp", "src/core/repo/**.cpp", "src/core/io/source_mutation.cpp",
               "src/core/io/parser/**.cpp")
+    add_deps("kforge_files", {public = true})
     add_deps("kforge_model", {public = true})
     add_deps("kforge_sexpr", {public = true})
     if has_config("portable_deps") then
@@ -227,12 +233,14 @@ end)
 
 internal_static_lib("kforge_plugin", function ()
     add_files("src/plugin/plugin_manager.cpp", "src/plugin/task_service.cpp")
+    add_deps("kforge_files")
     add_deps("kforge_util", {public = true})
     add_deps("kforge_model", {public = true})
 end)
 
 internal_static_lib("kforge_services", function ()
     add_files("src/interface/service/**.cpp")
+    add_deps("kforge_files", {public = true})
     add_deps("kforge_storage", {public = true})
     add_deps("kforge_classifier", {public = true})
     add_deps("kforge_correspondence", {public = true})
@@ -241,6 +249,7 @@ end)
 
 internal_static_lib("kforge_api", function ()
     add_files("src/interface/api/**.cpp")
+    add_deps("kforge_files")
     add_deps("kforge_services", {public = true})
     add_deps("kforge_plugin", {public = true})
     add_deps("kforge_util", {public = true})
@@ -428,7 +437,7 @@ if has_config("build_tests") then
                   "tests/cpp/test_app_window.cpp",
                   "tests/cpp/test_config_store.cpp",
                   "tests/cpp/test_text_util.cpp")
-        add_deps("kforge_graphics", "kforge_model", "kforge_util")
+        add_deps("kforge_files", "kforge_graphics", "kforge_model", "kforge_util")
         register_test()
         if is_plat("mingw") then
             add_sysincludedirs("src/third_party/webview", "src/third_party/webview2")
@@ -441,7 +450,7 @@ if has_config("build_tests") then
         add_files("tests/cpp/test_main.cpp",
                   "tests/cpp/test_plugin_manager.cpp",
                   "tests/cpp/test_task_service.cpp")
-        add_deps("kforge_plugin", "kforge_util")
+        add_deps("kforge_files", "kforge_plugin", "kforge_util")
         register_test()
     target_end()
 
@@ -468,7 +477,7 @@ if has_config("build_tests") then
                   "tests/cpp/test_public_queries.cpp",
                   "tests/cpp/test_library_manifest.cpp",
                   "tests/cpp/test_editing_commands.cpp")
-        add_deps("kforge_api")
+        add_deps("kforge_api", "kforge_files")
         register_test()
     target_end()
 

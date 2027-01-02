@@ -5,17 +5,34 @@
 #include "interface/api/log_directory_route.h"
 #include "interface/service/import/source_path.h"
 #include "platform/kicad_detect.h"
+#include "core/filesystem/digest.h"
+#include "core/filesystem/identity.h"
+#include "core/filesystem/lock.h"
+#include "core/filesystem/path.h"
+#include "util/error.h"
 #include "util/platform.h"
+#include "../support/test_environment.h"
+#include <nlohmann/json.hpp>
+#include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <thread>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
 namespace
 {
+namespace fs = std::filesystem;
 struct HttpServerFixture
 {
     httplib::Server server;
@@ -553,3 +570,475 @@ TEST_CASE("Win32 registry enumeration reads HKCU wide Unicode and REG_EXPAND_SZ 
               .has_value());
 }
 #endif
+
+
+TEST_CASE("FILES-STL P0 legacy storage path rules preserve UTF-8 validation, source keys, hardlinks and containment")
+{
+    using namespace kforge::storage;
+    using namespace kforge::platform::detail;
+
+    // UTF-8 validation: valid forms accepted, malformed encodings rejected.
+    CHECK(is_valid_utf8(""));
+    CHECK(is_valid_utf8("ascii/path.kicad_sym"));
+    CHECK(is_valid_utf8("中文 路径/器件.kicad_sym"));
+    CHECK(is_valid_utf8("\xF0\x9F\x93\xA6"));
+    CHECK_FALSE(is_valid_utf8("\xC3\x28"));
+    CHECK_FALSE(is_valid_utf8("\x80"));
+    CHECK_FALSE(is_valid_utf8("\xC0\xAF"));
+    CHECK_FALSE(is_valid_utf8("\xE0\x80\xAF"));
+    CHECK_FALSE(is_valid_utf8("\xED\xA0\x80"));
+    CHECK_FALSE(is_valid_utf8("\xF4\x90\x80\x80"));
+    CHECK_FALSE(is_valid_utf8("\xE4\xB8"));
+
+    // try_path_from_utf8 accepts valid text and rejects invalid UTF-8 or embedded NUL.
+    auto empty = try_path_from_utf8("");
+    REQUIRE(empty.has_value());
+    CHECK(empty->empty());
+    CHECK_FALSE(try_path_from_utf8("\xC3\x28").has_value());
+    CHECK_FALSE(try_path_from_utf8(std::string("a\0b", 3)).has_value());
+    const std::string utf8_path = "中文 路径/器件.KiCad_Sym";
+    auto parsed = try_path_from_utf8(utf8_path);
+    REQUIRE(parsed.has_value());
+    CHECK(path_to_utf8(*parsed) == utf8_path);
+
+    // Real files with non-ASCII names round-trip and compute stable source keys.
+    test_support::TempDirectory temp;
+    const auto root = temp.path() / fs::path(u8"库 目录");
+    const auto nested = root / fs::path(u8"子目录");
+    const auto sym = nested / fs::path(u8"器件.KiCad_Sym");
+    fs::create_directories(nested);
+    {
+        std::ofstream out(sym, std::ios::binary);
+        out << "(kicad_symbol_lib)";
+    }
+    REQUIRE(fs::is_regular_file(sym));
+    const fs::path roundtrip = path_from_utf8(path_to_utf8(sym));
+    CHECK(path_to_utf8(roundtrip) == path_to_utf8(sym));
+    CHECK(fs::is_regular_file(roundtrip));
+
+    const std::string key = source_key(sym);
+    CHECK_FALSE(key.empty());
+    CHECK(key.find("器件") != std::string::npos);
+    CHECK(key.find('\\') == std::string::npos);
+    CHECK(source_key(sym) == source_key(sym));
+    CHECK(source_key(fs::path("relative/不存在.kicad_sym")).size() > 0);
+
+    const std::string generic = path_to_utf8_generic(sym);
+    CHECK(generic.find("器件.KiCad_Sym") != std::string::npos);  // case preserved, no fold
+    CHECK(generic.find('\\') == std::string::npos);
+    CHECK(generic.find('/') != std::string::npos);
+    CHECK(path_to_utf8_generic(sym).back() != '/');
+
+#ifdef _WIN32
+    // Windows source keys fold ASCII only, never non-ASCII bytes.
+    CHECK(key.find("KiCad_Sym") == std::string::npos);
+    CHECK(key.find("kicad_sym") != std::string::npos);
+    const auto case_file = root / "CaseMix.KiCad_Sym";
+    CHECK(source_key(case_file) == source_key(root / "casemix.kicad_sym"));
+#endif
+
+    // existing_source_key: regular file only; directory and missing path stay empty.
+    const std::string existing = existing_source_key(sym);
+    CHECK(existing == key);
+    CHECK(existing_source_key(nested).empty());
+    CHECK(existing_source_key(nested / "missing.kicad_sym").empty());
+
+    // Hard links share content but keep distinct path keys.
+    const auto alias = root / fs::path(u8"别名.KiCad_Sym");
+    std::error_code link_ec;
+    fs::create_hard_link(sym, alias, link_ec);
+    REQUIRE_FALSE(link_ec);
+    CHECK(fs::equivalent(sym, alias));
+    CHECK_FALSE(existing_source_key(alias).empty());
+    CHECK(existing_source_key(alias) != existing_source_key(sym));
+    CHECK(source_key(alias) != source_key(sym));
+
+    // Containment compares path components, never string prefixes.
+    CHECK(path_belongs_to(nested, root));
+    CHECK(path_belongs_to(sym, root));
+    CHECK(path_belongs_to(root, root));
+    CHECK(path_belongs_to(sym, temp.path()));
+    CHECK_FALSE(path_belongs_to(root / "sibling.kicad_sym", nested));
+    const auto sibling_root = temp.path() / fs::path(u8"库 目录2");
+    CHECK_FALSE(path_belongs_to(sibling_root / "x.kicad_sym", root));
+    CHECK_FALSE(path_belongs_to(fs::path{}, root));
+    CHECK_FALSE(path_belongs_to(sym, fs::path{}));
+    CHECK(path_belongs_to(root / "sub" / ".." / "x.kicad_sym", root));
+}
+
+TEST_CASE("FILES-STL P1 files path helpers match legacy storage rules byte for byte")
+{
+    namespace files = kforge::files;
+    using namespace kforge::storage;
+
+    const std::vector<std::string> valid{
+        "",
+        "ascii/path.kicad_sym",
+        "中文 路径/器件.KiCad_Sym",
+        "\xF0\x9F\x93\xA6",
+    };
+    for (const auto& text : valid)
+    {
+        CAPTURE(text);
+        CHECK_EQ(files::is_valid_utf8(text), is_valid_utf8(text));
+        CHECK(files::is_valid_utf8(text));
+        auto file_path = files::try_path_from_utf8(text);
+        auto legacy_path = try_path_from_utf8(text);
+        REQUIRE(file_path.has_value());
+        REQUIRE(legacy_path.has_value());
+        CHECK_EQ(files::path_to_utf8(*file_path), path_to_utf8(*legacy_path));
+        CHECK_EQ(files::path_to_utf8(files::path_from_utf8(text)),
+                 path_to_utf8(path_from_utf8(text)));
+    }
+
+    const std::vector<std::string> malformed{
+        "\xC3\x28",       "\x80",           "\xC0\xAF", "\xE0\x80\xAF",
+        "\xED\xA0\x80",   "\xF4\x90\x80\x80", "\xE4\xB8",
+    };
+    for (const auto& text : malformed)
+    {
+        CAPTURE(text);
+        CHECK_EQ(files::is_valid_utf8(text), is_valid_utf8(text));
+        CHECK_FALSE(files::is_valid_utf8(text));
+        CHECK_FALSE(files::try_path_from_utf8(text).has_value());
+        CHECK_FALSE(try_path_from_utf8(text).has_value());
+    }
+    const std::string with_nul("a\0b", 3);
+    CHECK_EQ(files::is_valid_utf8(with_nul), is_valid_utf8(with_nul));
+    CHECK_FALSE(files::try_path_from_utf8(with_nul).has_value());
+    CHECK_FALSE(try_path_from_utf8(with_nul).has_value());
+
+    test_support::TempDirectory temp;
+    const auto root = temp.path() / fs::path(u8"文件目录");
+    const auto sym = root / fs::path(u8"文件Ä.KiCad_Sym");
+    fs::create_directories(sym.parent_path());
+    {
+        std::ofstream out(sym, std::ios::binary);
+        out << "payload";
+    }
+    REQUIRE(fs::is_regular_file(sym));
+
+    CHECK_EQ(files::path_to_utf8(sym), path_to_utf8(sym));
+    CHECK_EQ(files::source_key(sym), source_key(sym));
+    CHECK_EQ(files::existing_source_key(sym), existing_source_key(sym));
+    CHECK_EQ(files::existing_source_key(root), existing_source_key(root));
+    CHECK_EQ(files::existing_source_key(root / "missing.kicad_sym"),
+             existing_source_key(root / "missing.kicad_sym"));
+    CHECK(files::source_key(sym).find("文件") != std::string::npos);
+    CHECK(files::source_key(sym).find("Ä") != std::string::npos);
+    CHECK(files::path_to_utf8(sym).find("KiCad_Sym") != std::string::npos);
+
+#ifdef _WIN32
+    // Windows folds ASCII only: KiCad_Sym and kicad_sym map to one key, non-ASCII is preserved.
+    CHECK_EQ(files::source_key(sym), files::source_key(root / fs::path(u8"文件Ä.kicad_sym")));
+    CHECK(files::source_key(sym).find("KiCad_Sym") == std::string::npos);
+    CHECK(files::source_key(sym).find("Ä") != std::string::npos);
+#endif
+
+    const auto sibling = temp.path() / fs::path(u8"文件目录2") / "x.kicad_sym";
+    CHECK_EQ(files::path_belongs_to(sym, root), path_belongs_to(sym, root));
+    CHECK_EQ(files::path_belongs_to(sibling, root), path_belongs_to(sibling, root));
+    CHECK_EQ(files::path_belongs_to(root, root), path_belongs_to(root, root));
+    CHECK_EQ(files::path_belongs_to(sym, temp.path()), path_belongs_to(sym, temp.path()));
+    CHECK_EQ(files::path_belongs_to(fs::path{}, root), path_belongs_to(fs::path{}, root));
+    CHECK_EQ(files::path_belongs_to(sym, fs::path{}), path_belongs_to(sym, fs::path{}));
+    CHECK(files::path_belongs_to(sym, root));
+    CHECK_FALSE(files::path_belongs_to(sibling, root));
+    CHECK(files::path_belongs_to(root, root));
+
+    // Relative paths, drive/unix roots and backslash boundaries preserve legacy behavior.
+    const fs::path relative("relative/missing.kicad_sym");
+    CHECK_EQ(files::source_key(relative), source_key(relative));
+    CHECK_EQ(files::path_belongs_to(relative, fs::path("relative")),
+             path_belongs_to(relative, fs::path("relative")));
+    const fs::path unix_root("/");
+    CHECK_EQ(files::source_key(unix_root), source_key(unix_root));
+    CHECK(files::path_belongs_to(unix_root / "libs" / "x.kicad_sym", unix_root));
+    CHECK_EQ(files::path_belongs_to(unix_root / "libs" / "x.kicad_sym", unix_root),
+             path_belongs_to(unix_root / "libs" / "x.kicad_sym", unix_root));
+#ifdef _WIN32
+    const fs::path drive_root("D:/");
+    CHECK_EQ(files::source_key(drive_root), source_key(drive_root));
+    CHECK(files::path_belongs_to(fs::path("D:/libs/x.kicad_sym"), drive_root));
+    CHECK_EQ(files::path_belongs_to(fs::path("D:/libs/x.kicad_sym"), drive_root),
+             path_belongs_to(fs::path("D:/libs/x.kicad_sym"), drive_root));
+    CHECK_FALSE(files::path_belongs_to(fs::path("D:/libs2/x.kicad_sym"), fs::path("D:/libs")));
+    CHECK_EQ(files::path_belongs_to(fs::path("D:/libs2/x.kicad_sym"), fs::path("D:/libs")),
+             path_belongs_to(fs::path("D:/libs2/x.kicad_sym"), fs::path("D:/libs")));
+#endif
+    const auto backslash_child =
+        files::path_from_utf8(files::path_to_utf8(root) + "\\sub\\x.kicad_sym");
+    CHECK_EQ(files::path_belongs_to(backslash_child, root),
+             path_belongs_to(backslash_child, root));
+    CHECK(files::path_belongs_to(backslash_child, root));
+}
+
+TEST_CASE("FILES-STL P1 files identity and digest track hardlinks, replacement, same-stamp edits and errors")
+{
+    namespace files = kforge::files;
+
+    test_support::TempDirectory temp;
+    auto write_bytes = [](const fs::path& path, const std::string& bytes)
+    {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        REQUIRE(out.good());
+    };
+
+    const auto src = temp.path() / fs::path(u8"原文件.step");
+    const std::string payload = "payload123";
+    write_bytes(src, payload);
+
+    auto identity = files::query_file_identity(src);
+    REQUIRE(identity.has_value());
+    auto digest = files::file_content_digest(src, payload.size());
+    REQUIRE(digest.has_value());
+    CHECK_EQ(digest->size(), 16u);
+    CHECK_EQ(*digest, files::content_digest(payload));
+
+    // Same-content placeholder-based copies have distinct identities but equal digests.
+    const auto copy = temp.path() / "copy.step";
+    write_bytes(copy, payload);
+    auto copy_identity = files::query_file_identity(copy);
+    REQUIRE(copy_identity.has_value());
+    CHECK_FALSE(*identity == *copy_identity);
+    auto copy_digest = files::file_content_digest(copy, payload.size());
+    REQUIRE(copy_digest.has_value());
+    CHECK_EQ(*copy_digest, *digest);
+
+    // Hard links share identity and hash/equality while keeping distinct paths.
+    const auto alias = temp.path() / fs::path(u8"别名.step");
+    std::error_code link_ec;
+    fs::create_hard_link(src, alias, link_ec);
+    REQUIRE_FALSE(link_ec);
+    auto alias_identity = files::query_file_identity(alias);
+    REQUIRE(alias_identity.has_value());
+    CHECK(*identity == *alias_identity);
+    CHECK_EQ(files::FileIdentityHash{}(*identity), files::FileIdentityHash{}(*alias_identity));
+    std::unordered_map<files::FileIdentity, int, files::FileIdentityHash> seen;
+    seen[*identity] = 1;
+    REQUIRE(seen.contains(*alias_identity));
+    CHECK_EQ(seen.at(*alias_identity), 1);
+
+    // Replacement at the same path (remove + rename) with identical content changes identity.
+    const auto incoming = temp.path() / "incoming.step";
+    write_bytes(incoming, payload);
+    fs::remove(src);
+    fs::rename(incoming, src);
+    auto replaced_identity = files::query_file_identity(src);
+    REQUIRE(replaced_identity.has_value());
+    CHECK_FALSE(*replaced_identity == *identity);
+    auto replaced_digest = files::file_content_digest(src, payload.size());
+    REQUIRE(replaced_digest.has_value());
+    CHECK_EQ(*replaced_digest, *digest);
+
+    // Same timestamp and same length in-place edit keeps identity but changes digest.
+    const auto stamp = fs::last_write_time(src);
+    write_bytes(src, "PAYLOAD456");
+    fs::last_write_time(src, stamp);
+    auto edited_identity = files::query_file_identity(src);
+    REQUIRE(edited_identity.has_value());
+    CHECK(*edited_identity == *replaced_identity);
+    auto edited_digest = files::file_content_digest(src, payload.size());
+    REQUIRE(edited_digest.has_value());
+    CHECK(*edited_digest != *replaced_digest);
+    CHECK_EQ(*edited_digest, files::content_digest("PAYLOAD456"));
+
+    // Error mapping: empty -> ValidationError; missing/file-as-parent -> NotFound.
+    auto empty = files::query_file_identity(fs::path{});
+    REQUIRE_FALSE(empty.has_value());
+    CHECK(empty.error().kind() == kforge::util::Error::Kind::ValidationError);
+    auto missing = files::query_file_identity(temp.path() / fs::path(u8"不存在.step"));
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().kind() == kforge::util::Error::Kind::NotFound);
+    const auto plain = temp.path() / "plain.bin";
+    write_bytes(plain, "x");
+    auto child = files::query_file_identity(plain / "child.bin");
+    REQUIRE_FALSE(child.has_value());
+    CHECK(child.error().kind() == kforge::util::Error::Kind::NotFound);
+    const auto deleted = temp.path() / "deleted.step";
+    write_bytes(deleted, "x");
+    fs::remove(deleted);
+    auto gone = files::query_file_identity(deleted);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().kind() == kforge::util::Error::Kind::NotFound);
+
+#ifdef _WIN32
+    // Metadata-only queries (dwDesiredAccess = 0) still succeed while another handle
+    // holds the file exclusively, matching the P0 import contract.
+    const auto before_exclusive = files::query_file_identity(src);
+    REQUIRE(before_exclusive.has_value());
+    HANDLE exclusive = ::CreateFileW(src.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(exclusive != INVALID_HANDLE_VALUE);
+    auto while_exclusive = files::query_file_identity(src);
+    ::CloseHandle(exclusive);
+    REQUIRE(while_exclusive.has_value());
+    CHECK(*while_exclusive == *before_exclusive);
+    CHECK(*while_exclusive == *edited_identity);
+
+    auto check_windows_io_error = [](const kforge::util::Result<files::FileIdentity>& result,
+                                     const std::string& filename, const std::string& code)
+    {
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().kind() == kforge::util::Error::Kind::IoError);
+        const std::string message = result.error().format_message();
+        CHECK(files::is_valid_utf8(message));
+        CHECK(message.find(filename) != std::string::npos);
+        CHECK(message.find(code) != std::string::npos);
+        nlohmann::json serializable{{"error", message}};
+        CHECK_EQ(nlohmann::json::parse(serializable.dump()).at("error").get<std::string>(),
+                 message);
+    };
+
+    // Delete-pending handle -> ERROR_ACCESS_DENIED (5) for metadata queries.
+    const auto pending = temp.path() / fs::path(u8"删除挂起_中文.step");
+    write_bytes(pending, "pending");
+    HANDLE pending_handle =
+        ::CreateFileW(pending.c_str(), DELETE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(pending_handle != INVALID_HANDLE_VALUE);
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+    REQUIRE(::SetFileInformationByHandle(pending_handle, FileDispositionInfo, &disposition,
+                                         sizeof(disposition)));
+    auto denied = files::query_file_identity(pending);
+    ::CloseHandle(pending_handle);
+    check_windows_io_error(denied, files::path_to_utf8(pending.filename()), "5");
+
+    // Invalid filename characters -> ERROR_INVALID_NAME (123).
+    const auto invalid = temp.path() / fs::path(u8"中文非法?.step");
+    auto bad_name = files::query_file_identity(invalid);
+    check_windows_io_error(bad_name, files::path_to_utf8(invalid.filename()), "123");
+
+    // Lone UTF-16 surrogates cannot be encoded as UTF-8. Error paths must never throw,
+    // keep the Result error classification and produce JSON-safe messages with the OS code.
+    const fs::path lone_surrogate =
+        temp.path() / fs::path(std::wstring(L"surrogate_") + wchar_t{0xD800} + L".step");
+    auto check_surrogate_error = [](const kforge::util::Error& error)
+    {
+        const std::string message = error.format_message();
+        CHECK(files::is_valid_utf8(message));
+        CHECK(message.find_first_of("0123456789") != std::string::npos);
+        nlohmann::json serializable{{"error", message}};
+        CHECK_EQ(nlohmann::json::parse(serializable.dump()).at("error").get<std::string>(),
+                 message);
+    };
+
+    std::optional<kforge::util::Result<files::FileIdentity>> surrogate_identity;
+    CHECK_NOTHROW(surrogate_identity.emplace(files::query_file_identity(lone_surrogate)));
+    if (surrogate_identity.has_value())
+    {
+        REQUIRE_FALSE(surrogate_identity->has_value());
+        CHECK(surrogate_identity->error().kind() == kforge::util::Error::Kind::NotFound);
+        check_surrogate_error(surrogate_identity->error());
+    }
+
+    std::optional<kforge::util::Result<std::string>> surrogate_digest;
+    CHECK_NOTHROW(surrogate_digest.emplace(files::file_content_digest(lone_surrogate, 4)));
+    if (surrogate_digest.has_value())
+    {
+        REQUIRE_FALSE(surrogate_digest->has_value());
+        CHECK(surrogate_digest->error().kind() == kforge::util::Error::Kind::IoError);
+        check_surrogate_error(surrogate_digest->error());
+    }
+#endif
+
+    // Digest boundaries and failures match the streamed reader contract.
+    for (const std::size_t size : {std::size_t{0}, std::size_t{65535}, std::size_t{65536},
+                                   std::size_t{65537}, std::size_t{131073}})
+    {
+        std::string bytes;
+        bytes.reserve(size);
+        for (std::size_t i = 0; i < size; ++i)
+            bytes.push_back(static_cast<char>((i * 131u + 17u) % 256u));
+        const auto path = temp.path() / ("blob_" + std::to_string(size) + ".bin");
+        write_bytes(path, bytes);
+        auto streamed = files::file_content_digest(path, size);
+        REQUIRE(streamed.has_value());
+        CHECK_EQ(*streamed, files::content_digest(bytes));
+        CHECK_FALSE(files::file_content_digest(path, size + 1).has_value());
+        if (size > 0)
+            CHECK_FALSE(files::file_content_digest(path, size - 1).has_value());
+    }
+    CHECK_FALSE(files::file_content_digest(temp.path() / "missing.bin", 0).has_value());
+    CHECK_FALSE(files::file_content_digest(temp.path(), 0).has_value());
+}
+
+TEST_CASE("FILES-STL P1 files source path locks are move-only RAII and count contention")
+{
+    namespace files = kforge::files;
+
+    {
+        files::SourcePathLockGuard empty;
+        CHECK(empty.empty());
+        auto guard = files::acquire_source_path_locks({"", "", "files-stl-p1-a", "files-stl-p1-a",
+                                                       "files-stl-p1-b"});
+        CHECK_FALSE(guard.empty());
+        auto moved = std::move(guard);
+        CHECK(guard.empty());
+        CHECK_FALSE(moved.empty());
+        moved.unlock();
+        CHECK(moved.empty());
+    }
+    static_assert(noexcept(std::declval<files::SourcePathLockGuard&>().unlock()));
+    static_assert(!std::is_copy_constructible_v<files::SourcePathLockGuard>);
+    static_assert(std::is_move_constructible_v<files::SourcePathLockGuard>);
+
+    // Reverse-order acquisition by two threads must not deadlock or self-block.
+    {
+        std::atomic<int> done{0};
+        auto worker = [&](std::vector<std::string> keys)
+        {
+            for (int i = 0; i < 50; ++i)
+            {
+                auto guard = files::acquire_source_path_locks(keys);
+                CHECK_FALSE(guard.empty());
+            }
+            done.fetch_add(1);
+        };
+        std::thread first(worker, std::vector<std::string>{"files-stl-p1-a", "files-stl-p1-b"});
+        std::thread second(worker, std::vector<std::string>{"files-stl-p1-b", "files-stl-p1-a"});
+        first.join();
+        second.join();
+        CHECK_EQ(done.load(), 2);
+    }
+
+    // Blocking acquisition observes contention; releasing unblocks the waiter.
+    {
+        const auto before = files::source_path_lock_contention_count();
+        auto held = files::acquire_source_path_lock("files-stl-p1-contended");
+        std::atomic<bool> acquired{false};
+        std::thread waiter([&]
+        {
+            auto guard = files::acquire_source_path_lock("files-stl-p1-contended");
+            acquired.store(true);
+        });
+        for (int i = 0; i < 300 && files::source_path_lock_contention_count() == before; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK_FALSE(acquired.load());
+        CHECK(files::source_path_lock_contention_count() > before);
+        held.unlock();
+        waiter.join();
+        CHECK(acquired.load());
+    }
+
+    // Exception unwinding releases every acquired key.
+    {
+        bool threw = false;
+        try
+        {
+            auto guard = files::acquire_source_path_locks({"files-stl-p1-unwind-a", "files-stl-p1-unwind-b"});
+            throw std::runtime_error("unwind");
+        }
+        catch (const std::runtime_error&)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+        auto again = files::acquire_source_path_locks({"files-stl-p1-unwind-b", "files-stl-p1-unwind-a"});
+        CHECK_FALSE(again.empty());
+    }
+}

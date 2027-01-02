@@ -6,6 +6,7 @@
 #include <limits>
 #include <string>
 
+#include "core/filesystem/path.h"
 #include "util/error.h"
 
 namespace kforge::parser {
@@ -23,9 +24,8 @@ inline util::Result<std::string> read_import_file(const std::filesystem::path& p
             && file.peek() == std::ifstream::traits_type::eof() && !file.bad())
             return bytes;
     }
-    const auto name = path.u8string();
     return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
-        "Cannot read file: " + std::string(name.begin(), name.end())));
+        "Cannot read file: " + files::path_to_utf8(path)));
 }
 
 }  // namespace kforge::parser

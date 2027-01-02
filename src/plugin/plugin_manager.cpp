@@ -1,4 +1,5 @@
 #include "plugin/plugin_manager.h"
+#include "core/filesystem/path.h"
 #include "util/logger.h"
 #include "util/platform.h"
 
@@ -45,14 +46,7 @@ std::string path_display(const std::filesystem::path& p)
 {
     try
     {
-        auto utf8 = p.u8string();
-        std::string out;
-        out.reserve(utf8.size());
-        for (auto c : utf8)
-        {
-            out.push_back(static_cast<char>(c));
-        }
-        return out;
+        return files::path_to_utf8(p);
     }
     catch (...)
     {
@@ -109,19 +103,7 @@ std::string plugin_failure_detail(const std::string& output, std::size_t limit =
     return detail;
 }
 
-/// Manifest strings (entry point, icon, …) are UTF-8 by contract. Constructing a
-/// path from a narrow std::string would reinterpret those bytes through the
-/// active ANSI code page on Windows, so non-ASCII entry file names must go
-/// through char8_t — the one character type filesystem::path defines as UTF-8.
-std::filesystem::path path_from_utf8(const std::string& utf8)
-{
-    if (utf8.empty())
-    {
-        return {};
-    }
-    const auto* bytes = reinterpret_cast<const char8_t*>(utf8.data());
-    return std::filesystem::path(std::u8string_view(bytes, utf8.size()));
-}
+using files::path_from_utf8;
 
 // ============================================================
 // Frontend asset path validation (manifest fields + asset resolver)

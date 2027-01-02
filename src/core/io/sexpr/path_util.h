@@ -2,6 +2,8 @@
 // manager (auto-linking a footprint's 3D models after a re-bind).
 #pragma once
 
+#include "core/filesystem/path.h"
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -49,14 +51,6 @@ inline std::filesystem::path resolve_model_path(
 {
     namespace fs = std::filesystem;
 
-    auto from_utf8 = [](std::string_view utf8) -> fs::path
-    {
-        if (utf8.empty())
-            return {};
-        const auto* bytes = reinterpret_cast<const char8_t*>(utf8.data());
-        return fs::path(std::u8string_view(bytes, utf8.size()));
-    };
-
     auto found = [](const fs::path& cand) -> fs::path
     {
         std::error_code ec;
@@ -68,7 +62,7 @@ inline std::filesystem::path resolve_model_path(
         return ec ? fs::absolute(cand) : canon;
     };
 
-    const fs::path ref_path = from_utf8(ref);
+    const fs::path ref_path = files::path_from_utf8(ref);
 
     // 1. Absolute path as-is
     if (ref_path.is_absolute())
@@ -103,7 +97,7 @@ inline std::filesystem::path resolve_model_path(
                 }
                 std::string replaced = std::string(ref.substr(0, var_begin)) + root +
                                        std::string(ref.substr(var_end + 1));
-                if (auto p = found(from_utf8(replaced)); !p.empty())
+                if (auto p = found(files::path_from_utf8(replaced)); !p.empty())
                 {
                     return p;
                 }

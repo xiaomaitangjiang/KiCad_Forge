@@ -1,6 +1,11 @@
+#include "core/filesystem/digest.h"
+#include "core/filesystem/lock.h"
 #include "workflows_fixture.h"
 #include "interface/api/routes.h"
 #include "plugin/task_service.h"
+#include "util/file_write.h"
+#include <stdexcept>
+#include <type_traits>
 
 // ============================================================
 // FIX01 —— 恢复、导入原子性、源引用关系一致性
@@ -4206,4 +4211,512 @@ TEST_CASE_FIXTURE(LibraryFixture, "PHASE1 R2/R3/R11 pre-publish re-check catches
         CHECK(read(file) == source);
         CHECK(count_rows(*db, "file_mutations") == 0);
     }
+}
+
+TEST_CASE("FILES-STL P0 legacy io source locks and digests stay stable")
+{
+    using namespace kforge::io;
+
+    const std::string empty_digest = content_digest("");
+    CHECK_EQ(empty_digest.size(), 16u);
+    for (char c : empty_digest)
+        CHECK(((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')));
+    CHECK(content_digest("abc") == content_digest(std::string("a") + "bc"));
+    CHECK(content_digest("abc") != content_digest("abd"));
+    CHECK(content_digest(std::string("\0\x01\xFF", 3)) != content_digest(""));
+
+    test_support::TempDirectory temp;
+    for (const std::size_t size : {std::size_t{0}, std::size_t{65535}, std::size_t{65536},
+                                   std::size_t{65537}, std::size_t{131073}})
+    {
+        std::string bytes;
+        bytes.reserve(size);
+        for (std::size_t i = 0; i < size; ++i)
+            bytes.push_back(static_cast<char>((i * 131u + 17u) % 256u));
+        const auto path = temp.path() / ("blob_" + std::to_string(size) + ".bin");
+        write(path, bytes);
+        auto digest = file_content_digest(path, size);
+        REQUIRE(digest.has_value());
+        CHECK(*digest == content_digest(bytes));
+        CHECK_FALSE(file_content_digest(path, size + 1).has_value());
+        if (size > 0)
+            CHECK_FALSE(file_content_digest(path, size - 1).has_value());
+    }
+    CHECK_FALSE(file_content_digest(temp.path() / "missing.bin", 0).has_value());
+    CHECK_FALSE(file_content_digest(temp.path(), 0).has_value());
+
+    {
+        SourcePathLockGuard empty_guard;
+        CHECK(empty_guard.empty());
+        auto guard = acquire_source_path_locks({"", "", "alpha", "alpha", "beta"});
+        CHECK_FALSE(guard.empty());
+        auto moved = std::move(guard);
+        CHECK(guard.empty());
+        CHECK_FALSE(moved.empty());
+        moved.unlock();
+        CHECK(moved.empty());
+    }
+    static_assert(noexcept(SourcePathLockGuard{}.unlock()));
+    static_assert(!std::is_copy_constructible_v<SourcePathLockGuard>);
+    static_assert(std::is_move_constructible_v<SourcePathLockGuard>);
+
+    // Reverse-order acquisition by two threads must not deadlock or self-block.
+    {
+        std::atomic<int> done{0};
+        auto worker = [&](std::vector<std::string> keys)
+        {
+            for (int i = 0; i < 50; ++i)
+            {
+                auto guard = acquire_source_path_locks(keys);
+                CHECK_FALSE(guard.empty());
+            }
+            done.fetch_add(1);
+        };
+        std::thread first(worker, std::vector<std::string>{"files-stl-p0-a", "files-stl-p0-b"});
+        std::thread second(worker, std::vector<std::string>{"files-stl-p0-b", "files-stl-p0-a"});
+        first.join();
+        second.join();
+        CHECK_EQ(done.load(), 2);
+    }
+
+    // Blocking acquisition increments the contention counter only while another holds the key.
+    {
+        const auto before = source_path_lock_contention_count();
+        auto held = acquire_source_path_lock("files-stl-p0-contended");
+        std::atomic<bool> acquired{false};
+        std::thread waiter([&]
+        {
+            auto guard = acquire_source_path_lock("files-stl-p0-contended");
+            acquired.store(true);
+        });
+        for (int i = 0; i < 300 && source_path_lock_contention_count() == before; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK_FALSE(acquired.load());
+        CHECK(source_path_lock_contention_count() > before);
+        held.unlock();
+        waiter.join();
+        CHECK(acquired.load());
+    }
+
+    // Exception unwinding releases the acquired key.
+    {
+        bool threw = false;
+        try
+        {
+            auto guard = acquire_source_path_lock("files-stl-p0-unwind");
+            throw std::runtime_error("unwind");
+        }
+        catch (const std::runtime_error&)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+        auto again = acquire_source_path_lock("files-stl-p0-unwind");
+        CHECK_FALSE(again.empty());
+    }
+}
+
+TEST_CASE("FILES-STL P0 legacy replace_file keeps Chinese paths and refuses a stale temp file")
+{
+    test_support::TempDirectory temp;
+    const auto target = temp.path() / fs::path(u8"中文目录") / fs::path(u8"目标.kicad_sym");
+    write(target, "旧内容");
+    util::replace_file(target, "新内容");
+    CHECK(read(target) == "新内容");
+    auto tmp = target;
+    tmp += ".tmp";
+    CHECK_FALSE(fs::exists(tmp));
+
+    write(tmp, "stale temp bytes");
+    bool threw = false;
+    try
+    {
+        util::replace_file(target, "should not publish");
+    }
+    catch (const fs::filesystem_error& error)
+    {
+        threw = true;
+        CHECK(error.code() == std::errc::file_exists);
+    }
+    CHECK(threw);
+    CHECK(read(target) == "新内容");
+    CHECK(read(tmp) == "stale temp bytes");
+
+    const auto missing_parent = temp.path() / fs::path(u8"不存在目录") / fs::path(u8"x.kicad_sym");
+    bool failed = false;
+    try
+    {
+        util::replace_file(missing_parent, "x");
+    }
+    catch (const std::exception&)
+    {
+        failed = true;
+    }
+    CHECK(failed);
+    CHECK_FALSE(fs::exists(missing_parent));
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "FILES-STL P0 legacy SourceMutationService keeps Chinese paths, rollback and recovery logs")
+{
+    const auto root = temp.path() / fs::path(u8"中文库");
+    const auto sym_dir = root / fs::path(u8"符号");
+    const auto fp_dir = root / fs::path(u8"封装");
+    const auto target = sym_dir / fs::path(u8"器件.kicad_sym");
+    const std::string old_text = audit_symbol_file_text("旧器件");
+    const std::string new_text = audit_symbol_file_text("新器件");
+    write(target, old_text);
+    const auto owner = audit_make_group(*db, "中文组", sym_dir, fp_dir);
+    const auto sym_id = audit_register_symbol_in(*db, target, owner, "旧器件");
+
+    io::SourceMutationService mutations(*db);
+    auto ok = [](storage::DbSession&) -> util::Result<void> { return {}; };
+
+    auto digest = io::file_content_digest(target, fs::file_size(target));
+    REQUIRE(digest.has_value());
+    CHECK(*digest == io::content_digest(old_text));
+
+    REQUIRE(mutations.apply({io::FileChange{.path = target,
+                                            .content = new_text,
+                                            .expected_digest = io::content_digest(old_text),
+                                            .owner = owner}},
+                            [&](storage::DbSession& session) -> util::Result<void>
+                            {
+                                auto found = storage::SymbolRepository(session).find_by_id(sym_id);
+                                if (!found)
+                                    return std::unexpected(found.error());
+                                auto row = *found;
+                                row.set_name("新器件");
+                                auto updated = storage::SymbolRepository(session).update(row);
+                                if (!updated)
+                                    return std::unexpected(updated.error());
+                                return {};
+                            })
+                .has_value());
+    CHECK(read(target) == new_text);
+    CHECK(count_rows(*db, "file_mutations") == 0);
+    {
+        auto session = db->session();
+        auto row = storage::SymbolRepository(session).find_by_id(sym_id);
+        REQUIRE(row.has_value());
+        CHECK(row->name() == "新器件");
+    }
+
+    const std::string external = audit_symbol_file_text("外部修改");
+    write(target, external);
+    auto stale = mutations.apply({io::FileChange{.path = target,
+                                                 .content = audit_symbol_file_text("覆盖"),
+                                                 .expected_digest = io::content_digest(new_text),
+                                                 .owner = owner}},
+                                 ok);
+    CHECK_FALSE(stale.has_value());
+    CHECK(read(target) == external);
+
+    write(target, new_text);
+    auto business_failed = mutations.apply(
+        {io::FileChange{.path = target,
+                        .content = audit_symbol_file_text("回滚目标"),
+                        .expected_digest = io::content_digest(new_text),
+                        .owner = owner}},
+        [](storage::DbSession&) -> util::Result<void>
+        {
+            return std::unexpected(util::Error::make<util::Error::Kind::ServiceError>(
+                "forced business failure"));
+        });
+    CHECK_FALSE(business_failed.has_value());
+    CHECK(read(target) == new_text);
+    CHECK(count_rows(*db, "file_mutations") == 0);
+
+    const auto fresh = sym_dir / fs::path(u8"新器件.kicad_sym");
+    write(fresh, "theirs");
+    auto refused = mutations.apply({io::FileChange{.path = fresh,
+                                                   .content = "mine",
+                                                   .allow_missing = true,
+                                                   .expected_missing = true,
+                                                   .owner = owner}},
+                                   ok);
+    CHECK_FALSE(refused.has_value());
+    CHECK(read(fresh) == "theirs");
+
+    // Prepared recovery restores UTF-8 (Chinese) paths recorded with UTF-8 JSON.
+    const auto rtarget = sym_dir / fs::path(u8"恢复.kicad_sym");
+    auto rbackup = rtarget;
+    rbackup += ".bak";
+    auto rtemp = rtarget;
+    rtemp += ".tmp";
+    const std::string old_bytes = audit_symbol_file_text("原");
+    const std::string new_bytes = audit_symbol_file_text("改");
+    write(rtarget, new_bytes);
+    write(rbackup, old_bytes);
+    nlohmann::json entry;
+    entry["path"] = storage::path_to_utf8(rtarget);
+    entry["temp"] = storage::path_to_utf8(rtemp);
+    entry["backup"] = storage::path_to_utf8(rbackup);
+    entry["existed"] = true;
+    entry["remove"] = false;
+    entry["old_digest"] = io::content_digest(old_bytes);
+    entry["new_digest"] = io::content_digest(new_bytes);
+    nlohmann::json plan;
+    plan["operation"] = "files-stl-p0";
+    plan["files"] = nlohmann::json::array({entry});
+    insert_mutation_log(*db, "m-files-stl-p0-prepared", "prepared", plan.dump());
+    auto prepared_report = mutations.recover();
+    CHECK_EQ(prepared_report.restored, 1);
+    CHECK_EQ(prepared_report.conflicts, 0);
+    CHECK(read(rtarget) == old_bytes);
+    CHECK_FALSE(fs::exists(rbackup));
+    CHECK(count_rows(*db, "file_mutations") == 0);
+
+    // Applied recovery validates the new digest and finalizes Chinese paths.
+    write(rtarget, new_bytes);
+    insert_mutation_log(*db, "m-files-stl-p0-applied", "applied", plan.dump());
+    auto applied_report = mutations.recover();
+    CHECK_EQ(applied_report.finalized, 1);
+    CHECK_EQ(applied_report.conflicts, 0);
+    CHECK(read(rtarget) == new_bytes);
+    CHECK_FALSE(fs::exists(rbackup));
+    CHECK(count_rows(*db, "file_mutations") == 0);
+}
+
+TEST_CASE("FILES-STL P1 files digest helpers agree with legacy io digests and boundaries")
+{
+    namespace files = kforge::files;
+
+    // Known XXH64 baseline vectors pin the legacy digest format independently of either API.
+    CHECK_EQ(files::content_digest(""), "EF46DB3751D8E999");
+    CHECK_EQ(files::content_digest("abc"), "44BC2CF5AD770999");
+    CHECK_EQ(io::content_digest(""), "EF46DB3751D8E999");
+    CHECK_EQ(io::content_digest("abc"), "44BC2CF5AD770999");
+
+    const std::vector<std::string> samples{
+        "",
+        "abc",
+        "中文 内容",
+        std::string("\0\x01\xFF", 3),
+        "line1\nline2\r\n",
+    };
+    for (const auto& sample : samples)
+    {
+        CAPTURE(sample.size());
+        CHECK_EQ(files::content_digest(sample), io::content_digest(sample));
+    }
+
+    test_support::TempDirectory temp;
+    for (const std::size_t size : {std::size_t{0}, std::size_t{65535}, std::size_t{65536},
+                                   std::size_t{65537}, std::size_t{131073}})
+    {
+        std::string bytes;
+        bytes.reserve(size);
+        for (std::size_t i = 0; i < size; ++i)
+            bytes.push_back(static_cast<char>((i * 131u + 17u) % 256u));
+        const auto path = temp.path() / ("blob_" + std::to_string(size) + ".bin");
+        write(path, bytes);
+        auto files_digest = files::file_content_digest(path, size);
+        auto io_digest = io::file_content_digest(path, size);
+        REQUIRE(files_digest.has_value());
+        REQUIRE(io_digest.has_value());
+        CHECK_EQ(*files_digest, *io_digest);
+        CHECK_EQ(*files_digest, files::content_digest(bytes));
+        CHECK_FALSE(files::file_content_digest(path, size + 1).has_value());
+        CHECK_FALSE(io::file_content_digest(path, size + 1).has_value());
+        if (size > 0)
+        {
+            CHECK_FALSE(files::file_content_digest(path, size - 1).has_value());
+            CHECK_FALSE(io::file_content_digest(path, size - 1).has_value());
+        }
+    }
+    const auto missing = temp.path() / "missing.bin";
+    CHECK_FALSE(files::file_content_digest(missing, 0).has_value());
+    CHECK_FALSE(io::file_content_digest(missing, 0).has_value());
+    CHECK_FALSE(files::file_content_digest(temp.path(), 0).has_value());
+    CHECK_FALSE(io::file_content_digest(temp.path(), 0).has_value());
+}
+
+TEST_CASE("FILES-STL P1 files and legacy io source path locks share registry and contention count")
+{
+    namespace files = kforge::files;
+
+    CHECK_EQ(files::source_path_lock_contention_count(), io::source_path_lock_contention_count());
+
+    // Legacy io held -> new files waiter blocks and increments the shared counter.
+    {
+        const auto base = io::source_path_lock_contention_count();
+        auto held = io::acquire_source_path_lock("files-stl-p1-cross-io-held");
+        std::atomic<bool> acquired{false};
+        std::thread waiter([&]
+        {
+            auto guard = files::acquire_source_path_lock("files-stl-p1-cross-io-held");
+            acquired.store(true);
+        });
+        for (int i = 0; i < 300 && io::source_path_lock_contention_count() == base; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK_FALSE(acquired.load());
+        CHECK(files::source_path_lock_contention_count() > base);
+        CHECK_EQ(files::source_path_lock_contention_count(), io::source_path_lock_contention_count());
+        held.unlock();
+        waiter.join();
+        CHECK(acquired.load());
+    }
+
+    // New files held -> legacy io waiter blocks and sees the same shared count.
+    {
+        const auto base = files::source_path_lock_contention_count();
+        auto held = files::acquire_source_path_lock("files-stl-p1-cross-files-held");
+        std::atomic<bool> acquired{false};
+        std::thread waiter([&]
+        {
+            auto guard = io::acquire_source_path_lock("files-stl-p1-cross-files-held");
+            acquired.store(true);
+        });
+        for (int i = 0; i < 300 && files::source_path_lock_contention_count() == base; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK_FALSE(acquired.load());
+        CHECK(io::source_path_lock_contention_count() > base);
+        CHECK_EQ(io::source_path_lock_contention_count(), files::source_path_lock_contention_count());
+        held.unlock();
+        waiter.join();
+        CHECK(acquired.load());
+    }
+
+    // Mixed APIs acquiring overlapping key sets in opposite orders do not deadlock.
+    {
+        std::atomic<int> done{0};
+        std::thread legacy([&]
+        {
+            for (int i = 0; i < 50; ++i)
+            {
+                auto guard = io::acquire_source_path_locks({"files-stl-p1-mix-b", "files-stl-p1-mix-a"});
+                CHECK_FALSE(guard.empty());
+            }
+            done.fetch_add(1);
+        });
+        std::thread modern([&]
+        {
+            for (int i = 0; i < 50; ++i)
+            {
+                auto guard =
+                    files::acquire_source_path_locks({"files-stl-p1-mix-a", "files-stl-p1-mix-b"});
+                CHECK_FALSE(guard.empty());
+            }
+            done.fetch_add(1);
+        });
+        legacy.join();
+        modern.join();
+        CHECK_EQ(done.load(), 2);
+    }
+}
+
+TEST_CASE_FIXTURE(LibraryFixture,
+                  "FILES-STL P1 recovery logs written with files digests finalize and apply expected digests")
+{
+    namespace files = kforge::files;
+
+    const auto root = temp.path() / fs::path(u8"互操作库");
+    const auto sym_dir = root / fs::path(u8"符号");
+    const auto fp_dir = root / fs::path(u8"封装");
+    const auto target = sym_dir / fs::path(u8"互操作.kicad_sym");
+    const std::string old_bytes = audit_symbol_file_text("旧器件");
+    const std::string new_bytes = audit_symbol_file_text("新器件");
+    write(target, old_bytes);
+    const auto owner = audit_make_group(*db, "互操作组", sym_dir, fp_dir);
+    audit_register_symbol_in(*db, target, owner, "旧器件");
+
+    io::SourceMutationService mutations(*db);
+    auto ok = [](storage::DbSession&) -> util::Result<void> { return {}; };
+
+    // apply() accepts a digest produced by the new files API.
+    REQUIRE(mutations.apply({io::FileChange{.path = target,
+                                            .content = new_bytes,
+                                            .expected_digest = files::content_digest(old_bytes),
+                                            .owner = owner}},
+                            ok)
+                .has_value());
+    CHECK(read(target) == new_bytes);
+    CHECK(count_rows(*db, "file_mutations") == 0);
+
+    const std::string external = audit_symbol_file_text("外部");
+    write(target, external);
+    auto stale = mutations.apply({io::FileChange{.path = target,
+                                                 .content = audit_symbol_file_text("覆盖"),
+                                                 .expected_digest = files::content_digest(new_bytes),
+                                                 .owner = owner}},
+                                 ok);
+    CHECK_FALSE(stale.has_value());
+    CHECK(read(target) == external);
+
+    // Recovery log whose digests were written with files::content_digest.
+    const auto rtarget = sym_dir / fs::path(u8"文件恢复.kicad_sym");
+    auto rbackup = rtarget;
+    rbackup += ".bak";
+    auto rtemp = rtarget;
+    rtemp += ".tmp";
+    const std::string old_content = audit_symbol_file_text("原");
+    const std::string new_content = audit_symbol_file_text("改");
+    write(rtarget, new_content);
+    write(rbackup, old_content);
+    nlohmann::json entry;
+    entry["path"] = storage::path_to_utf8(rtarget);
+    entry["temp"] = storage::path_to_utf8(rtemp);
+    entry["backup"] = storage::path_to_utf8(rbackup);
+    entry["existed"] = true;
+    entry["remove"] = false;
+    entry["old_digest"] = files::content_digest(old_content);
+    entry["new_digest"] = files::content_digest(new_content);
+    nlohmann::json plan;
+    plan["operation"] = "files-stl-p1";
+    plan["files"] = nlohmann::json::array({entry});
+
+    insert_mutation_log(*db, "m-files-stl-p1-prepared", "prepared", plan.dump());
+    auto prepared_report = mutations.recover();
+    CHECK_EQ(prepared_report.restored, 1);
+    CHECK_EQ(prepared_report.conflicts, 0);
+    CHECK(read(rtarget) == old_content);
+    CHECK_FALSE(fs::exists(rbackup));
+    CHECK(count_rows(*db, "file_mutations") == 0);
+
+    write(rtarget, new_content);
+    insert_mutation_log(*db, "m-files-stl-p1-applied", "applied", plan.dump());
+    auto applied_report = mutations.recover();
+    CHECK_EQ(applied_report.finalized, 1);
+    CHECK_EQ(applied_report.conflicts, 0);
+    CHECK(read(rtarget) == new_content);
+    CHECK(count_rows(*db, "file_mutations") == 0);
+
+    // Old-format recovery log with hard-coded baseline XXH64 literals (not generated at
+    // runtime): old "abc" -> 44BC2CF5AD770999, new "" -> EF46DB3751D8E999.
+    const auto baseline_target = sym_dir / fs::path(u8"基线摘要恢复.kicad_sym");
+    auto baseline_backup = baseline_target;
+    baseline_backup += ".bak";
+    auto baseline_temp = baseline_target;
+    baseline_temp += ".tmp";
+    write(baseline_target, "");
+    write(baseline_backup, "abc");
+    nlohmann::json baseline_entry;
+    baseline_entry["path"] = storage::path_to_utf8(baseline_target);
+    baseline_entry["temp"] = storage::path_to_utf8(baseline_temp);
+    baseline_entry["backup"] = storage::path_to_utf8(baseline_backup);
+    baseline_entry["existed"] = true;
+    baseline_entry["remove"] = false;
+    baseline_entry["old_digest"] = "44BC2CF5AD770999";
+    baseline_entry["new_digest"] = "EF46DB3751D8E999";
+    nlohmann::json baseline_plan;
+    baseline_plan["operation"] = "files-stl-baseline-digest";
+    baseline_plan["files"] = nlohmann::json::array({baseline_entry});
+
+    insert_mutation_log(*db, "m-files-stl-baseline-prepared", "prepared",
+                        baseline_plan.dump());
+    auto baseline_prepared = mutations.recover();
+    CHECK_EQ(baseline_prepared.restored, 1);
+    CHECK_EQ(baseline_prepared.conflicts, 0);
+    CHECK(read(baseline_target) == "abc");
+    CHECK_FALSE(fs::exists(baseline_backup));
+    CHECK(count_rows(*db, "file_mutations") == 0);
+
+    write(baseline_target, "");
+    insert_mutation_log(*db, "m-files-stl-baseline-applied", "applied", baseline_plan.dump());
+    auto baseline_applied = mutations.recover();
+    CHECK_EQ(baseline_applied.finalized, 1);
+    CHECK_EQ(baseline_applied.conflicts, 0);
+    CHECK(read(baseline_target) == "");
+    CHECK(count_rows(*db, "file_mutations") == 0);
 }

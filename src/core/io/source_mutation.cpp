@@ -3,25 +3,19 @@
 #include "core/db/database.h"
 #include "core/db/db_session.h"
 #include "core/db/source_key.h"
+#include "core/filesystem/digest.h"
 #include "core/repo/repositories.h"
-#define XXH_INLINE_ALL  // 与 symbol.cpp 同一用法：头文件内联实现，不额外加链接单元
-#include "third_party/xxhash.h"
 #include "util/logger.h"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <cstdio>
 #include <fstream>
-#include <map>
-#include <memory>
-#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <random>
 #include <sqlite3.h>
 #include <sstream>
-#include <sys/stat.h>
 #include <vector>
 
 #ifdef _WIN32
@@ -37,16 +31,6 @@ namespace fs = std::filesystem;
 
 namespace
 {
-
-// ---- 进程内文件锁：按规范路径共享同一把锁，取锁顺序固定（小 → 大） ----
-
-std::mutex g_registry_mutex;
-std::atomic<std::uint64_t> g_source_lock_contentions{0};
-std::map<std::string, std::weak_ptr<std::mutex>>& lock_registry()
-{
-    static std::map<std::string, std::weak_ptr<std::mutex>> registry;
-    return registry;
-}
 
 /// 变更日志 id 在文件锁之外生成（并发路径各有各的锁）：随机引擎必须在
 /// 每个线程各自一份，共享 static 会在引擎内部状态上数据竞争。
@@ -462,67 +446,6 @@ find_component_library(const storage::DbSession& session, const std::string& id)
 
 }  // namespace
 
-SourcePathLockGuard acquire_source_path_locks(const std::vector<std::string>& keys)
-{
-    std::vector<std::string> sorted;
-    sorted.reserve(keys.size());
-    for (const auto& key : keys)
-    {
-        if (!key.empty())
-            sorted.push_back(key);
-    }
-    std::sort(sorted.begin(), sorted.end());
-    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-
-    SourcePathLockGuard guard;
-    if (sorted.empty())
-        return guard;
-
-    guard.mutexes_.reserve(sorted.size());
-    {
-        // 只在建表/查找时持登记表锁；真正的等待在登记表之外做，
-        // 避免一次慢操作把所有文件操作都堵在登记表上
-        std::lock_guard registry_lock(g_registry_mutex);
-        for (const auto& key : sorted)
-        {
-            auto& slot = lock_registry()[key];
-            auto lock = slot.lock();
-            if (!lock)
-            {
-                lock = std::make_shared<std::mutex>();
-                slot = lock;
-            }
-            guard.mutexes_.push_back(std::move(lock));
-        }
-    }
-
-    guard.locks_.reserve(guard.mutexes_.size());
-    // 已按规范路径排序 → 全局取锁顺序一致，不会互相等待
-    for (auto& mutex : guard.mutexes_)
-    {
-        std::unique_lock<std::mutex> lk(*mutex, std::defer_lock);
-        if (!lk.try_lock())
-        {
-            g_source_lock_contentions.fetch_add(1, std::memory_order_release);
-            lk.lock();
-        }
-        guard.locks_.push_back(std::move(lk));
-    }
-    return guard;
-}
-
-SourcePathLockGuard acquire_source_path_lock(const std::string& key)
-{
-    if (key.empty())
-        return {};
-    return acquire_source_path_locks(std::vector<std::string>{key});
-}
-
-std::uint64_t source_path_lock_contention_count() noexcept
-{
-    return g_source_lock_contentions.load(std::memory_order_acquire);
-}
-
 bool is_official_kicad_source(const fs::path& path)
 {
     return storage::is_official_kicad_path(path);
@@ -750,79 +673,14 @@ util::Result<void> authorize_source_write(const storage::DbSession& session, con
     return {};
 }
 
-static std::string format_digest(XXH64_hash_t hash)
-{
-    char buffer[17];
-    snprintf(buffer, sizeof(buffer), "%016llX", static_cast<unsigned long long>(hash));
-    return buffer;
-}
-
 std::string content_digest(const std::string& bytes)
 {
-    return format_digest(XXH64(bytes.data(), bytes.size(), 0));
+    return files::content_digest(bytes);
 }
 
 util::Result<std::string> file_content_digest(const fs::path& path, std::uintmax_t expected_size)
 {
-    auto failed = [&]
-    {
-        return std::unexpected(util::Error::make<util::Error::Kind::IoError>(
-            "Cannot read complete import source: " + storage::path_to_utf8(path)));
-    };
-    // 目录在 POSIX/BSD 上也能被流成功打开：必须基于已打开的句柄确认常规文件，
-    // 否则 expected_size == 0 的空读循环会把目录误当成 0 字节文件算出摘要。
-#ifdef _WIN32
-    std::FILE* file = ::_wfopen(path.c_str(), L"rb");
-#else
-    std::FILE* file = std::fopen(path.c_str(), "rb");
-#endif
-    if (!file)
-        return failed();
-    struct FileCloser
-    {
-        std::FILE* file;
-        ~FileCloser()
-        {
-            if (file)
-                std::fclose(file);
-        }
-    } closer{file};
-#ifdef _WIN32
-    struct _stat64 info
-    {
-    };
-    const int descriptor = ::_fileno(file);
-    if (descriptor < 0 || ::_fstat64(descriptor, &info) != 0 ||
-        (info.st_mode & _S_IFMT) != _S_IFREG)
-        return failed();
-#else
-    struct stat info
-    {
-    };
-    const int descriptor = ::fileno(file);
-    if (descriptor < 0 || ::fstat(descriptor, &info) != 0 || !S_ISREG(info.st_mode))
-        return failed();
-#endif
-    XXH64_state_t state;
-    if (XXH64_reset(&state, 0) != XXH_OK)
-        return failed();
-    std::array<char, 64 * 1024> block;
-    for (;;)
-    {
-        const std::size_t n = std::fread(block.data(), 1, block.size(), file);
-        if (n > expected_size || XXH64_update(&state, block.data(), n) != XXH_OK)
-            return failed();
-        expected_size -= n;
-        if (n < block.size())
-        {
-            if (std::ferror(file))
-                return failed();
-            break;
-        }
-    }
-    if (expected_size != 0)
-        return failed();
-    return format_digest(XXH64_digest(&state));
+    return files::file_content_digest(path, expected_size);
 }
 
 util::Result<void> SourceMutationService::apply(

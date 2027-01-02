@@ -26,18 +26,6 @@
 #include <unordered_set>
 #include <utility>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <sys/stat.h>
-#endif
-
 namespace fs = std::filesystem;
 
 namespace kforge::services
@@ -1132,29 +1120,10 @@ IMP_Result ImportPipeline::import_footprint(const std::string& path_str)
 
 std::optional<ImportPipeline::FileIdentity> ImportPipeline::file_identity(const fs::path& path)
 {
-    if (path.empty())
+    auto identity = files::query_file_identity(path);
+    if (!identity)
         return std::nullopt;
-#ifdef _WIN32
-    HANDLE handle = CreateFileW(path.c_str(), 0,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE)
-        return std::nullopt;
-    BY_HANDLE_FILE_INFORMATION info{};
-    const BOOL ok = GetFileInformationByHandle(handle, &info);
-    CloseHandle(handle);
-    if (!ok)
-        return std::nullopt;
-    return FileIdentity{static_cast<std::uint64_t>(info.dwVolumeSerialNumber),
-                        static_cast<std::uint64_t>(info.nFileIndexHigh),
-                        static_cast<std::uint64_t>(info.nFileIndexLow)};
-#else
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0)
-        return std::nullopt;
-    return FileIdentity{static_cast<std::uint64_t>(st.st_dev), 0,
-                        static_cast<std::uint64_t>(st.st_ino)};
-#endif
+    return *identity;
 }
 
 void ImportPipeline::ModelPool::seed_without_file_id(const std::string& utf8_path,
